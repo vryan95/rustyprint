@@ -150,18 +150,20 @@ job_image() {
   local port
   port="$(docker port "${cname}" 8080/tcp | head -n 1 | awk -F: '{print $NF}')"
 
-  # Emulated start-up is slower than on a runner, so this waits up to 30 s, not 10 s.
-  local ready=0
-  for _ in $(seq 1 150); do
+  # The workflow's loop: 50 polls 0.2 s apart, then the POST whether or not health answered.
+  local poll ready=0
+  for poll in $(seq 1 50); do
     if curl -sf "http://127.0.0.1:${port}/healthz" >/dev/null; then ready=1; break; fi
     sleep 0.2
   done
-  if [ "${ready}" -ne 1 ]; then
-    docker logs "${cname}" >&2
-    return 1
+  if [ "${ready}" -eq 1 ]; then
+    echo "health passed on poll ${poll}"
+  else
+    echo "health did not pass in 50 polls"
   fi
   curl -sf -H 'Content-Type: application/json' -d '{"html": "<h1>Hello</h1>"}' \
-    -o "${stage}/hello.pdf" "http://127.0.0.1:${port}/v1/pdf"
+    -o "${stage}/hello.pdf" "http://127.0.0.1:${port}/v1/pdf" \
+    || { docker logs "${cname}" >&2; return 1; }
   head -c 5 "${stage}/hello.pdf" | grep -q '%PDF-'
   echo "server rendered $(wc -c < "${stage}/hello.pdf") bytes"
   docker stop "${cname}" >/dev/null
