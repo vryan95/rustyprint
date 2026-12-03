@@ -510,7 +510,10 @@ fn valid_svg_with_over_1mib_prolog_renders() {
         br##"--><svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><rect width="20" height="20" fill="red"/></svg>"##,
     );
     let mut options = RenderOptions::default();
-    options.assets.files.insert("long-prolog.img".into(), payload);
+    options
+        .assets
+        .files
+        .insert("long-prolog.img".into(), payload);
     let output = render("<img src='long-prolog.img' alt='fallback'>", &options)
         .expect("large-prolog SVG renders");
     assert!(
