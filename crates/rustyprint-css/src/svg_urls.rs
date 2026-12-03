@@ -481,11 +481,12 @@ fn parse_single_selector(parser: &mut Parser<'_>, steps: &mut usize) -> Option<S
             continue;
         }
         match token {
-            Token::WhiteSpace(_) | Token::Comment(_) => {
+            Token::WhiteSpace(_) => {
                 if has_current && pending_comb.is_none() {
                     pending_comb = Some(SelectorCombinator::Descendant);
                 }
             }
+            Token::Comment(_) => {}
             Token::Delim('>') => {
                 saw_any_token = true;
                 if !has_current {
@@ -835,4 +836,91 @@ fn parse_attr_selector(parser: &mut Parser<'_>) -> Option<AttrMatch> {
         | Token::CloseCurlyBracket => return None,
     };
     Some(AttrMatch { name, op })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scans_rules_and_narrows_common_svg_selectors() {
+        let css = "\
+            .legend { fill: url(#hatch); }\
+            g.chart > rect[data-k=\"1\"]:first-child { stroke: url(#s); }\
+            rect/*comment*/.cell { fill: url(#c); }\
+            a + b, c ~ d { marker-start: url(#m); }\
+            rect:is(.x) { fill: url(#any); }\
+            @media screen { #box { marker-end: url(#me); } }\
+            .plain { fill: #1568a8; }";
+        let (refs, rules) = scan_stylesheet_with_rules(css);
+        assert_eq!(refs.len(), 6);
+        assert_eq!(rules.len(), 6);
+
+        // .legend
+        assert_eq!(
+            rules[0].selectors,
+            vec![SvgSelector::Chain {
+                subject: CompoundSelector {
+                    classes: vec!["legend".into()],
+                    ..CompoundSelector::default()
+                },
+                rest: vec![],
+            }]
+        );
+
+        // g.chart > rect[data-k="1"]:first-child
+        assert_eq!(
+            rules[1].selectors,
+            vec![SvgSelector::Chain {
+                subject: CompoundSelector {
+                    tag: Some("rect".into()),
+                    attrs: vec![AttrMatch {
+                        name: "data-k".into(),
+                        op: AttrOp::Exact("1".into()),
+                    }],
+                    first_child: true,
+                    ..CompoundSelector::default()
+                },
+                rest: vec![(
+                    SelectorCombinator::Child,
+                    CompoundSelector {
+                        tag: Some("g".into()),
+                        classes: vec!["chart".into()],
+                        ..CompoundSelector::default()
+                    }
+                )],
+            }]
+        );
+
+        // rect/*comment*/.cell stays a single compound selector, not a descendant combinator.
+        assert_eq!(
+            rules[2].selectors,
+            vec![SvgSelector::Chain {
+                subject: CompoundSelector {
+                    tag: Some("rect".into()),
+                    classes: vec!["cell".into()],
+                    ..CompoundSelector::default()
+                },
+                rest: vec![],
+            }]
+        );
+
+        // a + b, c ~ d
+        assert_eq!(rules[3].selectors.len(), 2);
+
+        // Unknown pseudo-class falls back soundly to Any.
+        assert_eq!(rules[4].selectors, vec![SvgSelector::Any]);
+
+        // @media nested rule is retained with its #box selector.
+        assert_eq!(
+            rules[5].selectors,
+            vec![SvgSelector::Chain {
+                subject: CompoundSelector {
+                    ids: vec!["box".into()],
+                    ..CompoundSelector::default()
+                },
+                rest: vec![],
+            }]
+        );
+    }
 }

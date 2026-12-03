@@ -1829,13 +1829,28 @@ fn stylesheet_pattern_charges_only_matching_shapes_and_still_blocks_bombs() {
     );
     assert!(fill_colors(&out.pdf).contains(&MARK_COLOR));
 
-    // 2. Stylesheet pattern bombs (direct selector and inherited group selector) must still be
-    // refused before conversion when applied to all 1,950 cells (1,950 * 1,101 > 2,000,000).
+    // 2. Stylesheet pattern bombs (direct selector, comment-split compound selector, and inherited
+    // group selector) must still be refused before conversion when applied to all 1,950 cells
+    // (1,950 * 1,101 > 2,000,000).
+    let classed_cells: String = (0..1_950)
+        .map(|i| {
+            format!(
+                "<rect class='cell' x='{}' y='{}' width='3' height='3' fill='#1568a8'/>",
+                (i % 48) * 5,
+                (i / 48) * 5
+            )
+        })
+        .collect();
     for (label, style, body) in [
         (
             "direct-rect-rule",
             "rect { fill: url(#hatch) }",
             cells.clone(),
+        ),
+        (
+            "comment-split-compound-rule",
+            "rect/*c*/.cell { fill: url(#hatch) }",
+            classed_cells,
         ),
         (
             "inherited-group-rule",

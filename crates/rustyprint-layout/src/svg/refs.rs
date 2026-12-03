@@ -545,7 +545,7 @@ fn selector_matches(node: roxmltree::Node, selector: &SvgSelector) -> bool {
             if !compound_matches(node, subject) {
                 return false;
             }
-            let mut budget = 64usize;
+            let mut budget = 256usize;
             chain_matches(node, rest, &mut budget)
         }
     }
@@ -571,6 +571,10 @@ fn chain_matches(
         SelectorCombinator::Descendant => {
             let mut cur = node.parent_element();
             while let Some(anc) = cur {
+                if *budget == 0 {
+                    return true;
+                }
+                *budget -= 1;
                 if compound_matches(anc, compound) && chain_matches(anc, tail, budget) {
                     return true;
                 }
@@ -584,6 +588,10 @@ fn chain_matches(
         SelectorCombinator::SubsequentSibling => {
             let mut cur = node.prev_sibling_element();
             while let Some(sib) = cur {
+                if *budget == 0 {
+                    return true;
+                }
+                *budget -= 1;
                 if compound_matches(sib, compound) && chain_matches(sib, tail, budget) {
                     return true;
                 }
@@ -1449,8 +1457,8 @@ mod tests {
             );
         }
 
-        // Also test marker-start and marker-end inherited from an ancestor `<g>` onto `<use>`,
-        // and multi-subpath targets.
+        // Also test marker-start and marker-end inherited from an ancestor `<g>` onto `<use>`
+        // across all 7 markable basic shapes (including multi-subpath `<path>`).
         for attr in ["marker-start='url(#dot)'", "marker-end='url(#dot)'"] {
             let svg = format!(
                 "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='100'>\
@@ -1460,7 +1468,12 @@ mod tests {
                      </marker>\
                      <g id='grp'>\
                        <path d='M0 0 L4 1 M5 0 L9 1' fill='none' stroke='blue'/>\
+                       <line x1='0' y1='0' x2='5' y2='5' stroke='blue'/>\
+                       <polyline points='0,0 2,2 4,0' fill='none' stroke='blue'/>\
+                       <polygon points='0,0 4,0 2,4' fill='none' stroke='blue'/>\
                        <rect x='0' y='0' width='4' height='4' fill='none' stroke='blue'/>\
+                       <circle cx='5' cy='5' r='3' fill='none' stroke='blue'/>\
+                       <ellipse cx='5' cy='5' rx='4' ry='2' fill='none' stroke='blue'/>\
                      </g>\
                    </defs>\
                    <g {attr}>\
