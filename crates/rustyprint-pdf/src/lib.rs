@@ -365,26 +365,30 @@ impl Writer {
             // For SVG-originated content, a number that is not one, or that overflows when
             // placed on the page, is never written: the item is left out, and so is what it
             // would clip or move. Non-SVG items are left untouched to preserve v1.2.0 bytes.
+            let stack_action = graphics_stack_action(item);
             let check_drawable =
                 scope.svg_scoped || matches!(item, DisplayItem::StrokePath { shape: Some(_), .. });
             if check_drawable && !item.is_drawable() {
-                if opens(item) {
-                    before.push(to_page);
-                    content.save_state();
-                    content.rect(0.0, 0.0, 0.0, 0.0);
-                    content.clip_nonzero();
-                    content.end_path();
+                match stack_action {
+                    GraphicsStackAction::OpenClip | GraphicsStackAction::OpenTransform(_) => {
+                        before.push(to_page);
+                        content.save_state();
+                        content.rect(0.0, 0.0, 0.0, 0.0);
+                        content.clip_nonzero();
+                        content.end_path();
+                    }
+                    GraphicsStackAction::Close | GraphicsStackAction::Neutral => {}
                 }
                 continue;
             }
-            match item {
-                DisplayItem::PushTransform(matrix) => {
+            match stack_action {
+                GraphicsStackAction::OpenTransform(matrix) => {
                     before.push(to_page);
-                    to_page = multiply(to_page, pdf_matrix(*matrix, height));
+                    to_page = multiply(to_page, pdf_matrix(matrix, height));
                 }
-                DisplayItem::PopClip => to_page = before.pop().unwrap_or(to_page),
-                _ if opens(item) => before.push(to_page),
-                _ => {}
+                GraphicsStackAction::OpenClip => before.push(to_page),
+                GraphicsStackAction::Close => to_page = before.pop().unwrap_or(to_page),
+                GraphicsStackAction::Neutral => {}
             }
             let alpha = item_alpha(item);
             if alpha < 255 {
@@ -1147,15 +1151,42 @@ impl RenderScope {
     };
 }
 
-/// Whether `item` starts a clip or a transform, which a `PopClip` ends.
-fn opens(item: &DisplayItem) -> bool {
-    matches!(
-        item,
+/// How a display item updates the PDF writer's graphics-state / transform stack.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum GraphicsStackAction {
+    /// Opens a clip state (matched by [`DisplayItem::PopClip`]), preserving `to_page`.
+    OpenClip,
+    /// Opens a transform state (matched by [`DisplayItem::PopClip`]), concatenating the
+    /// matrix onto `to_page`.
+    OpenTransform(Matrix),
+    /// Closes the most recent clip or transform state, restoring the previous `to_page`.
+    Close,
+    /// Does not push or pop the clip/transform stack (including group delimiters handled
+    /// before item dispatch).
+    Neutral,
+}
+
+/// Classifies `item` exhaustively for graphics-state stack behavior.
+fn graphics_stack_action(item: &DisplayItem) -> GraphicsStackAction {
+    match item {
         DisplayItem::PushClip(_)
-            | DisplayItem::PushClipPath { .. }
-            | DisplayItem::PushClipText(_)
-            | DisplayItem::PushTransform(_)
-    )
+        | DisplayItem::PushClipPath { .. }
+        | DisplayItem::PushClipText(_) => GraphicsStackAction::OpenClip,
+        DisplayItem::PushTransform(matrix) => GraphicsStackAction::OpenTransform(*matrix),
+        DisplayItem::PopClip => GraphicsStackAction::Close,
+        DisplayItem::Text(_)
+        | DisplayItem::Rect { .. }
+        | DisplayItem::Polygon { .. }
+        | DisplayItem::Polyline { .. }
+        | DisplayItem::Line { .. }
+        | DisplayItem::Path { .. }
+        | DisplayItem::StrokePath { .. }
+        | DisplayItem::Image { .. }
+        | DisplayItem::Gradient { .. }
+        | DisplayItem::PushGroup(_)
+        | DisplayItem::PopGroup
+        | DisplayItem::Backdrop(_) => GraphicsStackAction::Neutral,
+    }
 }
 
 /// A transformation of the display list in PDF space, whose y axis points up from the

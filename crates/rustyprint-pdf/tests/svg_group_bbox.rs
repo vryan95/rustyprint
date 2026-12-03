@@ -185,3 +185,61 @@ fn writer_drawable_filter_applies_only_to_svg_content() {
         "overflowing SVG stroke must be skipped"
     );
 }
+
+#[test]
+fn filtered_svg_clip_and_transform_keep_graphics_state_stack_balanced() {
+    let pdf = doc_with(vec![
+        DisplayItem::PushGroup(Group {
+            opacity: 0.5,
+            blend: BlendMode::Normal,
+            isolated: true,
+            mask: None,
+            svg_scoped_bbox: true,
+        }),
+        DisplayItem::PushClip(Rect::new(f32::NAN, 0.0, 10.0, 10.0)),
+        DisplayItem::Rect {
+            rect: Rect::new(0.0, 0.0, 5.0, 5.0),
+            color: Color::rgb(255, 0, 0),
+        },
+        DisplayItem::PopClip,
+        DisplayItem::PushTransform([f32::INFINITY, 0.0, 0.0, 1.0, 0.0, 0.0]),
+        DisplayItem::Rect {
+            rect: Rect::new(0.0, 0.0, 5.0, 5.0),
+            color: Color::rgb(0, 255, 0),
+        },
+        DisplayItem::PopClip,
+        DisplayItem::PopGroup,
+    ]);
+    let doc = lopdf::Document::load_mem(&pdf).expect("valid PDF");
+    let form = doc
+        .objects
+        .values()
+        .filter_map(|object| object.as_stream().ok())
+        .find(|stream| {
+            stream
+                .dict
+                .get(b"Subtype")
+                .and_then(|s| s.as_name())
+                .is_ok_and(|name| name == b"Form")
+        })
+        .expect("SVG group Form XObject");
+    let ops = lopdf::content::Content::decode(&form.decompressed_content().expect("stream"))
+        .expect("ops");
+    let saves = ops
+        .operations
+        .iter()
+        .filter(|op| op.operator == "q")
+        .count();
+    let restores = ops
+        .operations
+        .iter()
+        .filter(|op| op.operator == "Q")
+        .count();
+    let clips = ops
+        .operations
+        .iter()
+        .filter(|op| op.operator == "W")
+        .count();
+    assert_eq!(saves, restores, "q/Q operators must stay balanced");
+    assert_eq!(clips, 2, "each filtered open item must emit an empty clip");
+}
