@@ -1675,10 +1675,13 @@ fn foreign_namespace_presentation_attr_cannot_shadow_pattern_bomb() {
 fn inline_svg_desc_and_title_markup_remains_in_host_dom() {
     // HTML markup inside SVG `<desc>` and `<title>` is ordinary page markup under HTML5 parsing
     // rules (as at v1.2.0) and must remain reachable by host selectors like `:has()`.
+    // Each integration point uses a distinct host fill so both selectors are asserted independently.
+    const DESC_COLOR: [u8; 3] = [0xDD, 0x22, 0x11];
+    const TITLE_COLOR: [u8; 3] = [0x22, 0xAA, 0x33];
     let html = format!(
         "<!doctype html><html><head><style>\
            main:has(.legend) p {{ background: #DD2211; }}\
-           section:has(.caption) p {{ background: #DD2211; }}\
+           section:has(.caption) p {{ background: #22AA33; }}\
            p {{ width: 40px; height: 20px; }}\
          </style></head><body>\
            <main>\
@@ -1706,8 +1709,12 @@ fn inline_svg_desc_and_title_markup_remains_in_host_dom() {
     );
     let colors = fill_colors(&out.pdf);
     assert!(
-        colors.contains(&UNSAFE_COLOR),
-        "host `main:has(.legend)` / `section:has(.caption)` must still match markup inside <desc>/<title>"
+        colors.contains(&DESC_COLOR),
+        "host `main:has(.legend)` must match markup inside <desc>"
+    );
+    assert!(
+        colors.contains(&TITLE_COLOR),
+        "host `section:has(.caption)` must match markup inside <title>"
     );
     assert!(colors.contains(&SAFE_COLOR));
     assert!(colors.contains(&MARK_COLOR));
@@ -1829,13 +1836,59 @@ fn stylesheet_pattern_charges_only_matching_shapes_and_still_blocks_bombs() {
     );
     assert!(fill_colors(&out.pdf).contains(&MARK_COLOR));
 
-    // 2. Stylesheet pattern bombs (direct selector, comment-split compound selector, and inherited
-    // group selector) must still be refused before conversion when applied to all 1,950 cells
-    // (1,950 * 1,101 > 2,000,000).
+    // 2. Below-limit inherited-pattern control: cells without an explicit `fill` inside a matching
+    // group genuinely inherit and render the group's stylesheet pattern.
+    let inherited_control_svg = format!(
+        "<svg xmlns='http://www.w3.org/2000/svg' width='200' height='100' viewBox='0 0 200 100'>\
+           <style>.all {{ fill: url(#hatch) }}</style>\
+           <defs>\
+             <pattern id='hatch' width='100' height='80' patternUnits='userSpaceOnUse'>\
+               <path d='M0 0 L40 40{hatch_path}' fill='none' stroke='#aa3344' stroke-width='2'/>\
+             </pattern>\
+           </defs>\
+           <g class='all'>\
+             <rect x='0' y='0' width='200' height='100'/>\
+           </g>\
+         </svg>"
+    );
+    let mut ctrl_opts = RenderOptions::default();
+    ctrl_opts.assets.files.insert(
+        "inherited-control.svg".into(),
+        inherited_control_svg.into_bytes(),
+    );
+    let ctrl_out = render(
+        &format!("<img src='inherited-control.svg'>{MARK}"),
+        &ctrl_opts,
+    )
+    .unwrap();
+    assert!(
+        ctrl_out.warnings.is_empty(),
+        "below-limit inherited stylesheet pattern must emit zero warnings, got {:?}",
+        ctrl_out.warnings
+    );
+    let ctrl_hatch_px = pdf_rgb_image_pixel_count(&ctrl_out.pdf, hatch_color, 24);
+    assert!(
+        ctrl_hatch_px >= 10,
+        "expected >= 10 inherited hatch pixels ({hatch_color:?}), got {ctrl_hatch_px}"
+    );
+    assert!(fill_colors(&ctrl_out.pdf).contains(&MARK_COLOR));
+
+    // 3. Stylesheet pattern bombs (direct selector, comment-split compound selector, and inherited
+    // group selector where cells omit `fill` and inherit the group's pattern) must still be refused
+    // before conversion when applied to all 1,950 cells (1,950 * 1,101 > 2,000,000).
     let classed_cells: String = (0..1_950)
         .map(|i| {
             format!(
                 "<rect class='cell' x='{}' y='{}' width='3' height='3' fill='#1568a8'/>",
+                (i % 48) * 5,
+                (i / 48) * 5
+            )
+        })
+        .collect();
+    let unfilled_cells: String = (0..1_950)
+        .map(|i| {
+            format!(
+                "<rect x='{}' y='{}' width='3' height='3'/>",
                 (i % 48) * 5,
                 (i / 48) * 5
             )
@@ -1855,7 +1908,10 @@ fn stylesheet_pattern_charges_only_matching_shapes_and_still_blocks_bombs() {
         (
             "inherited-group-rule",
             ".all { fill: url(#hatch) }",
-            format!("<g class='all'>{cells}</g>"),
+            format!(
+                "<g class='all'>{unfilled_cells}</g>\
+                 <rect x='0' y='245' width='20' height='20' fill='#1568a8'/>"
+            ),
         ),
     ] {
         let bomb_svg = format!(
@@ -1885,6 +1941,11 @@ fn stylesheet_pattern_charges_only_matching_shapes_and_still_blocks_bombs() {
             pdf_rgb_image_pixel_count(&out.pdf, cell_color, 4),
             0,
             "{label}: stylesheet pattern bomb must be refused"
+        );
+        assert_eq!(
+            pdf_rgb_image_pixel_count(&out.pdf, hatch_color, 24),
+            0,
+            "{label}: stylesheet pattern bomb must not render hatch pattern"
         );
         assert!(fill_colors(&out.pdf).contains(&MARK_COLOR));
     }
