@@ -187,8 +187,9 @@ impl Growth {
                 self.relative = self.relative.max(n.abs());
                 self.font_relative = self.font_relative.max(n.abs());
             }
-            // A keyword such as `larger`, or what cannot be read: at most a fifth larger.
-            None => self.relative = self.relative.max(1.2),
+            // A named size such as `xx-large`, or what cannot be read: at most three steps
+            // of a fifth larger.
+            None => self.relative = self.relative.max(MAX_NAMED_GROWTH),
         }
     }
 
@@ -201,6 +202,10 @@ impl Growth {
         }
     }
 }
+
+/// The most a named font size grows the font size it is relative to: `xx-large` is three
+/// steps of a fifth larger.
+const MAX_NAMED_GROWTH: f64 = 1.2 * 1.2 * 1.2;
 
 /// Adds the font sizes set in CSS declarations to `font`: those of `font-size` and of the
 /// `font` shorthand, where every number counts, as any may be the size.
@@ -272,7 +277,7 @@ fn font_size_term(term: &str, font: &mut Growth) {
                 | "larger"
                 | "smaller"
         ) {
-            font.relative = font.relative.max(1.2);
+            font.relative = font.relative.max(MAX_NAMED_GROWTH);
         }
         return;
     }
@@ -757,6 +762,27 @@ mod tests {
              f:viewBox='0 0 1 1' viewBox='0 0 1e36 1e36'><circle r='40%'/></svg>",
         );
         assert!(viewport > 1_000_000, "{viewport}");
+    }
+
+    #[test]
+    fn named_font_sizes_grow_as_much_as_the_library_grows_them() {
+        // `xx-large` is the font size it is in made larger by a fifth three times over, at
+        // each level of nesting.
+        for (open, close) in [
+            ("<g font-size='xx-large'>", "</g>"),
+            ("<g style='font-size:xx-large'>", "</g>"),
+            ("<g style='font:xx-large serif'>", "</g>"),
+        ] {
+            let svg = format!(
+                "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 1e30 1e30' width='10' \
+                 height='10' stroke='black'>{}<circle r='1e20em'/>{}</svg>",
+                open.repeat(40),
+                close.repeat(40)
+            );
+            let counted = segments_of(&svg);
+            let read = segments_read(&svg);
+            assert!(counted >= read, "{open}: counted {counted}, read {read}");
+        }
     }
 
     #[test]
