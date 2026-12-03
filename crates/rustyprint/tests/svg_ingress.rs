@@ -318,6 +318,31 @@ fn a_large_remote_file_that_is_not_an_svg_keeps_its_warning() {
 }
 
 #[test]
+fn a_remote_image_over_the_fetch_limit_fails_as_a_style_sheet_does() {
+    // The same body, over the remote limit on bytes, fetched as an image (which reads it in
+    // two steps) and as a style sheet (which reads it as before): the same reason.
+    let mut body = b"not an image ".to_vec();
+    body.resize(4096, b'x');
+    let reason = |html: &dyn Fn(&str) -> String| {
+        let addr = serve(body.clone());
+        let url = format!("http://{addr}/big");
+        let mut options = remote_options();
+        if let Some(remote) = &mut options.assets.remote {
+            remote.max_bytes = 1024;
+        }
+        let warnings = render(&html(&url), &options).expect("renders").warnings;
+        let prefix = format!("could not fetch `{url}`: ");
+        warnings
+            .iter()
+            .find_map(|warning| warning.strip_prefix(&prefix).map(str::to_owned))
+            .unwrap_or_else(|| panic!("{warnings:?}"))
+    };
+    let as_image = reason(&|url| format!("<img src='{url}'>"));
+    let as_style_sheet = reason(&|url| format!("<link rel='stylesheet' href='{url}'>"));
+    assert_eq!(as_image, as_style_sheet);
+}
+
+#[test]
 fn an_svg_element_over_the_byte_limit_is_refused() {
     let mut text = String::with_capacity(MAX_SVG_BYTES + 16);
     text.extend(std::iter::repeat_n('x', MAX_SVG_BYTES));
@@ -1026,6 +1051,139 @@ fn an_svg_held_in_an_svg_adds_to_its_depth() {
     );
     assert!(rendered.svg_drawn, "the outer SVG is drawn");
     assert!(rendered.rest_drawn);
+}
+
+/// An SVG whose blue fill is drawn through a filter holding the image `bytes` of type
+/// `mime` in `<feImage>`, beside a plain blue rectangle.
+fn svg_filtering(mime: &str, bytes: &[u8]) -> String {
+    format!(
+        "<svg xmlns='http://www.w3.org/2000/svg' width='20' height='20'>\
+         <filter id='f'><feImage href='data:{mime};base64,{}'/></filter>\
+         <rect width='20' height='20' fill='#1F4E9C'/>\
+         <rect width='5' height='5' fill='#1F4E9C' filter='url(#f)'/></svg>",
+        base64(bytes)
+    )
+}
+
+#[test]
+fn a_corrupt_png_in_fe_image_is_refused() {
+    let rendered = render_asset(
+        "filter.svg",
+        svg_filtering("image/png", &corrupt_png(8)).as_bytes(),
+    );
+    assert_eq!(rendered.warnings.len(), 1, "{:?}", rendered.warnings);
+    assert!(
+        rendered.warnings[0].starts_with("could not decode an image in an SVG: "),
+        "{:?}",
+        rendered.warnings
+    );
+    assert!(rendered.rest_drawn);
+}
+
+#[test]
+fn an_image_over_the_pixel_limit_in_fe_image_is_not_decoded() {
+    let mut options = RenderOptions::default();
+    options.limits.max_image_pixels = 10_000;
+    options.assets.files.insert(
+        "filter.svg".into(),
+        svg_filtering("image/png", &png_header(60_000)).into_bytes(),
+    );
+    let rendered = render_with("<img src='filter.svg'>", &options);
+    assert_eq!(
+        rendered.warnings,
+        ["an image in an SVG is 60000×60000 pixels, more than the limit of 10000"]
+    );
+    assert!(rendered.rest_drawn);
+}
+
+#[test]
+fn an_svg_in_fe_image_passes_the_same_guard() {
+    let inner = format!(
+        "<!DOCTYPE svg [<!ENTITY ext SYSTEM \"defs.ent\">]>{}",
+        svg("<desc>&ext;</desc>")
+    );
+    let rendered = render_asset(
+        "filter.svg",
+        svg_filtering("image/svg+xml", inner.as_bytes()).as_bytes(),
+    );
+    assert_eq!(
+        rendered.warnings,
+        [
+            "an SVG in an SVG was not drawn: the SVG declares the external entity `ext`, which \
+             is not read"
+        ]
+    );
+    assert!(rendered.rest_drawn);
+}
+
+#[test]
+fn an_external_dtd_in_a_held_svg_is_named() {
+    let inner = format!("<!DOCTYPE svg SYSTEM \"local.dtd\">{}", svg(""));
+    let outer = svg_holding("image/svg+xml", inner.as_bytes(), false);
+    let rendered = render_asset("outer.svg", outer.as_bytes());
+    assert_eq!(
+        rendered.warnings,
+        ["an SVG names the external document type definition `local.dtd`, which was not read"]
+    );
+    assert!(rendered.svg_drawn);
+    assert!(rendered.rest_drawn);
+}
+
+/// An SVG whose groups nest `levels` deep, with nothing else in them.
+fn bare_nesting(levels: usize) -> String {
+    format!(
+        "<svg xmlns='http://www.w3.org/2000/svg' width='20' height='20'>{}{}</svg>",
+        "<g>".repeat(levels),
+        "</g>".repeat(levels)
+    )
+}
+
+#[test]
+fn elements_nested_far_past_the_depth_limit_are_refused_without_overflowing() {
+    // 300,000 levels: within the bytes and the parser's nodes, and walked without recursion
+    // until the depth limit is passed.
+    let file = bare_nesting(300_000);
+    assert_refused(
+        &render_asset("deep.svg", file.as_bytes()),
+        &format!(
+            "could not decode image `deep.svg`: the SVG nests elements deeper than the limit \
+             `max_svg_depth` of {MAX_SVG_DEPTH}"
+        ),
+    );
+    // A million levels: still within the bytes, but the parser stops at its limit on nodes.
+    let file = bare_nesting(1_000_000);
+    assert!(file.len() < MAX_SVG_BYTES);
+    assert_refused(
+        &render_asset("deep.svg", file.as_bytes()),
+        &format!(
+            "could not decode image `deep.svg`: the SVG has more nodes (elements, text and \
+             comments) than the limit of {MAX_SVG_NODES}, set by `max_svg_elements`"
+        ),
+    );
+}
+
+#[test]
+fn shapes_of_enormous_radius_count_the_curves_they_are_read_into() {
+    // One circle of radius 10^38 is read into some three million curves: refused before it
+    // is read. One of radius 10 is drawn.
+    for shape in [
+        "<circle r='1e38' fill='red'/>",
+        "<ellipse rx='1' ry='3e38' fill='red'/>",
+        "<rect width='3e38' height='3e38' rx='3e38' fill='red'/>",
+        "<path d='M0 0 A1e38 1e38 0 1 1 1 0' fill='red'/>",
+    ] {
+        assert_refused(
+            &render_asset("round.svg", svg(shape).as_bytes()),
+            &format!(
+                "could not decode image `round.svg`: the SVG has more path segments than the \
+                 limit `max_svg_path_segments` of {MAX_SVG_PATH_SEGMENTS}"
+            ),
+        );
+    }
+    assert_drawn(&render_asset(
+        "round.svg",
+        svg("<circle r='10' fill='none'/>").as_bytes(),
+    ));
 }
 
 // C3: what is not an SVG keeps its outcome.
