@@ -22,7 +22,7 @@ use super::limits::{
     MAX_ENTITY_BYTES, MAX_ENTITY_NAMES, MAX_ENTITY_REFERENCES, MAX_STYLE_CHECKS, SvgLimit,
     SvgLimits, SvgUsage,
 };
-use super::segments;
+use super::{segments, style};
 
 /// An SVG that has passed the checks before parsing, parsed.
 pub(crate) struct Checked<'a> {
@@ -571,7 +571,7 @@ pub(crate) fn check_tree(
 ) -> Result<SvgUsage, SvgError> {
     let bounds = segments::Bounds::of(xml);
     let mut usage = SvgUsage::default();
-    let mut style_rules = 0u64;
+    let mut style_sheets = Vec::new();
     for (visited, (node, depth)) in segments::walk(xml).enumerate() {
         if visited % 4096 == 0 {
             rustyprint_dom::budget::check_deadline();
@@ -594,25 +594,28 @@ pub(crate) fn check_tree(
             return Err(over(SvgLimit::PathSegments, limits.path_segments));
         }
         if node.tag_name().name() == "style" {
-            style_rules = style_rules.saturating_add(rules(node));
+            style_sheets.push(node);
         }
     }
+    // Every element is tested against every rule entry, and the elements with the most
+    // ancestors are the deepest.
+    let ancestors = usage.depth.saturating_sub(1);
+    let mut work = 0u64;
+    for sheet in style_sheets {
+        rustyprint_dom::budget::check_deadline();
+        // The library reads the text of a style sheet that comments split as one.
+        let text: String = sheet
+            .children()
+            .filter(roxmltree::Node::is_text)
+            .filter_map(|child| child.text())
+            .collect();
+        work = work.saturating_add(style::work_per_element(&text, ancestors));
+    }
     let elements = u64::try_from(usage.elements).unwrap_or(u64::MAX);
-    if style_rules.saturating_mul(elements) > MAX_STYLE_CHECKS {
+    if work.saturating_mul(elements) > MAX_STYLE_CHECKS {
         return Err(over(SvgLimit::StyleChecks, MAX_STYLE_CHECKS));
     }
     Ok(usage)
-}
-
-/// About how many rules a `<style>` element holds, and no fewer: one for each `{`.
-fn rules(style: roxmltree::Node) -> u64 {
-    style
-        .children()
-        .filter_map(|child| child.text())
-        .map(|text| text.bytes().filter(|&b| b == b'{').count())
-        .fold(0u64, |sum, count| {
-            sum.saturating_add(u64::try_from(count).unwrap_or(u64::MAX))
-        })
 }
 
 #[cfg(test)]
@@ -1070,24 +1073,58 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn style_sheet_work_is_rules_times_elements() {
-        let text = |rules: usize, groups: usize| {
-            format!(
-                "<svg xmlns='http://www.w3.org/2000/svg'><style><![CDATA[{}]]></style>{}</svg>",
-                "a{fill:red}".repeat(rules),
-                "<g/>".repeat(groups)
-            )
-        };
-        // 1,000 rules for 10,000 elements: the svg, the style and 9,998 groups.
-        assert!(tree(&text(1_000, 9_998), &SvgLimits::DEFAULT).is_ok());
-        assert!(matches!(
-            tree(&text(1_000, 9_999), &SvgLimits::DEFAULT),
+    fn style_text(sheet: &str, groups: usize) -> String {
+        format!(
+            "<svg xmlns='http://www.w3.org/2000/svg'><style><![CDATA[{sheet}]]></style>{}</svg>",
+            "<g/>".repeat(groups)
+        )
+    }
+
+    fn style_refused(text: &str) -> bool {
+        matches!(
+            tree(text, &SvgLimits::DEFAULT),
             Err(SvgError::LimitExceeded {
                 limit: SvgLimit::StyleChecks,
                 ..
             })
-        ));
+        )
+    }
+
+    #[test]
+    fn style_sheet_work_is_entries_times_elements() {
+        // 500 entries of one declaration, each tested and applied: 1,000 for each of 10,000
+        // elements, the svg, the style and 9,998 groups.
+        let sheet = "a{fill:red}".repeat(500);
+        assert!(tree(&style_text(&sheet, 9_998), &SvgLimits::DEFAULT).is_ok());
+        assert!(style_refused(&style_text(&sheet, 9_999)));
+    }
+
+    #[test]
+    fn each_selector_of_a_list_counts_as_an_entry() {
+        // One block, but 500 entries: the same work as 500 blocks.
+        let list = vec!["a"; 500].join(",") + "{fill:red}";
+        assert!(tree(&style_text(&list, 9_998), &SvgLimits::DEFAULT).is_ok());
+        assert!(style_refused(&style_text(&list, 9_999)));
+    }
+
+    #[test]
+    fn descendant_steps_count_every_way_to_try_them() {
+        // Ten descendant steps among elements 100 deep: more ways to try than any budget,
+        // for a handful of elements. Refused before anything is matched.
+        let deep = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg'><style>q g g g g g g g g g g{{fill:red}}\
+             </style>{}{}</svg>",
+            "<g>".repeat(98),
+            "</g>".repeat(98)
+        );
+        assert!(style_refused(&deep));
+        // A few descendant steps in a drawing of ordinary depth are well within it.
+        let drawing = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg'><style>.a{{fill:red}} g path{{stroke:blue}}\
+             svg g .b{{fill:green}} g > rect{{fill:none}}</style>{}</svg>",
+            "<g><g><g><path class='b'/><rect class='a'/></g></g></g>".repeat(1_000)
+        );
+        assert!(tree(&drawing, &SvgLimits::DEFAULT).is_ok());
     }
 
     #[test]

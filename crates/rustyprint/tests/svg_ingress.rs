@@ -714,6 +714,37 @@ fn style_sheets_matched_against_too_many_elements_are_refused() {
     );
 }
 
+#[test]
+fn a_selector_list_counts_each_selector_against_every_element() {
+    // One rule of 200 selectors for 100,000 elements: 200 entries tested and applied for
+    // each element.
+    let list = (0..200)
+        .map(|i| format!(".c{i}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let file = svg(&format!(
+        "<style>{list}{{fill:red}}</style>{}",
+        "<g/>".repeat(MAX_SVG_ELEMENTS - 4)
+    ));
+    assert_refused(
+        &render_asset("list.svg", file.as_bytes()),
+        "could not decode image `list.svg`: the SVG's style sheets would be checked against \
+         its elements more times than the limit of 10000000",
+    );
+}
+
+#[test]
+fn a_small_style_sheet_with_descendant_selectors_is_drawn() {
+    let groups = "<g class='x'><g><path d='M0 0h1' class='y'/><rect width='1' height='1'/>\
+                  </g></g>";
+    let file = svg(&format!(
+        "<style>.x .y{{stroke:red}} svg g g path{{stroke-width:2}} g > rect{{fill:none}}\
+         </style>{}",
+        groups.repeat(2_000)
+    ));
+    assert_drawn(&render_asset("styled.svg", file.as_bytes()));
+}
+
 // Malformed, truncated, binary and wrongly encoded input.
 
 #[test]

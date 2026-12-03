@@ -111,9 +111,10 @@ pub(crate) const MAX_ENTITY_BYTES: u64 = 1024 * 1024;
 /// programs that declare entities declare a few short names.
 pub(crate) const MAX_ENTITY_NAMES: u64 = 4096;
 
-/// The most times the rules of an SVG's style sheets may be checked against its elements:
-/// rules times elements. Matching a rule against every element is what makes style sheets
-/// slow, and it is done before anything else is drawn.
+/// The most work the style sheets of an SVG may make before anything is drawn: elements
+/// times, for each rule entry (one for each selector of a list), the steps one test of the
+/// entry can take, descendant steps tried at every ancestor, and its declarations. Matching
+/// every entry against every element is what makes style sheets slow. See [`super::style`].
 pub(crate) const MAX_STYLE_CHECKS: u64 = 10_000_000;
 
 /// A limit an SVG went past, named in the warning.

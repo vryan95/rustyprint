@@ -14,6 +14,7 @@ mod guard;
 mod limits;
 mod segments;
 mod sniff;
+mod style;
 
 pub(crate) use error::{SvgError, SvgWarning};
 pub(crate) use fonts::{Fonts, font_style};
