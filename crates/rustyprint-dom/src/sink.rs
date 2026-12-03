@@ -6,7 +6,7 @@ use std::cell::{Ref, RefCell};
 use html5ever::interface::tree_builder::{self, ElementFlags, NodeOrText, TreeSink};
 use html5ever::tendril::{StrTendril, TendrilSink};
 use html5ever::tree_builder::TreeBuilderOpts;
-use html5ever::{ParseOpts, QualName, parse_document};
+use html5ever::{ParseOpts, QualName, local_name, ns, parse_document};
 
 use crate::{Attribute, Document, Element, Node, NodeData, NodeId, QuirksMode};
 
@@ -18,14 +18,23 @@ pub(crate) fn parse(html: &str) -> Document {
         },
         ..Default::default()
     };
-    let sink = Sink(RefCell::new(Document {
-        nodes: vec![Node::new(NodeData::Document)],
-        quirks_mode: QuirksMode::NoQuirks,
-    }));
+    let sink = Sink {
+        doc: RefCell::new(Document {
+            nodes: vec![Node::new(NodeData::Document)],
+            quirks_mode: QuirksMode::NoQuirks,
+            svg_foreign_objects: Vec::new(),
+        }),
+        has_svg: RefCell::new(false),
+        foreign_objects: RefCell::new(Vec::new()),
+    };
     parse_document(sink, opts).one(html)
 }
 
-struct Sink(RefCell<Document>);
+struct Sink {
+    doc: RefCell<Document>,
+    has_svg: RefCell<bool>,
+    foreign_objects: RefCell<Vec<NodeId>>,
+}
 
 impl Node {
     fn new(data: NodeData) -> Self {
@@ -124,7 +133,7 @@ impl Document {
 
 impl Sink {
     fn doc(&self) -> std::cell::RefMut<'_, Document> {
-        self.0.borrow_mut()
+        self.doc.borrow_mut()
     }
 }
 
@@ -134,7 +143,47 @@ impl TreeSink for Sink {
     type ElemName<'a> = Ref<'a, QualName>;
 
     fn finish(self) -> Document {
-        self.0.into_inner()
+        let mut doc = self.doc.into_inner();
+        let foreign_objects = self.foreign_objects.into_inner();
+        if !foreign_objects.is_empty() {
+            for fo in foreign_objects {
+                let svgs: Vec<NodeId> = doc
+                    .ancestors(fo)
+                    .filter(|&a| {
+                        doc.element(a).is_some_and(|e| {
+                            e.name.ns == ns!(svg) && e.name.local == local_name!("svg")
+                        })
+                    })
+                    .collect();
+                for svg in svgs {
+                    if !doc.svg_foreign_objects.contains(&svg) {
+                        doc.svg_foreign_objects.push(svg);
+                    }
+                }
+                doc.detach(fo);
+            }
+        }
+        // HTML5 also treats SVG `<desc>` and `<title>` as HTML integration points. Detach any
+        // HTML-namespace element directly inside an SVG element so it cannot affect host walks.
+        if self.has_svg.into_inner() {
+            let mut to_detach = Vec::new();
+            for index in 0..doc.nodes.len() {
+                let id = NodeId(index as u32);
+                let is_html_in_svg = doc.element(id).is_some_and(|e| e.name.ns == ns!(html))
+                    && doc
+                        .node(id)
+                        .parent
+                        .and_then(|p| doc.element(p))
+                        .is_some_and(|p| p.name.ns == ns!(svg));
+                if is_html_in_svg {
+                    to_detach.push(id);
+                }
+            }
+            for id in to_detach {
+                doc.detach(id);
+            }
+        }
+        doc
     }
 
     // Parse errors are recovered from as the HTML spec requires; there is nothing to report.
@@ -145,7 +194,7 @@ impl TreeSink for Sink {
     }
 
     fn elem_name<'a>(&'a self, target: &'a NodeId) -> Ref<'a, QualName> {
-        Ref::map(self.0.borrow(), |doc| {
+        Ref::map(self.doc.borrow(), |doc| {
             &doc.element(*target).expect("handle is an element").name
         })
     }
@@ -156,6 +205,11 @@ impl TreeSink for Sink {
         attrs: Vec<html5ever::Attribute>,
         flags: ElementFlags,
     ) -> NodeId {
+        let is_svg = name.ns == ns!(svg);
+        let is_foreign_object = is_svg && name.local == local_name!("foreignObject");
+        if is_svg {
+            *self.has_svg.borrow_mut() = true;
+        }
         let mut doc = self.doc();
         let template_contents = flags.template.then(|| doc.push(NodeData::Document));
         let attrs = attrs
@@ -165,11 +219,15 @@ impl TreeSink for Sink {
                 value: a.value.to_string(),
             })
             .collect();
-        doc.push(NodeData::Element(Element {
+        let id = doc.push(NodeData::Element(Element {
             name,
             attrs,
             template_contents,
-        }))
+        }));
+        if is_foreign_object {
+            self.foreign_objects.borrow_mut().push(id);
+        }
+        id
     }
 
     fn create_comment(&self, text: StrTendril) -> NodeId {
@@ -217,7 +275,7 @@ impl TreeSink for Sink {
         prev_element: &NodeId,
         child: NodeOrText<NodeId>,
     ) {
-        let has_parent = self.0.borrow().node(*element).parent.is_some();
+        let has_parent = self.doc.borrow().node(*element).parent.is_some();
         if has_parent {
             self.append_before_sibling(element, child);
         } else {
@@ -239,7 +297,7 @@ impl TreeSink for Sink {
     }
 
     fn get_template_contents(&self, target: &NodeId) -> NodeId {
-        self.0
+        self.doc
             .borrow()
             .element(*target)
             .and_then(|e| e.template_contents)
