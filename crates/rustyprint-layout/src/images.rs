@@ -87,13 +87,22 @@ impl Image {
     /// Decodes an image file. An SVG file, which has no pixels of its own, is drawn with at
     /// most `max_pixels` pixels.
     fn decode_within(bytes: &[u8], max_pixels: u64) -> Result<Image, String> {
-        if crate::svg::is_svg(bytes) {
-            let unlimited = PixelBudget::new(u64::MAX);
-            let resources = crate::svg::Resources::default();
-            return crate::svg::rasterize(bytes, max_pixels, resources, &unlimited)?
-                .map(|(image, _)| image)
-                .ok_or_else(|| "an SVG image without pixels to draw it to".to_owned());
+        match crate::svg::classify(bytes) {
+            crate::svg::Sniffed::NotSvg => Self::decode_raster(bytes),
+            crate::svg::Sniffed::InvalidSvg(error) => Err(error),
+            crate::svg::Sniffed::Svg { text, xml } => {
+                let unlimited = PixelBudget::new(u64::MAX);
+                let resources = crate::svg::Resources::default();
+                crate::svg::rasterize_document(text, xml, max_pixels, resources, &unlimited)?
+                    .map(|(image, _)| image)
+                    .ok_or_else(|| "an SVG image without pixels to draw it to".to_owned())
+            }
         }
+    }
+
+    /// Decodes bytes already classified as non-SVG through the raster decoder without
+    /// re-running SVG sniffing.
+    fn decode_raster(bytes: &[u8]) -> Result<Image, String> {
         let orientation = exif_orientation(bytes);
         if let Some((width, height, components)) = jpeg_header(bytes)
             && matches!(components, 1 | 3)
@@ -451,36 +460,67 @@ impl<'a> Images<'a> {
             return cached.clone().map(FilePicture::Image);
         }
         match (self.load)(url) {
-            Some(bytes) if crate::svg::is_svg(&bytes) => {
-                let svg = self.svg_file(url, &bytes);
-                match &svg {
-                    Some(svg) => {
-                        let mut known = self.svg_file_urls.borrow_mut();
-                        known.insert(url.to_owned(), svg.clone());
+            None => self.decoded_raster(url, None).map(FilePicture::Image),
+            Some(bytes) => {
+                if crate::svg::is_svg_candidate(&bytes) {
+                    let key = FileKey::of(&bytes);
+                    if let Some(known) = self.svg_file_pictures.borrow().get(&key) {
+                        if let Some(svg) = known {
+                            self.svg_file_urls
+                                .borrow_mut()
+                                .insert(url.to_owned(), svg.clone());
+                        } else {
+                            self.cache.borrow_mut().insert(url.to_owned(), None);
+                        }
+                        return known.clone().map(FilePicture::Svg);
                     }
-                    None => {
-                        self.cache.borrow_mut().insert(url.to_owned(), None);
+                    match crate::svg::classify_candidate(&bytes) {
+                        crate::svg::Sniffed::NotSvg => self
+                            .decoded_raster(url, Some(bytes))
+                            .map(FilePicture::Image),
+                        crate::svg::Sniffed::InvalidSvg(error) => {
+                            self.warn(format!("could not decode image `{url}`: {error}"));
+                            self.svg_file_pictures.borrow_mut().insert(key, None);
+                            self.cache.borrow_mut().insert(url.to_owned(), None);
+                            None
+                        }
+                        crate::svg::Sniffed::Svg { text, xml } => {
+                            let svg = self.svg_file_parsed(url, key, text, xml);
+                            match &svg {
+                                Some(svg) => {
+                                    let mut known = self.svg_file_urls.borrow_mut();
+                                    known.insert(url.to_owned(), svg.clone());
+                                }
+                                None => {
+                                    self.cache.borrow_mut().insert(url.to_owned(), None);
+                                }
+                            }
+                            svg.map(FilePicture::Svg)
+                        }
                     }
+                } else {
+                    self.decoded_raster(url, Some(bytes))
+                        .map(FilePicture::Image)
                 }
-                svg.map(FilePicture::Svg)
             }
-            bytes => self.decoded(url, bytes).map(FilePicture::Image),
         }
     }
 
-    /// The picture of the SVG file `bytes`, loaded from `url`. Files with the same bytes
-    /// share one picture. `None` with a warning if it cannot be read.
-    fn svg_file(&self, url: &str, bytes: &[u8]) -> Option<Arc<SvgPicture>> {
-        let key = FileKey::of(bytes);
-        if let Some(known) = self.svg_file_pictures.borrow().get(&key) {
-            return known.clone();
-        }
+    /// The picture of an already-parsed SVG document loaded from `url`, cached by `key`.
+    /// Files with the same bytes share one picture. `None` with a warning if it cannot be read.
+    fn svg_file_parsed<'b>(
+        &self,
+        url: &str,
+        key: FileKey,
+        text: &'b str,
+        xml: resvg::usvg::roxmltree::Document<'b>,
+    ) -> Option<Arc<SvgPicture>> {
         rustyprint_dom::budget::check_deadline();
         let resources = crate::svg::Resources {
             fonts: self.svg_fonts.clone(),
             ..Default::default()
         };
-        let picture = match crate::svg::parse(bytes, self.max_pixels, resources) {
+        let picture = match crate::svg::parse_document(text, xml, self.max_pixels, resources) {
             Ok(mut parsed) => {
                 for warning in std::mem::take(&mut parsed.warnings) {
                     self.warn(warning);
@@ -514,14 +554,37 @@ impl<'a> Images<'a> {
                 self.warn(format!("could not load image `{url}`"));
                 None
             }
-            Some(bytes) if self.too_large(url, &bytes) => None,
-            Some(bytes) => match self.decode(&bytes) {
-                // Left blank, which the limit on pixels warns of.
-                Ok(None) => None,
-                Ok(Some(image)) => Some(Arc::new(image)),
-                Err(error) => {
+            Some(bytes) => match crate::svg::classify(&bytes) {
+                crate::svg::Sniffed::NotSvg => self.decode_raster_checked(url, &bytes),
+                crate::svg::Sniffed::InvalidSvg(error) => {
                     self.warn(format!("could not decode image `{url}`: {error}"));
                     None
+                }
+                crate::svg::Sniffed::Svg { text, xml } => {
+                    let resources = crate::svg::Resources {
+                        fonts: self.svg_fonts.clone(),
+                        ..Default::default()
+                    };
+                    match crate::svg::rasterize_document(
+                        text,
+                        xml,
+                        self.max_pixels,
+                        resources,
+                        &self.svg_pixels,
+                    ) {
+                        // Left blank, which the limit on pixels warns of.
+                        Ok(None) => None,
+                        Ok(Some((image, warnings))) => {
+                            for warning in warnings {
+                                self.warn(warning);
+                            }
+                            Some(Arc::new(image))
+                        }
+                        Err(error) => {
+                            self.warn(format!("could not decode image `{url}`: {error}"));
+                            None
+                        }
+                    }
                 }
             },
         };
@@ -531,25 +594,33 @@ impl<'a> Images<'a> {
         image
     }
 
-    /// Decodes an image file. An SVG file is drawn to pixels, with the fonts the document
-    /// has given its SVGs so far, or is `None` if the document has too few pixels left
-    /// for it: its pixels are under the limit on those of `<svg>` elements.
-    fn decode(&self, bytes: &[u8]) -> Result<Option<Image>, String> {
-        if !crate::svg::is_svg(bytes) {
-            return Image::decode_within(bytes, self.max_pixels).map(Some);
-        }
-        let resources = crate::svg::Resources {
-            fonts: self.svg_fonts.clone(),
-            ..Default::default()
+    /// Decodes and caches bytes already classified as non-SVG (or missing).
+    fn decoded_raster(&self, url: &str, bytes: Option<Vec<u8>>) -> Option<Arc<Image>> {
+        let image = match bytes {
+            None => {
+                self.warn(format!("could not load image `{url}`"));
+                None
+            }
+            Some(bytes) => self.decode_raster_checked(url, &bytes),
         };
-        let drawn = crate::svg::rasterize(bytes, self.max_pixels, resources, &self.svg_pixels)?;
-        let Some((image, warnings)) = drawn else {
-            return Ok(None);
-        };
-        for warning in warnings {
-            self.warn(warning);
+        self.cache
+            .borrow_mut()
+            .insert(url.to_owned(), image.clone());
+        image
+    }
+
+    /// Checks the pixel limit and decodes non-SVG raster bytes without re-sniffing SVG.
+    fn decode_raster_checked(&self, url: &str, bytes: &[u8]) -> Option<Arc<Image>> {
+        if self.too_large(url, bytes) {
+            return None;
         }
-        Ok(Some(image))
+        match Image::decode_raster(bytes) {
+            Ok(image) => Some(Arc::new(image)),
+            Err(error) => {
+                self.warn(format!("could not decode image `{url}`: {error}"));
+                None
+            }
+        }
     }
 
     /// The picture of an `<svg>` element with `style`, written out as the SVG file

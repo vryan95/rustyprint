@@ -43,81 +43,209 @@ pub(crate) fn too_many_shapes() -> String {
     )
 }
 
-/// Whether `bytes` looks like an SVG document: after an optional UTF-8 BOM, ASCII white
-/// space, XML processing instructions, and XML comments, the document declares a `svg`
-/// DOCTYPE or opens an `<svg>` (or `<prefix:svg>`) root element. Non-SVG markup such as an
-/// HTML error page returns `false` so it falls through to the raster decoder with unchanged
+/// The SVG namespace URI (SVG 1.1 / SVG 2).
+const SVG_NAMESPACE: &str = "http://www.w3.org/2000/svg";
+
+/// Maximum prolog bytes scanned before the opening `<svg>` tag. Large enough to accept
+/// generous leading comments, XML declarations, and DOCTYPE subsets while bounding cost on
+/// large non-SVG files (such as an unterminated comment).
+const MAX_PROLOG_SCAN: usize = 1024 * 1024;
+
+/// Single-pass classification of image bytes before routing to SVG or raster decoding.
+pub(crate) enum Sniffed<'a> {
+    /// Definitely not SVG: decode as a raster image without re-sniffing.
+    NotSvg,
+    /// Valid XML whose root element's expanded name is `{http://www.w3.org/2000/svg}svg`.
+    /// Carries the already-parsed XML document so SVG conversion does not parse it twice.
+    Svg {
+        text: &'a str,
+        xml: usvg::roxmltree::Document<'a>,
+    },
+    /// Candidate SVG markup that failed UTF-8 or XML parsing (such as a truncated `<svg>`),
+    /// preserving SVG parse diagnostics.
+    InvalidSvg(String),
+}
+
+/// Classifies `bytes` in a single bounded-cost pass: non-SVG markup (including HTML,
+/// non-SVG roots following an SVG DOCTYPE, and foreign-namespace `<svg>` roots) returns
+/// [`Sniffed::NotSvg`] so it falls through to the raster decoder with unchanged `v1.2.0`
 /// diagnostics.
-pub(crate) fn is_svg(bytes: &[u8]) -> bool {
-    let mut rest = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
+pub(crate) fn classify(bytes: &[u8]) -> Sniffed<'_> {
+    if !is_svg_candidate(bytes) {
+        return Sniffed::NotSvg;
+    }
+    classify_candidate(bytes)
+}
+
+/// Confirms the expanded root name of bytes already matched by [`is_svg_candidate`] using
+/// the XML parser so character references and entity declarations in namespace bindings work.
+pub(crate) fn classify_candidate(bytes: &[u8]) -> Sniffed<'_> {
+    let text = match std::str::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(error) => return Sniffed::InvalidSvg(error.to_string()),
+    };
+    let xml = match parse_xml(text) {
+        Ok(xml) => xml,
+        Err(error) => return Sniffed::InvalidSvg(error),
+    };
+    let root = xml.root_element();
+    if root.tag_name().name() == "svg" && root.tag_name().namespace() == Some(SVG_NAMESPACE) {
+        Sniffed::Svg { text, xml }
+    } else {
+        Sniffed::NotSvg
+    }
+}
+
+/// Fast bounded prolog check: whether `bytes` starts with an optional UTF-8 BOM, XML 1.0
+/// whitespace, comments, processing instructions, and DOCTYPE declarations leading to an
+/// `<svg>` (or `<prefix:svg>`) root tag or a truncated `<!DOCTYPE svg>` candidate.
+pub(crate) fn is_svg_candidate(bytes: &[u8]) -> bool {
+    let after_bom = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
+    let truncated_by_cap = after_bom.len() > MAX_PROLOG_SCAN;
+    let mut rest = &after_bom[..after_bom.len().min(MAX_PROLOG_SCAN)];
+    let mut saw_svg_doctype = false;
     loop {
-        rest = trim_ascii_start(rest);
+        rest = trim_xml_whitespace_start(rest);
         if let Some(after) = rest.strip_prefix(b"<!--") {
-            let Some(end) = find_bytes(after, b"-->") else {
+            let Some(end) = find_bytes_ending_with_gt(after, b"-->") else {
                 return false;
             };
             rest = &after[end + 3..];
         } else if let Some(after) = rest.strip_prefix(b"<?") {
-            let Some(end) = find_bytes(after, b"?>") else {
+            let Some(end) = find_bytes_ending_with_gt(after, b"?>") else {
                 return false;
             };
             rest = &after[end + 2..];
         } else if let Some(after) = rest.strip_prefix(b"<!DOCTYPE")
-            && after.first().is_some_and(u8::is_ascii_whitespace)
+            && after.first().is_some_and(|&b| is_xml_whitespace(b))
         {
-            let after_ws = trim_ascii_start(after);
+            let after_ws = trim_xml_whitespace_start(after);
             let name_len = after_ws
                 .iter()
-                .position(|&b| b.is_ascii_whitespace() || b == b'[' || b == b'>')
+                .position(|&b| is_xml_whitespace(b) || b == b'[' || b == b'>')
                 .unwrap_or(after_ws.len());
-            if is_svg_tag_name(&after_ws[..name_len]) {
-                return true;
-            }
+            let doctype_svg = is_svg_tag_name(&after_ws[..name_len]);
             let Some(next) = skip_doctype(&after_ws[name_len..]) else {
-                return false;
+                return doctype_svg && !truncated_by_cap;
             };
+            saw_svg_doctype |= doctype_svg;
             rest = next;
         } else {
             break;
         }
+    }
+    if rest.is_empty() {
+        return saw_svg_doctype && !truncated_by_cap;
     }
     let Some(after) = rest.strip_prefix(b"<") else {
         return false;
     };
     let name_len = after
         .iter()
-        .position(|&b| b.is_ascii_whitespace() || b == b'>' || b == b'/')
+        .position(|&b| is_xml_whitespace(b) || b == b'>' || b == b'/')
         .unwrap_or(after.len());
+    if name_len == after.len() && truncated_by_cap {
+        return false;
+    }
     is_svg_tag_name(&after[..name_len])
 }
 
-fn trim_ascii_start(bytes: &[u8]) -> &[u8] {
+/// XML 1.0 § 2.3 whitespace: space, tab, carriage return, and line feed only (not form feed).
+fn is_xml_whitespace(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\r' | b'\n')
+}
+
+fn trim_xml_whitespace_start(bytes: &[u8]) -> &[u8] {
     let start = bytes
         .iter()
-        .position(|b| !b.is_ascii_whitespace())
+        .position(|&b| !is_xml_whitespace(b))
         .unwrap_or(bytes.len());
     &bytes[start..]
 }
 
-fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack.windows(needle.len()).position(|w| w == needle)
+/// Finds the first occurrence of `byte` in `haystack`, scanning 8 bytes at a time.
+fn find_byte(haystack: &[u8], byte: u8) -> Option<usize> {
+    let mask = u64::from_ne_bytes([byte; 8]);
+    let (chunks, tail) = haystack.as_chunks::<8>();
+    for (i, &chunk) in chunks.iter().enumerate() {
+        let word = u64::from_ne_bytes(chunk);
+        let x = word ^ mask;
+        if ((x.wrapping_sub(0x0101_0101_0101_0101)) & !x & 0x8080_8080_8080_8080) != 0 {
+            for (j, &b) in chunk.iter().enumerate() {
+                if b == byte {
+                    return Some(i * 8 + j);
+                }
+            }
+        }
+    }
+    let base = chunks.len() * 8;
+    tail.iter().position(|&b| b == byte).map(|j| base + j)
+}
+
+/// Finds `needle` (which must be non-empty and end with `b'>'`) in `haystack`.
+fn find_bytes_ending_with_gt(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    let len = needle.len();
+    let mut offset = 0usize;
+    while offset < haystack.len() {
+        let rel = find_byte(&haystack[offset..], b'>')?;
+        let gt_pos = offset + rel;
+        if gt_pos + 1 >= len {
+            let start = gt_pos + 1 - len;
+            if &haystack[start..=gt_pos] == needle {
+                return Some(start);
+            }
+        }
+        offset = gt_pos + 1;
+    }
+    None
+}
+
+/// XML 1.0 § 2.3 `NameStartChar` excluding `:` (for NCName namespace prefixes).
+fn is_xml_name_start_char(c: char) -> bool {
+    matches!(
+        c,
+        'A'..='Z'
+            | '_'
+            | 'a'..='z'
+            | '\u{C0}'..='\u{D6}'
+            | '\u{D8}'..='\u{F6}'
+            | '\u{F8}'..='\u{2FF}'
+            | '\u{370}'..='\u{37D}'
+            | '\u{37F}'..='\u{1FFF}'
+            | '\u{200C}'..='\u{200D}'
+            | '\u{2070}'..='\u{218F}'
+            | '\u{2C00}'..='\u{2FEF}'
+            | '\u{3001}'..='\u{D7FF}'
+            | '\u{F900}'..='\u{FDCF}'
+            | '\u{FDF0}'..='\u{FFFD}'
+            | '\u{10000}'..='\u{EFFFF}'
+    )
+}
+
+/// XML 1.0 § 2.3 `NameChar` excluding `:` (for NCName namespace prefixes).
+fn is_xml_name_char(c: char) -> bool {
+    is_xml_name_start_char(c)
+        || matches!(
+            c,
+            '-' | '.' | '0'..='9' | '\u{B7}' | '\u{0300}'..='\u{036F}' | '\u{203F}'..='\u{2040}'
+        )
 }
 
 fn is_svg_tag_name(name: &[u8]) -> bool {
     if name == b"svg" {
         return true;
     }
-    let Some(prefix) = name.strip_suffix(b":svg") else {
+    let Some(prefix_bytes) = name.strip_suffix(b":svg") else {
         return false;
     };
-    let Some(&first) = prefix.first() else {
+    let Ok(prefix) = std::str::from_utf8(prefix_bytes) else {
         return false;
     };
-    let valid_start = first.is_ascii_alphabetic() || first == b'_' || first >= 0x80;
-    valid_start
-        && prefix
-            .iter()
-            .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.') || b >= 0x80)
+    let mut chars = prefix.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    is_xml_name_start_char(first) && chars.all(is_xml_name_char)
 }
 
 /// Skips the remainder of a `<!DOCTYPE ...>` declaration, including any `[...]` internal
@@ -136,12 +264,12 @@ fn skip_doctype(bytes: &[u8]) -> Option<&[u8]> {
             continue;
         }
         if in_subset && bytes[i..].starts_with(b"<!--") {
-            let end = find_bytes(&bytes[i + 4..], b"-->")?;
+            let end = find_bytes_ending_with_gt(&bytes[i + 4..], b"-->")?;
             i += 4 + end + 3;
             continue;
         }
         if in_subset && bytes[i..].starts_with(b"<?") {
-            let end = find_bytes(&bytes[i + 2..], b"?>")?;
+            let end = find_bytes_ending_with_gt(&bytes[i + 2..], b"?>")?;
             i += 2 + end + 2;
             continue;
         }
@@ -155,6 +283,14 @@ fn skip_doctype(bytes: &[u8]) -> Option<&[u8]> {
         i += 1;
     }
     None
+}
+
+fn parse_xml(text: &str) -> Result<usvg::roxmltree::Document<'_>, String> {
+    let options = usvg::roxmltree::ParsingOptions {
+        allow_dtd: true,
+        ..Default::default()
+    };
+    usvg::roxmltree::Document::parse_with_options(text, options).map_err(|error| error.to_string())
 }
 
 /// What an SVG is drawn with besides its own markup.
@@ -185,6 +321,18 @@ pub(crate) struct Parsed {
 /// links to by URL is drawn only if `resources` holds it, which it does for an `<svg>`
 /// element in a document.
 pub(crate) fn parse(bytes: &[u8], max_pixels: u64, resources: Resources) -> Result<Parsed, String> {
+    let text = std::str::from_utf8(bytes).map_err(|error| error.to_string())?;
+    let xml = parse_xml(text)?;
+    parse_document(text, xml, max_pixels, resources)
+}
+
+/// Converts an already-parsed SVG XML document into shapes.
+pub(crate) fn parse_document<'a>(
+    text: &'a str,
+    xml: usvg::roxmltree::Document<'a>,
+    max_pixels: u64,
+    resources: Resources,
+) -> Result<Parsed, String> {
     let Resources {
         style,
         files,
@@ -224,26 +372,28 @@ pub(crate) fn parse(bytes: &[u8], max_pixels: u64, resources: Resources) -> Resu
         font_size: MEDIUM_FONT_SIZE,
         ..usvg::Options::default()
     };
-    let text = std::str::from_utf8(bytes).map_err(|error| error.to_string())?;
-    let read = |text| {
-        let options = usvg::roxmltree::ParsingOptions {
-            allow_dtd: true,
-            ..Default::default()
-        };
-        usvg::roxmltree::Document::parse_with_options(text, options)
-            .map_err(|error| error.to_string())
-    };
-    let mut xml = read(text)?;
     // One that would be read into more shapes than a document may draw is not read at
     // all, since reading is what takes the time and the memory: `<use>` can repeat a
     // large path ten thousand times. It keeps its size, and is blank.
-    let blank;
     let too_many = expanded_shapes(&xml) > MAX_SHAPES;
-    if too_many {
-        blank = root_alone(text, &xml);
-        xml = read(&blank)?;
-    }
-    let tree = usvg::Tree::from_xmltree(&xml, &options).map_err(|error| error.to_string())?;
+    let (tree, shape_only, fit) = if too_many {
+        let blank = root_alone(text, &xml);
+        let blank_xml = parse_xml(&blank)?;
+        let tree =
+            usvg::Tree::from_xmltree(&blank_xml, &options).map_err(|error| error.to_string())?;
+        (
+            tree,
+            shape_only(blank_xml.root_element()),
+            fit(blank_xml.root_element()),
+        )
+    } else {
+        let tree = usvg::Tree::from_xmltree(&xml, &options).map_err(|error| error.to_string())?;
+        (
+            tree,
+            shape_only(xml.root_element()),
+            fit(xml.root_element()),
+        )
+    };
     drop(options);
     let mut warnings = warnings
         .lock()
@@ -254,8 +404,8 @@ pub(crate) fn parse(bytes: &[u8], max_pixels: u64, resources: Resources) -> Resu
     }
     Ok(Parsed {
         tree,
-        shape_only: shape_only(xml.root_element()),
-        fit: fit(xml.root_element()),
+        shape_only,
+        fit,
         warnings,
     })
 }
@@ -344,16 +494,17 @@ fn expanded_shapes(xml: &usvg::roxmltree::Document) -> u64 {
     count.of(xml.root_element())
 }
 
-/// Draws an SVG file with at most `max_pixels` pixels, taken from `budget`, and says what
-/// was left out of it. `None` if the budget has too few pixels left, which it warns of.
-/// Text is drawn in the fonts the engine draws page text in.
-pub(crate) fn rasterize(
-    bytes: &[u8],
+/// Draws an already-parsed SVG document with at most `max_pixels` pixels, taken from
+/// `budget`, and says what was left out of it. `None` if the budget has too few pixels left,
+/// which it warns of. Text is drawn in the fonts the engine draws page text in.
+pub(crate) fn rasterize_document<'a>(
+    text: &'a str,
+    xml: usvg::roxmltree::Document<'a>,
     max_pixels: u64,
     resources: Resources,
     budget: &PixelBudget,
 ) -> Result<Option<(Image, Vec<String>)>, String> {
-    let parsed = parse(bytes, max_pixels, resources)?;
+    let parsed = parse_document(text, xml, max_pixels, resources)?;
     let (width, height) = (parsed.tree.size().width(), parsed.tree.size().height());
     let long = width.max(height);
     let scale = SCALE.max(MIN_LONG_SIDE / long).min(MAX_LONG_SIDE / long);
@@ -1089,34 +1240,64 @@ mod tests {
     }
 
     #[test]
-    fn is_svg_distinguishes_svg_from_other_markup_and_binary() {
+    fn classify_distinguishes_svg_from_other_markup_and_binary() {
         for yes in [
-            b"<svg>" as &[u8],
-            b"<svg/>",
-            b"<svg\nwidth='10'>",
-            b"<svg",
+            b"<svg xmlns='http://www.w3.org/2000/svg'/>" as &[u8],
             b"<s:svg xmlns:s='http://www.w3.org/2000/svg'/>",
-            b"\xEF\xBB\xBF  <?xml version='1.0'?><!-- c --><svg/>",
-            b"<!DOCTYPE svg PUBLIC '-//W3C//DTD SVG 1.1//EN' 'x'><svg/>",
-            b"<!DOCTYPE foo [ <?pi ]?> <!ENTITY a ']'> ]><svg/>",
+            b"\xEF\xBB\xBF<?xml version='1.0'?>  <!-- c --><svg xmlns='http://www.w3.org/2000/svg'/>",
+            b"\xEF\xBB\xBF  <!-- c --><svg xmlns='http://www.w3.org/2000/svg'/>",
+            b"<!DOCTYPE svg PUBLIC '-//W3C//DTD SVG 1.1//EN' 'x'><svg xmlns='http://www.w3.org/2000/svg'/>",
+            b"<!DOCTYPE foo [ <?pi ]?> <!ENTITY a ']'> ]><svg xmlns='http://www.w3.org/2000/svg'/>",
+            b"<svg xmlns='&#104;ttp://www.w3.org/2000/svg'/>",
+            b"<!DOCTYPE svg [ <!ENTITY ns 'http://www.w3.org/2000/svg'> ]><svg xmlns='&ns;'/>",
+            "<\u{03B1}:svg xmlns:\u{03B1}='http://www.w3.org/2000/svg'/>".as_bytes(),
         ] {
             assert!(
-                is_svg(yes),
-                "expected SVG for {:?}",
+                matches!(classify(yes), Sniffed::Svg { .. }),
+                "expected Svg for {:?}",
                 String::from_utf8_lossy(yes)
+            );
+        }
+
+        // Valid SVG preceded by a long comment (> 4 KiB) is still detected.
+        let mut long_comment = Vec::from(&b"<!--"[..]);
+        long_comment.extend(std::iter::repeat_n(b'x', 5_000));
+        long_comment.extend_from_slice(b"--><svg xmlns='http://www.w3.org/2000/svg'/>");
+        assert!(matches!(classify(&long_comment), Sniffed::Svg { .. }));
+
+        // Truncated SVG candidates keep SVG parse diagnostics.
+        for truncated in [
+            b"<svg>" as &[u8],
+            b"<svg\nwidth='10'>",
+            b"<svg",
+            b"<!DOCTYPE svg>",
+            b"<!DOCTYPE svg PUBLIC '-//W3C//DTD SVG 1.1//EN' 'x'",
+        ] {
+            assert!(
+                matches!(classify(truncated), Sniffed::InvalidSvg(_)),
+                "expected InvalidSvg for {:?}",
+                String::from_utf8_lossy(truncated)
             );
         }
 
         for no in [
             b"" as &[u8],
             b"<",
+            b"<svg/>",
+            b"<svg xmlns='urn:example:other'/>",
+            b"<p:svg xmlns:p='urn:example:other'/>",
+            b"<!DOCTYPE svg><html>oops</html>",
+            b"\x0C<svg xmlns='http://www.w3.org/2000/svg'/>",
+            b"<\xFF:svg xmlns='http://www.w3.org/2000/svg'/>",
+            "<\u{00A0}:svg xmlns:\u{00A0}='http://www.w3.org/2000/svg'/>".as_bytes(),
+            b"<SVG xmlns='http://www.w3.org/2000/svg'/>",
             b"<svgx/>",
             b"<:svg/>",
             b"<1:svg/>",
             b"<a:b:svg/>",
             b"<html><body>Not found</body></html>",
             b"<!DOCTYPE html><p>404</p>",
-            b"<!doctype html><svg/>",
+            b"<!doctype html><svg xmlns='http://www.w3.org/2000/svg'/>",
             b"<?xml version='1.0'?><html></html>",
             b"<!-- unterminated <svg>",
             b"<?unterminated <svg>",
@@ -1124,8 +1305,8 @@ mod tests {
             b"\x89PNG\r\n\x1a\n",
         ] {
             assert!(
-                !is_svg(no),
-                "expected non-SVG for {:?}",
+                matches!(classify(no), Sniffed::NotSvg),
+                "expected NotSvg for {:?}",
                 String::from_utf8_lossy(no)
             );
         }

@@ -398,3 +398,92 @@ fn iframe_gates_svg_css_independently_of_parent_document() {
     let output = render(html_only_parent, &RenderOptions::default()).expect("renders");
     assert_eq!(output.warnings, ["<style>:1: unsupported property `fill`"]);
 }
+
+#[test]
+fn non_svg_root_and_foreign_namespace_images_keep_v1_2_0_warning() {
+    let cases: &[(&str, &[u8])] = &[
+        ("doctype-html.img", b"<!DOCTYPE svg><html>oops</html>"),
+        (
+            "foreign-prefix.img",
+            br#"<p:svg xmlns:p="urn:example:other"/>"#,
+        ),
+        (
+            "foreign-default.img",
+            br#"<svg xmlns="urn:example:other"/>"#,
+        ),
+        ("null-ns.img", b"<svg/>"),
+        (
+            "form-feed.img",
+            b"\x0C<svg xmlns=\"http://www.w3.org/2000/svg\"/>",
+        ),
+        (
+            "bad-utf8-qname.img",
+            b"<\xFF:svg xmlns=\"http://www.w3.org/2000/svg\"/>",
+        ),
+    ];
+
+    for &(name, bytes) in cases {
+        let mut options = RenderOptions::default();
+        options.assets.files.insert(name.into(), bytes.to_vec());
+        let output = render(&format!("<img src='{name}' alt='fallback'>"), &options)
+            .expect("renders fallback");
+        assert_eq!(
+            output.warnings,
+            [format!(
+                "could not decode image `{name}`: The image format could not be determined"
+            )],
+            "{name} should fall through to the raster decoder with the v1.2.0 warning"
+        );
+    }
+}
+
+#[test]
+fn valid_svg_with_long_comment_and_char_ref_namespace_renders() {
+    let mut long_comment = Vec::from(&b"<!--"[..]);
+    long_comment.extend(std::iter::repeat_n(b'x', 5_000));
+    long_comment.extend_from_slice(
+        br##"--><svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><rect width="20" height="20" fill="#1F4E9C"/></svg>"##,
+    );
+    let char_ref_ns = br##"<svg xmlns="&#104;ttp://www.w3.org/2000/svg" width="20" height="20"><rect width="20" height="20" fill="#1F4E9C"/></svg>"##;
+    let entity_ns = br##"<!DOCTYPE svg [ <!ENTITY ns "http://www.w3.org/2000/svg"> ]><svg xmlns="&ns;" width="20" height="20"><rect width="20" height="20" fill="#1F4E9C"/></svg>"##;
+    let unicode_prefix = "<?xml version='1.0'?><α:svg xmlns:α='http://www.w3.org/2000/svg' width='20' height='20'><α:rect width='20' height='20' fill='#1F4E9C'/></α:svg>".as_bytes();
+
+    for (name, bytes) in [
+        ("long-comment.img", long_comment.as_slice()),
+        ("char-ref-ns.img", char_ref_ns.as_slice()),
+        ("entity-ns.img", entity_ns.as_slice()),
+        ("unicode-prefix.img", unicode_prefix),
+    ] {
+        let mut options = RenderOptions::default();
+        options.assets.files.insert(name.into(), bytes.to_vec());
+        let output = render(&format!("<img src='{name}'>"), &options).expect("renders");
+        assert!(
+            output.warnings.is_empty(),
+            "{name} should render as SVG without warnings: {:?}",
+            output.warnings
+        );
+        let doc = lopdf::Document::load_mem(&output.pdf).expect("valid PDF");
+        let page = *doc.get_pages().values().next().expect("a page");
+        let content = lopdf::content::Content::decode(&doc.get_page_content(page)).expect("ops");
+        assert!(
+            content.operations.iter().any(|op| op.operator == "f"),
+            "{name} should draw vector SVG fill operator"
+        );
+    }
+}
+
+#[test]
+fn large_unterminated_comment_image_does_not_timeout() {
+    let mut payload = Vec::with_capacity(20_000_004);
+    payload.extend_from_slice(b"<!--");
+    payload.resize(20_000_004, b'x');
+    let mut options = RenderOptions::default();
+    options.limits.timeout = Some(std::time::Duration::from_millis(500));
+    options.assets.files.insert("big.img".into(), payload);
+    let output = render("<img src='big.img'>", &options)
+        .expect("bounded sniffer must not time out on large unterminated comments");
+    assert_eq!(
+        output.warnings,
+        ["could not decode image `big.img`: The image format could not be determined"]
+    );
+}
