@@ -43,14 +43,113 @@ pub(crate) fn too_many_shapes() -> String {
     )
 }
 
-/// Whether `bytes` is an XML file, which for an image means SVG: markup after an optional
-/// byte order mark and white space.
+/// Whether `bytes` looks like an SVG document: after an optional UTF-8 BOM, ASCII white
+/// space, XML processing instructions, and XML comments, the document declares a `svg`
+/// DOCTYPE or opens an `<svg>` (or `<prefix:svg>`) root element. Non-SVG markup such as an
+/// HTML error page returns `false` so it falls through to the raster decoder with unchanged
+/// diagnostics.
 pub(crate) fn is_svg(bytes: &[u8]) -> bool {
-    let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
-    bytes
+    let mut rest = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
+    loop {
+        rest = trim_ascii_start(rest);
+        if let Some(after) = rest.strip_prefix(b"<!--") {
+            let Some(end) = find_bytes(after, b"-->") else {
+                return false;
+            };
+            rest = &after[end + 3..];
+        } else if let Some(after) = rest.strip_prefix(b"<?") {
+            let Some(end) = find_bytes(after, b"?>") else {
+                return false;
+            };
+            rest = &after[end + 2..];
+        } else if let Some(after) = rest.strip_prefix(b"<!DOCTYPE")
+            && after.first().is_some_and(u8::is_ascii_whitespace)
+        {
+            let after_ws = trim_ascii_start(after);
+            let name_len = after_ws
+                .iter()
+                .position(|&b| b.is_ascii_whitespace() || b == b'[' || b == b'>')
+                .unwrap_or(after_ws.len());
+            if is_svg_tag_name(&after_ws[..name_len]) {
+                return true;
+            }
+            let Some(next) = skip_doctype(&after_ws[name_len..]) else {
+                return false;
+            };
+            rest = next;
+        } else {
+            break;
+        }
+    }
+    let Some(after) = rest.strip_prefix(b"<") else {
+        return false;
+    };
+    let name_len = after
         .iter()
-        .find(|byte| !byte.is_ascii_whitespace())
-        .is_some_and(|&byte| byte == b'<')
+        .position(|&b| b.is_ascii_whitespace() || b == b'>' || b == b'/')
+        .unwrap_or(after.len());
+    is_svg_tag_name(&after[..name_len])
+}
+
+fn trim_ascii_start(bytes: &[u8]) -> &[u8] {
+    let start = bytes
+        .iter()
+        .position(|b| !b.is_ascii_whitespace())
+        .unwrap_or(bytes.len());
+    &bytes[start..]
+}
+
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+fn is_svg_tag_name(name: &[u8]) -> bool {
+    if name == b"svg" {
+        return true;
+    }
+    let Some(prefix) = name.strip_suffix(b":svg") else {
+        return false;
+    };
+    let Some(&first) = prefix.first() else {
+        return false;
+    };
+    let valid_start = first.is_ascii_alphabetic() || first == b'_' || first >= 0x80;
+    valid_start
+        && prefix
+            .iter()
+            .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.') || b >= 0x80)
+}
+
+/// Skips the remainder of a `<!DOCTYPE ...>` declaration, including any `[...]` internal
+/// subset, returning the slice immediately after the closing `>`.
+fn skip_doctype(bytes: &[u8]) -> Option<&[u8]> {
+    let mut i = 0usize;
+    let mut in_subset = false;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if in_subset && bytes[i..].starts_with(b"<!--") {
+            let end = find_bytes(&bytes[i + 4..], b"-->")?;
+            i += 4 + end + 3;
+            continue;
+        }
+        match b {
+            b'\'' | b'"' => quote = Some(b),
+            b'[' => in_subset = true,
+            b']' => in_subset = false,
+            b'>' if !in_subset => return Some(&bytes[i + 1..]),
+            _ => {}
+        }
+        i += 1;
+    }
+    None
 }
 
 /// What an SVG is drawn with besides its own markup.
