@@ -91,7 +91,7 @@ fn scan_tokens(
 
     while let Ok(token) = parser.next() {
         *steps = steps.saturating_add(1);
-        if *steps % 4096 == 0 {
+        if (*steps).is_multiple_of(4096) {
             rustyprint_dom::budget::check_deadline();
         }
         match token {

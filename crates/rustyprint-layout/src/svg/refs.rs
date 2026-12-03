@@ -49,7 +49,7 @@ pub(crate) fn check(
     // Pass 1: inspect PIs, elements, attributes, inline styles, and `<style>` blocks.
     let mut skip_above_depth: Option<usize> = None;
     for (visited, (node, depth)) in segments::walk(xml).enumerate() {
-        if visited % 4096 == 0 {
+        if visited.is_multiple_of(4096) {
             rustyprint_dom::budget::check_deadline();
         }
         if let Some(skip_depth) = skip_above_depth {
@@ -285,7 +285,7 @@ pub(crate) fn strip_xml(xml: &roxmltree::Document, report: &RefReport) -> String
 
     while let Some(step) = stack.pop() {
         steps = steps.saturating_add(1);
-        if steps % 4096 == 0 {
+        if steps.is_multiple_of(4096) {
             rustyprint_dom::budget::check_deadline();
         }
         match step {
@@ -599,7 +599,7 @@ fn check_uses<'a, 'input>(
             depth: usize,
         ) -> Result<(UseMetrics, bool), SvgError> {
             self.steps = self.steps.saturating_add(1);
-            if self.steps % 4096 == 0 {
+            if self.steps.is_multiple_of(4096) {
                 rustyprint_dom::budget::check_deadline();
             }
             if depth > self.limits.depth {
@@ -1043,7 +1043,7 @@ fn check_expanded_segments<'a, 'input>(
             inherited: InheritedPaint<'a>,
         ) -> Result<SegMetrics, SvgError> {
             self.steps = self.steps.saturating_add(1);
-            if self.steps % 4096 == 0 {
+            if self.steps.is_multiple_of(4096) {
                 rustyprint_dom::budget::check_deadline();
             }
             if self.stripped_nodes.contains(&node.id()) || self.open.contains(&node.id()) {
@@ -1157,11 +1157,11 @@ fn check_expanded_segments<'a, 'input>(
                             total = total.saturating_add(tm.shapes.saturating_mul(ps));
                         }
                     }
-                    if tm.vertices > 0 {
-                        if let Some(m) = paint.marker.or(paint.marker_mid) {
-                            let ms = self.resource_segs(node.id(), m, "marker")?;
-                            total = total.saturating_add(tm.vertices.saturating_mul(ms));
-                        }
+                    if tm.vertices > 0
+                        && let Some(m) = paint.marker.or(paint.marker_mid)
+                    {
+                        let ms = self.resource_segs(node.id(), m, "marker")?;
+                        total = total.saturating_add(tm.vertices.saturating_mul(ms));
                     }
                 }
             }
