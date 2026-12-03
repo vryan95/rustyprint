@@ -180,7 +180,10 @@ impl Writer<'_> {
             match self.document.node(child).data() {
                 NodeData::Text(text) => escape(&mut self.out, text),
                 NodeData::Element(_) => self.element(child, style.as_deref().or(parent)),
-                _ => {}
+                NodeData::Document
+                | NodeData::Doctype { .. }
+                | NodeData::Comment(_)
+                | NodeData::ProcessingInstruction { .. } => {}
             }
         }
         self.out.push_str("</");
@@ -199,7 +202,18 @@ impl Writer<'_> {
         let zoom = style.map_or(1.0, |style| style.effective_zoom);
         let length = |size: Option<&SizeValueOf>, attribute: &str, default: f32| match size {
             Some(Size::Value(LengthPercentage::Length(px))) => px / zoom,
-            _ => element
+            // Any other size is not a length of the box's own, and the attribute gives it.
+            None
+            | Some(
+                Size::Value(LengthPercentage::Percentage(_) | LengthPercentage::Calc(_))
+                | Size::Auto
+                | Size::None
+                | Size::MinContent
+                | Size::MaxContent
+                | Size::FitContent(_)
+                | Size::Stretch
+                | Size::CalcSize(_),
+            ) => element
                 .attr(attribute)
                 .and_then(|value| value.trim().trim_end_matches("px").parse::<f32>().ok())
                 .filter(|length| length.is_finite() && *length >= 0.0)
@@ -291,7 +305,7 @@ fn value(style: &ComputedValues, id: LonghandId) -> Option<String> {
     // A paint's own transparency, which SVG states apart from the color.
     let alpha = |paint: &Paint| match paint {
         Paint::Color(color) => color.resolve(&style.color).alpha,
-        _ => 1.0,
+        Paint::None | Paint::ContextFill | Paint::ContextStroke | Paint::Url(..) => 1.0,
     };
     Some(match id {
         LonghandId::Color => hex(style.color.to_rgba8()),

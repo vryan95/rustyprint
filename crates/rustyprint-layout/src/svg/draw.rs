@@ -211,40 +211,47 @@ impl Painter<'_> {
         let paints = usize::from(path.fill().is_some()) + usize::from(path.stroke().is_some());
         self.take(path.data().len() * paints)?;
         let outline = outline(path.data());
+        // A paint that is wholly transparent paints nothing.
         let fill = match path.fill() {
             // A single straight line, as of a `<line>`, has no inside to fill.
             Some(_) if !encloses(&outline) => None,
-            Some(fill) => Some(DisplayItem::Path {
-                path: outline.clone(),
-                color: color(fill.paint(), fill.opacity().get() * opacity)?,
-                rule: fill_rule(fill.rule()),
-            }),
+            Some(fill) => {
+                let color = color(fill.paint(), fill.opacity().get() * opacity)?;
+                (!color.is_transparent()).then(|| DisplayItem::Path {
+                    path: outline.clone(),
+                    color,
+                    rule: fill_rule(fill.rule()),
+                })
+            }
             None => None,
         };
         let stroke = match path.stroke() {
-            Some(stroke) => Some(DisplayItem::StrokePath {
-                path: outline,
-                width: stroke.width().get(),
-                color: color(stroke.paint(), stroke.opacity().get() * opacity)?,
-                style: LineStyle::Solid,
-                shape: Some(Arc::new(StrokeShape {
-                    cap: match stroke.linecap() {
-                        usvg::LineCap::Butt => LineCap::Butt,
-                        usvg::LineCap::Round => LineCap::Round,
-                        usvg::LineCap::Square => LineCap::Square,
-                    },
-                    join: match stroke.linejoin() {
-                        // A miter past its limit is beveled, which is the nearest there
-                        // is to clipping it.
-                        usvg::LineJoin::Miter | usvg::LineJoin::MiterClip => LineJoin::Miter,
-                        usvg::LineJoin::Round => LineJoin::Round,
-                        usvg::LineJoin::Bevel => LineJoin::Bevel,
-                    },
-                    miter_limit: stroke.miterlimit().get(),
-                    dashes: stroke.dasharray().map(<[f32]>::to_vec).unwrap_or_default(),
-                    dash_offset: stroke.dashoffset(),
-                })),
-            }),
+            Some(stroke) => {
+                let color = color(stroke.paint(), stroke.opacity().get() * opacity)?;
+                (!color.is_transparent()).then(|| DisplayItem::StrokePath {
+                    path: outline,
+                    width: stroke.width().get(),
+                    color,
+                    style: LineStyle::Solid,
+                    shape: Some(Arc::new(StrokeShape {
+                        cap: match stroke.linecap() {
+                            usvg::LineCap::Butt => LineCap::Butt,
+                            usvg::LineCap::Round => LineCap::Round,
+                            usvg::LineCap::Square => LineCap::Square,
+                        },
+                        join: match stroke.linejoin() {
+                            // A miter past its limit is beveled, which is the nearest there
+                            // is to clipping it.
+                            usvg::LineJoin::Miter | usvg::LineJoin::MiterClip => LineJoin::Miter,
+                            usvg::LineJoin::Round => LineJoin::Round,
+                            usvg::LineJoin::Bevel => LineJoin::Bevel,
+                        },
+                        miter_limit: stroke.miterlimit().get(),
+                        dashes: stroke.dasharray().map(<[f32]>::to_vec).unwrap_or_default(),
+                        dash_offset: stroke.dashoffset(),
+                    })),
+                })
+            }
             None => None,
         };
         let painted = match path.paint_order() {
@@ -252,15 +259,7 @@ impl Painter<'_> {
             usvg::PaintOrder::StrokeAndFill => [stroke, fill],
         };
         for item in painted.into_iter().flatten() {
-            let transparent = match &item {
-                DisplayItem::Path { color, .. } | DisplayItem::StrokePath { color, .. } => {
-                    color.is_transparent()
-                }
-                _ => false,
-            };
-            if !transparent {
-                self.paint(item);
-            }
+            self.paint(item);
         }
         Ok(())
     }
@@ -418,7 +417,12 @@ impl Painter<'_> {
             Some((usvg::Paint::Color(c), opacity)) => {
                 Color::rgba(c.red, c.green, c.blue, alpha(opacity))
             }
-            Some(_) => return None,
+            Some((
+                usvg::Paint::LinearGradient(_)
+                | usvg::Paint::RadialGradient(_)
+                | usvg::Paint::Pattern(_),
+                _,
+            )) => return None,
             None => Color::rgba(0, 0, 0, 0),
         };
         let style = self.context.style;
@@ -459,9 +463,22 @@ fn baseline(span: &usvg::TextSpan, font: &Font, size: f32) -> f32 {
             Dominant::Middle => Alignment::Middle,
             Dominant::TextAfterEdge => Alignment::TextAfterEdge,
             Dominant::TextBeforeEdge => Alignment::TextBeforeEdge,
-            _ => Alignment::Alphabetic,
+            Dominant::Auto
+            | Dominant::UseScript
+            | Dominant::NoChange
+            | Dominant::ResetSize
+            | Dominant::Alphabetic => Alignment::Alphabetic,
         },
-        other => other,
+        set @ (Alignment::BeforeEdge
+        | Alignment::TextBeforeEdge
+        | Alignment::Middle
+        | Alignment::Central
+        | Alignment::AfterEdge
+        | Alignment::TextAfterEdge
+        | Alignment::Ideographic
+        | Alignment::Alphabetic
+        | Alignment::Hanging
+        | Alignment::Mathematical) => set,
     };
     match alignment {
         Alignment::Auto | Alignment::Baseline | Alignment::Alphabetic => 0.0,

@@ -182,7 +182,11 @@ impl Picture {
         match self {
             Picture::Raster { image, .. } => image.shape_only,
             Picture::Svg(svg) => svg.shape_only(),
-            _ => false,
+            Picture::Gradient(_)
+            | Picture::Color(_)
+            | Picture::Fade(_)
+            | Picture::Element(_)
+            | Picture::Frame(_) => false,
         }
     }
 
@@ -200,7 +204,13 @@ impl Picture {
                 let (w, h) = svg.size();
                 (w > 0.0 && h > 0.0).then(|| w / h)
             }
-            _ => None,
+            Picture::Raster { .. }
+            | Picture::Svg(_)
+            | Picture::Gradient(_)
+            | Picture::Color(_)
+            | Picture::Fade(_)
+            | Picture::Element(_)
+            | Picture::Frame(_) => None,
         }
     }
 
