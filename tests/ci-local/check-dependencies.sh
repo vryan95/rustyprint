@@ -2,9 +2,11 @@
 # Verifies requirements X1 and X7 on the resolved dependency graph relative to v1.2.0:
 # 1. Every package added or changed in Cargo.lock relative to BASE_REF must match an explicit,
 #    reviewed entry (name, version, source, checksum) in dependency-allowlist.tsv, and every
-#    allowlisted entry must match the lockfile.
+#    allowlisted entry must match the lockfile. Lockfiles are read by a single strict parser that
+#    accepts only Cargo's canonical Cargo.lock layout and fails on any unrecognized syntax.
 # 2. Workspace lints still forbid `unsafe_code` and no `unsafe` block/fn was added in `crates/`.
 #
+# Requirements: bash, git, python3 (3.8+, standard library only).
 # Usage: check-dependencies.sh [base_ref [lockfile_path]]
 set -euo pipefail
 
@@ -25,64 +27,95 @@ base_ref = sys.argv[1]
 allowlist_path = sys.argv[2]
 lockfile_path = sys.argv[3]
 
-def parse_lock_packages(text):
-    """Parse [[package]] tables into (name, version, source, checksum) tuples."""
-    try:
-        import tomllib
-    except ImportError:
-        tomllib = None
-    if tomllib is not None:
-        data = tomllib.loads(text)
-        return {
-            (
-                p["name"],
-                p["version"],
-                p.get("source", ""),
-                p.get("checksum", ""),
-            )
-            for p in data.get("package", [])
-        }
+PKG_FIELD_RE = re.compile(r'^(name|version|source|checksum) = "([^\x00-\x1f"\\]*)"$')
+TOP_VERSION_RE = re.compile(r'^version = [0-9]+$')
+DEP_ITEM_RE = re.compile(r'^ "([^\x00-\x1f"\\]+)",$')
+
+
+def parse_lock_packages(text, label):
+    """Strictly parse Cargo's canonical Cargo.lock layout into (name, version, source, checksum).
+
+    Any TOML construct outside Cargo's exact canonical lockfile format (single quotes, escapes,
+    inline tables, comments inside package blocks, unknown tables/keys, duplicate fields/entries,
+    missing name/version, or unclosed lists) raises ValueError so the check fails rather than
+    silently skipping an entry.
+    """
     pkgs = set()
+    state = "top"
+    seen_top_version = False
     current = None
-    in_pkg = False
-    for raw in text.splitlines():
-        line = raw.strip()
-        if line == "[[package]]":
-            if current is not None and "name" in current and "version" in current:
-                pkgs.add((
-                    current["name"],
-                    current["version"],
-                    current.get("source", ""),
-                    current.get("checksum", ""),
-                ))
-            current = {}
-            in_pkg = True
-            continue
-        if line.startswith("[") and line != "[[package]]":
-            if current is not None and "name" in current and "version" in current:
-                pkgs.add((
-                    current["name"],
-                    current["version"],
-                    current.get("source", ""),
-                    current.get("checksum", ""),
-                ))
-            current = None
-            in_pkg = False
-            continue
-        if not in_pkg or current is None:
-            continue
-        for key in ("name", "version", "source", "checksum"):
-            m = re.match(rf'^{key}\s*=\s*"([^"]*)"$', line)
-            if m:
-                current[key] = m.group(1)
-                break
-    if current is not None and "name" in current and "version" in current:
-        pkgs.add((
+
+    def finish_pkg(lineno):
+        if "name" not in current or "version" not in current:
+            raise ValueError(f"{label}:{lineno}: [[package]] missing required name or version")
+        if not current["name"] or not current["version"]:
+            raise ValueError(f"{label}:{lineno}: [[package]] has empty name or version")
+        entry = (
             current["name"],
             current["version"],
             current.get("source", ""),
             current.get("checksum", ""),
-        ))
+        )
+        if entry in pkgs:
+            raise ValueError(
+                f"{label}:{lineno}: duplicate [[package]] entry {entry[0]} {entry[1]}"
+            )
+        pkgs.add(entry)
+
+    lines = text.replace("\r\n", "\n").split("\n")
+    for lineno, line in enumerate(lines, 1):
+        if state == "top":
+            if line == "" or line.startswith("#"):
+                continue
+            if TOP_VERSION_RE.fullmatch(line):
+                if seen_top_version:
+                    raise ValueError(f"{label}:{lineno}: duplicate top-level version field")
+                seen_top_version = True
+                continue
+            if line == "[[package]]":
+                current = {}
+                state = "pkg"
+                continue
+            raise ValueError(f"{label}:{lineno}: unexpected line outside [[package]]: {line!r}")
+
+        if state == "pkg":
+            if line == "":
+                continue
+            if line == "[[package]]":
+                finish_pkg(lineno)
+                current = {}
+                continue
+            if line == "dependencies = [":
+                if "dependencies" in current:
+                    raise ValueError(f"{label}:{lineno}: duplicate dependencies field")
+                current["dependencies"] = True
+                state = "deps"
+                continue
+            m = PKG_FIELD_RE.fullmatch(line)
+            if m:
+                key, val = m.group(1), m.group(2)
+                if key in current:
+                    raise ValueError(f"{label}:{lineno}: duplicate {key!r} field")
+                current[key] = val
+                continue
+            raise ValueError(
+                f"{label}:{lineno}: unsupported or non-canonical line in [[package]]: {line!r}"
+            )
+
+        # state == "deps"
+        if line == "]":
+            state = "pkg"
+            continue
+        if DEP_ITEM_RE.fullmatch(line):
+            continue
+        raise ValueError(f"{label}:{lineno}: unexpected line in dependencies list: {line!r}")
+
+    if state == "deps":
+        raise ValueError(f"{label}:{len(lines)}: unclosed dependencies list at EOF")
+    if state == "pkg":
+        finish_pkg(len(lines))
+    if not pkgs:
+        raise ValueError(f"{label}: no [[package]] entries found")
     return pkgs
 
 def load_allowlist(path):
@@ -111,8 +144,13 @@ if lockfile_path:
 else:
     head_text = subprocess.check_output(["git", "show", "HEAD:Cargo.lock"], text=True)
 
-base_pkgs = parse_lock_packages(base_text)
-head_pkgs = parse_lock_packages(head_text)
+try:
+    base_pkgs = parse_lock_packages(base_text, f"{base_ref}:Cargo.lock")
+    head_pkgs = parse_lock_packages(head_text, lockfile_path or "HEAD:Cargo.lock")
+except ValueError as exc:
+    print("FAIL:")
+    print(f"  - {exc}")
+    sys.exit(1)
 added_or_changed = head_pkgs - base_pkgs
 removed = base_pkgs - head_pkgs
 
