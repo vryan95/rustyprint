@@ -4,6 +4,8 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 
+use rustyprint_layout::images::{ImageFile, read_image, svg_over_limit};
+
 use crate::remote::{self, Remote};
 
 /// Files a document can refer to by relative or root-relative URL, such as
@@ -47,11 +49,112 @@ impl Assets {
     }
 }
 
+impl Assets {
+    /// The image file `url` refers to, as [`Assets::get`] reads it, except that an SVG of
+    /// more than `max_svg_bytes` bytes is not read, copied or decoded in full: its first
+    /// bytes show what it is. Every other file comes back as [`Assets::get`] gives it.
+    pub(crate) fn get_image(&self, url: &str, max_svg_bytes: usize) -> Option<ImageFile> {
+        let url = url.trim();
+        if let Some(data) = url.strip_prefix("data:") {
+            return data_url_image(data, max_svg_bytes);
+        }
+        let path = asset_path(url)?;
+        if let Some(bytes) = self.files.get(&path).or_else(|| self.files.get(url)) {
+            if svg_over_limit(bytes, max_svg_bytes) {
+                return Some(ImageFile::SvgOverLimit);
+            }
+            return Some(ImageFile::Bytes(bytes.clone()));
+        }
+        let directory = self.directory.as_ref()?;
+        let file = std::fs::File::open(directory.join(&path)).ok()?;
+        read_image(file, max_svg_bytes).ok()
+    }
+}
+
+/// The image in a `data:` URL, given what follows `data:`. One whose media type is
+/// `image/svg+xml` is decoded no further than `max_svg_bytes + 1` bytes if those show an SVG
+/// over the limit; any other comes back as [`data_url`] decodes it, and is checked as an SVG
+/// once decoded if its content is one.
+fn data_url_image(data: &str, max_svg_bytes: usize) -> Option<ImageFile> {
+    let (header, payload) = data.split_once(',')?;
+    let media_type = header.split(';').next().unwrap_or_default().trim();
+    if media_type.eq_ignore_ascii_case("image/svg+xml") && payload.len() > max_svg_bytes {
+        let base64_encoded = header
+            .rsplit(';')
+            .next()
+            .is_some_and(|last| last.trim().eq_ignore_ascii_case("base64"));
+        let first = max_svg_bytes.saturating_add(1);
+        let start = if base64_encoded {
+            base64_prefix(payload.as_bytes(), first)
+        } else {
+            percent_decode_prefix(payload.as_bytes(), first)
+        };
+        if start.is_some_and(|start| svg_over_limit(&start, max_svg_bytes)) {
+            return Some(ImageFile::SvgOverLimit);
+        }
+    }
+    data_url(data).map(ImageFile::Bytes)
+}
+
+/// The first `count` bytes `percent_decode_bytes` decodes `bytes` to, or `None` where it
+/// would fail within them.
+fn percent_decode_prefix(bytes: &[u8], count: usize) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(count.min(bytes.len()));
+    let mut i = 0;
+    while i < bytes.len() && out.len() < count {
+        let byte = *bytes.get(i)?;
+        if byte == b'%' {
+            let hex = std::str::from_utf8(bytes.get(i + 1..i + 3)?).ok()?;
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(byte);
+            i += 1;
+        }
+    }
+    Some(out)
+}
+
+/// The first `count` bytes `base64(percent_decode_bytes(..))` decodes `bytes` to, or `None`
+/// where it would fail within them: both steps in one pass, stopping once `count` are made.
+fn base64_prefix(bytes: &[u8], count: usize) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(count.min(bytes.len()));
+    let mut buffer = 0u32;
+    let mut bits = 0;
+    let mut i = 0;
+    while i < bytes.len() && out.len() < count {
+        let mut byte = *bytes.get(i)?;
+        if byte == b'%' {
+            let hex = std::str::from_utf8(bytes.get(i + 1..i + 3)?).ok()?;
+            byte = u8::from_str_radix(hex, 16).ok()?;
+            i += 3;
+        } else {
+            i += 1;
+        }
+        let value = match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            b'=' | b' ' | b'\t' | b'\n' | b'\r' => continue,
+            _ => return None,
+        };
+        buffer = (buffer << 6) | u32::from(value);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buffer >> bits) as u8);
+        }
+    }
+    Some(out)
+}
+
 /// Loads the assets of one render. Remote files are fetched once each, as the remote policy
 /// allows, and the reasons they could not be are kept as warnings.
 pub(crate) struct Loader<'a> {
     assets: &'a Assets,
-    fetched: RefCell<HashMap<String, Option<Vec<u8>>>>,
+    fetched: RefCell<HashMap<String, Fetched>>,
     warnings: RefCell<Vec<String>>,
 }
 
@@ -69,25 +172,55 @@ impl<'a> Loader<'a> {
         if !remote::is_remote(url) {
             return self.assets.get(url);
         }
+        match self.fetch(url, None)? {
+            ImageFile::Bytes(bytes) => Some(bytes),
+            ImageFile::SvgOverLimit => None,
+        }
+    }
+
+    /// The image file `url` refers to, as [`Loader::get`] gives it, except that an SVG of
+    /// more than `max_svg_bytes` bytes is not read in full ([`Assets::get_image`]).
+    pub fn get_image(&self, url: &str, max_svg_bytes: usize) -> Option<ImageFile> {
+        if !remote::is_remote(url) {
+            return self.assets.get_image(url, max_svg_bytes);
+        }
+        self.fetch(url, Some(max_svg_bytes))
+    }
+
+    /// Fetches the remote file `url`, once, as the remote policy allows; with
+    /// `max_svg_bytes`, as an image that is not read past the limit if it is an SVG.
+    fn fetch(&self, url: &str, max_svg_bytes: Option<usize>) -> Option<ImageFile> {
         let policy = self.assets.remote.as_ref()?;
         let url = remote::absolute(url);
-        if let Some(bytes) = self.fetched.borrow().get(&url) {
-            return bytes.clone();
+        let known = self.fetched.borrow().get(&url).cloned();
+        match known {
+            Some(Fetched::Done(bytes)) => return bytes.map(ImageFile::Bytes),
+            // Read only as an image so far: an image asks for it the same way again.
+            Some(Fetched::SvgOverLimit) if max_svg_bytes.is_some() => {
+                return Some(ImageFile::SvgOverLimit);
+            }
+            Some(Fetched::SvgOverLimit) | None => {}
         }
-        let bytes = if self.fetched.borrow().len() >= policy.max_fetches {
+        let file = if known.is_none() && self.fetched.borrow().len() >= policy.max_fetches {
             self.warn(
                 &url,
                 &format!("more than {} files to fetch", policy.max_fetches),
             );
             None
         } else {
-            policy
-                .fetch(&url)
-                .map_err(|reason| self.warn(&url, &reason))
-                .ok()
+            let fetched = match max_svg_bytes {
+                Some(max) => policy.fetch_image(&url, max),
+                None => policy.fetch(&url).map(ImageFile::Bytes),
+            };
+            fetched.map_err(|reason| self.warn(&url, &reason)).ok()
         };
-        self.fetched.borrow_mut().insert(url, bytes.clone());
-        bytes
+        let entry = match &file {
+            Some(ImageFile::SvgOverLimit) => Fetched::SvgOverLimit,
+            Some(ImageFile::Bytes(bytes)) => Fetched::Done(Some(bytes.clone())),
+            None => Fetched::Done(None),
+        };
+        self.fetched.borrow_mut().insert(url, entry);
+        file
     }
 
     fn warn(&self, url: &str, reason: &str) {
@@ -100,6 +233,15 @@ impl<'a> Loader<'a> {
     pub fn warnings(&self) -> Vec<String> {
         self.warnings.borrow().clone()
     }
+}
+
+/// What fetching a remote URL came to.
+#[derive(Clone)]
+enum Fetched {
+    /// The file, or `None` if it could not be fetched.
+    Done(Option<Vec<u8>>),
+    /// An SVG over the limit on bytes, of which only the start was read.
+    SvgOverLimit,
 }
 
 /// The asset path of a relative URL: percent-decoded, without its query, fragment and `.`

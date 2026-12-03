@@ -250,7 +250,12 @@ fn render_on_this_thread(html: &str, options: &RenderOptions) -> Result<Output, 
     let load = |url: &str| get(url).and_then(|bytes| String::from_utf8(bytes).ok());
     let load_font = |url: &str| get(url);
     let load_file = |url: &str| get(url);
+    let load_image = |url: &str, max_svg_bytes: usize| match &base {
+        Some(base) => loader.get_image(&rustyprint_dom::resolve_url(base, url), max_svg_bytes),
+        None => loader.get_image(url, max_svg_bytes),
+    };
     let images = Images::new(&load_file)
+        .with_image_loader(&load_image)
         .with_max_pixels(options.limits.max_image_pixels)
         .with_max_svg_pixels(options.limits.max_svg_pixels);
     let styles = rustyprint_layout::style(
