@@ -647,7 +647,8 @@ struct StyleCost {
 /// Applying a matched entry writes its declarations' attributes, each after a search
 /// through the attributes the library keeps for the element (`K`: the most attributes on
 /// an element, up to four for each name the library knows, and one for each property the
-/// style sheets write, up to one for each name).
+/// style sheets write and each the element's inline `style` attribute can write, up to one
+/// for each name).
 ///
 /// A declaration whose value is `inherit` also searches each ancestor's attributes for the
 /// value, `a · K` more.
@@ -698,7 +699,11 @@ fn style_cost(
     let kept = shape
         .most_attributes
         .min(4 * KNOWN_ATTRIBUTES)
-        .saturating_add(written.min(KNOWN_ATTRIBUTES));
+        .saturating_add(
+            written
+                .saturating_add(shape.most_inline)
+                .min(KNOWN_ATTRIBUTES),
+        );
     let (mut checks, mut operations) = (0u64, 0u64);
     for entry in &entries {
         let tests = entry.tests(ancestors);
@@ -744,6 +749,9 @@ struct Shape<'a> {
     most_names: u64,
     /// The most attributes on any element.
     most_attributes: u64,
+    /// The most attributes the declarations of an element's inline `style` attributes can
+    /// write, on any element.
+    most_inline: u64,
     /// For each attribute name a selector looks up, the longest value of an attribute of
     /// that local name, in any namespace.
     longest_value: HashMap<&'a str, u64>,
@@ -756,6 +764,7 @@ impl<'a> Shape<'a> {
         let mut shape = Shape {
             most_names: 0,
             most_attributes: 0,
+            most_inline: 0,
             longest_value: entries
                 .iter()
                 .flat_map(|entry| entry.attributes.iter().map(|&name| (name, 0)))
@@ -767,15 +776,19 @@ impl<'a> Shape<'a> {
             if visited % 4096 == 0 {
                 rustyprint_dom::budget::check_deadline();
             }
-            let (mut count, mut names) = (0u64, 0u64);
+            let (mut count, mut names, mut inline) = (0u64, 0u64, 0u64);
             for attribute in node.attributes() {
                 count += 1;
                 names = names.saturating_add(length(attribute.name()));
+                if attribute.name() == "style" {
+                    inline = inline.saturating_add(inline_writes(attribute.value()));
+                }
                 if let Some(longest) = shape.longest_value.get_mut(attribute.name()) {
                     *longest = (*longest).max(length(attribute.value()));
                 }
             }
             shape.most_attributes = shape.most_attributes.max(count);
+            shape.most_inline = shape.most_inline.max(inline);
             shape.most_names = shape.most_names.max(count.saturating_add(names));
             // Each node other than an element is counted once, for the element after it.
             let mut run = 0u64;
@@ -788,6 +801,18 @@ impl<'a> Shape<'a> {
         }
         shape
     }
+}
+
+/// The most attributes the declarations of the inline style `text` can write. Each
+/// declaration has a colon of its own and writes one attribute, but one of `font` writes
+/// [`style::written`] of them and has the word `font` in its name, and so does one of
+/// `marker`: counting colons and those words cannot fall short of the declarations the
+/// CSS parser reads, however comments, strings and escapes fall.
+fn inline_writes(text: &str) -> u64 {
+    let count = |pattern: &str| u64::try_from(text.matches(pattern).count()).unwrap_or(u64::MAX);
+    count(":")
+        .saturating_add(count("font").saturating_mul(style::written("font") - 1))
+        .saturating_add(count("marker").saturating_mul(style::written("marker") - 1))
 }
 
 #[cfg(test)]
@@ -1517,6 +1542,106 @@ mod tests {
         assert!(tree(&text(10), &SvgLimits::DEFAULT).is_ok());
     }
 
+    /// Presentation properties the SVG library keeps on an element when its inline `style`
+    /// attribute declares them, other than `fill`.
+    const PRESENTATION: [&str; 64] = [
+        "alignment-baseline",
+        "baseline-shift",
+        "background-color",
+        "clip-path",
+        "clip-rule",
+        "color",
+        "color-interpolation",
+        "color-interpolation-filters",
+        "color-rendering",
+        "direction",
+        "display",
+        "dominant-baseline",
+        "fill-opacity",
+        "fill-rule",
+        "filter",
+        "flood-color",
+        "flood-opacity",
+        "font-family",
+        "font-kerning",
+        "font-optical-sizing",
+        "font-size",
+        "font-size-adjust",
+        "font-stretch",
+        "font-style",
+        "font-variant",
+        "font-weight",
+        "font-variation-settings",
+        "glyph-orientation-horizontal",
+        "glyph-orientation-vertical",
+        "image-rendering",
+        "isolation",
+        "letter-spacing",
+        "lighting-color",
+        "marker-end",
+        "marker-mid",
+        "marker-start",
+        "mask",
+        "mask-type",
+        "mix-blend-mode",
+        "opacity",
+        "overflow",
+        "paint-order",
+        "shape-rendering",
+        "stop-color",
+        "stop-opacity",
+        "stroke",
+        "stroke-dasharray",
+        "stroke-dashoffset",
+        "stroke-linecap",
+        "stroke-linejoin",
+        "stroke-miterlimit",
+        "stroke-opacity",
+        "stroke-width",
+        "text-anchor",
+        "text-decoration",
+        "text-overflow",
+        "text-rendering",
+        "transform",
+        "transform-origin",
+        "unicode-bidi",
+        "vector-effect",
+        "visibility",
+        "white-space",
+        "word-spacing",
+    ];
+
+    /// An SVG of `rects` rects inside 250 nested groups, each group declaring every one of
+    /// [`PRESENTATION`] in its inline `style` attribute, with the style sheet `sheet`.
+    fn inline_styled(sheet: &str, rects: usize) -> String {
+        let style: String = PRESENTATION
+            .iter()
+            .map(|name| format!("{name}:1;"))
+            .collect();
+        format!(
+            "<svg xmlns='http://www.w3.org/2000/svg'><style>{sheet}</style>{}{}{}</svg>",
+            format!("<g style='{style}'>").repeat(250),
+            "<rect/>".repeat(rects),
+            "</g>".repeat(250)
+        )
+    }
+
+    #[test]
+    fn attributes_written_from_inline_styles_count_towards_those_searched() {
+        // The SVG library writes each declaration of an inline `style` attribute as an
+        // attribute of its element, so each of the 250 groups keeps 64 attributes, though
+        // it has one in the markup. Each `inherit` of each rect searches all of them in
+        // every group: measured, the library takes 8 seconds over these 574 kB.
+        let sheet = format!("rect{{{}}}", "fill:inherit;".repeat(40));
+        let crowded = inline_styled(&sheet, 45_000);
+        let searched: u64 = 45_000 * 40 * 250 * 64;
+        let cost = style_cost_of_unchecked(&crowded);
+        assert!(cost.operations >= searched, "{cost:?} for {searched}");
+        assert!(refused_for(&crowded, SvgLimit::StyleOperations));
+        // A few such rects are fine.
+        assert!(tree(&inline_styled(&sheet, 10), &SvgLimits::DEFAULT).is_ok());
+    }
+
     #[test]
     fn inherit_in_the_font_shorthand_counts_as_a_search_through_the_ancestors() {
         // `font: 12px inherit` sets the font family to `inherit`, which the SVG library
@@ -1541,6 +1666,13 @@ mod tests {
         assert!(cost.operations >= searched, "{cost:?} for {searched}");
         assert!(refused_for(&crowded, SvgLimit::StyleOperations));
         assert!(tree(&text(10), &SvgLimits::DEFAULT).is_ok());
+        // With the attributes of inline styles: 12 seconds over 435 kB.
+        let sheet = format!("rect{{{}}}", "font:12px inherit;".repeat(100));
+        let crowded = inline_styled(&sheet, 25_000);
+        let searched: u64 = 25_000 * 100 * 250 * 64;
+        let cost = style_cost_of_unchecked(&crowded);
+        assert!(cost.operations >= searched, "{cost:?} for {searched}");
+        assert!(refused_for(&crowded, SvgLimit::StyleOperations));
     }
 
     #[test]
