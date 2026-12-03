@@ -89,13 +89,14 @@ impl Image {
     fn decode_within(bytes: &[u8], max_pixels: u64) -> Result<Image, String> {
         match crate::svg::classify(bytes) {
             crate::svg::Sniffed::NotSvg => Self::decode_raster(bytes),
-            crate::svg::Sniffed::InvalidSvg(error) => Err(error),
+            crate::svg::Sniffed::InvalidSvg(error) => Err(error.to_string()),
             crate::svg::Sniffed::Svg { text, xml } => {
                 let unlimited = PixelBudget::new(u64::MAX);
                 let resources = crate::svg::Resources::default();
-                crate::svg::rasterize_document(text, xml, max_pixels, resources, &unlimited)?
+                crate::svg::rasterize_document(text, xml, max_pixels, resources, &unlimited)
+                    .and_then(|drawn| drawn.ok_or(crate::svg::SvgError::NoPixels))
                     .map(|(image, _)| image)
-                    .ok_or_else(|| "an SVG image without pixels to draw it to".to_owned())
+                    .map_err(|error| error.to_string())
             }
         }
     }
@@ -204,7 +205,7 @@ pub(crate) fn over_limit(what: &str, bytes: &[u8], max_pixels: u64) -> Option<St
 }
 
 /// An image file's size in pixels, read from its header.
-fn dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+pub(crate) fn dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     if let Some((width, height, _)) = jpeg_header(bytes) {
         return Some((width, height));
     }
@@ -524,7 +525,7 @@ impl<'a> Images<'a> {
         let picture = match crate::svg::parse_document(text, xml, self.max_pixels, resources) {
             Ok(mut parsed) => {
                 for warning in std::mem::take(&mut parsed.warnings) {
-                    self.warn(warning);
+                    self.warn(warning.to_string());
                 }
                 let picture = SvgPicture::new(
                     parsed,
@@ -533,7 +534,7 @@ impl<'a> Images<'a> {
                     self.max_pixels,
                     &self.svg_pixels,
                     &self.svg_shapes,
-                    &|warning| self.warn(warning),
+                    &|warning| self.warn(warning.to_string()),
                 );
                 Some(Arc::new(picture.of_file()))
             }
@@ -583,7 +584,7 @@ impl<'a> Images<'a> {
                             Ok(None) => None,
                             Ok(Some((image, warnings))) => {
                                 for warning in warnings {
-                                    self.warn(warning);
+                                    self.warn(warning.to_string());
                                 }
                                 Some(Arc::new(image))
                             }
@@ -652,7 +653,7 @@ impl<'a> Images<'a> {
         let picture = match crate::svg::parse(markup.as_bytes(), self.max_pixels, resources) {
             Ok(mut parsed) => {
                 for warning in std::mem::take(&mut parsed.warnings) {
-                    self.warn(warning);
+                    self.warn(warning.to_string());
                 }
                 Some(Arc::new(SvgPicture::new(
                     parsed,
@@ -661,7 +662,7 @@ impl<'a> Images<'a> {
                     self.max_pixels,
                     &self.svg_pixels,
                     &self.svg_shapes,
-                    &|warning| self.warn(warning),
+                    &|warning| self.warn(warning.to_string()),
                 )))
             }
             Err(error) => {
@@ -778,7 +779,7 @@ impl<'a> Images<'a> {
         let mut warnings = self.warnings.borrow().clone();
         // Once for the document, however many of its drawings were left blank.
         if self.svg_pixels.refused() > 0 {
-            warnings.push(self.svg_pixels.warning());
+            warnings.push(self.svg_pixels.warning().to_string());
         }
         warnings
     }

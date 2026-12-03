@@ -20,6 +20,8 @@ use crate::fonts::FontChoice;
 use crate::images::Image;
 use crate::{Font, fonts};
 
+use super::error::SvgWarning;
+
 /// What a drawing needs besides the SVG.
 pub(crate) struct Context<'a> {
     /// The style of the SVG, whose fonts its text is drawn in.
@@ -53,7 +55,7 @@ pub(crate) struct Drawing {
     /// In the SVG's own CSS pixels from its top left corner.
     pub items: Vec<DisplayItem>,
     /// What was left out of it.
-    pub warnings: Vec<String>,
+    pub warnings: Vec<SvgWarning>,
 }
 
 /// The display items of `tree`.
@@ -67,11 +69,7 @@ pub(crate) fn items(tree: &usvg::Tree, context: &Context) -> Result<Drawing, Ref
     };
     painter.group(tree.root())?;
     context.shapes.set(painter.shapes);
-    let warnings = painter.left_out.then(|| {
-        "part of an SVG was left out: it has a coordinate that is not a number, or is too \
-         large to draw"
-            .to_owned()
-    });
+    let warnings = painter.left_out.then_some(SvgWarning::CoordinateLeftOut);
     Ok(Drawing {
         items: painter.items,
         warnings: warnings.into_iter().collect(),

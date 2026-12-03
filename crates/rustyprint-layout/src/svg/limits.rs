@@ -3,20 +3,14 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use super::error::SvgWarning;
+
 /// The most path segments and glyphs the SVGs of one document are drawn with as shapes,
 /// counting each use of what `<use>` repeats. A segment takes 28 bytes in the display list
 /// and about as many in the PDF, so this is some 200 MB at the worst; a document of five
 /// thousand charts has well under a tenth of it. Past it an SVG is left blank with a
 /// warning, as one past `max_svg_pixels` is.
 pub(crate) const MAX_SHAPES: u64 = 4_000_000;
-
-/// What to warn of when an SVG was left blank for having too many shapes.
-pub(crate) fn too_many_shapes() -> String {
-    format!(
-        "an SVG was left blank: the SVGs of the document draw more than {MAX_SHAPES} path \
-         segments and glyphs, counting what each `<use>` repeats"
-    )
-}
 
 /// The pixels the SVGs of one document may be drawn to, all together, where they cannot be
 /// drawn as shapes. The pictures of the document share it.
@@ -48,12 +42,10 @@ impl PixelBudget {
     }
 
     /// What to warn of when a drawing was left blank.
-    pub(crate) fn warning(&self) -> String {
-        format!(
-            "an SVG was left blank: it has to be drawn to pixels, and the \
-             limit of {} pixels for such drawings is used up",
-            self.max
-        )
+    pub(crate) fn warning(&self) -> SvgWarning {
+        SvgWarning::PixelsUsedUp {
+            max_pixels: self.max,
+        }
     }
 
     /// Takes `pixels` from what is left, or counts a drawing left blank.

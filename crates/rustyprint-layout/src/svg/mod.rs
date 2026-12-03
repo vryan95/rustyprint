@@ -7,12 +7,14 @@
 
 pub(crate) mod draw;
 pub(crate) mod element;
+mod error;
 mod fonts;
 mod limits;
 mod sniff;
 
+pub(crate) use error::{SvgError, SvgWarning};
 pub(crate) use fonts::{Fonts, font_style};
-pub(crate) use limits::{MAX_SHAPES, PixelBudget, too_many_shapes};
+pub(crate) use limits::{MAX_SHAPES, PixelBudget};
 pub(crate) use sniff::{Sniffed, classify, classify_candidate, is_svg_candidate};
 
 use std::cell::Cell;
@@ -59,7 +61,7 @@ pub(crate) struct Parsed {
     pub shape_only: bool,
     pub fit: Option<Fit>,
     /// What was left out of it, such as an image over the limit.
-    pub warnings: Vec<String>,
+    pub warnings: Vec<SvgWarning>,
 }
 
 /// Reads an SVG file, whose images may have at most `max_pixels` pixels each.
@@ -67,8 +69,12 @@ pub(crate) struct Parsed {
 /// As for an SVG image in a browser, nothing outside the file is loaded: an image the SVG
 /// links to by URL is drawn only if `resources` holds it, which it does for an `<svg>`
 /// element in a document.
-pub(crate) fn parse(bytes: &[u8], max_pixels: u64, resources: Resources) -> Result<Parsed, String> {
-    let text = std::str::from_utf8(bytes).map_err(|error| error.to_string())?;
+pub(crate) fn parse(
+    bytes: &[u8],
+    max_pixels: u64,
+    resources: Resources,
+) -> Result<Parsed, SvgError> {
+    let text = std::str::from_utf8(bytes)?;
     let xml = parse_xml(text)?;
     parse_document(text, xml, max_pixels, resources)
 }
@@ -79,13 +85,13 @@ pub(crate) fn parse_document<'a>(
     xml: usvg::roxmltree::Document<'a>,
     max_pixels: u64,
     resources: Resources,
-) -> Result<Parsed, String> {
+) -> Result<Parsed, SvgError> {
     let Resources {
         style,
         files,
         fonts,
     } = resources;
-    let warnings: Arc<Mutex<Vec<String>>> = Arc::default();
+    let warnings: Arc<Mutex<Vec<SvgWarning>>> = Arc::default();
     let refused = warnings.clone();
     let data = usvg::ImageHrefResolver::default_data_resolver();
     let file = usvg::ImageHrefResolver::default_data_resolver();
@@ -94,11 +100,15 @@ pub(crate) fn parse_document<'a>(
             // An image held in the SVG, or in an SVG it holds, is under the limit on any
             // image. Its size is read from its header, before anything is decoded.
             resolve_data: Box::new(move |mime, bytes, options| {
-                if let Some(message) =
-                    crate::images::over_limit("an image in an SVG", &bytes, max_pixels)
+                if let Some((width, height)) = crate::images::dimensions(&bytes)
+                    && u64::from(width) * u64::from(height) > max_pixels
                 {
                     if let Ok(mut refused) = refused.lock() {
-                        refused.push(message);
+                        refused.push(SvgWarning::ImageOverLimit {
+                            width,
+                            height,
+                            max_pixels,
+                        });
                     }
                     return None;
                 }
@@ -126,15 +136,14 @@ pub(crate) fn parse_document<'a>(
     let (tree, shape_only, fit) = if too_many {
         let blank = root_alone(text, &xml);
         let blank_xml = parse_xml(&blank)?;
-        let tree =
-            usvg::Tree::from_xmltree(&blank_xml, &options).map_err(|error| error.to_string())?;
+        let tree = usvg::Tree::from_xmltree(&blank_xml, &options)?;
         (
             tree,
             shape_only(blank_xml.root_element()),
             fit(blank_xml.root_element()),
         )
     } else {
-        let tree = usvg::Tree::from_xmltree(&xml, &options).map_err(|error| error.to_string())?;
+        let tree = usvg::Tree::from_xmltree(&xml, &options)?;
         (
             tree,
             shape_only(xml.root_element()),
@@ -147,7 +156,7 @@ pub(crate) fn parse_document<'a>(
         .map(|mut warnings| std::mem::take(&mut *warnings))
         .unwrap_or_default();
     if too_many {
-        warnings.push(too_many_shapes());
+        warnings.push(SvgWarning::TooManyShapes);
     }
     Ok(Parsed {
         tree,
@@ -250,7 +259,7 @@ pub(crate) fn rasterize_document<'a>(
     max_pixels: u64,
     resources: Resources,
     budget: &PixelBudget,
-) -> Result<Option<(Image, Vec<String>)>, String> {
+) -> Result<Option<(Image, Vec<SvgWarning>)>, SvgError> {
     let parsed = parse_document(text, xml, max_pixels, resources)?;
     let (width, height) = (parsed.tree.size().width(), parsed.tree.size().height());
     let long = width.max(height);
@@ -258,9 +267,11 @@ pub(crate) fn rasterize_document<'a>(
     let (pixel_width, pixel_height) = pixel_size(width, height, scale, max_pixels);
     // At least one pixel on each side may still be more than the limit.
     if u64::from(pixel_width) * u64::from(pixel_height) > max_pixels {
-        return Err(format!(
-            "an SVG image of {width}×{height} cannot be drawn within {max_pixels} pixels"
-        ));
+        return Err(SvgError::TooManyPixels {
+            width,
+            height,
+            max_pixels,
+        });
     }
     if !budget.take(u64::from(pixel_width) * u64::from(pixel_height)) {
         return Ok(None);
@@ -269,7 +280,7 @@ pub(crate) fn rasterize_document<'a>(
     let transform =
         tiny_skia::Transform::from_scale(pixel_width as f32 / width, pixel_height as f32 / height);
     let mut image = draw(&parsed.tree, pixel_width, pixel_height, transform)
-        .ok_or_else(|| format!("an SVG image of {width}×{height} cannot be drawn"))?;
+        .ok_or(SvgError::NotDrawable { width, height })?;
     image.natural = Some((width, height));
     image.shape_only = parsed.shape_only;
     image.fit = parsed.fit;
@@ -346,7 +357,7 @@ impl SvgPicture {
         max_pixels: u64,
         budget: &Arc<PixelBudget>,
         shapes: &Cell<u64>,
-        warn: &dyn Fn(String),
+        warn: &dyn Fn(SvgWarning),
     ) -> Self {
         use draw::Refused;
         let size = (parsed.tree.size().width(), parsed.tree.size().height());
@@ -361,7 +372,7 @@ impl SvgPicture {
                 Content::Items(drawing.items.into())
             }
             Err(Refused::TooLarge) => {
-                warn(too_many_shapes());
+                warn(SvgWarning::TooManyShapes);
                 Content::Items(Arc::from([]))
             }
             // Nothing of it shows, as in a hidden element that makes nothing visible, so

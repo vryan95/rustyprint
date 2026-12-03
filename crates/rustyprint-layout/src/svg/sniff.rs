@@ -3,6 +3,8 @@
 
 use resvg::usvg;
 
+use super::error::SvgError;
+
 /// The SVG namespace URI (SVG 1.1 / SVG 2).
 const SVG_NAMESPACE: &str = "http://www.w3.org/2000/svg";
 
@@ -21,7 +23,7 @@ pub(crate) enum Sniffed<'a> {
     },
     /// Candidate SVG markup that failed UTF-8 or XML parsing (such as a truncated `<svg>`),
     /// preserving SVG parse diagnostics.
-    InvalidSvg(String),
+    InvalidSvg(SvgError),
 }
 
 /// Classifies `bytes` in a single linear pass: non-SVG markup (including HTML, non-SVG
@@ -40,7 +42,7 @@ pub(crate) fn classify(bytes: &[u8]) -> Sniffed<'_> {
 pub(crate) fn classify_candidate(bytes: &[u8]) -> Sniffed<'_> {
     let text = match std::str::from_utf8(bytes) {
         Ok(text) => text,
-        Err(error) => return Sniffed::InvalidSvg(error.to_string()),
+        Err(error) => return Sniffed::InvalidSvg(error.into()),
     };
     let xml = match parse_xml(text) {
         Ok(xml) => xml,
@@ -867,10 +869,12 @@ fn svg_tag_prefix(name: &[u8]) -> Option<Option<&[u8]>> {
 }
 
 /// Parses `text` as XML, allowing a document type declaration.
-pub(super) fn parse_xml(text: &str) -> Result<usvg::roxmltree::Document<'_>, String> {
+pub(super) fn parse_xml(text: &str) -> Result<usvg::roxmltree::Document<'_>, SvgError> {
     let options = usvg::roxmltree::ParsingOptions {
         allow_dtd: true,
         ..Default::default()
     };
-    usvg::roxmltree::Document::parse_with_options(text, options).map_err(|error| error.to_string())
+    Ok(usvg::roxmltree::Document::parse_with_options(
+        text, options,
+    )?)
 }
