@@ -446,6 +446,8 @@ fn non_svg_root_and_foreign_namespace_images_keep_v1_2_0_warning() {
             b"<svg xmlns=\"urn:example:other\"/>\xFF",
         ),
         ("null-ns.img", b"<svg/>"),
+        ("null-ns-body.img", b"<svg><x></svg>"),
+        ("null-ns-unclosed-comment.img", b"<svg><!--unterminated"),
         (
             "form-feed.img",
             b"\x0C<svg xmlns=\"http://www.w3.org/2000/svg\"/>",
@@ -487,6 +489,10 @@ fn truncated_svg_prolog_preserves_svg_parse_diagnostic() {
         ("doctype-pi.img", b"<!DOCTYPE svg><?unfinished"),
         ("doctype-only.img", b"<!DOCTYPE svg>"),
         ("prefixed-eof.img", b"<s:svg"),
+        (
+            "namespaced-truncated.img",
+            b"<svg xmlns='http://www.w3.org/2000/svg'>",
+        ),
     ] {
         let mut options = RenderOptions::default();
         options.assets.files.insert(name.into(), bytes.to_vec());
@@ -607,4 +613,58 @@ fn large_unterminated_comment_image_does_not_timeout() {
         output.warnings,
         ["could not decode image `big.img`: The image format could not be determined"]
     );
+}
+
+#[test]
+fn dense_delimiter_and_long_whitespace_non_svg_images_keep_v1_2_0_warning_on_both_paths() {
+    let dense_comment = {
+        let mut v = Vec::from(&b"<!--"[..]);
+        v.resize(4 + 2_000_000, b'>');
+        v
+    };
+    let long_prolog_ws = {
+        let mut v = vec![b' '; 2_000_000];
+        v.extend_from_slice(b"<html>");
+        v
+    };
+    let foreign_trailing_ws = {
+        let mut v = Vec::from(&br#"<svg xmlns="urn:example:other" "#[..]);
+        v.resize(v.len() + 2_000_000, b' ');
+        v.push(b'>');
+        v
+    };
+    let foreign_leading_ws = {
+        let mut v = Vec::from(&b"<svg "[..]);
+        v.resize(v.len() + 2_000_000, b' ');
+        v.extend_from_slice(br#"xmlns="urn:example:other">"#);
+        v
+    };
+
+    for (name, bytes) in [
+        ("dense-gt.img", dense_comment),
+        ("prolog-ws.img", long_prolog_ws),
+        ("foreign-after-ws.img", foreign_trailing_ws),
+        ("foreign-before-ws.img", foreign_leading_ws),
+    ] {
+        for (mode, html) in [
+            ("img", format!("<img src='{name}' alt='fallback'>")),
+            (
+                "crop",
+                format!(
+                    "<div style=\"width:40px;height:40px;background-image:url('{name}#xywh=0,0,10,10')\"></div>"
+                ),
+            ),
+        ] {
+            let mut options = RenderOptions::default();
+            options.assets.files.insert(name.into(), bytes.clone());
+            let output = render(&html, &options).expect("renders fallback");
+            assert_eq!(
+                output.warnings,
+                [format!(
+                    "could not decode image `{name}`: The image format could not be determined"
+                )],
+                "{name} ({mode}) must keep the v1.2.0 warning"
+            );
+        }
+    }
 }

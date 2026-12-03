@@ -446,7 +446,8 @@ impl<'a> Images<'a> {
         if let Some(cached) = self.cache.borrow().get(url) {
             return cached.clone();
         }
-        self.decoded(url, (self.load)(url))
+        let known_svg = self.svg_file_urls.borrow().contains_key(url);
+        self.decoded(url, (self.load)(url), known_svg)
     }
 
     /// What the image file at `url` is drawn from, or `None` if it cannot be loaded or
@@ -548,45 +549,52 @@ impl<'a> Images<'a> {
     }
 
     /// The image of the file `bytes` loaded from `url`, or of none that could be loaded.
-    fn decoded(&self, url: &str, bytes: Option<Vec<u8>>) -> Option<Arc<Image>> {
+    fn decoded(&self, url: &str, bytes: Option<Vec<u8>>, known_svg: bool) -> Option<Arc<Image>> {
         let image = match bytes {
             None => {
                 self.warn(format!("could not load image `{url}`"));
                 None
             }
-            Some(bytes) => match crate::svg::classify(&bytes) {
-                crate::svg::Sniffed::NotSvg => self.decode_raster_checked(url, &bytes),
-                crate::svg::Sniffed::InvalidSvg(error) => {
-                    self.warn(format!("could not decode image `{url}`: {error}"));
-                    None
-                }
-                crate::svg::Sniffed::Svg { text, xml } => {
-                    let resources = crate::svg::Resources {
-                        fonts: self.svg_fonts.clone(),
-                        ..Default::default()
-                    };
-                    match crate::svg::rasterize_document(
-                        text,
-                        xml,
-                        self.max_pixels,
-                        resources,
-                        &self.svg_pixels,
-                    ) {
-                        // Left blank, which the limit on pixels warns of.
-                        Ok(None) => None,
-                        Ok(Some((image, warnings))) => {
-                            for warning in warnings {
-                                self.warn(warning);
+            Some(bytes) => {
+                let sniffed = if known_svg {
+                    crate::svg::classify_candidate(&bytes)
+                } else {
+                    crate::svg::classify(&bytes)
+                };
+                match sniffed {
+                    crate::svg::Sniffed::NotSvg => self.decode_raster_checked(url, &bytes),
+                    crate::svg::Sniffed::InvalidSvg(error) => {
+                        self.warn(format!("could not decode image `{url}`: {error}"));
+                        None
+                    }
+                    crate::svg::Sniffed::Svg { text, xml } => {
+                        let resources = crate::svg::Resources {
+                            fonts: self.svg_fonts.clone(),
+                            ..Default::default()
+                        };
+                        match crate::svg::rasterize_document(
+                            text,
+                            xml,
+                            self.max_pixels,
+                            resources,
+                            &self.svg_pixels,
+                        ) {
+                            // Left blank, which the limit on pixels warns of.
+                            Ok(None) => None,
+                            Ok(Some((image, warnings))) => {
+                                for warning in warnings {
+                                    self.warn(warning);
+                                }
+                                Some(Arc::new(image))
                             }
-                            Some(Arc::new(image))
-                        }
-                        Err(error) => {
-                            self.warn(format!("could not decode image `{url}`: {error}"));
-                            None
+                            Err(error) => {
+                                self.warn(format!("could not decode image `{url}`: {error}"));
+                                None
+                            }
                         }
                     }
                 }
-            },
+            }
         };
         self.cache
             .borrow_mut()

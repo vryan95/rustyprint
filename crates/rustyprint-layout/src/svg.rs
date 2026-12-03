@@ -47,7 +47,7 @@ pub(crate) fn too_many_shapes() -> String {
 const SVG_NAMESPACE: &str = "http://www.w3.org/2000/svg";
 
 /// Byte stride between deadline checks during linear prolog and start-tag scans.
-const SCAN_DEADLINE_STRIDE: usize = 4 * 1024 * 1024;
+const SCAN_DEADLINE_STRIDE: usize = 1024 * 1024;
 
 /// Single-pass classification of image bytes before routing to SVG or raster decoding.
 pub(crate) enum Sniffed<'a> {
@@ -99,63 +99,62 @@ pub(crate) fn classify_candidate(bytes: &[u8]) -> Sniffed<'_> {
 /// declarations leading to a candidate `<svg>` / `<prefix:svg>` root tag or a truncated
 /// `<!DOCTYPE svg>` prolog.
 ///
-/// Inspects the root opening tag's namespace declaration so definite foreign-namespace roots
-/// are rejected before hashing, UTF-8 validating, or XML-parsing the body, while preserving
-/// unresolved bindings (character/entity references, DTD internal subsets) and truncated SVG
-/// candidates for [`classify_candidate`].
+/// Uses one forward cursor ([`PrologScanner`]) with block-wise whitespace and delimiter
+/// scans and a shared deadline-check cadence so every byte is scanned in a single forward
+/// pass without overlapping block re-reads. Definite non-SVG roots (including complete
+/// unnamespaced `<svg>` tags without a DTD internal subset and literal foreign namespace
+/// bindings) are rejected before hashing, UTF-8 validating, or XML-parsing the body, while
+/// unresolved bindings (character/entity references, DTD internal subsets) and genuinely
+/// truncated SVG candidates defer to [`classify_candidate`].
 pub(crate) fn is_svg_candidate(bytes: &[u8]) -> bool {
-    let mut rest = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
+    let mut scanner = PrologScanner::new(bytes);
     let mut saw_svg_doctype = false;
     let mut has_doctype_subset = false;
     loop {
-        rest = trim_xml_whitespace_start(rest);
-        if let Some(after) = rest.strip_prefix(b"<!--") {
-            let Some(end) = find_bytes_ending_with_gt(after, b"-->") else {
+        scanner.skip_xml_whitespace();
+        let rest = scanner.rest();
+        if rest.starts_with(b"<!--") {
+            scanner.advance(4);
+            if !scanner.skip_until_comment_end() {
                 return saw_svg_doctype;
-            };
-            rest = &after[end + 3..];
-        } else if let Some(after) = rest.strip_prefix(b"<?") {
-            let Some(end) = find_bytes_ending_with_gt(after, b"?>") else {
+            }
+        } else if rest.starts_with(b"<?") {
+            scanner.advance(2);
+            if !scanner.skip_until_pi_end() {
                 return saw_svg_doctype;
-            };
-            rest = &after[end + 2..];
+            }
         } else if let Some(after) = rest.strip_prefix(b"<!DOCTYPE")
             && after.first().is_some_and(|&b| is_xml_whitespace(b))
         {
-            let after_ws = trim_xml_whitespace_start(after);
-            let name_len = after_ws
-                .iter()
-                .position(|&b| is_xml_whitespace(b) || b == b'[' || b == b'>')
-                .unwrap_or(after_ws.len());
-            let doctype_svg = svg_tag_prefix(&after_ws[..name_len]).is_some();
-            let Some((next, subset)) = skip_doctype(&after_ws[name_len..]) else {
+            scanner.advance(9);
+            scanner.skip_xml_whitespace();
+            let doctype_name = scanner.scan_name(NameStop::Doctype);
+            let doctype_svg = svg_tag_prefix(doctype_name).is_some();
+            let Some(subset) = scanner.skip_doctype() else {
                 return doctype_svg || saw_svg_doctype;
             };
             saw_svg_doctype |= doctype_svg;
             has_doctype_subset |= subset;
-            rest = next;
         } else {
             break;
         }
     }
-    if rest.is_empty() {
+    if scanner.rest().is_empty() {
         return saw_svg_doctype;
     }
-    let Some(after) = rest.strip_prefix(b"<") else {
+    if !scanner.rest().starts_with(b"<") {
         return false;
-    };
-    let name_len = after
-        .iter()
-        .position(|&b| is_xml_whitespace(b) || b == b'>' || b == b'/')
-        .unwrap_or(after.len());
-    let Some(prefix) = svg_tag_prefix(&after[..name_len]) else {
+    }
+    scanner.advance(1);
+    let root_name = scanner.scan_name(NameStop::Tag);
+    let Some(prefix) = svg_tag_prefix(root_name) else {
         return false;
     };
     if prefix == Some(b"xml" as &[u8]) {
         return false;
     }
     matches!(
-        inspect_root_opening_tag(&after[name_len..], prefix, has_doctype_subset),
+        scanner.inspect_root_opening_tag(prefix, has_doctype_subset),
         OpeningTagNs::Candidate
     )
 }
@@ -167,197 +166,700 @@ enum OpeningTagNs {
     Candidate,
 }
 
-/// Scans attributes of the root `<svg>` or `<prefix:svg>` start tag to reject definite
-/// foreign-namespace roots before hashing or parsing the body.
-fn inspect_root_opening_tag(
-    after_name: &[u8],
-    prefix: Option<&[u8]>,
-    has_doctype_subset: bool,
-) -> OpeningTagNs {
-    let mut i = 0usize;
-    let mut next_check = SCAN_DEADLINE_STRIDE;
-    // `None`: target binding not seen yet.
-    // `Some(false)`: literal non-SVG binding (no `&` or `<`).
-    // `Some(true)`: literal SVG binding, or unresolved `&`/`<` needing the XML parser.
-    let mut target_binding: Option<bool> = None;
-    let mut closed = false;
-    let mut self_closing = false;
-    let mut malformed = false;
+#[derive(Clone, Copy)]
+enum NameStop {
+    Tag,
+    Doctype,
+    Attr,
+}
 
-    while i < after_name.len() {
-        if i >= next_check {
-            rustyprint_dom::budget::check_deadline();
-            next_check = i.saturating_add(SCAN_DEADLINE_STRIDE);
-        }
-        let ws_start = i;
-        while i < after_name.len() && is_xml_whitespace(after_name[i]) {
-            i += 1;
-        }
-        let had_ws = i > ws_start;
-        if i >= after_name.len() {
-            break;
-        }
-        match after_name[i] {
-            b'>' => {
-                closed = true;
-                break;
-            }
-            b'/' => {
-                if after_name.get(i + 1) == Some(&b'>') {
-                    closed = true;
-                    self_closing = true;
-                } else {
-                    malformed = true;
-                }
-                break;
-            }
-            _ => {}
-        }
-        if !had_ws {
-            malformed = true;
-            break;
-        }
-        let name_start = i;
-        while i < after_name.len() {
-            let b = after_name[i];
-            if is_xml_whitespace(b) || matches!(b, b'=' | b'>' | b'/' | b'<' | b'"' | b'\'') {
-                break;
-            }
-            i += 1;
-        }
-        let attr_name = &after_name[name_start..i];
-        if attr_name.is_empty() {
-            malformed = true;
-            break;
-        }
-        while i < after_name.len() && is_xml_whitespace(after_name[i]) {
-            i += 1;
-        }
-        if after_name.get(i) != Some(&b'=') {
-            malformed = true;
-            break;
-        }
-        i += 1;
-        while i < after_name.len() && is_xml_whitespace(after_name[i]) {
-            i += 1;
-        }
-        let Some(&quote @ (b'"' | b'\'')) = after_name.get(i) else {
-            malformed = true;
-            break;
-        };
-        i += 1;
-        let Some(rel) = find_byte(&after_name[i..], quote) else {
-            break;
-        };
-        let attr_val = &after_name[i..i + rel];
-        i += rel + 1;
-
-        let is_target = match prefix {
-            None => attr_name == b"xmlns",
-            Some(p) => attr_name.strip_prefix(b"xmlns:") == Some(p),
-        };
-        if is_target {
-            let unresolved_or_svg = attr_val == SVG_NAMESPACE.as_bytes()
-                || find_byte(attr_val, b'&').is_some()
-                || find_byte(attr_val, b'<').is_some();
-            if unresolved_or_svg {
-                target_binding = Some(true);
-            } else if target_binding.is_none() {
-                target_binding = Some(false);
+impl NameStop {
+    #[inline]
+    fn is_stop(self, b: u8) -> bool {
+        match self {
+            Self::Tag => is_xml_whitespace(b) || b == b'>' || b == b'/',
+            Self::Doctype => is_xml_whitespace(b) || b == b'[' || b == b'>',
+            Self::Attr => {
+                is_xml_whitespace(b) || matches!(b, b'=' | b'>' | b'/' | b'<' | b'"' | b'\'')
             }
         }
     }
 
-    if target_binding == Some(false) {
-        return OpeningTagNs::DefinitelyForeign;
+    #[inline(always)]
+    fn word_mask(self, w: u64) -> u64 {
+        match self {
+            Self::Tag => xml_ws_lanes(w) | eq_byte_lanes(w, b'>') | eq_byte_lanes(w, b'/'),
+            Self::Doctype => xml_ws_lanes(w) | eq_byte_lanes(w, b'[') | eq_byte_lanes(w, b'>'),
+            Self::Attr => {
+                xml_ws_lanes(w)
+                    | eq_byte_lanes(w, b'=')
+                    | eq_byte_lanes(w, b'>')
+                    | eq_byte_lanes(w, b'/')
+                    | eq_byte_lanes(w, b'<')
+                    | eq_byte_lanes(w, b'"')
+                    | eq_byte_lanes(w, b'\'')
+            }
+        }
     }
-    if target_binding.is_none()
-        && closed
-        && !malformed
-        && !has_doctype_subset
-        && (self_closing || prefix.is_some())
-    {
-        return OpeningTagNs::DefinitelyForeign;
-    }
-    OpeningTagNs::Candidate
+}
+
+/// Returns a 64-bit mask where bit `8*k + 7` is set iff byte `k` of `word` (little-endian
+/// lane order) equals `byte`, with zero cross-lane carries or borrows.
+#[inline(always)]
+fn eq_byte_lanes(word: u64, byte: u8) -> u64 {
+    let x = word ^ u64::from_le_bytes([byte; 8]);
+    let nonzero = ((x & 0x7F7F_7F7F_7F7F_7F7F) + 0x7F7F_7F7F_7F7F_7F7F) | x;
+    !nonzero & 0x8080_8080_8080_8080
+}
+
+/// Returns a 64-bit mask where bit `8*k + 7` is set iff byte `k` of `word` is XML 1.0
+/// whitespace (`' '`, `'\t'`, `'\r'`, `'\n'`).
+#[inline(always)]
+fn xml_ws_lanes(word: u64) -> u64 {
+    eq_byte_lanes(word, b' ')
+        | eq_byte_lanes(word, b'\t')
+        | eq_byte_lanes(word, b'\r')
+        | eq_byte_lanes(word, b'\n')
 }
 
 /// XML 1.0 § 2.3 whitespace: space, tab, carriage return, and line feed only (not form feed).
+#[inline]
 fn is_xml_whitespace(b: u8) -> bool {
     matches!(b, b' ' | b'\t' | b'\r' | b'\n')
 }
 
-fn trim_xml_whitespace_start(bytes: &[u8]) -> &[u8] {
-    let mut offset = 0usize;
-    while offset < bytes.len() {
-        if offset > 0 {
-            rustyprint_dom::budget::check_deadline();
-        }
-        let end = (offset + SCAN_DEADLINE_STRIDE).min(bytes.len());
-        if let Some(rel) = bytes[offset..end]
-            .iter()
-            .position(|&b| !is_xml_whitespace(b))
-        {
-            return &bytes[offset + rel..];
-        }
-        offset = end;
-    }
-    &[]
+/// Single-cursor forward scanner over an XML prolog and root opening tag, sharing one
+/// monotonic cursor and one periodic deadline-check cadence across every loop.
+struct PrologScanner<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+    next_check: usize,
 }
 
-/// Finds the first occurrence of `byte` in `haystack`, scanning 32 bytes at a time via
-/// 64-bit SWAR with periodic deadline checks.
-fn find_byte(haystack: &[u8], byte: u8) -> Option<usize> {
-    let mask = u64::from_ne_bytes([byte; 8]);
-    let mut offset = 0usize;
-    while offset < haystack.len() {
-        if offset > 0 {
-            rustyprint_dom::budget::check_deadline();
+impl<'a> PrologScanner<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        let pos = if bytes.starts_with(b"\xEF\xBB\xBF") {
+            3
+        } else {
+            0
+        };
+        Self {
+            bytes,
+            pos,
+            next_check: SCAN_DEADLINE_STRIDE,
         }
-        let end = (offset + SCAN_DEADLINE_STRIDE).min(haystack.len());
-        let slice = &haystack[offset..end];
-        let (blocks, rem) = slice.as_chunks::<32>();
-        for (bi, block) in blocks.iter().enumerate() {
-            let (words, _) = block.as_chunks::<8>();
-            let mut hit = 0u64;
-            for &chunk in words {
-                let x = u64::from_ne_bytes(chunk) ^ mask;
-                hit |= x.wrapping_sub(0x0101_0101_0101_0101) & !x & 0x8080_8080_8080_8080;
-            }
-            if hit != 0 {
-                let base = offset + bi * 32;
-                for (j, &b) in block.iter().enumerate() {
-                    if b == byte {
-                        return Some(base + j);
+    }
+
+    #[inline]
+    fn rest(&self) -> &'a [u8] {
+        &self.bytes[self.pos..]
+    }
+
+    #[inline]
+    fn advance(&mut self, n: usize) {
+        self.pos = self.pos.saturating_add(n).min(self.bytes.len());
+    }
+
+    #[inline]
+    fn check_deadline_if_due(&mut self) {
+        if self.pos >= self.next_check {
+            rustyprint_dom::budget::check_deadline();
+            self.next_check = self.pos.saturating_add(SCAN_DEADLINE_STRIDE);
+        }
+    }
+
+    /// End offset of the current 32-byte-block chunk before the next deadline check, rounded
+    /// up by at most 31 bytes so interior chunk boundaries stay 32-byte aligned.
+    #[inline]
+    fn chunk_end_aligned(&self) -> usize {
+        let due = self.next_check.min(self.bytes.len());
+        if due >= self.bytes.len() || due <= self.pos {
+            return self.bytes.len().min(due.max(self.pos));
+        }
+        let len = due - self.pos;
+        let aligned = len.saturating_add(31) & !31;
+        self.pos.saturating_add(aligned).min(self.bytes.len())
+    }
+
+    /// Skips XML 1.0 whitespace from `self.pos`, returning whether at least one byte was
+    /// skipped. Uses 32-byte SWAR blocks after a short scalar prefix.
+    fn skip_xml_whitespace(&mut self) -> bool {
+        const SPACES: u64 = u64::from_le_bytes([b' '; 8]);
+        let start = self.pos;
+        let prefix_end = self.pos.saturating_add(8).min(self.bytes.len());
+        while self.pos < prefix_end && is_xml_whitespace(self.bytes[self.pos]) {
+            self.pos += 1;
+        }
+        if self.pos < prefix_end || self.pos >= self.bytes.len() {
+            self.check_deadline_if_due();
+            return self.pos > start;
+        }
+
+        while self.pos < self.bytes.len() {
+            self.check_deadline_if_due();
+            let end = self.chunk_end_aligned();
+            let (blocks, rem) = self.bytes[self.pos..end].as_chunks::<32>();
+            for block in blocks {
+                let (words, _) = block.as_chunks::<8>();
+                let w0 = u64::from_le_bytes(words[0]);
+                let w1 = u64::from_le_bytes(words[1]);
+                let w2 = u64::from_le_bytes(words[2]);
+                let w3 = u64::from_le_bytes(words[3]);
+                if ((w0 ^ SPACES) | (w1 ^ SPACES) | (w2 ^ SPACES) | (w3 ^ SPACES)) == 0 {
+                    self.pos += 32;
+                    continue;
+                }
+                for (wi, &w) in [w0, w1, w2, w3].iter().enumerate() {
+                    let non_ws = !xml_ws_lanes(w) & 0x8080_8080_8080_8080;
+                    if non_ws != 0 {
+                        self.pos += wi * 8 + (non_ws.trailing_zeros() / 8) as usize;
+                        return self.pos > start;
                     }
+                }
+                self.pos += 32;
+            }
+            for &b in rem {
+                if !is_xml_whitespace(b) {
+                    return self.pos > start;
+                }
+                self.pos += 1;
+            }
+        }
+        self.pos > start
+    }
+
+    /// Scans forward from `self.pos` (just after `<!--`) until `-->`, advancing `self.pos`
+    /// past `-->` and returning `true`, or advancing to EOF and returning `false`.
+    fn skip_until_comment_end(&mut self) -> bool {
+        let prefix_end = self.pos.saturating_add(8).min(self.bytes.len());
+        let mut dash_run = 0u8;
+        while self.pos < prefix_end {
+            let b = self.bytes[self.pos];
+            self.pos += 1;
+            if b == b'>' && dash_run >= 2 {
+                self.check_deadline_if_due();
+                return true;
+            }
+            dash_run = if b == b'-' {
+                dash_run.saturating_add(1).min(2)
+            } else {
+                0
+            };
+        }
+        if self.pos >= self.bytes.len() {
+            self.check_deadline_if_due();
+            return false;
+        }
+        let mut prev_dash = 0u64;
+        if dash_run >= 1 {
+            prev_dash |= 1u64 << 63;
+        }
+        if dash_run >= 2 {
+            prev_dash |= 1u64 << 55;
+        }
+
+        while self.pos < self.bytes.len() {
+            self.check_deadline_if_due();
+            let end = self.chunk_end_aligned();
+            let (blocks, rem) = self.bytes[self.pos..end].as_chunks::<32>();
+            for block in blocks {
+                let (words, _) = block.as_chunks::<8>();
+                let w0 = u64::from_le_bytes(words[0]);
+                let w1 = u64::from_le_bytes(words[1]);
+                let w2 = u64::from_le_bytes(words[2]);
+                let w3 = u64::from_le_bytes(words[3]);
+
+                let m0 = eq_byte_lanes(w0, b'-');
+                let h0 = eq_byte_lanes(w0, b'>')
+                    & ((m0 << 8) | (prev_dash >> 56))
+                    & ((m0 << 16) | (prev_dash >> 48));
+
+                let m1 = eq_byte_lanes(w1, b'-');
+                let h1 =
+                    eq_byte_lanes(w1, b'>') & ((m1 << 8) | (m0 >> 56)) & ((m1 << 16) | (m0 >> 48));
+
+                let m2 = eq_byte_lanes(w2, b'-');
+                let h2 =
+                    eq_byte_lanes(w2, b'>') & ((m2 << 8) | (m1 >> 56)) & ((m2 << 16) | (m1 >> 48));
+
+                let m3 = eq_byte_lanes(w3, b'-');
+                let h3 =
+                    eq_byte_lanes(w3, b'>') & ((m3 << 8) | (m2 >> 56)) & ((m3 << 16) | (m2 >> 48));
+
+                prev_dash = m3;
+                if (h0 | h1 | h2 | h3) != 0 {
+                    for (wi, h) in [h0, h1, h2, h3].into_iter().enumerate() {
+                        if h != 0 {
+                            self.pos += wi * 8 + (h.trailing_zeros() / 8) as usize + 1;
+                            return true;
+                        }
+                    }
+                }
+                self.pos += 32;
+            }
+            let mut tail_dashes = if (prev_dash & (1u64 << 63)) != 0 {
+                if (prev_dash & (1u64 << 55)) != 0 {
+                    2u8
+                } else {
+                    1u8
+                }
+            } else {
+                0u8
+            };
+            for &b in rem {
+                self.pos += 1;
+                if b == b'>' && tail_dashes >= 2 {
+                    return true;
+                }
+                tail_dashes = if b == b'-' {
+                    tail_dashes.saturating_add(1).min(2)
+                } else {
+                    0
+                };
+            }
+            prev_dash = 0;
+            if tail_dashes >= 1 {
+                prev_dash |= 1u64 << 63;
+            }
+            if tail_dashes >= 2 {
+                prev_dash |= 1u64 << 55;
+            }
+        }
+        false
+    }
+
+    /// Scans forward from `self.pos` (just after `<?`) until `?>`, advancing `self.pos`
+    /// past `?>` and returning `true`, or advancing to EOF and returning `false`.
+    fn skip_until_pi_end(&mut self) -> bool {
+        let prefix_end = self.pos.saturating_add(8).min(self.bytes.len());
+        let mut prev_was_q = false;
+        while self.pos < prefix_end {
+            let b = self.bytes[self.pos];
+            self.pos += 1;
+            if b == b'>' && prev_was_q {
+                self.check_deadline_if_due();
+                return true;
+            }
+            prev_was_q = b == b'?';
+        }
+        if self.pos >= self.bytes.len() {
+            self.check_deadline_if_due();
+            return false;
+        }
+        let mut prev_q = if prev_was_q { 1u64 << 63 } else { 0u64 };
+
+        while self.pos < self.bytes.len() {
+            self.check_deadline_if_due();
+            let end = self.chunk_end_aligned();
+            let (blocks, rem) = self.bytes[self.pos..end].as_chunks::<32>();
+            for block in blocks {
+                let (words, _) = block.as_chunks::<8>();
+                let w0 = u64::from_le_bytes(words[0]);
+                let w1 = u64::from_le_bytes(words[1]);
+                let w2 = u64::from_le_bytes(words[2]);
+                let w3 = u64::from_le_bytes(words[3]);
+
+                let m0 = eq_byte_lanes(w0, b'?');
+                let h0 = eq_byte_lanes(w0, b'>') & ((m0 << 8) | (prev_q >> 56));
+
+                let m1 = eq_byte_lanes(w1, b'?');
+                let h1 = eq_byte_lanes(w1, b'>') & ((m1 << 8) | (m0 >> 56));
+
+                let m2 = eq_byte_lanes(w2, b'?');
+                let h2 = eq_byte_lanes(w2, b'>') & ((m2 << 8) | (m1 >> 56));
+
+                let m3 = eq_byte_lanes(w3, b'?');
+                let h3 = eq_byte_lanes(w3, b'>') & ((m3 << 8) | (m2 >> 56));
+
+                prev_q = m3;
+                if (h0 | h1 | h2 | h3) != 0 {
+                    for (wi, h) in [h0, h1, h2, h3].into_iter().enumerate() {
+                        if h != 0 {
+                            self.pos += wi * 8 + (h.trailing_zeros() / 8) as usize + 1;
+                            return true;
+                        }
+                    }
+                }
+                self.pos += 32;
+            }
+            let mut tail_q = (prev_q & (1u64 << 63)) != 0;
+            for &b in rem {
+                self.pos += 1;
+                if b == b'>' && tail_q {
+                    return true;
+                }
+                tail_q = b == b'?';
+            }
+            prev_q = if tail_q { 1u64 << 63 } else { 0u64 };
+        }
+        false
+    }
+
+    /// Scans forward from `self.pos` for `target`, advancing `self.pos` past `target` and
+    /// returning `true`, or advancing to EOF and returning `false`.
+    fn find_byte_advance(&mut self, target: u8) -> bool {
+        let prefix_end = self.pos.saturating_add(8).min(self.bytes.len());
+        while self.pos < prefix_end {
+            let b = self.bytes[self.pos];
+            self.pos += 1;
+            if b == target {
+                self.check_deadline_if_due();
+                return true;
+            }
+        }
+        while self.pos < self.bytes.len() {
+            self.check_deadline_if_due();
+            let end = self.chunk_end_aligned();
+            let (blocks, rem) = self.bytes[self.pos..end].as_chunks::<32>();
+            for block in blocks {
+                let (words, _) = block.as_chunks::<8>();
+                let m0 = eq_byte_lanes(u64::from_le_bytes(words[0]), target);
+                let m1 = eq_byte_lanes(u64::from_le_bytes(words[1]), target);
+                let m2 = eq_byte_lanes(u64::from_le_bytes(words[2]), target);
+                let m3 = eq_byte_lanes(u64::from_le_bytes(words[3]), target);
+                if (m0 | m1 | m2 | m3) != 0 {
+                    for (wi, m) in [m0, m1, m2, m3].into_iter().enumerate() {
+                        if m != 0 {
+                            self.pos += wi * 8 + (m.trailing_zeros() / 8) as usize + 1;
+                            return true;
+                        }
+                    }
+                }
+                self.pos += 32;
+            }
+            for &b in rem {
+                self.pos += 1;
+                if b == target {
+                    return true;
                 }
             }
         }
-        let tail_base = offset + blocks.len() * 32;
-        if let Some(j) = rem.iter().position(|&b| b == byte) {
-            return Some(tail_base + j);
-        }
-        offset = end;
+        false
     }
-    None
-}
 
-/// Finds `needle` (which must be non-empty and end with `b'>'`) in `haystack`.
-fn find_bytes_ending_with_gt(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    let len = needle.len();
-    let mut offset = 0usize;
-    while offset < haystack.len() {
-        let rel = find_byte(&haystack[offset..], b'>')?;
-        let gt_pos = offset + rel;
-        if gt_pos + 1 >= len {
-            let start = gt_pos + 1 - len;
-            if &haystack[start..=gt_pos] == needle {
-                return Some(start);
+    /// Scans a target `xmlns`/`xmlns:<prefix>` attribute value in a single pass, finding the
+    /// closing `quote` while tracking whether `&` or `<` appeared before it.
+    fn scan_target_attr_value(&mut self, quote: u8) -> Option<(std::ops::Range<usize>, bool)> {
+        let val_start = self.pos;
+        let mut saw_unresolved = false;
+        let prefix_end = self.pos.saturating_add(8).min(self.bytes.len());
+        while self.pos < prefix_end {
+            let b = self.bytes[self.pos];
+            if b == quote {
+                let val_end = self.pos;
+                self.pos += 1;
+                self.check_deadline_if_due();
+                return Some((val_start..val_end, saw_unresolved));
+            }
+            if b == b'&' || b == b'<' {
+                saw_unresolved = true;
+            }
+            self.pos += 1;
+        }
+        while self.pos < self.bytes.len() {
+            self.check_deadline_if_due();
+            let end = self.chunk_end_aligned();
+            let (blocks, rem) = self.bytes[self.pos..end].as_chunks::<32>();
+            for block in blocks {
+                let (words, _) = block.as_chunks::<8>();
+                let w0 = u64::from_le_bytes(words[0]);
+                let w1 = u64::from_le_bytes(words[1]);
+                let w2 = u64::from_le_bytes(words[2]);
+                let w3 = u64::from_le_bytes(words[3]);
+
+                let mq0 = eq_byte_lanes(w0, quote);
+                let mq1 = eq_byte_lanes(w1, quote);
+                let mq2 = eq_byte_lanes(w2, quote);
+                let mq3 = eq_byte_lanes(w3, quote);
+
+                let mu0 = eq_byte_lanes(w0, b'&') | eq_byte_lanes(w0, b'<');
+                let mu1 = eq_byte_lanes(w1, b'&') | eq_byte_lanes(w1, b'<');
+                let mu2 = eq_byte_lanes(w2, b'&') | eq_byte_lanes(w2, b'<');
+                let mu3 = eq_byte_lanes(w3, b'&') | eq_byte_lanes(w3, b'<');
+
+                if (mq0 | mq1 | mq2 | mq3) == 0 {
+                    saw_unresolved |= (mu0 | mu1 | mu2 | mu3) != 0;
+                    self.pos += 32;
+                    continue;
+                }
+                for (wi, (mq, mu)) in [(mq0, mu0), (mq1, mu1), (mq2, mu2), (mq3, mu3)]
+                    .into_iter()
+                    .enumerate()
+                {
+                    if mq != 0 {
+                        let k = (mq.trailing_zeros() / 8) as usize;
+                        let before_mask = (1u64 << (k * 8)) - 1;
+                        if (mu & before_mask) != 0 {
+                            saw_unresolved = true;
+                        }
+                        let val_end = self.pos + wi * 8 + k;
+                        self.pos = val_end + 1;
+                        return Some((val_start..val_end, saw_unresolved));
+                    }
+                    saw_unresolved |= mu != 0;
+                }
+            }
+            for &b in rem {
+                if b == quote {
+                    let val_end = self.pos;
+                    self.pos += 1;
+                    return Some((val_start..val_end, saw_unresolved));
+                }
+                if b == b'&' || b == b'<' {
+                    saw_unresolved = true;
+                }
+                self.pos += 1;
             }
         }
-        offset = gt_pos + 1;
+        None
     }
-    None
+
+    /// Scans a tag, DOCTYPE, or attribute name up to the first stop byte for `stop`, leaving
+    /// `self.pos` on the stop byte (or at EOF).
+    fn scan_name(&mut self, stop: NameStop) -> &'a [u8] {
+        let start = self.pos;
+        let prefix_end = self.pos.saturating_add(8).min(self.bytes.len());
+        while self.pos < prefix_end && !stop.is_stop(self.bytes[self.pos]) {
+            self.pos += 1;
+        }
+        if self.pos < prefix_end || self.pos >= self.bytes.len() {
+            self.check_deadline_if_due();
+            return &self.bytes[start..self.pos];
+        }
+
+        while self.pos < self.bytes.len() {
+            self.check_deadline_if_due();
+            let end = self.chunk_end_aligned();
+            let (blocks, rem) = self.bytes[self.pos..end].as_chunks::<32>();
+            for block in blocks {
+                let (words, _) = block.as_chunks::<8>();
+                let w0 = u64::from_le_bytes(words[0]);
+                let w1 = u64::from_le_bytes(words[1]);
+                let w2 = u64::from_le_bytes(words[2]);
+                let w3 = u64::from_le_bytes(words[3]);
+                // All stop bytes across every `NameStop` kind are strictly `< 0x40`, so any
+                // block where every byte has bit 6 or bit 7 set cannot contain a stop byte.
+                let all_ge_0x40 = ((w0 | (w0 << 1))
+                    & (w1 | (w1 << 1))
+                    & (w2 | (w2 << 1))
+                    & (w3 | (w3 << 1))
+                    & 0x8080_8080_8080_8080)
+                    == 0x8080_8080_8080_8080;
+                if all_ge_0x40 {
+                    self.pos += 32;
+                    continue;
+                }
+                for (wi, &w) in [w0, w1, w2, w3].iter().enumerate() {
+                    let m = stop.word_mask(w);
+                    if m != 0 {
+                        self.pos += wi * 8 + (m.trailing_zeros() / 8) as usize;
+                        return &self.bytes[start..self.pos];
+                    }
+                }
+                self.pos += 32;
+            }
+            for &b in rem {
+                if stop.is_stop(b) {
+                    return &self.bytes[start..self.pos];
+                }
+                self.pos += 1;
+            }
+        }
+        &self.bytes[start..self.pos]
+    }
+
+    /// Scans forward from `self.pos` until any of `a`, `b`, `c`, or `d`, leaving `self.pos`
+    /// on the matched byte and returning `true`, or advancing to EOF and returning `false`.
+    fn skip_until_any4(&mut self, a: u8, b: u8, c: u8, d: u8) -> bool {
+        let prefix_end = self.pos.saturating_add(8).min(self.bytes.len());
+        while self.pos < prefix_end {
+            let byte = self.bytes[self.pos];
+            if byte == a || byte == b || byte == c || byte == d {
+                self.check_deadline_if_due();
+                return true;
+            }
+            self.pos += 1;
+        }
+        while self.pos < self.bytes.len() {
+            self.check_deadline_if_due();
+            let end = self.chunk_end_aligned();
+            let (blocks, rem) = self.bytes[self.pos..end].as_chunks::<32>();
+            for block in blocks {
+                let (words, _) = block.as_chunks::<8>();
+                let w0 = u64::from_le_bytes(words[0]);
+                let w1 = u64::from_le_bytes(words[1]);
+                let w2 = u64::from_le_bytes(words[2]);
+                let w3 = u64::from_le_bytes(words[3]);
+                let m0 = eq_byte_lanes(w0, a)
+                    | eq_byte_lanes(w0, b)
+                    | eq_byte_lanes(w0, c)
+                    | eq_byte_lanes(w0, d);
+                let m1 = eq_byte_lanes(w1, a)
+                    | eq_byte_lanes(w1, b)
+                    | eq_byte_lanes(w1, c)
+                    | eq_byte_lanes(w1, d);
+                let m2 = eq_byte_lanes(w2, a)
+                    | eq_byte_lanes(w2, b)
+                    | eq_byte_lanes(w2, c)
+                    | eq_byte_lanes(w2, d);
+                let m3 = eq_byte_lanes(w3, a)
+                    | eq_byte_lanes(w3, b)
+                    | eq_byte_lanes(w3, c)
+                    | eq_byte_lanes(w3, d);
+                if (m0 | m1 | m2 | m3) != 0 {
+                    for (wi, m) in [m0, m1, m2, m3].into_iter().enumerate() {
+                        if m != 0 {
+                            self.pos += wi * 8 + (m.trailing_zeros() / 8) as usize;
+                            return true;
+                        }
+                    }
+                }
+                self.pos += 32;
+            }
+            for &byte in rem {
+                if byte == a || byte == b || byte == c || byte == d {
+                    return true;
+                }
+                self.pos += 1;
+            }
+        }
+        false
+    }
+
+    /// Scans attributes of the root `<svg>` or `<prefix:svg>` start tag to reject definite
+    /// non-SVG roots before hashing or parsing the body.
+    fn inspect_root_opening_tag(
+        &mut self,
+        prefix: Option<&[u8]>,
+        has_doctype_subset: bool,
+    ) -> OpeningTagNs {
+        let mut target_binding = false;
+        let mut closed = false;
+        let mut malformed = false;
+
+        while self.pos < self.bytes.len() {
+            self.check_deadline_if_due();
+            let had_ws = self.skip_xml_whitespace();
+            let Some(&b) = self.bytes.get(self.pos) else {
+                break;
+            };
+            match b {
+                b'>' => {
+                    closed = true;
+                    break;
+                }
+                b'/' => {
+                    if self.bytes.get(self.pos + 1) == Some(&b'>') {
+                        closed = true;
+                    } else {
+                        malformed = true;
+                    }
+                    break;
+                }
+                _ => {}
+            }
+            if !had_ws {
+                malformed = true;
+                break;
+            }
+            let attr_name = self.scan_name(NameStop::Attr);
+            if attr_name.is_empty() {
+                malformed = true;
+                break;
+            }
+            self.skip_xml_whitespace();
+            if self.bytes.get(self.pos) != Some(&b'=') {
+                malformed = true;
+                break;
+            }
+            self.advance(1);
+            self.skip_xml_whitespace();
+            let Some(&quote @ (b'"' | b'\'')) = self.bytes.get(self.pos) else {
+                malformed = true;
+                break;
+            };
+            self.advance(1);
+
+            let is_target = match prefix {
+                None => attr_name == b"xmlns",
+                Some(p) => attr_name.strip_prefix(b"xmlns:") == Some(p),
+            };
+            if is_target {
+                let Some((val_range, saw_unresolved)) = self.scan_target_attr_value(quote) else {
+                    break;
+                };
+                let attr_val = &self.bytes[val_range];
+                if saw_unresolved || attr_val == SVG_NAMESPACE.as_bytes() {
+                    target_binding = true;
+                } else if !target_binding {
+                    return OpeningTagNs::DefinitelyForeign;
+                }
+            } else if !self.find_byte_advance(quote) {
+                break;
+            }
+        }
+
+        if !target_binding && closed && !malformed && !has_doctype_subset {
+            return OpeningTagNs::DefinitelyForeign;
+        }
+        OpeningTagNs::Candidate
+    }
+
+    /// Skips the remainder of a `<!DOCTYPE ...>` declaration, including any `[...]` internal
+    /// subset, returning whether an internal subset was present.
+    fn skip_doctype(&mut self) -> Option<bool> {
+        let mut in_subset = false;
+        let mut saw_subset = false;
+        while self.pos < self.bytes.len() {
+            self.check_deadline_if_due();
+            let found = if in_subset {
+                self.skip_until_any4(b'\'', b'"', b'<', b']')
+            } else {
+                self.skip_until_any4(b'\'', b'"', b'[', b'>')
+            };
+            if !found {
+                return None;
+            }
+            let b = self.bytes[self.pos];
+            match b {
+                b'\'' | b'"' => {
+                    self.advance(1);
+                    if !self.find_byte_advance(b) {
+                        return None;
+                    }
+                }
+                b'<' if in_subset && self.rest().starts_with(b"<!--") => {
+                    self.advance(4);
+                    if !self.skip_until_comment_end() {
+                        return None;
+                    }
+                }
+                b'<' if in_subset && self.rest().starts_with(b"<?") => {
+                    self.advance(2);
+                    if !self.skip_until_pi_end() {
+                        return None;
+                    }
+                }
+                b'[' => {
+                    in_subset = true;
+                    saw_subset = true;
+                    self.advance(1);
+                }
+                b']' => {
+                    in_subset = false;
+                    self.advance(1);
+                }
+                b'>' if !in_subset => {
+                    self.advance(1);
+                    return Some(saw_subset);
+                }
+                _ => {
+                    self.advance(1);
+                }
+            }
+        }
+        None
+    }
 }
 
 /// XML 1.0 § 2.3 `NameStartChar` excluding `:` (for NCName namespace prefixes).
@@ -402,49 +904,6 @@ fn svg_tag_prefix(name: &[u8]) -> Option<Option<&[u8]>> {
     let mut chars = prefix.chars();
     let first = chars.next()?;
     (is_xml_name_start_char(first) && chars.all(is_xml_name_char)).then_some(Some(prefix_bytes))
-}
-
-/// Skips the remainder of a `<!DOCTYPE ...>` declaration, including any `[...]` internal
-/// subset, returning the slice immediately after the closing `>` and whether an internal
-/// subset was present.
-fn skip_doctype(bytes: &[u8]) -> Option<(&[u8], bool)> {
-    let mut i = 0usize;
-    let mut next_check = SCAN_DEADLINE_STRIDE;
-    let mut in_subset = false;
-    let mut saw_subset = false;
-    while i < bytes.len() {
-        if i >= next_check {
-            rustyprint_dom::budget::check_deadline();
-            next_check = i.saturating_add(SCAN_DEADLINE_STRIDE);
-        }
-        let b = bytes[i];
-        match b {
-            b'\'' | b'"' => {
-                let rel = find_byte(&bytes[i + 1..], b)?;
-                i += 1 + rel + 1;
-                continue;
-            }
-            b'<' if in_subset && bytes[i..].starts_with(b"<!--") => {
-                let end = find_bytes_ending_with_gt(&bytes[i + 4..], b"-->")?;
-                i += 4 + end + 3;
-                continue;
-            }
-            b'<' if in_subset && bytes[i..].starts_with(b"<?") => {
-                let end = find_bytes_ending_with_gt(&bytes[i + 2..], b"?>")?;
-                i += 2 + end + 2;
-                continue;
-            }
-            b'[' => {
-                in_subset = true;
-                saw_subset = true;
-            }
-            b']' => in_subset = false,
-            b'>' if !in_subset => return Some((&bytes[i + 1..], saw_subset)),
-            _ => {}
-        }
-        i += 1;
-    }
-    None
 }
 
 fn parse_xml(text: &str) -> Result<usvg::roxmltree::Document<'_>, String> {
@@ -1511,14 +1970,16 @@ mod tests {
 
         // Truncated SVG candidates keep SVG parse diagnostics.
         for truncated in [
-            b"<svg>" as &[u8],
-            b"<svg\nwidth='10'>",
+            b"<svg xmlns='http://www.w3.org/2000/svg'>" as &[u8],
+            b"<svg xmlns='http://www.w3.org/2000/svg'\nwidth='10'>",
             b"<svg",
+            b"<svg width='10'",
             b"<s:svg",
             b"<!DOCTYPE svg>",
             b"<!DOCTYPE svg><!--",
             b"<!DOCTYPE svg><?unfinished",
             b"<!DOCTYPE svg PUBLIC '-//W3C//DTD SVG 1.1//EN' 'x'",
+            b"<!DOCTYPE svg [ <!ATTLIST svg xmlns CDATA #FIXED 'http://www.w3.org/2000/svg'> ]><svg><x></svg>",
         ] {
             assert!(
                 matches!(classify(truncated), Sniffed::InvalidSvg(_)),
@@ -1532,6 +1993,11 @@ mod tests {
             b"<",
             b"<svg/>",
             b"<svg/>\xFF",
+            b"<svg>",
+            b"<svg\nwidth='10'>",
+            b"<svg><x></svg>",
+            b"<svg width='10'><x></svg>",
+            b"<svg><!--unterminated",
             b"<svg xmlns='urn:example:other'/>",
             b"<svg xmlns='urn:example:other'><x></svg>",
             b"<svg xmlns='urn:example:other'/>\xFF",
@@ -1564,6 +2030,119 @@ mod tests {
                 matches!(classify(no), Sniffed::NotSvg),
                 "expected NotSvg for {:?}",
                 String::from_utf8_lossy(no)
+            );
+        }
+    }
+
+    #[test]
+    fn scanner_handles_block_boundaries_and_checks_deadline_across_all_loops() {
+        // Comment and PI delimiters straddling every byte offset across scalar, word, and
+        // 32-byte block boundaries, including dense `>` payloads.
+        for pad in 0..72 {
+            let mut comment_svg = Vec::from(&b"<!--"[..]);
+            comment_svg.extend(std::iter::repeat_n(b'>', pad));
+            comment_svg.extend_from_slice(b"--><svg xmlns='http://www.w3.org/2000/svg'/>");
+            assert!(
+                matches!(classify(&comment_svg), Sniffed::Svg { .. }),
+                "comment pad {pad}"
+            );
+
+            let mut pi_svg = Vec::from(&b"<?pi "[..]);
+            pi_svg.extend(std::iter::repeat_n(b'>', pad));
+            pi_svg.extend_from_slice(b"?><svg xmlns='http://www.w3.org/2000/svg'/>");
+            assert!(
+                matches!(classify(&pi_svg), Sniffed::Svg { .. }),
+                "pi pad {pad}"
+            );
+
+            let mut ws_svg = Vec::new();
+            for i in 0..pad {
+                ws_svg.push(b" \t\r\n"[i % 4]);
+            }
+            ws_svg.extend_from_slice(b"<svg xmlns='http://www.w3.org/2000/svg'/>");
+            assert!(
+                matches!(classify(&ws_svg), Sniffed::Svg { .. }),
+                "ws pad {pad}"
+            );
+
+            let mut start_ws_foreign = Vec::from(&b"<svg "[..]);
+            start_ws_foreign.extend(std::iter::repeat_n(b' ', pad));
+            start_ws_foreign.extend_from_slice(b"xmlns='urn:example:other'>");
+            assert!(
+                matches!(classify(&start_ws_foreign), Sniffed::NotSvg),
+                "start-tag ws pad {pad}"
+            );
+
+            // Unresolved `&` in `xmlns` at every offset across word/block boundaries.
+            let mut entity_ns = Vec::from(&b"<svg xmlns='"[..]);
+            entity_ns.extend(std::iter::repeat_n(b'a', pad));
+            entity_ns.extend_from_slice(b"&amp;'></svg>");
+            assert!(
+                is_svg_candidate(&entity_ns),
+                "unresolved xmlns pad {pad} must defer to XML parser"
+            );
+        }
+
+        // Deterministic deadline-cadence test: an already-expired deadline must trigger inside
+        // every long scanner loop (dense `>` comment, dense `>` PI, prolog whitespace, start-tag
+        // whitespace, attribute name, attribute value, and DOCTYPE body) without wall-clock races.
+        let past = std::time::Instant::now()
+            .checked_sub(std::time::Duration::from_secs(1))
+            .unwrap_or_else(std::time::Instant::now);
+        let expired = rustyprint_dom::budget::Budget {
+            deadline: Some(past),
+            max_nodes: usize::MAX,
+            max_depth: usize::MAX,
+            max_pages: usize::MAX,
+        };
+        let len = SCAN_DEADLINE_STRIDE + 1024;
+        let witnesses: [(&str, Vec<u8>); 7] = [
+            ("dense-gt-comment", {
+                let mut v = Vec::from(&b"<!--"[..]);
+                v.resize(4 + len, b'>');
+                v
+            }),
+            ("dense-gt-pi", {
+                let mut v = Vec::from(&b"<?"[..]);
+                v.resize(2 + len, b'>');
+                v
+            }),
+            ("prolog-ws", {
+                let mut v = vec![b' '; len];
+                v.extend_from_slice(b"<html>");
+                v
+            }),
+            ("start-tag-ws", {
+                let mut v = Vec::from(&b"<svg "[..]);
+                v.resize(5 + len, b' ');
+                v.push(b'>');
+                v
+            }),
+            ("attr-name", {
+                let mut v = Vec::from(&b"<svg "[..]);
+                v.resize(5 + len, b'a');
+                v.extend_from_slice(b"='x'>");
+                v
+            }),
+            ("attr-value", {
+                let mut v = Vec::from(&b"<svg a='"[..]);
+                v.resize(8 + len, b'x');
+                v.extend_from_slice(b"'>");
+                v
+            }),
+            ("doctype-body", {
+                let mut v = Vec::from(&b"<!DOCTYPE svg "[..]);
+                v.resize(14 + len, b'a');
+                v.push(b'>');
+                v
+            }),
+        ];
+        for (label, bytes) in witnesses {
+            let outcome = rustyprint_dom::budget::run(expired, || is_svg_candidate(&bytes));
+            assert_eq!(
+                outcome,
+                Err(rustyprint_dom::budget::Exceeded::Deadline),
+                "{label} must check the shared deadline across a stride"
             );
         }
     }
