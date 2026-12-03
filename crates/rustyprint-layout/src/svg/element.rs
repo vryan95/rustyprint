@@ -1,7 +1,7 @@
 //! An `<svg>` element in a document (SVG 2 § 5.1.3): a replaced element whose picture is
 //! drawn from the element and its descendants.
 //!
-//! The subtree is written out as an SVG file and drawn as one, by `svg.rs`. The cascade has
+//! The subtree is written out as an SVG file and drawn as one, by `svg/mod.rs`. The cascade has
 //! already given every SVG element its computed style, from the document's stylesheets,
 //! `style` attributes and presentation attributes, so each element is written with that
 //! style in place of its own presentation attributes.
