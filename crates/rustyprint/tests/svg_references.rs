@@ -1580,33 +1580,42 @@ fn foreign_namespace_presentation_attr_cannot_shadow_pattern_bomb() {
 }
 
 #[test]
-fn svg_desc_mathml_integration_point_cannot_leak_to_host() {
-    let server = ProbeServer::start();
-    let opts = server.allow_options();
-    let leak_css = format!("http://127.0.0.1:{}/math-leak.css", server.port);
+fn inline_svg_desc_and_title_markup_remains_in_host_dom() {
+    // HTML markup inside SVG `<desc>` and `<title>` is ordinary page markup under HTML5 parsing
+    // rules (as at v1.2.0) and must remain reachable by host selectors like `:has()`.
     let html = format!(
         "<!doctype html><html><head><style>\
-           body:has(.math-marker) #probe {{ background: #DD2211; }}\
-           #probe {{ width: 10px; height: 10px; }}\
+           main:has(.legend) p {{ background: #DD2211; }}\
+           section:has(.caption) p {{ background: #DD2211; }}\
+           p {{ width: 40px; height: 20px; }}\
          </style></head><body>\
-           <svg width='20' height='20'>\
-             <desc><math><mtext>\
-               <link rel='stylesheet' href='{leak_css}'>\
-               <style>body {{ background: #DD2211 !important; }}</style>\
-               <span class='math-marker'>x</span>\
-             </mtext></math></desc>\
-             <rect width='20' height='20' fill='#1F4E9C'/>\
-           </svg>\
-           <div id='probe'></div>\
+           <main>\
+             <svg width='64' height='32'>\
+               <desc><span class='legend'>Chart legend</span></desc>\
+               <rect width='64' height='32' fill='#1F4E9C'/>\
+             </svg>\
+             <p>Legend and description</p>\
+           </main>\
+           <section>\
+             <svg width='64' height='32'>\
+               <title><span class='caption'>Chart title</span></title>\
+               <rect width='64' height='32' fill='#1F4E9C'/>\
+             </svg>\
+             <p>Title caption</p>\
+           </section>\
            {MARK}\
          </body></html>"
     );
-    let out = render(&html, &opts).unwrap();
-    assert_eq!(server.hits(), 0, "mathml inside svg <desc> must not fetch");
+    let out = render(&html, &RenderOptions::default()).unwrap();
+    assert!(
+        out.warnings.is_empty(),
+        "ordinary inline SVG with <desc>/<title> markup must emit no warnings, got {:?}",
+        out.warnings
+    );
     let colors = fill_colors(&out.pdf);
     assert!(
-        !colors.contains(&UNSAFE_COLOR),
-        "mathml inside svg <desc> must not style host or match :has()"
+        colors.contains(&UNSAFE_COLOR),
+        "host `main:has(.legend)` / `section:has(.caption)` must still match markup inside <desc>/<title>"
     );
     assert!(colors.contains(&SAFE_COLOR));
     assert!(colors.contains(&MARK_COLOR));

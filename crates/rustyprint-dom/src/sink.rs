@@ -24,7 +24,6 @@ pub(crate) fn parse(html: &str) -> Document {
             quirks_mode: QuirksMode::NoQuirks,
             svg_foreign_objects: Vec::new(),
         }),
-        has_svg: RefCell::new(false),
         foreign_objects: RefCell::new(Vec::new()),
     };
     parse_document(sink, opts).one(html)
@@ -32,7 +31,6 @@ pub(crate) fn parse(html: &str) -> Document {
 
 struct Sink {
     doc: RefCell<Document>,
-    has_svg: RefCell<bool>,
     foreign_objects: RefCell<Vec<NodeId>>,
 }
 
@@ -163,27 +161,6 @@ impl TreeSink for Sink {
                 doc.detach(fo);
             }
         }
-        // HTML5 treats SVG `<desc>` and `<title>` as HTML integration points (which can also enter
-        // MathML integration points). Detach any non-SVG element directly inside an SVG element so
-        // foreign subtrees cannot affect host walks.
-        if self.has_svg.into_inner() {
-            let mut to_detach = Vec::new();
-            for index in 0..doc.nodes.len() {
-                let id = NodeId(index as u32);
-                let is_foreign_in_svg = doc.element(id).is_some_and(|e| e.name.ns != ns!(svg))
-                    && doc
-                        .node(id)
-                        .parent
-                        .and_then(|p| doc.element(p))
-                        .is_some_and(|p| p.name.ns == ns!(svg));
-                if is_foreign_in_svg {
-                    to_detach.push(id);
-                }
-            }
-            for id in to_detach {
-                doc.detach(id);
-            }
-        }
         doc
     }
 
@@ -206,11 +183,7 @@ impl TreeSink for Sink {
         attrs: Vec<html5ever::Attribute>,
         flags: ElementFlags,
     ) -> NodeId {
-        let is_svg = name.ns == ns!(svg);
-        let is_foreign_object = is_svg && name.local == local_name!("foreignObject");
-        if is_svg {
-            *self.has_svg.borrow_mut() = true;
-        }
+        let is_foreign_object = name.ns == ns!(svg) && name.local == local_name!("foreignObject");
         let mut doc = self.doc();
         let template_contents = flags.template.then(|| doc.push(NodeData::Document));
         let attrs = attrs
