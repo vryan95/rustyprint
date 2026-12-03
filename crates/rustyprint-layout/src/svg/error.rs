@@ -173,8 +173,8 @@ impl fmt::Display for SvgWarning {
                 max_pixels,
             } => write!(
                 f,
-                "an image in an SVG is {width}×{height} pixels, more than the limit of \
-                 {max_pixels}"
+                "an image in an SVG is {width}×{height} pixels, more than the limit \
+                 `max_image_pixels` of {max_pixels}"
             ),
             Self::InvalidImage { reason } => {
                 write!(f, "could not decode an image in an SVG: {reason}")
@@ -266,7 +266,8 @@ mod tests {
                 max_pixels: 1_000_000,
             }
             .to_string(),
-            "an image in an SVG is 4000×3000 pixels, more than the limit of 1000000"
+            "an image in an SVG is 4000×3000 pixels, more than the limit `max_image_pixels` of \
+             1000000"
         );
     }
 }

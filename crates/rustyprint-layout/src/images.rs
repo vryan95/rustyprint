@@ -217,6 +217,49 @@ pub(crate) fn dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
         .ok()
 }
 
+/// The width and height of the first frame of the GIF file `bytes`, from its image
+/// descriptor: what its decoders allocate for, which its logical screen does not bound.
+/// `None` if it is not a GIF, or if no image descriptor is found before anything a GIF
+/// cannot hold there.
+pub(crate) fn gif_first_frame(bytes: &[u8]) -> Option<(u32, u32)> {
+    if !(bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a")) {
+        return None;
+    }
+    // The logical screen descriptor ends at 13, then comes the global color table, if any.
+    let flags = *bytes.get(10)?;
+    let mut at = 13usize;
+    if flags & 0x80 != 0 {
+        at = at.saturating_add(3 << ((flags & 0x07) + 1));
+    }
+    loop {
+        match *bytes.get(at)? {
+            // An image descriptor: position, then width and height, little-endian.
+            0x2C => {
+                let field = |offset: usize| -> Option<u32> {
+                    let low = *bytes.get(at.saturating_add(offset))?;
+                    let high = *bytes.get(at.saturating_add(offset + 1))?;
+                    Some(u32::from(u16::from_le_bytes([low, high])))
+                };
+                return Some((field(5)?, field(7)?));
+            }
+            // An extension: its label, then data blocks, each led by its size, up to one of
+            // size 0.
+            0x21 => {
+                at = at.saturating_add(2);
+                loop {
+                    let size = usize::from(*bytes.get(at)?);
+                    at = at.saturating_add(1 + size);
+                    if size == 0 {
+                        break;
+                    }
+                }
+            }
+            // The trailer, or what a GIF cannot hold here.
+            _ => return None,
+        }
+    }
+}
+
 /// Decodes the image file `bytes` in full, within `max_pixels` pixels, to check that it can
 /// be decoded, and says what format it is in. For an image held in an SVG, which is drawn
 /// from its bytes by more than one decoder: one that fails here is left out, with the reason.
@@ -935,6 +978,30 @@ impl<'a> Images<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_gif_s_first_frame_is_found_past_its_color_table_and_extensions() {
+        let mut gif = b"GIF89a".to_vec();
+        // A screen of 1 by 1 with a global color table of two colors.
+        gif.extend_from_slice(&[1, 0, 1, 0, 0x80, 0, 0]);
+        gif.extend_from_slice(&[0; 6]);
+        // A graphic control extension, then a comment in two blocks.
+        gif.extend_from_slice(&[0x21, 0xF9, 4, 0, 0, 0, 0, 0]);
+        gif.extend_from_slice(&[0x21, 0xFE, 2, b'h', b'i', 1, b'!', 0]);
+        // The image descriptor of a frame of 300 by 2.
+        gif.extend_from_slice(&[0x2C, 0, 0, 0, 0, 0x2C, 0x01, 2, 0, 0]);
+        assert_eq!(gif_first_frame(&gif), Some((300, 2)));
+        // Cut short anywhere before the frame's size, or not a GIF: none.
+        for cut in 0..gif.len() - 1 {
+            assert_eq!(gif_first_frame(&gif[..cut]), None, "{cut}");
+        }
+        assert_eq!(gif_first_frame(b"\x89PNG\r\n\x1a\n"), None);
+        // A trailer before any frame: none.
+        assert_eq!(
+            gif_first_frame(b"GIF87a\x01\x00\x01\x00\x00\x00\x00\x3B"),
+            None
+        );
+    }
 
     fn png(color: image::DynamicImage) -> Vec<u8> {
         let mut out = std::io::Cursor::new(Vec::new());

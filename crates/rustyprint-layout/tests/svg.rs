@@ -957,7 +957,10 @@ fn an_image_over_the_limit_in_a_data_url_is_not_decoded() {
         );
         assert_eq!(
             painted.warnings,
-            ["an image in an SVG is 60000×60000 pixels, more than the limit of 1000000"],
+            [
+                "an image in an SVG is 60000×60000 pixels, more than the limit \
+              `max_image_pixels` of 1000000"
+            ],
             "{what}"
         );
         // The rest of the drawing is there.

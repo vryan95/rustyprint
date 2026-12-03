@@ -964,7 +964,10 @@ fn an_image_over_the_pixel_limit_in_an_svg_is_not_decoded() {
     let rendered = render_with("<img src='holds.svg'>", &options);
     assert_eq!(
         rendered.warnings,
-        ["an image in an SVG is 60000×60000 pixels, more than the limit of 10000"]
+        [
+            "an image in an SVG is 60000×60000 pixels, more than the limit `max_image_pixels` of \
+          10000"
+        ]
     );
     assert!(rendered.svg_drawn, "the rest of the SVG is drawn");
     assert!(rendered.rest_drawn);
@@ -1204,9 +1207,47 @@ fn an_image_over_the_pixel_limit_in_fe_image_is_not_decoded() {
     let rendered = render_with("<img src='filter.svg'>", &options);
     assert_eq!(
         rendered.warnings,
-        ["an image in an SVG is 60000×60000 pixels, more than the limit of 10000"]
+        [
+            "an image in an SVG is 60000×60000 pixels, more than the limit `max_image_pixels` of \
+          10000"
+        ]
     );
     assert!(rendered.rest_drawn);
+}
+
+/// A GIF whose first frame is `frame` pixels square, with a logical screen of one pixel.
+fn gif_with_a_larger_frame(frame: u32) -> Vec<u8> {
+    let image = image::RgbaImage::from_pixel(frame, frame, image::Rgba([200, 30, 30, 255]));
+    let mut out = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::from(image)
+        .write_to(&mut out, image::ImageFormat::Gif)
+        .expect("encodes a GIF");
+    let mut gif = out.into_inner();
+    // The logical screen's width and height, after the six bytes of the signature.
+    gif[6..10].copy_from_slice(&[1, 0, 1, 0]);
+    gif
+}
+
+#[test]
+fn a_gif_frame_larger_than_its_screen_is_held_to_the_pixel_limit() {
+    // The screen is one pixel, but the frame decoded is 50 by 50.
+    let gif = gif_with_a_larger_frame(50);
+    for (name, file) in [
+        ("image.svg", svg_holding("image/gif", &gif, false)),
+        ("pixels.svg", svg_holding("image/gif", &gif, true)),
+        ("filter.svg", svg_filtering("image/gif", &gif)),
+    ] {
+        let mut options = RenderOptions::default();
+        options.limits.max_image_pixels = 100;
+        options.assets.files.insert(name.into(), file.into_bytes());
+        let rendered = render_with(&format!("<img src='{name}'>"), &options);
+        assert_eq!(
+            rendered.warnings,
+            ["an image in an SVG is 50×50 pixels, more than the limit `max_image_pixels` of 100"],
+            "{name}"
+        );
+        assert!(rendered.rest_drawn, "{name}");
+    }
 }
 
 #[test]

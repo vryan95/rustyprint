@@ -322,21 +322,39 @@ fn held_svg(
 }
 
 /// A raster image held in an SVG: refused if its header says it has more than
-/// `max_pixels` pixels, and decoded once, within that limit, to check that it can be.
+/// `max_pixels` pixels, or for a GIF, if its first frame does, and decoded once, within that
+/// limit, to check that it can be.
 fn held_raster(
     max_pixels: u64,
     bytes: Arc<Vec<u8>>,
     warn: &dyn Fn(SvgWarning),
 ) -> Option<usvg::ImageKind> {
-    if let Some((width, height)) = crate::images::dimensions(&bytes)
-        && u64::from(width) * u64::from(height) > max_pixels
-    {
-        warn(SvgWarning::ImageOverLimit {
-            width,
-            height,
-            max_pixels,
-        });
+    let over = |(width, height): (u32, u32)| {
+        let over = u64::from(width) * u64::from(height) > max_pixels;
+        if over {
+            warn(SvgWarning::ImageOverLimit {
+                width,
+                height,
+                max_pixels,
+            });
+        }
+        over
+    };
+    if crate::images::dimensions(&bytes).is_some_and(over) {
         return None;
+    }
+    // A GIF's decoders allocate for its first frame, which may be larger than its screen.
+    if bytes.starts_with(b"GIF") {
+        match crate::images::gif_first_frame(&bytes) {
+            Some(frame) if over(frame) => return None,
+            Some(_) => {}
+            None => {
+                warn(SvgWarning::InvalidImage {
+                    reason: "the GIF has no image that can be found".into(),
+                });
+                return None;
+            }
+        }
     }
     match crate::images::check_decodes(&bytes, max_pixels) {
         Ok(format) => crate::images::held_image_kind(format, bytes),
