@@ -1612,10 +1612,12 @@ mod tests {
     ];
 
     /// An SVG of `rects` rects inside 250 nested groups, each group declaring every one of
-    /// [`PRESENTATION`] in its inline `style` attribute, with the style sheet `sheet`.
-    fn inline_styled(sheet: &str, rects: usize) -> String {
+    /// [`PRESENTATION`] but those in `omitted` in its inline `style` attribute, with the
+    /// style sheet `sheet`.
+    fn inline_styled(sheet: &str, omitted: &[&str], rects: usize) -> String {
         let style: String = PRESENTATION
             .iter()
+            .filter(|name| !omitted.contains(name))
             .map(|name| format!("{name}:1;"))
             .collect();
         format!(
@@ -1633,13 +1635,13 @@ mod tests {
         // it has one in the markup. Each `inherit` of each rect searches all of them in
         // every group: measured, the library takes 8 seconds over these 574 kB.
         let sheet = format!("rect{{{}}}", "fill:inherit;".repeat(40));
-        let crowded = inline_styled(&sheet, 45_000);
+        let crowded = inline_styled(&sheet, &[], 45_000);
         let searched: u64 = 45_000 * 40 * 250 * 64;
         let cost = style_cost_of_unchecked(&crowded);
         assert!(cost.operations >= searched, "{cost:?} for {searched}");
         assert!(refused_for(&crowded, SvgLimit::StyleOperations));
         // A few such rects are fine.
-        assert!(tree(&inline_styled(&sheet, 10), &SvgLimits::DEFAULT).is_ok());
+        assert!(tree(&inline_styled(&sheet, &[], 10), &SvgLimits::DEFAULT).is_ok());
     }
 
     #[test]
@@ -1666,10 +1668,12 @@ mod tests {
         assert!(cost.operations >= searched, "{cost:?} for {searched}");
         assert!(refused_for(&crowded, SvgLimit::StyleOperations));
         assert!(tree(&text(10), &SvgLimits::DEFAULT).is_ok());
-        // With the attributes of inline styles: 12 seconds over 435 kB.
+        // With the attributes of inline styles, none of them the font family, so that each
+        // search goes through all 250 groups and the 63 attributes each keeps.
         let sheet = format!("rect{{{}}}", "font:12px inherit;".repeat(100));
-        let crowded = inline_styled(&sheet, 25_000);
-        let searched: u64 = 25_000 * 100 * 250 * 64;
+        let crowded = inline_styled(&sheet, &["font-family"], 25_000);
+        assert!(!crowded.contains("font-family"));
+        let searched: u64 = 25_000 * 100 * 250 * 63;
         let cost = style_cost_of_unchecked(&crowded);
         assert!(cost.operations >= searched, "{cost:?} for {searched}");
         assert!(refused_for(&crowded, SvgLimit::StyleOperations));
