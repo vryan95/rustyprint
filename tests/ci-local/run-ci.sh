@@ -205,7 +205,19 @@ job_ruby_demo() {
     export RUSTYPRINT_LIBRARY=/cargo-target/release/librustyprint_ffi.so
     cd demos/rails
     ruby --version
+    # As setup-ruby does with bundler-cache and a committed lockfile: install the Bundler named
+    # under BUNDLED WITH and install in deployment mode, which fails if Gemfile.lock is stale
+    # instead of rewriting it. Set through the environment, so no Bundler config file is written.
+    locked=$(sed -n "/^BUNDLED WITH$/{n;s/^ *//p;}" Gemfile.lock)
+    if [ -z "$locked" ]; then
+      echo "demos/rails/Gemfile.lock names no Bundler version" >&2
+      exit 1
+    fi
+    gem install bundler --no-document -v "$locked"
+    export BUNDLER_VERSION="$locked" BUNDLE_DEPLOYMENT=true
+    bundle --version
     bundle install --jobs 4
+    cmp Gemfile.lock /src/demos/rails/Gemfile.lock
     bin/rails test
     bin/rails samples:render
     bin/rails server -p 3000 > log/server.log 2>&1 &
