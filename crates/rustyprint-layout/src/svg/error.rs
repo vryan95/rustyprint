@@ -155,3 +155,72 @@ mod tests {
         );
     }
 }
+
+/// The warnings the image loader records for SVG files, whole, as the user reads them.
+#[cfg(test)]
+mod loader_tests {
+    use crate::images::Images;
+
+    /// The warnings recorded for loading the SVG `bytes` as the image `url`.
+    fn warnings(url: &str, bytes: &[u8], limit: impl Fn(Images) -> Images) -> Vec<String> {
+        let bytes = bytes.to_vec();
+        let load = move |_: &str| Some(bytes.clone());
+        let images = limit(Images::new(&load));
+        assert!(images.get(url).is_none());
+        images.warnings()
+    }
+
+    #[test]
+    fn a_file_that_is_not_utf8() {
+        let mut bytes = b"<svg xmlns='http://www.w3.org/2000/svg'>".to_vec();
+        bytes.extend([0xff]);
+        bytes.extend(b"</svg>");
+        assert_eq!(
+            warnings("a.svg", &bytes, |images| images),
+            ["could not decode image `a.svg`: invalid utf-8 sequence of 1 bytes from index 40"]
+        );
+    }
+
+    #[test]
+    fn a_file_that_is_not_well_formed() {
+        let text = "<svg xmlns='http://www.w3.org/2000/svg'><g></svg>";
+        let error = resvg::usvg::roxmltree::Document::parse(text).unwrap_err();
+        assert_eq!(
+            warnings("b.svg", text.as_bytes(), |images| images),
+            [format!("could not decode image `b.svg`: {error}")]
+        );
+    }
+
+    #[test]
+    fn a_file_without_a_size() {
+        let text = "<svg xmlns='http://www.w3.org/2000/svg' width='0' height='0'/>";
+        assert_eq!(
+            warnings("c.svg", text.as_bytes(), |images| images),
+            ["could not decode image `c.svg`: SVG has an invalid size"]
+        );
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_drawn_within_the_limit_on_an_image() {
+        let text = "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='20'/>";
+        assert_eq!(
+            warnings("d.svg", text.as_bytes(), |images| images.with_max_pixels(0)),
+            [
+                "could not decode image `d.svg`: an SVG image of 100×20 cannot be drawn within 0 pixels"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_file_left_blank_when_the_pixels_for_svgs_are_used_up() {
+        let text = "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='20'/>";
+        assert_eq!(
+            warnings("e.svg", text.as_bytes(), |images| images
+                .with_max_svg_pixels(1)),
+            [
+                "an SVG was left blank: it has to be drawn to pixels, and the limit of 1 pixels \
+                 for such drawings is used up"
+            ]
+        );
+    }
+}
