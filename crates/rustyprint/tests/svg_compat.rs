@@ -536,30 +536,64 @@ fn valid_svg_with_over_1mib_prolog_renders() {
     );
 }
 
+/// The default limit on the size of one SVG, in bytes.
+const MAX_SVG_BYTES: usize = 8 * 1024 * 1024;
+
+/// The warning for an SVG image over the limit on bytes.
+fn svg_bytes_warning(url: &str) -> String {
+    format!(
+        "could not decode image `{url}`: the SVG is larger than the limit `max_svg_bytes` of \
+         {MAX_SVG_BYTES} bytes"
+    )
+}
+
+/// Renders `html` with `bytes` as the asset `name`, at the default limits and deadline.
+fn render_with_asset(html: &str, name: &str, bytes: &[u8]) -> Vec<String> {
+    let mut options = RenderOptions::default();
+    options.assets.files.insert(name.into(), bytes.to_vec());
+    render(html, &options)
+        .expect("an oversized image does not fail the render")
+        .warnings
+}
+
+/// The two ways a 20 MB image is drawn: as an image, and cut out of a background.
+fn image_modes(name: &str) -> [(&'static str, String); 2] {
+    [
+        ("img", format!("<img src='{name}' alt='fallback'>")),
+        (
+            "crop",
+            format!(
+                "<div style=\"width:20px;height:20px;background-image:url('{name}#xywh=0,0,10,10')\"></div>"
+            ),
+        ),
+    ]
+}
+
 #[test]
 fn large_foreign_namespace_image_does_not_timeout_on_picture_or_crop() {
+    // 20 MB whose root is an `<svg>` of another namespace: not an SVG, so it keeps the
+    // outcome it has at v1.2.0, whatever its size.
     let mut payload = Vec::with_capacity(20_000_040);
     payload.extend_from_slice(br#"<svg xmlns="urn:example:other"><!--"#);
     payload.resize(payload.len() + 20_000_000, b'x');
-    for (mode, html) in [
-        ("img", "<img src='foreign.img' alt='fallback'>"),
-        (
-            "crop",
-            "<div style=\"width:20px;height:20px;background-image:url('foreign.img#xywh=0,0,10,10')\"></div>",
-        ),
-    ] {
-        let mut options = RenderOptions::default();
-        options.limits.timeout = Some(std::time::Duration::from_millis(500));
-        options
-            .assets
-            .files
-            .insert("foreign.img".into(), payload.clone());
-        let output = render(html, &options)
-            .expect("foreign-namespace image must be rejected before parsing body");
+    for (mode, html) in image_modes("foreign.img") {
         assert_eq!(
-            output.warnings,
+            render_with_asset(&html, "foreign.img", &payload),
             ["could not decode image `foreign.img`: The image format could not be determined"],
             "{mode} path should keep v1.2.0 warning"
+        );
+    }
+    // The same 20 MB in the SVG namespace is an SVG over the limit on bytes. It is refused
+    // by its size before it is parsed: parsing would have found the comment unterminated
+    // and warned of that instead.
+    let mut payload = Vec::with_capacity(20_000_060);
+    payload.extend_from_slice(br#"<svg xmlns="http://www.w3.org/2000/svg"><!--"#);
+    payload.resize(payload.len() + 20_000_000, b'x');
+    for (mode, html) in image_modes("svg.img") {
+        assert_eq!(
+            render_with_asset(&html, "svg.img", &payload),
+            [svg_bytes_warning("svg.img")],
+            "{mode} path refuses the oversized SVG by its size"
         );
     }
 }
@@ -601,17 +635,22 @@ fn valid_svg_with_long_comment_and_char_ref_namespace_renders() {
 
 #[test]
 fn large_unterminated_comment_image_does_not_timeout() {
+    // 20 MB of an unterminated comment: not an SVG, so it keeps its v1.2.0 outcome.
     let mut payload = Vec::with_capacity(20_000_004);
     payload.extend_from_slice(b"<!--");
     payload.resize(20_000_004, b'x');
-    let mut options = RenderOptions::default();
-    options.limits.timeout = Some(std::time::Duration::from_millis(500));
-    options.assets.files.insert("big.img".into(), payload);
-    let output = render("<img src='big.img'>", &options)
-        .expect("bounded sniffer must not time out on large unterminated comments");
     assert_eq!(
-        output.warnings,
+        render_with_asset("<img src='big.img'>", "big.img", &payload),
         ["could not decode image `big.img`: The image format could not be determined"]
+    );
+    // After an SVG document type, the same comment makes an SVG over the limit on bytes,
+    // refused by its size and not by what parsing it would find.
+    let mut payload = Vec::with_capacity(20_000_020);
+    payload.extend_from_slice(b"<!DOCTYPE svg><!--");
+    payload.resize(20_000_020, b'x');
+    assert_eq!(
+        render_with_asset("<img src='big.svg'>", "big.svg", &payload),
+        [svg_bytes_warning("big.svg")]
     );
 }
 
