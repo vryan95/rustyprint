@@ -26,7 +26,15 @@ pub(crate) struct RefReport {
 struct Pass1Data<'a, 'input> {
     stripped_nodes: HashSet<roxmltree::NodeId>,
     strip_event_handlers: bool,
+    /// First-wins `id -> node` map (mirrors `usvg`'s `id_map` used by `<use href="#id">`).
     id_map: HashMap<&'a str, roxmltree::Node<'a, 'input>>,
+    /// Last-wins `id -> node` map for SVG-namespace non-`<style>` elements (mirrors `usvg`'s
+    /// `doc.links` used by `<feImage href="#id">`).
+    link_id_map: HashMap<&'a str, roxmltree::Node<'a, 'input>>,
+    /// Last-wins `(id, tag) -> node` map for recognized resource elements (`pattern`, `mask`,
+    /// `clipPath`, `filter`, `marker`), mirroring `usvg`'s `doc.links` without allowing unknown
+    /// elements to shadow a resource.
+    resource_map: HashMap<(&'a str, &'a str), roxmltree::Node<'a, 'input>>,
     node_refs: HashMap<roxmltree::NodeId, ElementRefs>,
     has_resources: bool,
 }
@@ -38,6 +46,8 @@ fn scan_pass1<'a, 'input>(
     let mut stripped_nodes = HashSet::new();
     let mut strip_event_handlers = false;
     let mut id_map: HashMap<&'a str, roxmltree::Node<'a, 'input>> = HashMap::new();
+    let mut link_id_map: HashMap<&'a str, roxmltree::Node<'a, 'input>> = HashMap::new();
+    let mut resource_map: HashMap<(&'a str, &'a str), roxmltree::Node<'a, 'input>> = HashMap::new();
     let mut node_refs: HashMap<roxmltree::NodeId, ElementRefs> = HashMap::new();
     let mut has_resources = false;
 
@@ -181,6 +191,19 @@ fn scan_pass1<'a, 'input>(
         {
             id_map.entry(id).or_insert(node);
         }
+        if matches!(node.tag_name().namespace(), None | Some(SVG_NS))
+            && tag != "style"
+            && let Some(id) = node
+                .attributes()
+                .find(|a| a.name() == "id" && is_usvg_attr_ns(a.namespace()))
+                .map(|a| a.value())
+            && !id.is_empty()
+        {
+            link_id_map.insert(id, node);
+            if resource_kind(tag).is_some() {
+                resource_map.insert((id, tag), node);
+            }
+        }
         if resource_kind(tag).is_some() {
             has_resources = true;
         }
@@ -231,6 +254,8 @@ fn scan_pass1<'a, 'input>(
         stripped_nodes,
         strip_event_handlers,
         id_map,
+        link_id_map,
+        resource_map,
         node_refs,
         has_resources,
     }
@@ -264,6 +289,7 @@ pub(crate) fn check(
         let nodes_limit = u32::try_from(limits.nodes()).unwrap_or(u32::MAX);
         let mut clean = strip_xml(xml, &pass1.stripped_nodes, pass1.strip_event_handlers);
         loop {
+            rustyprint_dom::budget::check_deadline();
             let next_clean = {
                 let parse_opts = roxmltree::ParsingOptions {
                     allow_dtd: false,
@@ -291,6 +317,8 @@ pub(crate) fn check(
                     let broken_resource_edges = check_resource_cycles(
                         &clean_xml,
                         &clean_pass1.id_map,
+                        &clean_pass1.link_id_map,
+                        &clean_pass1.resource_map,
                         &clean_pass1.node_refs,
                         &clean_pass1.stripped_nodes,
                         &mut warnings,
@@ -299,6 +327,8 @@ pub(crate) fn check(
                         &clean_xml,
                         &clean_bounds,
                         &clean_pass1.id_map,
+                        &clean_pass1.link_id_map,
+                        &clean_pass1.resource_map,
                         &clean_pass1.node_refs,
                         clean_pass1.has_resources,
                         &clean_pass1.stripped_nodes,
@@ -327,6 +357,8 @@ pub(crate) fn check(
     let broken_resource_edges = check_resource_cycles(
         xml,
         &pass1.id_map,
+        &pass1.link_id_map,
+        &pass1.resource_map,
         &pass1.node_refs,
         &pass1.stripped_nodes,
         &mut warnings,
@@ -337,6 +369,8 @@ pub(crate) fn check(
         xml,
         bounds,
         &pass1.id_map,
+        &pass1.link_id_map,
+        &pass1.resource_map,
         &pass1.node_refs,
         pass1.has_resources,
         &pass1.stripped_nodes,
@@ -407,7 +441,7 @@ fn strip_xml(
                     }
                 }
                 let parent = node.parent_element();
-                for (prefix, uri) in active_ns {
+                for &(prefix, uri) in &active_ns {
                     let inherited = parent
                         .as_ref()
                         .and_then(|p| p.lookup_namespace_uri(prefix))
@@ -436,11 +470,11 @@ fn strip_xml(
                     if let Some(ns_uri) = attr.namespace() {
                         if ns_uri == XML_NS {
                             out.push_str("xml:");
-                        } else if let Some(prefix) = node
-                            .namespaces()
+                        } else if let Some(prefix) = active_ns
+                            .iter()
                             .rev()
-                            .find(|ns| ns.uri() == ns_uri && ns.name().is_some())
-                            .and_then(|ns| ns.name())
+                            .find(|(p, uri)| p.is_some() && *uri == ns_uri)
+                            .and_then(|(p, _)| *p)
                         {
                             out.push_str(prefix);
                             out.push(':');
@@ -741,13 +775,10 @@ fn is_svg_space(c: char) -> bool {
 /// paints, matching `svgtypes::Paint::from_str`, and `false` for `FuncIRI::from_str`).
 fn extract_func_iri(text: &str, allow_trailing: bool) -> Option<&str> {
     let rest = text
-        .trim_start_matches(is_svg_space)
+        .trim()
         .strip_prefix("url(")?
         .trim_start_matches(is_svg_space);
-    let quote = match rest.chars().next() {
-        Some(q @ ('\'' | '"')) => Some(q),
-        _ => None,
-    };
+    let quote = rest.chars().next().filter(|&c| matches!(c, '\'' | '"'));
     let (id, after_paren) = if let Some(q) = quote {
         let rest = rest
             .strip_prefix(q)?
@@ -777,6 +808,26 @@ fn extract_func_iri(text: &str, allow_trailing: bool) -> Option<&str> {
         return None;
     }
     Some(id)
+}
+
+/// Extracts all same-document `#id` targets from a `filter` value list (such as
+/// `blur(1px) url(#f1) url(#f2)`), mirroring `svgtypes::FilterValueListParser`.
+fn extract_filter_iris(text: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut rest = text;
+    while let Some(at) = rest.find("url(") {
+        let Some(slice) = rest.get(at..) else {
+            break;
+        };
+        if let Some(id) = extract_func_iri(slice, true) {
+            out.push(id);
+        }
+        let Some(next) = slice.get(4..) else {
+            break;
+        };
+        rest = next;
+    }
+    out
 }
 
 const SVG_NS: &str = "http://www.w3.org/2000/svg";
@@ -1011,9 +1062,12 @@ enum VisitState {
 /// Checks cycles across gradients and linked resources (`pattern`, `mask`, `clipPath`, `filter`,
 /// `marker`), and checks non-cyclic linked effect chain depth against [`MAX_EFFECT_CHAIN_DEPTH`].
 /// Returns the set of cyclic `(from, to)` resource edges so Pass 4 treats the graph as a DAG.
+#[allow(clippy::too_many_arguments)]
 fn check_resource_cycles<'a, 'input>(
     xml: &'a roxmltree::Document<'input>,
     id_map: &HashMap<&'a str, roxmltree::Node<'a, 'input>>,
+    link_id_map: &HashMap<&'a str, roxmltree::Node<'a, 'input>>,
+    resource_map: &HashMap<(&'a str, &'a str), roxmltree::Node<'a, 'input>>,
     node_refs: &HashMap<roxmltree::NodeId, ElementRefs>,
     stripped_nodes: &HashSet<roxmltree::NodeId>,
     warnings: &mut WarningSet,
@@ -1030,7 +1084,7 @@ fn check_resource_cycles<'a, 'input>(
         seen.insert(node.id());
         let mut current = node;
         while let Some(href_id) = node_refs.get(&current.id()).and_then(|r| r.href.as_deref()) {
-            let Some(&next) = id_map.get(href_id) else {
+            let Some(&next) = link_id_map.get(href_id).or_else(|| id_map.get(href_id)) else {
                 break;
             };
             if gradient_kind(next.tag_name().name()).is_none() {
@@ -1068,6 +1122,8 @@ fn check_resource_cycles<'a, 'input>(
         dfs_resource(
             res,
             id_map,
+            link_id_map,
+            resource_map,
             node_refs,
             stripped_nodes,
             &mut state,
@@ -1079,9 +1135,12 @@ fn check_resource_cycles<'a, 'input>(
     Ok(broken_edges)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn dfs_resource<'a, 'input>(
     node: roxmltree::Node<'a, 'input>,
     id_map: &HashMap<&'a str, roxmltree::Node<'a, 'input>>,
+    link_id_map: &HashMap<&'a str, roxmltree::Node<'a, 'input>>,
+    resource_map: &HashMap<(&'a str, &'a str), roxmltree::Node<'a, 'input>>,
     node_refs: &HashMap<roxmltree::NodeId, ElementRefs>,
     stripped_nodes: &HashSet<roxmltree::NodeId>,
     state: &mut HashMap<roxmltree::NodeId, VisitState>,
@@ -1093,7 +1152,14 @@ fn dfs_resource<'a, 'input>(
     let own = usize::from(resource_kind(node.tag_name().name()).is_some());
     let mut max_below = 0usize;
 
-    let edges = collect_resource_edges(node, id_map, node_refs, stripped_nodes);
+    let edges = collect_resource_edges(
+        node,
+        id_map,
+        link_id_map,
+        resource_map,
+        node_refs,
+        stripped_nodes,
+    );
     for (target_id, target_node) in edges {
         match state.get(&target_node.id()).copied() {
             Some(VisitState::InProgress) => {
@@ -1114,6 +1180,8 @@ fn dfs_resource<'a, 'input>(
                 let child_depth = dfs_resource(
                     target_node,
                     id_map,
+                    link_id_map,
+                    resource_map,
                     node_refs,
                     stripped_nodes,
                     state,
@@ -1138,17 +1206,24 @@ fn dfs_resource<'a, 'input>(
 fn collect_resource_edges<'a, 'input>(
     root: roxmltree::Node<'a, 'input>,
     id_map: &HashMap<&'a str, roxmltree::Node<'a, 'input>>,
+    link_id_map: &HashMap<&'a str, roxmltree::Node<'a, 'input>>,
+    resource_map: &HashMap<(&'a str, &'a str), roxmltree::Node<'a, 'input>>,
     node_refs: &HashMap<roxmltree::NodeId, ElementRefs>,
     stripped_nodes: &HashSet<roxmltree::NodeId>,
 ) -> Vec<(String, roxmltree::Node<'a, 'input>)> {
     let mut out = Vec::new();
     let tag = root.tag_name().name();
 
-    let mut push_if = |id: Option<&str>, allowed: fn(&str) -> bool| {
-        if let Some(id) = id
-            && let Some(&target) = id_map.get(id)
+    let mut push_target = |id: Option<&str>, expected_tag: Option<&str>| {
+        let Some(id) = id else {
+            return;
+        };
+        let target = match expected_tag {
+            Some(expected) => resource_map.get(&(id, expected)).copied(),
+            None => link_id_map.get(id).or_else(|| id_map.get(id)).copied(),
+        };
+        if let Some(target) = target
             && !stripped_nodes.contains(&target.id())
-            && allowed(target.tag_name().name())
         {
             out.push((id.to_owned(), target));
         }
@@ -1156,20 +1231,20 @@ fn collect_resource_edges<'a, 'input>(
 
     if let Some(refs) = node_refs.get(&root.id()) {
         match tag {
-            "pattern" => push_if(refs.href.as_deref(), |t| t == "pattern"),
-            "filter" => push_if(refs.href.as_deref(), |t| t == "filter"),
-            "mask" => push_if(refs.mask.as_deref(), |t| t == "mask"),
-            "clipPath" => push_if(refs.clip_path.as_deref(), |t| t == "clipPath"),
+            "pattern" => push_target(refs.href.as_deref(), Some("pattern")),
+            "filter" => push_target(refs.href.as_deref(), Some("filter")),
+            "mask" => push_target(refs.mask.as_deref(), Some("mask")),
+            "clipPath" => push_target(refs.clip_path.as_deref(), Some("clipPath")),
             _ => {
-                push_if(refs.fill.as_deref(), |t| t == "pattern");
-                push_if(refs.stroke.as_deref(), |t| t == "pattern");
-                push_if(refs.mask.as_deref(), |t| t == "mask");
-                push_if(refs.clip_path.as_deref(), |t| t == "clipPath");
-                push_if(refs.filter.as_deref(), |t| t == "filter");
-                push_if(refs.marker.as_deref(), |t| t == "marker");
-                push_if(refs.marker_start.as_deref(), |t| t == "marker");
-                push_if(refs.marker_mid.as_deref(), |t| t == "marker");
-                push_if(refs.marker_end.as_deref(), |t| t == "marker");
+                push_target(refs.fill.as_deref(), Some("pattern"));
+                push_target(refs.stroke.as_deref(), Some("pattern"));
+                push_target(refs.mask.as_deref(), Some("mask"));
+                push_target(refs.clip_path.as_deref(), Some("clipPath"));
+                push_target(refs.filter.as_deref(), Some("filter"));
+                push_target(refs.marker.as_deref(), Some("marker"));
+                push_target(refs.marker_start.as_deref(), Some("marker"));
+                push_target(refs.marker_mid.as_deref(), Some("marker"));
+                push_target(refs.marker_end.as_deref(), Some("marker"));
             }
         }
     }
@@ -1192,23 +1267,23 @@ fn collect_resource_edges<'a, 'input>(
         if let Some(refs) = node_refs.get(&desc.id()) {
             match tag {
                 "clipPath" => {
-                    push_if(refs.clip_path.as_deref(), |t| t == "clipPath");
+                    push_target(refs.clip_path.as_deref(), Some("clipPath"));
                 }
                 "filter" => {
                     if dtag == "feImage" {
-                        push_if(refs.href.as_deref(), |_| true);
+                        push_target(refs.href.as_deref(), None);
                     }
                 }
                 _ => {
-                    push_if(refs.fill.as_deref(), |t| t == "pattern");
-                    push_if(refs.stroke.as_deref(), |t| t == "pattern");
-                    push_if(refs.mask.as_deref(), |t| t == "mask");
-                    push_if(refs.clip_path.as_deref(), |t| t == "clipPath");
-                    push_if(refs.filter.as_deref(), |t| t == "filter");
-                    push_if(refs.marker.as_deref(), |t| t == "marker");
-                    push_if(refs.marker_start.as_deref(), |t| t == "marker");
-                    push_if(refs.marker_mid.as_deref(), |t| t == "marker");
-                    push_if(refs.marker_end.as_deref(), |t| t == "marker");
+                    push_target(refs.fill.as_deref(), Some("pattern"));
+                    push_target(refs.stroke.as_deref(), Some("pattern"));
+                    push_target(refs.mask.as_deref(), Some("mask"));
+                    push_target(refs.clip_path.as_deref(), Some("clipPath"));
+                    push_target(refs.filter.as_deref(), Some("filter"));
+                    push_target(refs.marker.as_deref(), Some("marker"));
+                    push_target(refs.marker_start.as_deref(), Some("marker"));
+                    push_target(refs.marker_mid.as_deref(), Some("marker"));
+                    push_target(refs.marker_end.as_deref(), Some("marker"));
                 }
             }
             if dtag == "use"
@@ -1284,6 +1359,8 @@ fn check_expanded_segments<'a, 'input>(
     xml: &'a roxmltree::Document<'input>,
     bounds: &segments::Bounds,
     id_map: &HashMap<&'a str, roxmltree::Node<'a, 'input>>,
+    link_id_map: &HashMap<&'a str, roxmltree::Node<'a, 'input>>,
+    resource_map: &HashMap<(&'a str, &'a str), roxmltree::Node<'a, 'input>>,
     node_refs: &'a HashMap<roxmltree::NodeId, ElementRefs>,
     has_resources: bool,
     stripped_nodes: &HashSet<roxmltree::NodeId>,
@@ -1309,6 +1386,8 @@ fn check_expanded_segments<'a, 'input>(
     struct SegCounter<'a, 'input, 'm, 'css> {
         bounds: &'m segments::Bounds,
         id_map: &'m HashMap<&'a str, roxmltree::Node<'a, 'input>>,
+        link_id_map: &'m HashMap<&'a str, roxmltree::Node<'a, 'input>>,
+        resource_map: &'m HashMap<(&'a str, &'a str), roxmltree::Node<'a, 'input>>,
         node_refs: &'a HashMap<roxmltree::NodeId, ElementRefs>,
         has_resources: bool,
         relevant_rules: &'m [&'css simplecss::Rule<'css>],
@@ -1327,11 +1406,10 @@ fn check_expanded_segments<'a, 'input>(
             id: &str,
             expected_tag: &str,
         ) -> Result<u64, SvgError> {
-            let Some(&target) = self.id_map.get(id) else {
+            let Some(&target) = self.resource_map.get(&(id, expected_tag)) else {
                 return Ok(0);
             };
-            if target.tag_name().name() != expected_tag
-                || self.stripped_nodes.contains(&target.id())
+            if self.stripped_nodes.contains(&target.id())
                 || self.broken_edges.contains(&(from, target.id()))
                 || self.open.contains(&target.id())
             {
@@ -1500,16 +1578,31 @@ fn check_expanded_segments<'a, 'input>(
                     parent_effects.mask,
                     is_pres_attr,
                 ),
-                "filter" => self.apply_slot(
-                    from,
-                    &mut own_effects.filter,
-                    value,
-                    important,
-                    "filter",
-                    false,
-                    parent_effects.filter,
-                    is_pres_attr,
-                ),
+                "filter" => {
+                    if is_pres_attr {
+                        if own_effects.filter.is_some() {
+                            return Ok(());
+                        }
+                    } else if own_effects
+                        .filter
+                        .is_some_and(|existing| existing.important)
+                    {
+                        return Ok(());
+                    }
+                    if value == "inherit" {
+                        own_effects.filter = Some(parent_effects.filter.unwrap_or(PropSlot {
+                            cost: 0,
+                            important: false,
+                        }));
+                        return Ok(());
+                    }
+                    let mut cost = 0u64;
+                    for target_id in extract_filter_iris(value) {
+                        cost = cost.saturating_add(self.resource_segs(from, target_id, "filter")?);
+                    }
+                    own_effects.filter = Some(PropSlot { cost, important });
+                    Ok(())
+                }
                 _ => Ok(()),
             }
         }
@@ -1574,10 +1667,11 @@ fn check_expanded_segments<'a, 'input>(
                     }
                 }
                 "filter" => {
-                    if let Some(target_id) = extract_func_iri(value, false) {
-                        let c = self.resource_segs(from, target_id, "filter")?;
-                        uncertain_effects[2] = uncertain_effects[2].max(c);
+                    let mut c = 0u64;
+                    for target_id in extract_filter_iris(value) {
+                        c = c.saturating_add(self.resource_segs(from, target_id, "filter")?);
                     }
+                    uncertain_effects[2] = uncertain_effects[2].max(c);
                 }
                 _ => {}
             }
@@ -1742,7 +1836,7 @@ fn check_expanded_segments<'a, 'input>(
                 tag,
                 "path" | "polyline" | "polygon" | "line" | "rect" | "circle" | "ellipse"
             );
-            let is_shape = is_markable || tag == "text";
+            let is_shape = is_markable || matches!(tag, "text" | "tspan" | "textPath");
             let mut shapes = u64::from(is_shape);
             let subpaths = if is_markable && own > 0 {
                 segments::subpaths_of_element(node)
@@ -1776,7 +1870,10 @@ fn check_expanded_segments<'a, 'input>(
             if let Some(refs) = refs {
                 if tag == "feImage"
                     && let Some(href_id) = refs.href.as_deref()
-                    && let Some(&target) = self.id_map.get(href_id)
+                    && let Some(&target) = self
+                        .link_id_map
+                        .get(href_id)
+                        .or_else(|| self.id_map.get(href_id))
                     && !self.broken_edges.contains(&(node.id(), target.id()))
                 {
                     let tm =
@@ -1858,6 +1955,8 @@ fn check_expanded_segments<'a, 'input>(
     let mut counter = SegCounter {
         bounds,
         id_map,
+        link_id_map,
+        resource_map,
         node_refs,
         has_resources,
         relevant_rules: &relevant_rules,
@@ -1912,6 +2011,7 @@ mod tests {
             ("marker-start on use", "marker-start='url(#dot)'"),
             ("marker-end on use", "marker-end='url(#dot)'"),
             ("marker shorthand on use", "marker='url(#dot)'"),
+            ("CSS marker shorthand on use", "style='marker: url(#dot)'"),
             (
                 "marker-start and marker-end on use",
                 "marker-start='url(#dot)' marker-end='url(#dot)'",
@@ -2534,5 +2634,111 @@ mod tests {
                 report.usage.path_segments
             );
         }
+    }
+
+    #[test]
+    fn duplicate_id_and_multi_filter_and_step_cap_never_undercount_usvg() {
+        // 1. Duplicate `id`: in `usvg`, `doc.links` (used by `url(#id)`) is last-wins among
+        // recognized SVG elements, whereas `<use>` `id_map` is first-wins.
+        let dup_cases = [
+            (
+                "non-marker element shares id before marker",
+                "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='55'>\
+                   <defs>\
+                     <g id='arrow'/>\
+                     <marker id='arrow' markerWidth='5' markerHeight='5' viewBox='0 0 5 5'>\
+                       <path d='M0 0 L4 2 L0 4 Z' fill='red'/>\
+                     </marker>\
+                   </defs>\
+                   <path d='M10 10 H75' stroke='blue' marker-end='url(#arrow)'/>\
+                   <path d='M10 20 H75' stroke='blue' marker-end='url(#arrow)'/>\
+                 </svg>",
+            ),
+            (
+                "empty marker shares id before detailed marker",
+                "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='55'>\
+                   <defs>\
+                     <marker id='arrow' markerWidth='5' markerHeight='5'/>\
+                     <marker id='arrow' markerWidth='5' markerHeight='5' viewBox='0 0 5 5'>\
+                       <path d='M0 0 L4 2 L0 4 Z' fill='red'/>\
+                     </marker>\
+                   </defs>\
+                   <path d='M10 10 H75' stroke='blue' marker-end='url(#arrow)'/>\
+                   <path d='M10 20 H75' stroke='blue' marker-end='url(#arrow)'/>\
+                 </svg>",
+            ),
+            (
+                "unknown element after marker does not shadow marker in doc.links",
+                "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='55'>\
+                   <defs>\
+                     <marker id='arrow' markerWidth='5' markerHeight='5' viewBox='0 0 5 5'>\
+                       <path d='M0 0 L4 2 L0 4 Z' fill='red'/>\
+                     </marker>\
+                     <unknown id='arrow'/>\
+                   </defs>\
+                   <path d='M10 10 H75' stroke='blue' marker-end='url(#arrow)'/>\
+                   <path d='M10 20 H75' stroke='blue' marker-end='url(#arrow)'/>\
+                 </svg>",
+            ),
+        ];
+        for (label, svg) in dup_cases {
+            let (est, actual, _) = checked_and_actual_segments(svg);
+            assert!(
+                est >= actual,
+                "{label}: estimate {est} < usvg actual {actual}"
+            );
+        }
+
+        // 2. Multi-URL filter list (`blur(...) url(#f1) url(#f2)`): `extract_filter_iris` must
+        // charge every referenced filter, not return 0 because of a leading filter primitive.
+        let big_path = "L1 1".repeat(20);
+        let multi_filter_svg = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='100'>\
+               <style>.f {{ filter: blur(1px) url(#f1) url(#f2) }}</style>\
+               <defs>\
+                 <path id='big' d='M0 0{big_path}' fill='none' stroke='blue'/>\
+                 <filter id='f1'><feImage href='#big'/></filter>\
+                 <filter id='f2'><feImage href='#big'/></filter>\
+               </defs>\
+               <rect class='f' width='10' height='10'/>\
+               <rect class='f' x='20' width='10' height='10'/>\
+             </svg>"
+        );
+        let xml = roxmltree::Document::parse(&multi_filter_svg).unwrap();
+        let report = super::super::guard::check_tree_full(&xml, &SvgLimits::default()).unwrap();
+        // Two rects each reference f1 (21 segs) + f2 (21 segs) -> at least 84 filter segments
+        // beyond the single #big definition (21) and two rects (8).
+        assert!(
+            report.usage.path_segments >= 100,
+            "multi-url filter list must charge both referenced filters, got {}",
+            report.usage.path_segments
+        );
+
+        // 3. Step-cap exhaustion (`BudgetedXmlNode` hitting `SELECTOR_MATCH_STEP_CAP = 256`):
+        // backtracking `g g g path` on a 40-deep nested `<g>` tree exceeds 256 ancestor steps and
+        // falls back conservatively without undercounting `usvg`.
+        let mut open_g = String::new();
+        let mut close_g = String::new();
+        for _ in 0..40 {
+            open_g.push_str("<g>");
+            close_g.push_str("</g>");
+        }
+        let deep_svg = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='55'>\
+               <style>g g g path {{ marker-end: url(#arrow) }}</style>\
+               <defs><marker id='arrow' markerWidth='5' markerHeight='5' viewBox='0 0 5 5'>\
+                 <path d='M0 0 L4 2 L0 4 Z' fill='red'/>\
+               </marker></defs>\
+               {open_g}\
+               <path d='M10 10 H75' stroke='blue'/>\
+               <path d='M10 20 H75' stroke='blue'/>\
+               {close_g}\
+             </svg>"
+        );
+        let (est, actual, _) = checked_and_actual_segments(&deep_svg);
+        assert!(
+            est >= actual,
+            "step-cap deep selector: estimate {est} < usvg actual {actual}"
+        );
     }
 }
