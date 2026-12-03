@@ -20,28 +20,41 @@ use crate::images::Images;
 use crate::svg::SvgPicture;
 
 /// The properties an SVG element is written with, which are also the presentation
-/// attributes and `style` declarations it is written without. All but the last two inherit.
-const PROPERTIES: &[LonghandId] = &[
-    LonghandId::Color,
-    LonghandId::Fill,
-    LonghandId::FillOpacity,
-    LonghandId::Stroke,
-    LonghandId::StrokeOpacity,
-    LonghandId::StrokeWidth,
-    LonghandId::StrokeDasharray,
-    LonghandId::StrokeLinecap,
-    LonghandId::StrokeLinejoin,
-    LonghandId::Visibility,
-    LonghandId::FontFamily,
-    LonghandId::FontSize,
-    LonghandId::FontWeight,
-    LonghandId::FontStyle,
-    LonghandId::TextAnchor,
-    LonghandId::DominantBaseline,
-    LonghandId::ShapeRendering,
-    LonghandId::Opacity,
-    LonghandId::Display,
+/// attributes and `style` declarations it is written without, each with the way its
+/// computed value is written. All but the last two inherit.
+const PROPERTIES: &[(LonghandId, Serializer)] = &[
+    (LonghandId::Color, Serializer::Svg(color)),
+    (LonghandId::Fill, Serializer::Svg(fill)),
+    (LonghandId::FillOpacity, Serializer::Svg(fill_opacity)),
+    (LonghandId::Stroke, Serializer::Svg(stroke)),
+    (LonghandId::StrokeOpacity, Serializer::Svg(stroke_opacity)),
+    (LonghandId::StrokeWidth, Serializer::Svg(stroke_width)),
+    (
+        LonghandId::StrokeDasharray,
+        Serializer::Svg(stroke_dasharray),
+    ),
+    (LonghandId::StrokeLinecap, Serializer::Css),
+    (LonghandId::StrokeLinejoin, Serializer::Css),
+    (LonghandId::Visibility, Serializer::Css),
+    (LonghandId::FontFamily, Serializer::Css),
+    (LonghandId::FontSize, Serializer::Svg(font_size)),
+    (LonghandId::FontWeight, Serializer::Svg(font_weight)),
+    (LonghandId::FontStyle, Serializer::Svg(font_style)),
+    (LonghandId::TextAnchor, Serializer::Css),
+    (LonghandId::DominantBaseline, Serializer::Css),
+    (LonghandId::ShapeRendering, Serializer::Css),
+    (LonghandId::Opacity, Serializer::Svg(opacity)),
+    (LonghandId::Display, Serializer::Svg(display)),
 ];
+
+/// How the computed value of a property in [`PROPERTIES`] is written for SVG.
+#[derive(Clone, Copy)]
+enum Serializer {
+    /// As CSS serializes it, which SVG reads the same way.
+    Css,
+    /// As SVG reads it, which differs from CSS. `None` for a value that says nothing in SVG.
+    Svg(fn(&ComputedValues) -> Option<String>),
+}
 
 /// The size of an `<svg>` element that has neither a size nor a `viewBox`, in CSS pixels.
 const DEFAULT_SIZE: (f32, f32) = (300.0, 150.0);
@@ -149,8 +162,9 @@ impl Writer<'_> {
             self.attribute(&format!("{prefix}{local}"), &attribute.value);
         }
         if let Some(style) = &style {
-            for &id in PROPERTIES {
-                let Some(own) = value(style, id) else {
+            for &(id, serializer) in PROPERTIES {
+                let value = |style: &ComputedValues| value(style, id, serializer);
+                let Some(own) = value(style) else {
                     continue;
                 };
                 let inherited = match parent {
@@ -159,8 +173,8 @@ impl Writer<'_> {
                     // its box's, which the page applies.
                     None if id == LonghandId::Opacity => continue,
                     None => None,
-                    Some(parent) if id.inherited() => value(parent, id),
-                    Some(_) => value(&self.initial, id),
+                    Some(parent) if id.inherited() => value(parent),
+                    Some(_) => value(&self.initial),
                 };
                 // A baseline is written wherever it is set: it is not inherited in SVG 1.1.
                 let baseline = id == LonghandId::DominantBaseline && own != "auto";
@@ -255,7 +269,7 @@ type SizeValueOf = <SizeValue as Property>::Computed;
 
 /// Whether the property called `name` is written from the computed style.
 fn is_written(name: &str) -> bool {
-    PROPERTIES.iter().any(|id| id.name() == name)
+    PROPERTIES.iter().any(|(id, _)| id.name() == name)
 }
 
 /// The declarations of a `style` attribute for properties that are not written from the
@@ -288,11 +302,23 @@ fn other_declarations(css: &str) -> String {
     out
 }
 
-/// A computed value as SVG reads it, or `None` for one that says nothing in SVG, such as
-/// any `display` but `none`.
-fn value(style: &ComputedValues, id: LonghandId) -> Option<String> {
-    let hex = |[r, g, b, _]: [u8; 4]| format!("#{r:02x}{g:02x}{b:02x}");
-    let paint = |paint: &Paint| match paint {
+/// The computed value of the property `id`, written by `serializer`, or `None` for one
+/// that says nothing in SVG, such as any `display` but `none`.
+fn value(style: &ComputedValues, id: LonghandId, serializer: Serializer) -> Option<String> {
+    match serializer {
+        Serializer::Css => Some(style.serialize(id)),
+        Serializer::Svg(write) => write(style),
+    }
+}
+
+/// A color as SVG reads it, without its transparency.
+fn hex([r, g, b, _]: [u8; 4]) -> String {
+    format!("#{r:02x}{g:02x}{b:02x}")
+}
+
+/// A paint as SVG reads it, with `style`'s `color` for `currentcolor`.
+fn paint(style: &ComputedValues, paint: &Paint) -> String {
+    match paint {
         Paint::None => "none".to_owned(),
         Paint::Color(color) => hex(color.resolve(&style.color).to_rgba8()),
         Paint::ContextFill => "context-fill".to_owned(),
@@ -301,37 +327,76 @@ fn value(style: &ComputedValues, id: LonghandId) -> Option<String> {
             Some(color) => format!("url({url}) {}", hex(color.resolve(&style.color).to_rgba8())),
             None => format!("url({url})"),
         },
-    };
-    // A paint's own transparency, which SVG states apart from the color.
-    let alpha = |paint: &Paint| match paint {
+    }
+}
+
+/// A paint's own transparency, which SVG states apart from the color.
+fn alpha(style: &ComputedValues, paint: &Paint) -> f32 {
+    match paint {
         Paint::Color(color) => color.resolve(&style.color).alpha,
         Paint::None | Paint::ContextFill | Paint::ContextStroke | Paint::Url(..) => 1.0,
-    };
-    Some(match id {
-        LonghandId::Color => hex(style.color.to_rgba8()),
-        LonghandId::Fill => paint(&style.fill),
-        LonghandId::Stroke => paint(&style.stroke),
-        LonghandId::FillOpacity => (style.fill_opacity * alpha(&style.fill)).to_string(),
-        LonghandId::StrokeOpacity => (style.stroke_opacity * alpha(&style.stroke)).to_string(),
-        LonghandId::StrokeWidth => style.stroke_width.to_string(),
-        LonghandId::StrokeDasharray if style.stroke_dasharray.is_empty() => "none".to_owned(),
-        LonghandId::StrokeDasharray => {
-            let dashes: Vec<String> = style.stroke_dasharray.iter().map(f32::to_string).collect();
-            dashes.join(" ")
-        }
-        LonghandId::FontSize => format!("{}px", style.font_size),
-        LonghandId::FontWeight => style.font_weight.round().to_string(),
-        LonghandId::FontStyle => match style.font_style {
+    }
+}
+
+// The serializers of the properties SVG reads differently from CSS, named after them.
+
+fn color(style: &ComputedValues) -> Option<String> {
+    Some(hex(style.color.to_rgba8()))
+}
+
+fn fill(style: &ComputedValues) -> Option<String> {
+    Some(paint(style, &style.fill))
+}
+
+fn stroke(style: &ComputedValues) -> Option<String> {
+    Some(paint(style, &style.stroke))
+}
+
+fn fill_opacity(style: &ComputedValues) -> Option<String> {
+    Some((style.fill_opacity * alpha(style, &style.fill)).to_string())
+}
+
+fn stroke_opacity(style: &ComputedValues) -> Option<String> {
+    Some((style.stroke_opacity * alpha(style, &style.stroke)).to_string())
+}
+
+fn stroke_width(style: &ComputedValues) -> Option<String> {
+    Some(style.stroke_width.to_string())
+}
+
+fn stroke_dasharray(style: &ComputedValues) -> Option<String> {
+    if style.stroke_dasharray.is_empty() {
+        return Some("none".to_owned());
+    }
+    let dashes: Vec<String> = style.stroke_dasharray.iter().map(f32::to_string).collect();
+    Some(dashes.join(" "))
+}
+
+fn font_size(style: &ComputedValues) -> Option<String> {
+    Some(format!("{}px", style.font_size))
+}
+
+fn font_weight(style: &ComputedValues) -> Option<String> {
+    Some(style.font_weight.round().to_string())
+}
+
+fn font_style(style: &ComputedValues) -> Option<String> {
+    Some(
+        match style.font_style {
             FontStyle::Normal => "normal",
             FontStyle::Italic => "italic",
             FontStyle::Oblique(_) => "oblique",
         }
         .to_owned(),
-        LonghandId::Opacity => style.opacity.to_string(),
-        LonghandId::Display if style.display == Display::None => "none".to_owned(),
-        LonghandId::Display => return None,
-        _ => style.serialize(id),
-    })
+    )
+}
+
+fn opacity(style: &ComputedValues) -> Option<String> {
+    Some(style.opacity.to_string())
+}
+
+fn display(style: &ComputedValues) -> Option<String> {
+    (style.display == Display::None).then(|| "none".to_owned())
 }
 
 /// Whether `name` can be the name of an element or attribute in an XML file, without a
