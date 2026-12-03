@@ -126,6 +126,56 @@ impl Drop for TempDir {
     }
 }
 
+/// Counts pixels across all 8-bit RGB PDF Image XObjects matching `target` within `tolerance`
+/// per channel (handles rasterized SVG fallbacks such as `<pattern>`).
+fn pdf_rgb_image_pixel_count(pdf: &[u8], target: [u8; 3], tolerance: u8) -> usize {
+    let doc = lopdf::Document::load_mem(pdf).expect("valid PDF");
+    let mut matches = 0usize;
+    for obj in doc.objects.values() {
+        let Ok(stream) = obj.as_stream() else {
+            continue;
+        };
+        let is_image = stream
+            .dict
+            .get(b"Subtype")
+            .and_then(|s| s.as_name())
+            .is_ok_and(|name| name == b"Image");
+        if !is_image {
+            continue;
+        }
+        let width = stream
+            .dict
+            .get(b"Width")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0);
+        let height = stream
+            .dict
+            .get(b"Height")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0);
+        if width <= 0 || height <= 0 {
+            continue;
+        }
+        let mut s = stream.clone();
+        let _ = s.decompress();
+        let expected_rgb = (width as usize)
+            .saturating_mul(height as usize)
+            .saturating_mul(3);
+        if s.content.len() != expected_rgb {
+            continue;
+        }
+        for px in s.content.as_chunks::<3>().0 {
+            if px[0].abs_diff(target[0]) <= tolerance
+                && px[1].abs_diff(target[1]) <= tolerance
+                && px[2].abs_diff(target[2]) <= tolerance
+            {
+                matches += 1;
+            }
+        }
+    }
+    matches
+}
+
 /// All fill RGB colors set in page content streams.
 fn fill_colors(pdf: &[u8]) -> Vec<[u8; 3]> {
     let doc = lopdf::Document::load_mem(pdf).expect("valid PDF");
@@ -1468,13 +1518,14 @@ fn ordinary_same_document_references_and_data_png_still_work() {
             )
         })
         .collect();
+    let pat_color: [u8; 3] = [0x2A, 0x7B, 0x3F];
     let svg = format!(
         "<svg xmlns='http://www.w3.org/2000/svg' width='120' height='60'>\
            <defs>\
              <symbol id='sym' viewBox='0 0 4 4'><rect width='4' height='4' fill='#1F4E9C'/></symbol>\
              <linearGradient id='grad'><stop offset='0' stop-color='#1F4E9C'/><stop offset='1' stop-color='#123456'/></linearGradient>\
              <pattern id='pat' width='5' height='5' patternUnits='userSpaceOnUse'>\
-               <rect width='5' height='5' fill='#1F4E9C'/></pattern>\
+               <rect width='5' height='5' fill='#2A7B3F'/></pattern>\
            </defs>\
            {uses}\
            <rect x='60' y='0' width='20' height='20' fill='url(#grad)'/>\
@@ -1494,9 +1545,50 @@ fn ordinary_same_document_references_and_data_png_still_work() {
         );
         assert!(
             image_count(&out.pdf) >= 1,
-            "{mode}: ordinary SVG with gradient/pattern/data-PNG must render"
+            "{mode}: ordinary SVG embedded data-PNG / rasterized pattern must render"
+        );
+        // Verify the drawing's own marks (the 100 `#1F4E9C` `<use>` symbols and the `#2A7B3F`
+        // `<pattern>` rect) actually appear — not merely the 1×1 data-PNG and host marker.
+        let safe_px = pdf_rgb_image_pixel_count(&out.pdf, SAFE_COLOR, 2);
+        let pat_px = pdf_rgb_image_pixel_count(&out.pdf, pat_color, 2);
+        assert!(
+            safe_px >= 100,
+            "{mode}: expected >= 100 symbol pixels ({SAFE_COLOR:?}), got {safe_px}"
+        );
+        assert!(
+            pat_px >= 20,
+            "{mode}: expected >= 20 pattern pixels ({pat_color:?}), got {pat_px}"
         );
         assert!(fill_colors(&out.pdf).contains(&MARK_COLOR));
+    }
+
+    // Also verify a native-vector SVG (no `<pattern>`) emits the drawing's own vector marks in
+    // the PDF content stream alongside the embedded `data:` PNG.
+    let vector_svg = format!(
+        "<svg xmlns='http://www.w3.org/2000/svg' width='120' height='60'>\
+           <defs>\
+             <symbol id='sym' viewBox='0 0 4 4'><rect width='4' height='4' fill='#1F4E9C'/></symbol>\
+           </defs>\
+           {uses}\
+           <image href='{DATA_PNG}' x='60' y='25' width='20' height='20'/>\
+         </svg>"
+    );
+    for (mode, out) in ["image", "inline"]
+        .into_iter()
+        .zip(render_both(&vector_svg, &opts))
+    {
+        assert!(
+            out.warnings.is_empty(),
+            "{mode}: native-vector SVG must produce zero warnings, got {:?}",
+            out.warnings
+        );
+        let fills = fill_colors(&out.pdf);
+        assert!(
+            fills.contains(&SAFE_COLOR),
+            "{mode}: expected native-vector symbol fill ({SAFE_COLOR:?}) in PDF content stream"
+        );
+        assert!(image_count(&out.pdf) >= 1);
+        assert!(fills.contains(&MARK_COLOR));
     }
 }
 
@@ -1683,5 +1775,102 @@ fn marker_start_and_end_inherited_through_use_enforce_segment_limit() {
             "{attr} via <use>: oversized SVG must be refused"
         );
         assert!(colors.contains(&MARK_COLOR));
+    }
+}
+
+#[test]
+fn stylesheet_pattern_charges_only_matching_shapes_and_still_blocks_bombs() {
+    let cell_color: [u8; 3] = [0x15, 0x68, 0xA8];
+    let hatch_color: [u8; 3] = [0xAA, 0x33, 0x44];
+    let hatch_path = "L1 1".repeat(1_100);
+    let cells: String = (0..1_950)
+        .map(|i| {
+            format!(
+                "<rect x='{}' y='{}' width='3' height='3' fill='#1568a8'/>",
+                (i % 48) * 5,
+                (i / 48) * 5
+            )
+        })
+        .collect();
+
+    // 1. Ordinary drawing: 1,950 solid cells + 1 legend rect styled with a 1,101-segment pattern.
+    // Must render with zero warnings and emit both the solid grid marks and the hatched pattern.
+    let ordinary_svg = format!(
+        "<svg xmlns='http://www.w3.org/2000/svg' width='260' height='270' viewBox='0 0 260 270'>\
+           <style>.legend {{ fill: url(#hatch) }}</style>\
+           <defs>\
+             <pattern id='hatch' width='100' height='80' patternUnits='userSpaceOnUse'>\
+               <path d='M0 0{hatch_path}' fill='none' stroke='#aa3344'/>\
+             </pattern>\
+           </defs>\
+           {cells}\
+           <rect class='legend' x='10' y='218' width='150' height='50'/>\
+         </svg>"
+    );
+    let mut opts = RenderOptions::default();
+    opts.assets
+        .files
+        .insert("ordinary-grid.svg".into(), ordinary_svg.into_bytes());
+    let out = render(&format!("<img src='ordinary-grid.svg'>{MARK}"), &opts).unwrap();
+    assert!(
+        out.warnings.is_empty(),
+        "ordinary grid with patterned legend must produce zero warnings, got {:?}",
+        out.warnings
+    );
+    let cell_px = pdf_rgb_image_pixel_count(&out.pdf, cell_color, 4);
+    let hatch_px = pdf_rgb_image_pixel_count(&out.pdf, hatch_color, 24);
+    assert!(
+        cell_px >= 1_000,
+        "expected >= 1,000 grid cell pixels ({cell_color:?}), got {cell_px}"
+    );
+    assert!(
+        hatch_px >= 10,
+        "expected >= 10 legend hatch pixels ({hatch_color:?}), got {hatch_px}"
+    );
+    assert!(fill_colors(&out.pdf).contains(&MARK_COLOR));
+
+    // 2. Stylesheet pattern bombs (direct selector and inherited group selector) must still be
+    // refused before conversion when applied to all 1,950 cells (1,950 * 1,101 > 2,000,000).
+    for (label, style, body) in [
+        (
+            "direct-rect-rule",
+            "rect { fill: url(#hatch) }",
+            cells.clone(),
+        ),
+        (
+            "inherited-group-rule",
+            ".all { fill: url(#hatch) }",
+            format!("<g class='all'>{cells}</g>"),
+        ),
+    ] {
+        let bomb_svg = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='260' height='270' viewBox='0 0 260 270'>\
+               <style>{style}</style>\
+               <defs>\
+                 <pattern id='hatch' width='100' height='80' patternUnits='userSpaceOnUse'>\
+                   <path d='M0 0{hatch_path}' fill='none' stroke='#aa3344'/>\
+                 </pattern>\
+               </defs>\
+               {body}\
+             </svg>"
+        );
+        let mut opts = RenderOptions::default();
+        opts.assets
+            .files
+            .insert(format!("{label}.svg"), bomb_svg.into_bytes());
+        let out = render(&format!("<img src='{label}.svg'>{MARK}"), &opts).unwrap();
+        assert!(
+            out.warnings
+                .iter()
+                .any(|w| w.contains("max_svg_path_segments")),
+            "{label}: expected max_svg_path_segments warning, got {:?}",
+            out.warnings
+        );
+        assert_eq!(
+            pdf_rgb_image_pixel_count(&out.pdf, cell_color, 4),
+            0,
+            "{label}: stylesheet pattern bomb must be refused"
+        );
+        assert!(fill_colors(&out.pdf).contains(&MARK_COLOR));
     }
 }

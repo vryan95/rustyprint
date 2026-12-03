@@ -4,7 +4,10 @@
 use std::collections::{HashMap, HashSet};
 
 use resvg::usvg::roxmltree;
-use rustyprint_css::svg_urls::{CssRefKind, scan_declarations, scan_stylesheet, scan_value};
+use rustyprint_css::svg_urls::{
+    AttrOp, CompoundSelector, CssRefKind, CssStyleRule, SelectorCombinator, SvgSelector,
+    scan_declarations, scan_stylesheet_with_rules, scan_value,
+};
 
 use super::element::is_event_handler;
 use super::error::{CyclicRefKind, ExternalRefKind, SvgError, SvgWarning};
@@ -44,7 +47,7 @@ pub(crate) fn check(
     let mut strip_event_handlers = false;
     let mut id_map: HashMap<&str, roxmltree::Node> = HashMap::new();
     let mut node_refs: HashMap<roxmltree::NodeId, ElementRefs> = HashMap::new();
-    let mut style_refs = StyleRefs::default();
+    let mut style_rules: Vec<StyleRule> = Vec::new();
 
     // Pass 1: inspect PIs, elements, attributes, inline styles, and `<style>` blocks.
     let mut skip_above_depth: Option<usize> = None;
@@ -193,7 +196,8 @@ pub(crate) fn check(
                 .filter(roxmltree::Node::is_text)
                 .filter_map(|c| c.text())
                 .collect();
-            for css_ref in scan_stylesheet(&css) {
+            let (css_refs, parsed_rules) = scan_stylesheet_with_rules(&css);
+            for css_ref in css_refs {
                 match css_ref.kind {
                     CssRefKind::Import => {
                         warnings.push(SvgWarning::ExternalReference {
@@ -213,18 +217,18 @@ pub(crate) fn check(
                         if css_ref.url.is_empty() {
                             continue;
                         }
-                        if let Some(fragment) = css_ref.url.strip_prefix('#') {
-                            if !fragment.is_empty() {
-                                style_refs
-                                    .record(css_ref.property.as_deref().unwrap_or(""), fragment);
-                            }
-                        } else {
+                        if css_ref.url.strip_prefix('#').is_none() {
                             warnings.push(SvgWarning::ExternalReference {
                                 kind: ExternalRefKind::StyleUrl,
                                 target: css_ref.url,
                             });
                         }
                     }
+                }
+            }
+            for rule in parsed_rules {
+                if let Some(converted) = StyleRule::from_css_rule(rule) {
+                    style_rules.push(converted);
                 }
             }
         }
@@ -255,7 +259,7 @@ pub(crate) fn check(
         bounds,
         &id_map,
         &node_refs,
-        &style_refs,
+        &style_rules,
         &stripped_nodes,
         &broken_resource_edges,
         limits,
@@ -480,29 +484,165 @@ impl ElementRefs {
     }
 }
 
-/// Same-document `#id` references declared inside `<style>` stylesheets.
-#[derive(Default)]
-struct StyleRefs {
-    fill_or_stroke: HashSet<String>,
-    marker_single: HashSet<String>,
-    marker_mid: HashSet<String>,
+/// Same-document `#id` paint/marker references declared inside a `<style>` rule, paired with
+/// the rule's conservatively parsed selectors.
+struct StyleRule {
+    selectors: Vec<SvgSelector>,
+    fill: Vec<String>,
+    stroke: Vec<String>,
+    marker: Vec<String>,
+    marker_start: Vec<String>,
+    marker_mid: Vec<String>,
+    marker_end: Vec<String>,
 }
 
-impl StyleRefs {
-    fn record(&mut self, property: &str, id: &str) {
-        match property {
-            "fill" | "stroke" => {
-                self.fill_or_stroke.insert(id.to_owned());
+impl StyleRule {
+    fn from_css_rule(rule: CssStyleRule) -> Option<Self> {
+        let mut out = Self {
+            selectors: rule.selectors,
+            fill: Vec::new(),
+            stroke: Vec::new(),
+            marker: Vec::new(),
+            marker_start: Vec::new(),
+            marker_mid: Vec::new(),
+            marker_end: Vec::new(),
+        };
+        for r in rule.refs {
+            let Some(fragment) = r.url.strip_prefix('#') else {
+                continue;
+            };
+            if fragment.is_empty() {
+                continue;
             }
-            "marker-start" | "marker-end" => {
-                self.marker_single.insert(id.to_owned());
+            match r.property.as_deref() {
+                Some("fill") => out.fill.push(fragment.to_owned()),
+                Some("stroke") => out.stroke.push(fragment.to_owned()),
+                Some("marker") => out.marker.push(fragment.to_owned()),
+                Some("marker-start") => out.marker_start.push(fragment.to_owned()),
+                Some("marker-mid") => out.marker_mid.push(fragment.to_owned()),
+                Some("marker-end") => out.marker_end.push(fragment.to_owned()),
+                None => {
+                    out.fill.push(fragment.to_owned());
+                    out.marker.push(fragment.to_owned());
+                }
+                Some(_) => {}
             }
-            "marker" | "marker-mid" => {
-                self.marker_mid.insert(id.to_owned());
+        }
+        let has_any = !out.fill.is_empty()
+            || !out.stroke.is_empty()
+            || !out.marker.is_empty()
+            || !out.marker_start.is_empty()
+            || !out.marker_mid.is_empty()
+            || !out.marker_end.is_empty();
+        has_any.then_some(out)
+    }
+}
+
+fn selector_matches(node: roxmltree::Node, selector: &SvgSelector) -> bool {
+    match selector {
+        SvgSelector::Any => true,
+        SvgSelector::Chain { subject, rest } => {
+            if !compound_matches(node, subject) {
+                return false;
             }
-            _ => {}
+            let mut budget = 64usize;
+            chain_matches(node, rest, &mut budget)
         }
     }
+}
+
+fn chain_matches(
+    node: roxmltree::Node,
+    rest: &[(SelectorCombinator, CompoundSelector)],
+    budget: &mut usize,
+) -> bool {
+    let Some(((comb, compound), tail)) = rest.split_first() else {
+        return true;
+    };
+    if *budget == 0 {
+        // Sound fallback if a combinator search exceeds its step budget.
+        return true;
+    }
+    *budget -= 1;
+    match comb {
+        SelectorCombinator::Child => node
+            .parent_element()
+            .is_some_and(|p| compound_matches(p, compound) && chain_matches(p, tail, budget)),
+        SelectorCombinator::Descendant => {
+            let mut cur = node.parent_element();
+            while let Some(anc) = cur {
+                if compound_matches(anc, compound) && chain_matches(anc, tail, budget) {
+                    return true;
+                }
+                cur = anc.parent_element();
+            }
+            false
+        }
+        SelectorCombinator::NextSibling => node
+            .prev_sibling_element()
+            .is_some_and(|s| compound_matches(s, compound) && chain_matches(s, tail, budget)),
+        SelectorCombinator::SubsequentSibling => {
+            let mut cur = node.prev_sibling_element();
+            while let Some(sib) = cur {
+                if compound_matches(sib, compound) && chain_matches(sib, tail, budget) {
+                    return true;
+                }
+                cur = sib.prev_sibling_element();
+            }
+            false
+        }
+    }
+}
+
+fn compound_matches(node: roxmltree::Node, compound: &CompoundSelector) -> bool {
+    if let Some(tag) = compound.tag.as_deref()
+        && !node.tag_name().name().eq_ignore_ascii_case(tag)
+    {
+        return false;
+    }
+    if compound.first_child && node.prev_sibling_element().is_some() {
+        return false;
+    }
+    for id in &compound.ids {
+        if node.attribute("id") != Some(id.as_str()) {
+            return false;
+        }
+    }
+    if !compound.classes.is_empty() {
+        let Some(class_attr) = node.attribute("class") else {
+            return false;
+        };
+        for cls in &compound.classes {
+            if !class_attr.split_whitespace().any(|w| w == cls) {
+                return false;
+            }
+        }
+    }
+    for attr in &compound.attrs {
+        let Some(val) = node.attribute(attr.name.as_str()) else {
+            return false;
+        };
+        let ok = match &attr.op {
+            AttrOp::Exists => true,
+            AttrOp::Exact(expected) => val == expected,
+            AttrOp::Includes(expected) => {
+                !expected.is_empty() && val.split_whitespace().any(|w| w == expected)
+            }
+            AttrOp::DashMatch(expected) => {
+                val == expected
+                    || val
+                        .strip_prefix(expected.as_str())
+                        .is_some_and(|r| r.starts_with('-'))
+            }
+            AttrOp::Prefix(expected) => !expected.is_empty() && val.starts_with(expected.as_str()),
+            AttrOp::Suffix(expected) => !expected.is_empty() && val.ends_with(expected.as_str()),
+            AttrOp::Substring(expected) => !expected.is_empty() && val.contains(expected.as_str()),
+        };
+        if !ok {
+            return false;
+        }
+    }
+    true
 }
 
 const SVG_NS: &str = "http://www.w3.org/2000/svg";
@@ -956,30 +1096,13 @@ fn collect_resource_edges<'a, 'input>(
 // Pass 4: Path segments after `<use>`, `<marker>`, and `<pattern>` repetition
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Copy, Default)]
-struct InheritedPaint<'a> {
-    fill: Option<&'a str>,
-    stroke: Option<&'a str>,
-    marker: Option<&'a str>,
-    marker_start: Option<&'a str>,
-    marker_mid: Option<&'a str>,
-    marker_end: Option<&'a str>,
-}
-
-impl<'a> InheritedPaint<'a> {
-    fn merged(&self, refs: Option<&'a ElementRefs>) -> Self {
-        let Some(refs) = refs else {
-            return *self;
-        };
-        Self {
-            fill: refs.fill.as_deref().or(self.fill),
-            stroke: refs.stroke.as_deref().or(self.stroke),
-            marker: refs.marker.as_deref().or(self.marker),
-            marker_start: refs.marker_start.as_deref().or(self.marker_start),
-            marker_mid: refs.marker_mid.as_deref().or(self.marker_mid),
-            marker_end: refs.marker_end.as_deref().or(self.marker_end),
-        }
-    }
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct InheritedCosts {
+    fill_pattern: u64,
+    stroke_pattern: u64,
+    marker_start: u64,
+    marker_mid: u64,
+    marker_end: u64,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -996,7 +1119,7 @@ fn check_expanded_segments<'a, 'input>(
     bounds: &segments::Bounds,
     id_map: &HashMap<&'a str, roxmltree::Node<'a, 'input>>,
     node_refs: &'a HashMap<roxmltree::NodeId, ElementRefs>,
-    style_refs: &StyleRefs,
+    style_rules: &'a [StyleRule],
     stripped_nodes: &HashSet<roxmltree::NodeId>,
     broken_edges: &HashSet<(roxmltree::NodeId, roxmltree::NodeId)>,
     limits: &SvgLimits,
@@ -1005,13 +1128,10 @@ fn check_expanded_segments<'a, 'input>(
         bounds: &'m segments::Bounds,
         id_map: &'m HashMap<&'a str, roxmltree::Node<'a, 'input>>,
         node_refs: &'a HashMap<roxmltree::NodeId, ElementRefs>,
+        style_rules: &'a [StyleRule],
         stripped_nodes: &'m HashSet<roxmltree::NodeId>,
         broken_edges: &'m HashSet<(roxmltree::NodeId, roxmltree::NodeId)>,
         limits: &'m SvgLimits,
-        /// Worst-case segment cost of any pattern/marker referenced via `<style>`.
-        style_pattern_segs: u64,
-        style_marker_single_segs: u64,
-        style_marker_mid_segs: u64,
         memo: HashMap<roxmltree::NodeId, SegMetrics>,
         open: HashSet<roxmltree::NodeId>,
         steps: usize,
@@ -1034,38 +1154,83 @@ fn check_expanded_segments<'a, 'input>(
             {
                 return Ok(0);
             }
-            let metrics = self.visit(target, InheritedPaint::default())?;
+            let metrics = self.visit(target, InheritedCosts::default())?;
             Ok(metrics.segments)
         }
 
-        fn effective_marker_segs(
+        fn apply_own_and_style_costs(
             &mut self,
-            from: roxmltree::NodeId,
-            paint: InheritedPaint<'a>,
-        ) -> Result<(u64, u64, u64), SvgError> {
-            let shorthand = match paint.marker {
-                Some(m) => self.resource_segs(from, m, "marker")?,
-                None => 0,
-            };
-            let start = match paint.marker_start {
-                Some(m) => self.resource_segs(from, m, "marker")?.max(shorthand),
-                None => shorthand,
-            };
-            let mid = match paint.marker_mid {
-                Some(m) => self.resource_segs(from, m, "marker")?.max(shorthand),
-                None => shorthand,
-            };
-            let end = match paint.marker_end {
-                Some(m) => self.resource_segs(from, m, "marker")?.max(shorthand),
-                None => shorthand,
-            };
-            Ok((start, mid, end))
+            node: roxmltree::Node<'a, 'input>,
+            refs: Option<&'a ElementRefs>,
+            mut costs: InheritedCosts,
+        ) -> Result<InheritedCosts, SvgError> {
+            let id = node.id();
+            if let Some(refs) = refs {
+                if let Some(p) = refs.fill.as_deref() {
+                    costs.fill_pattern = costs
+                        .fill_pattern
+                        .max(self.resource_segs(id, p, "pattern")?);
+                }
+                if let Some(p) = refs.stroke.as_deref() {
+                    costs.stroke_pattern = costs
+                        .stroke_pattern
+                        .max(self.resource_segs(id, p, "pattern")?);
+                }
+                if let Some(m) = refs.marker.as_deref() {
+                    let ms = self.resource_segs(id, m, "marker")?;
+                    costs.marker_start = costs.marker_start.max(ms);
+                    costs.marker_mid = costs.marker_mid.max(ms);
+                    costs.marker_end = costs.marker_end.max(ms);
+                }
+                if let Some(m) = refs.marker_start.as_deref() {
+                    costs.marker_start =
+                        costs.marker_start.max(self.resource_segs(id, m, "marker")?);
+                }
+                if let Some(m) = refs.marker_mid.as_deref() {
+                    costs.marker_mid = costs.marker_mid.max(self.resource_segs(id, m, "marker")?);
+                }
+                if let Some(m) = refs.marker_end.as_deref() {
+                    costs.marker_end = costs.marker_end.max(self.resource_segs(id, m, "marker")?);
+                }
+            }
+            for rule in self.style_rules {
+                if !rule.selectors.iter().any(|sel| selector_matches(node, sel)) {
+                    continue;
+                }
+                for p in &rule.fill {
+                    costs.fill_pattern = costs
+                        .fill_pattern
+                        .max(self.resource_segs(id, p, "pattern")?);
+                }
+                for p in &rule.stroke {
+                    costs.stroke_pattern = costs
+                        .stroke_pattern
+                        .max(self.resource_segs(id, p, "pattern")?);
+                }
+                for m in &rule.marker {
+                    let ms = self.resource_segs(id, m, "marker")?;
+                    costs.marker_start = costs.marker_start.max(ms);
+                    costs.marker_mid = costs.marker_mid.max(ms);
+                    costs.marker_end = costs.marker_end.max(ms);
+                }
+                for m in &rule.marker_start {
+                    costs.marker_start =
+                        costs.marker_start.max(self.resource_segs(id, m, "marker")?);
+                }
+                for m in &rule.marker_mid {
+                    costs.marker_mid = costs.marker_mid.max(self.resource_segs(id, m, "marker")?);
+                }
+                for m in &rule.marker_end {
+                    costs.marker_end = costs.marker_end.max(self.resource_segs(id, m, "marker")?);
+                }
+            }
+            Ok(costs)
         }
 
         fn visit(
             &mut self,
             node: roxmltree::Node<'a, 'input>,
-            inherited: InheritedPaint<'a>,
+            inherited: InheritedCosts,
         ) -> Result<SegMetrics, SvgError> {
             self.steps = self.steps.saturating_add(1);
             if self.steps.is_multiple_of(4096) {
@@ -1074,12 +1239,7 @@ fn check_expanded_segments<'a, 'input>(
             if self.stripped_nodes.contains(&node.id()) || self.open.contains(&node.id()) {
                 return Ok(SegMetrics::default());
             }
-            let default_paint = inherited.fill.is_none()
-                && inherited.stroke.is_none()
-                && inherited.marker.is_none()
-                && inherited.marker_start.is_none()
-                && inherited.marker_mid.is_none()
-                && inherited.marker_end.is_none();
+            let default_paint = inherited == InheritedCosts::default();
             if default_paint && let Some(&cached) = self.memo.get(&node.id()) {
                 return Ok(cached);
             }
@@ -1087,7 +1247,7 @@ fn check_expanded_segments<'a, 'input>(
             self.open.insert(node.id());
             let tag = node.tag_name().name();
             let refs = self.node_refs.get(&node.id());
-            let paint = inherited.merged(refs);
+            let costs = self.apply_own_and_style_costs(node, refs, inherited)?;
 
             let own = segments::of_element(node, self.bounds);
             let mut total = own;
@@ -1111,37 +1271,16 @@ fn check_expanded_segments<'a, 'input>(
 
             if is_markable && own > 0 {
                 let v = own.max(2);
-                let (start_ms, mid_ms, end_ms) = self.effective_marker_segs(node.id(), paint)?;
-                total = total.saturating_add(subpaths.saturating_mul(start_ms));
-                total = total.saturating_add(subpaths.saturating_mul(end_ms));
-                total = total.saturating_add(v.saturating_mul(mid_ms));
-                if self.style_marker_mid_segs > 0 {
-                    total = total.saturating_add(
-                        v.saturating_add(subpaths.saturating_mul(2))
-                            .saturating_mul(self.style_marker_mid_segs),
-                    );
-                }
-                if self.style_marker_single_segs > 0 {
-                    total = total.saturating_add(
-                        subpaths
-                            .saturating_mul(2)
-                            .saturating_mul(self.style_marker_single_segs),
-                    );
-                }
+                total = total
+                    .saturating_add(subpaths.saturating_mul(costs.marker_start))
+                    .saturating_add(subpaths.saturating_mul(costs.marker_end))
+                    .saturating_add(v.saturating_mul(costs.marker_mid));
             }
 
             if is_shape {
-                if let Some(p) = paint.fill {
-                    let ps = self.resource_segs(node.id(), p, "pattern")?;
-                    total = total.saturating_add(ps);
-                }
-                if let Some(p) = paint.stroke {
-                    let ps = self.resource_segs(node.id(), p, "pattern")?;
-                    total = total.saturating_add(ps);
-                }
-                if self.style_pattern_segs > 0 {
-                    total = total.saturating_add(self.style_pattern_segs);
-                }
+                total = total
+                    .saturating_add(costs.fill_pattern)
+                    .saturating_add(costs.stroke_pattern);
             }
 
             if let Some(refs) = refs {
@@ -1159,7 +1298,7 @@ fn check_expanded_segments<'a, 'input>(
                     && let Some(&target) = self.id_map.get(href_id)
                     && !self.broken_edges.contains(&(node.id(), target.id()))
                 {
-                    let tm = self.visit(target, InheritedPaint::default())?;
+                    let tm = self.visit(target, InheritedCosts::default())?;
                     total = total.saturating_add(tm.segments);
                 }
                 if matches!(tag, "pattern" | "filter")
@@ -1172,29 +1311,22 @@ fn check_expanded_segments<'a, 'input>(
                     && let Some(href_id) = refs.href.as_deref()
                     && let Some(&target) = self.id_map.get(href_id)
                 {
-                    let tm = self.visit(target, InheritedPaint::default())?;
+                    let tm = self.visit(target, InheritedCosts::default())?;
                     total = total.saturating_add(tm.segments);
                     shapes = shapes.saturating_add(tm.shapes);
                     markable_subpaths = markable_subpaths.saturating_add(tm.markable_subpaths);
                     vertices = vertices.saturating_add(tm.vertices);
                     // Account for pattern/marker inherited from `<use>` onto referenced shapes.
                     if tm.shapes > 0 {
-                        if let Some(p) = paint.fill {
-                            let ps = self.resource_segs(node.id(), p, "pattern")?;
-                            total = total.saturating_add(tm.shapes.saturating_mul(ps));
-                        }
-                        if let Some(p) = paint.stroke {
-                            let ps = self.resource_segs(node.id(), p, "pattern")?;
-                            total = total.saturating_add(tm.shapes.saturating_mul(ps));
-                        }
+                        total = total
+                            .saturating_add(tm.shapes.saturating_mul(costs.fill_pattern))
+                            .saturating_add(tm.shapes.saturating_mul(costs.stroke_pattern));
                     }
                     if tm.markable_subpaths > 0 || tm.vertices > 0 {
-                        let (start_ms, mid_ms, end_ms) =
-                            self.effective_marker_segs(node.id(), paint)?;
                         total = total
-                            .saturating_add(tm.markable_subpaths.saturating_mul(start_ms))
-                            .saturating_add(tm.markable_subpaths.saturating_mul(end_ms))
-                            .saturating_add(tm.vertices.saturating_mul(mid_ms));
+                            .saturating_add(tm.markable_subpaths.saturating_mul(costs.marker_start))
+                            .saturating_add(tm.markable_subpaths.saturating_mul(costs.marker_end))
+                            .saturating_add(tm.vertices.saturating_mul(costs.marker_mid));
                     }
                 }
             }
@@ -1205,13 +1337,13 @@ fn check_expanded_segments<'a, 'input>(
             }
 
             // Descend into children (resetting inherited paint when entering a resource def).
-            let child_paint = if resource_kind(tag).is_some() || tag == "defs" || tag == "symbol" {
-                InheritedPaint::default()
+            let child_costs = if resource_kind(tag).is_some() || tag == "defs" || tag == "symbol" {
+                InheritedCosts::default()
             } else {
-                paint
+                costs
             };
             for child in node.children().filter(roxmltree::Node::is_element) {
-                let cm = self.visit(child, child_paint)?;
+                let cm = self.visit(child, child_costs)?;
                 total = total.saturating_add(cm.segments);
                 if resource_kind(child.tag_name().name()).is_none()
                     && !matches!(child.tag_name().name(), "defs" | "symbol")
@@ -1244,44 +1376,16 @@ fn check_expanded_segments<'a, 'input>(
         bounds,
         id_map,
         node_refs,
+        style_rules,
         stripped_nodes,
         broken_edges,
         limits,
-        style_pattern_segs: 0,
-        style_marker_single_segs: 0,
-        style_marker_mid_segs: 0,
         memo: HashMap::new(),
         open: HashSet::new(),
         steps: 0,
     };
 
-    // Pre-compute max stylesheet-referenced pattern/marker segment counts (0 for ordinary SVGs).
-    for id in &style_refs.fill_or_stroke {
-        if let Some(&target) = id_map.get(id.as_str())
-            && target.tag_name().name() == "pattern"
-        {
-            let m = counter.visit(target, InheritedPaint::default())?;
-            counter.style_pattern_segs = counter.style_pattern_segs.max(m.segments);
-        }
-    }
-    for id in &style_refs.marker_single {
-        if let Some(&target) = id_map.get(id.as_str())
-            && target.tag_name().name() == "marker"
-        {
-            let m = counter.visit(target, InheritedPaint::default())?;
-            counter.style_marker_single_segs = counter.style_marker_single_segs.max(m.segments);
-        }
-    }
-    for id in &style_refs.marker_mid {
-        if let Some(&target) = id_map.get(id.as_str())
-            && target.tag_name().name() == "marker"
-        {
-            let m = counter.visit(target, InheritedPaint::default())?;
-            counter.style_marker_mid_segs = counter.style_marker_mid_segs.max(m.segments);
-        }
-    }
-
-    let root = counter.visit(xml.root_element(), InheritedPaint::default())?;
+    let root = counter.visit(xml.root_element(), InheritedCosts::default())?;
     Ok(root.segments)
 }
 
