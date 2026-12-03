@@ -5,6 +5,7 @@
 //! drawn to pixels once, with more of them than its size in CSS pixels. Text is in the
 //! fonts the engine draws page text in.
 
+mod aspect;
 pub(crate) mod draw;
 pub(crate) mod element;
 mod error;
@@ -29,6 +30,7 @@ use usvg::fontdb;
 use crate::display::{DisplayItem, Rect};
 use crate::images::{Fit, Image};
 use crate::raster::Raster;
+use aspect::{MeetOrSlice, PreserveAspectRatio};
 use fonts::{MEDIUM_FONT_SIZE, font_resolver};
 #[cfg(test)]
 use sniff::SCAN_DEADLINE_STRIDE;
@@ -536,23 +538,18 @@ fn shape_only(root: usvg::roxmltree::Node) -> bool {
 /// that size, where a browser places the `viewBox` in the box itself.
 fn fit(root: usvg::roxmltree::Node) -> Option<Fit> {
     root.attribute("viewBox")?;
-    let value = root.attribute("preserveAspectRatio").unwrap_or("xMidYMid");
-    let mut words = value
-        .split_ascii_whitespace()
-        .filter(|word| *word != "defer");
-    let align = words.next().unwrap_or("xMidYMid");
-    let slice = words.next() == Some("slice");
-    let (x, y) = align.strip_prefix('x')?.split_once('Y')?;
-    let along = |word: &str| match word {
-        "Min" => Some(0.0),
-        "Mid" => Some(0.5),
-        "Max" => Some(1.0),
-        _ => None,
-    };
-    Some(Fit {
-        align: (along(x)?, along(y)?),
-        slice,
-    })
+    let value = root.attribute("preserveAspectRatio").unwrap_or_default();
+    // A value that cannot be read stretches the drawing, as `none` does.
+    match PreserveAspectRatio::parse(value)? {
+        PreserveAspectRatio::Stretch => None,
+        PreserveAspectRatio::Align { x, y, scale } => Some(Fit {
+            align: (x.fraction(), y.fraction()),
+            slice: match scale {
+                MeetOrSlice::Meet => false,
+                MeetOrSlice::Slice => true,
+            },
+        }),
+    }
 }
 
 #[cfg(test)]
