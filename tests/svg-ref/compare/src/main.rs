@@ -53,7 +53,7 @@ const MAX_BAD_FRACTION: f64 = 0.001;
 /// Side of the square window the bad-pixel count is limited in.
 const WINDOW: usize = 8;
 /// A window holding this many bad pixels fails.
-const MAX_BAD_IN_WINDOW: u32 = 6;
+const MAX_BAD_IN_WINDOW: u32 = 4;
 /// Largest ink ratio.
 const MAX_INK_RATIO: f64 = 0.20;
 /// Least local spread, out of 255, at which the ink ratio is measured.
