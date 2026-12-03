@@ -1,0 +1,21 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<style>
+  .mat {
+    transform: matrix(1.5, 0.2, -0.3, 0.8, 20, 10);
+    transform-origin: 0 0;
+    width: 120px;
+    height: 100px;
+  }
+  .masked {
+    width: 100px;
+    height: 80px;
+    background: #228844;
+    mask-image: linear-gradient(to right, black, transparent);
+  }
+</style>
+<body>
+  <div class="mat">
+    <div class="masked"></div>
+  </div>
+</body>
