@@ -986,6 +986,7 @@ impl<'a> InheritedPaint<'a> {
 struct SegMetrics {
     segments: u64,
     shapes: u64,
+    markable_subpaths: u64,
     vertices: u64,
 }
 
@@ -1037,6 +1038,30 @@ fn check_expanded_segments<'a, 'input>(
             Ok(metrics.segments)
         }
 
+        fn effective_marker_segs(
+            &mut self,
+            from: roxmltree::NodeId,
+            paint: InheritedPaint<'a>,
+        ) -> Result<(u64, u64, u64), SvgError> {
+            let shorthand = match paint.marker {
+                Some(m) => self.resource_segs(from, m, "marker")?,
+                None => 0,
+            };
+            let start = match paint.marker_start {
+                Some(m) => self.resource_segs(from, m, "marker")?.max(shorthand),
+                None => shorthand,
+            };
+            let mid = match paint.marker_mid {
+                Some(m) => self.resource_segs(from, m, "marker")?.max(shorthand),
+                None => shorthand,
+            };
+            let end = match paint.marker_end {
+                Some(m) => self.resource_segs(from, m, "marker")?.max(shorthand),
+                None => shorthand,
+            };
+            Ok((start, mid, end))
+        }
+
         fn visit(
             &mut self,
             node: roxmltree::Node<'a, 'input>,
@@ -1066,37 +1091,42 @@ fn check_expanded_segments<'a, 'input>(
 
             let own = segments::of_element(node, self.bounds);
             let mut total = own;
-            let is_markable = matches!(tag, "path" | "polyline" | "polygon" | "line");
-            let is_shape = is_markable || matches!(tag, "rect" | "circle" | "ellipse" | "text");
+            let is_markable = matches!(
+                tag,
+                "path" | "polyline" | "polygon" | "line" | "rect" | "circle" | "ellipse"
+            );
+            let is_shape = is_markable || tag == "text";
             let mut shapes = u64::from(is_shape);
-            let mut vertices = if is_markable { own.max(2) } else { 0 };
+            let subpaths = if is_markable && own > 0 {
+                segments::subpaths_of_element(node)
+            } else {
+                0
+            };
+            let mut markable_subpaths = subpaths;
+            let mut vertices = if is_markable && own > 0 {
+                own.max(2)
+            } else {
+                0
+            };
 
-            if is_markable {
+            if is_markable && own > 0 {
                 let v = own.max(2);
-                if let Some(m) = paint.marker {
-                    let ms = self.resource_segs(node.id(), m, "marker")?;
-                    total = total.saturating_add(v.saturating_add(2).saturating_mul(ms));
-                }
-                if let Some(m) = paint.marker_start {
-                    let ms = self.resource_segs(node.id(), m, "marker")?;
-                    total = total.saturating_add(ms);
-                }
-                if let Some(m) = paint.marker_end {
-                    let ms = self.resource_segs(node.id(), m, "marker")?;
-                    total = total.saturating_add(ms);
-                }
-                if let Some(m) = paint.marker_mid {
-                    let ms = self.resource_segs(node.id(), m, "marker")?;
-                    total = total.saturating_add(v.saturating_mul(ms));
-                }
+                let (start_ms, mid_ms, end_ms) = self.effective_marker_segs(node.id(), paint)?;
+                total = total.saturating_add(subpaths.saturating_mul(start_ms));
+                total = total.saturating_add(subpaths.saturating_mul(end_ms));
+                total = total.saturating_add(v.saturating_mul(mid_ms));
                 if self.style_marker_mid_segs > 0 {
                     total = total.saturating_add(
-                        v.saturating_add(2)
+                        v.saturating_add(subpaths.saturating_mul(2))
                             .saturating_mul(self.style_marker_mid_segs),
                     );
                 }
                 if self.style_marker_single_segs > 0 {
-                    total = total.saturating_add(self.style_marker_single_segs.saturating_mul(2));
+                    total = total.saturating_add(
+                        subpaths
+                            .saturating_mul(2)
+                            .saturating_mul(self.style_marker_single_segs),
+                    );
                 }
             }
 
@@ -1145,6 +1175,7 @@ fn check_expanded_segments<'a, 'input>(
                     let tm = self.visit(target, InheritedPaint::default())?;
                     total = total.saturating_add(tm.segments);
                     shapes = shapes.saturating_add(tm.shapes);
+                    markable_subpaths = markable_subpaths.saturating_add(tm.markable_subpaths);
                     vertices = vertices.saturating_add(tm.vertices);
                     // Account for pattern/marker inherited from `<use>` onto referenced shapes.
                     if tm.shapes > 0 {
@@ -1157,11 +1188,13 @@ fn check_expanded_segments<'a, 'input>(
                             total = total.saturating_add(tm.shapes.saturating_mul(ps));
                         }
                     }
-                    if tm.vertices > 0
-                        && let Some(m) = paint.marker.or(paint.marker_mid)
-                    {
-                        let ms = self.resource_segs(node.id(), m, "marker")?;
-                        total = total.saturating_add(tm.vertices.saturating_mul(ms));
+                    if tm.markable_subpaths > 0 || tm.vertices > 0 {
+                        let (start_ms, mid_ms, end_ms) =
+                            self.effective_marker_segs(node.id(), paint)?;
+                        total = total
+                            .saturating_add(tm.markable_subpaths.saturating_mul(start_ms))
+                            .saturating_add(tm.markable_subpaths.saturating_mul(end_ms))
+                            .saturating_add(tm.vertices.saturating_mul(mid_ms));
                     }
                 }
             }
@@ -1184,6 +1217,7 @@ fn check_expanded_segments<'a, 'input>(
                     && !matches!(child.tag_name().name(), "defs" | "symbol")
                 {
                     shapes = shapes.saturating_add(cm.shapes);
+                    markable_subpaths = markable_subpaths.saturating_add(cm.markable_subpaths);
                     vertices = vertices.saturating_add(cm.vertices);
                 }
                 if total > self.limits.path_segments {
@@ -1196,6 +1230,7 @@ fn check_expanded_segments<'a, 'input>(
             let metrics = SegMetrics {
                 segments: total,
                 shapes,
+                markable_subpaths,
                 vertices,
             };
             if default_paint {
@@ -1248,4 +1283,93 @@ fn check_expanded_segments<'a, 'input>(
 
     let root = counter.visit(xml.root_element(), InheritedPaint::default())?;
     Ok(root.segments)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use resvg::usvg;
+
+    fn usvg_segments(svg: &str) -> u64 {
+        fn count(group: &usvg::Group) -> u64 {
+            group
+                .children()
+                .iter()
+                .map(|child| match child {
+                    usvg::Node::Group(g) => count(g),
+                    usvg::Node::Path(p) => p.data().segments().count() as u64,
+                    usvg::Node::Image(_) | usvg::Node::Text(_) => 0,
+                })
+                .sum()
+        }
+        let tree = usvg::Tree::from_str(svg, &usvg::Options::default()).unwrap();
+        count(tree.root())
+    }
+
+    fn estimated_segments(svg: &str) -> u64 {
+        let xml = roxmltree::Document::parse(svg).unwrap();
+        let bounds = segments::Bounds::of(&xml);
+        let limits = SvgLimits::default();
+        check(&xml, &bounds, &limits).unwrap().expanded_segments
+    }
+
+    #[test]
+    fn start_and_end_markers_inherited_through_use_never_undercount_usvg() {
+        let marker_path = "L1 1".repeat(50);
+        for (label, use_attrs) in [
+            ("marker-start on use", "marker-start='url(#dot)'"),
+            ("marker-end on use", "marker-end='url(#dot)'"),
+            ("marker shorthand on use", "marker='url(#dot)'"),
+            (
+                "marker-start and marker-end on use",
+                "marker-start='url(#dot)' marker-end='url(#dot)'",
+            ),
+        ] {
+            let uses = format!("<use href='#line' {use_attrs}/>").repeat(10);
+            let svg = format!(
+                "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='100'>\
+                   <defs>\
+                     <marker id='dot' markerWidth='4' markerHeight='4' viewBox='0 0 10 10'>\
+                       <path d='M0 0{marker_path}' fill='none' stroke='red'/>\
+                     </marker>\
+                     <path id='line' d='M0 0 L4 1' fill='none' stroke='blue'/>\
+                   </defs>\
+                   {uses}\
+                 </svg>"
+            );
+            let actual = usvg_segments(&svg);
+            let est = estimated_segments(&svg);
+            assert!(
+                est >= actual,
+                "{label}: estimate {est} < usvg actual {actual}"
+            );
+        }
+
+        // Also test marker-start and marker-end inherited from an ancestor `<g>` onto `<use>`,
+        // and multi-subpath targets.
+        for attr in ["marker-start='url(#dot)'", "marker-end='url(#dot)'"] {
+            let svg = format!(
+                "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='100'>\
+                   <defs>\
+                     <marker id='dot' markerWidth='4' markerHeight='4' viewBox='0 0 10 10'>\
+                       <path d='M0 0{marker_path}' fill='none' stroke='red'/>\
+                     </marker>\
+                     <g id='grp'>\
+                       <path d='M0 0 L4 1 M5 0 L9 1' fill='none' stroke='blue'/>\
+                       <rect x='0' y='0' width='4' height='4' fill='none' stroke='blue'/>\
+                     </g>\
+                   </defs>\
+                   <g {attr}>\
+                     <use href='#grp'/><use href='#grp'/><use href='#grp'/>\
+                   </g>\
+                 </svg>"
+            );
+            let actual = usvg_segments(&svg);
+            let est = estimated_segments(&svg);
+            assert!(
+                est >= actual,
+                "ancestor {attr}: estimate {est} < usvg actual {actual}"
+            );
+        }
+    }
 }

@@ -394,6 +394,47 @@ pub(crate) fn of_element(element: roxmltree::Node, bounds: &Bounds) -> u64 {
     }
 }
 
+/// Upper bound on the number of subpaths a markable shape produces (at least 1 for a basic shape
+/// or non-empty path).
+pub(crate) fn subpaths_of_element(element: roxmltree::Node) -> u64 {
+    match element.tag_name().name() {
+        "path" => values(element, "d")
+            .fold(0u64, |acc, d| acc.saturating_add(path_subpaths(d)))
+            .max(1),
+        "polyline" | "polygon" | "line" | "rect" | "circle" | "ellipse" => 1,
+        _ => 0,
+    }
+}
+
+/// Counts explicit `M`/`m` subpaths and implicit subpaths started after a `Z`/`z` command.
+fn path_subpaths(d: &str) -> u64 {
+    let mut subpaths = 0u64;
+    let mut closed = false;
+    for byte in d.bytes() {
+        if byte.is_ascii_alphabetic() {
+            match byte.to_ascii_uppercase() {
+                b'E' => {}
+                b'M' => {
+                    subpaths = subpaths.saturating_add(1);
+                    closed = false;
+                }
+                b'Z' => closed = true,
+                b'L' | b'H' | b'V' | b'C' | b'S' | b'Q' | b'T' | b'A' => {
+                    if closed {
+                        subpaths = subpaths.saturating_add(1);
+                        closed = false;
+                    }
+                }
+                _ => break,
+            }
+        } else if closed && (byte.is_ascii_digit() || matches!(byte, b'+' | b'-' | b'.')) {
+            subpaths = subpaths.saturating_add(1);
+            closed = false;
+        }
+    }
+    subpaths
+}
+
 /// The segments the path data `d` is read into: one for each command and each repeat of
 /// one, and for an arc as many curves as its radii can make.
 pub(crate) fn path_data(d: &str) -> u64 {

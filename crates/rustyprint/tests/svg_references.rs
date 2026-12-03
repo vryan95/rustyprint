@@ -1637,3 +1637,51 @@ fn malformed_unquoted_external_url_in_style_still_warns() {
     );
     assert!(fill_colors(&out.pdf).contains(&MARK_COLOR));
 }
+
+#[test]
+fn marker_start_and_end_inherited_through_use_enforce_segment_limit() {
+    // 1,900 `<use>` instances of a 2-segment line with a 1,101-segment marker inherited via
+    // `marker-start` or `marker-end` expands to 2,095,700 segments (> 2,000,000 limit).
+    let marker_path = "L1 1".repeat(1_100);
+    for attr in ["marker-start", "marker-end"] {
+        let uses: String = (0..1_900)
+            .map(|i| {
+                format!(
+                    "<use href='#line' x='{}' y='{}' {attr}='url(#dot)'/>",
+                    (i % 48) * 5,
+                    (i / 48) * 5
+                )
+            })
+            .collect();
+        let svg = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='260' height='250'>\
+               <defs>\
+                 <marker id='dot' markerWidth='4' markerHeight='4' viewBox='0 0 100 80'>\
+                   <path d='M0 0{marker_path}' fill='none' stroke='#DD2211'/>\
+                 </marker>\
+                 <path id='line' d='M0 0 L4 1' fill='none' stroke='#1F4E9C'/>\
+               </defs>\
+               {uses}\
+               <rect width='20' height='20' fill='#1F4E9C'/>\
+             </svg>"
+        );
+        let mut opts = RenderOptions::default();
+        opts.assets
+            .files
+            .insert(format!("{attr}-use.svg"), svg.into_bytes());
+        let out = render(&format!("<img src='{attr}-use.svg'>{MARK}"), &opts).unwrap();
+        assert!(
+            out.warnings
+                .iter()
+                .any(|w| w.contains("max_svg_path_segments")),
+            "{attr} via <use>: expected max_svg_path_segments warning, got {:?}",
+            out.warnings
+        );
+        let colors = fill_colors(&out.pdf);
+        assert!(
+            !colors.contains(&SAFE_COLOR),
+            "{attr} via <use>: oversized SVG must be refused"
+        );
+        assert!(colors.contains(&MARK_COLOR));
+    }
+}
