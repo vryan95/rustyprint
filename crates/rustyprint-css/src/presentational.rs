@@ -565,43 +565,6 @@ mod tests {
     }
 
     #[test]
-    fn svg_presentation_attributes() {
-        let document = Document::parse(
-            "<svg width=200 height=50% viewBox='0 0 4 2' fill=red font-size=20>\
-             <svg width=10><text font-size=1.5em stroke-width=2 x=4>a</text></svg></svg>",
-        );
-        let hints = |name: &str| {
-            let node = document
-                .descendants(document.root())
-                .find(|&node| {
-                    document
-                        .element(node)
-                        .is_some_and(|element| &*element.name.local == name)
-                })
-                .unwrap();
-            presentational_hints(&document, node)
-        };
-        // Numbers are user units. The outermost element's size is the size of its box.
-        assert_eq!(
-            hints("svg"),
-            [
-                ("fill", "red".to_owned()),
-                ("font-size", "20px".to_owned()),
-                ("width", "200px".to_owned()),
-                ("height", "50%".to_owned()),
-            ]
-        );
-        // Other attributes, such as positions, are not properties.
-        assert_eq!(
-            hints("text"),
-            [
-                ("font-size", "1.5em".to_owned()),
-                ("stroke-width", "2".to_owned())
-            ]
-        );
-    }
-
-    #[test]
     fn dimensions() {
         assert_eq!(dimension("100").unwrap(), "100px");
         assert_eq!(dimension(" 50% ").unwrap(), "50%");

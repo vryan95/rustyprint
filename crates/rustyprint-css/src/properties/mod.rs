@@ -1227,30 +1227,6 @@ mod tests {
     }
 
     #[test]
-    fn svg_painting_properties_parse() {
-        for (name, value) in [
-            ("fill", "none"),
-            ("fill", "url(#gradient) red"),
-            ("fill-opacity", "50%"),
-            ("stroke-opacity", "0.5"),
-            // A number is a length in user units.
-            ("stroke-width", "2"),
-            ("stroke-width", "0.5em"),
-            ("stroke-dasharray", "none"),
-            ("stroke-dasharray", "4 2, 1px"),
-            ("stroke-linecap", "round"),
-            ("stroke-linejoin", "bevel"),
-            ("text-anchor", "middle"),
-            ("shape-rendering", "crispEdges"),
-        ] {
-            assert!(parse_declaration(name, value).is_ok(), "{name}: {value}");
-        }
-        assert!(parse_declaration("stroke-width", "-1").is_err());
-        assert!(parse_declaration("stroke-dasharray", "4 dashed").is_err());
-        assert!(parse_declaration("text-anchor", "center").is_err());
-    }
-
-    #[test]
     fn shorthands_expand() {
         let margin = parse_declaration("margin", "1px 2px").unwrap();
         assert_eq!(

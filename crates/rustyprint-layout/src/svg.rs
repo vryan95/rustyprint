@@ -705,6 +705,58 @@ fn family_name(family: &usvg::FontFamily) -> FamilyName {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::images::{ImageData, Images, natural_size};
+
+    const SHAPE: &str = r#"<?xml version="1.0" encoding="utf-8"?>
+<!-- A drawing program's export: a style sheet, and a view box without a size. -->
+<svg version="1.1" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 50" xml:space="preserve">
+<style type="text/css">.a{fill:#FF0000;}</style>
+<path class="a" d="M0,0h100v50H0V0z"/>
+</svg>"#;
+
+    fn png(color: image::DynamicImage) -> Vec<u8> {
+        let mut out = std::io::Cursor::new(Vec::new());
+        color
+            .write_to(&mut out, image::ImageFormat::Png)
+            .expect("encodes");
+        out.into_inner()
+    }
+
+    fn rgba(image: &Image, x: u32, y: u32) -> [u8; 4] {
+        let ImageData::Pixels {
+            samples,
+            gray: false,
+            alpha,
+        } = &image.data
+        else {
+            panic!("expected color pixels");
+        };
+        let at = (y * image.width + x) as usize;
+        let alpha = alpha.as_ref().map_or(255, |alpha| alpha[at]);
+        [
+            samples[at * 3],
+            samples[at * 3 + 1],
+            samples[at * 3 + 2],
+            alpha,
+        ]
+    }
+
+    fn base64(bytes: &[u8]) -> String {
+        const DIGITS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for chunk in bytes.chunks(3) {
+            let n = chunk.iter().fold(0u32, |n, &byte| n << 8 | u32::from(byte))
+                << (8 * (3 - chunk.len()));
+            for i in 0..4 {
+                if i <= chunk.len() {
+                    out.push(DIGITS[(n >> (18 - 6 * i) & 63) as usize] as char);
+                } else {
+                    out.push('=');
+                }
+            }
+        }
+        out
+    }
 
     #[test]
     fn a_font_is_given_once_and_to_any_database() {
@@ -726,5 +778,201 @@ mod tests {
         let mut stale = Arc::new(fontdb::Database::new());
         assert_eq!(fonts.load(&sans, &mut stale), id);
         assert_eq!(stale.len(), 2);
+    }
+
+    #[test]
+    fn svg_is_drawn_with_more_pixels_than_its_size() {
+        let image = Image::decode(SHAPE.as_bytes()).unwrap();
+        assert_eq!(image.natural, Some((200.0, 50.0)));
+        assert_eq!((image.width, image.height), (1024, 256));
+        // The left half is the red path, and the right half is empty.
+        assert_eq!(rgba(&image, 100, 128), [255, 0, 0, 255]);
+        assert_eq!(rgba(&image, 900, 128)[3], 0);
+        let style = ComputedValues::initial();
+        assert_eq!(natural_size(&image, &style), (200.0, 50.0));
+    }
+
+    #[test]
+    fn large_svg_is_drawn_at_four_pixels_per_css_pixel() {
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="400" height="100"><rect width="400" height="100"/></svg>"#;
+        let image = Image::decode(svg.as_bytes()).unwrap();
+        assert_eq!((image.width, image.height), (1600, 400));
+        assert_eq!(image.natural, Some((400.0, 100.0)));
+        // Opaque everywhere: no alpha channel.
+        assert!(matches!(image.data, ImageData::Pixels { alpha: None, .. }));
+    }
+
+    #[test]
+    fn svg_with_a_view_box_and_no_size_has_a_shape_only() {
+        let picture = |attributes: &str| {
+            let svg = format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" {attributes}><rect width="9" height="9"/></svg>"#
+            );
+            crate::picture::Picture::raster(Arc::new(Image::decode(svg.as_bytes()).unwrap()))
+        };
+        let style = ComputedValues::initial();
+        // The largest of its shape that fits in the area, whichever side is the tighter.
+        for attributes in [
+            r#"viewBox="0 0 200 50""#,
+            r#"viewBox="0 0 200 50" width="100%" height="100%""#,
+        ] {
+            let shape = picture(attributes);
+            assert_eq!(shape.shape(), Some(4.0), "{attributes}");
+            assert_eq!(shape.size_in(&style, (300.0, 80.0)), Some((300.0, 75.0)));
+            assert_eq!(shape.size_in(&style, (300.0, 60.0)), Some((240.0, 60.0)));
+        }
+        // A width or a height is a size, with the other side from the `viewBox`.
+        for (attributes, size) in [
+            (r#"width="200" height="50""#, (200.0, 50.0)),
+            (r#"viewBox="0 0 200 50" width="100""#, (100.0, 25.0)),
+            (r#"viewBox="0 0 200 50" height="25""#, (100.0, 25.0)),
+        ] {
+            let sized = picture(attributes);
+            assert_eq!(sized.shape(), None, "{attributes}");
+            assert_eq!(sized.size_in(&style, (300.0, 80.0)), Some(size));
+        }
+    }
+
+    #[test]
+    fn svg_is_drawn_within_the_pixel_limit() {
+        let load = |_: &str| Some(SHAPE.as_bytes().to_vec());
+        let images = Images::new(&load).with_max_pixels(10_000);
+        let image = images.get("shape.svg").expect("drawn smaller");
+        assert!(u64::from(image.width) * u64::from(image.height) <= 10_000);
+        assert!(image.width >= 196, "{image:?}");
+        assert_eq!(image.natural, Some((200.0, 50.0)));
+        assert!(images.warnings().is_empty());
+    }
+
+    #[test]
+    fn svg_that_cannot_be_drawn_within_the_pixel_limit_is_not_drawn() {
+        // A whole pixel on each side is already more than the limit allows.
+        let thin = r#"<svg xmlns="http://www.w3.org/2000/svg" width="1000000" height="1"/>"#;
+        for (svg, limit) in [(SHAPE, 0), (thin, 100)] {
+            let load = |_: &str| Some(svg.as_bytes().to_vec());
+            let images = Images::new(&load).with_max_pixels(limit);
+            assert!(images.get("big.svg").is_none(), "{limit}");
+            assert_eq!(images.warnings().len(), 1, "{:?}", images.warnings());
+        }
+    }
+
+    #[test]
+    fn svg_keeps_its_shape_as_preserve_aspect_ratio_says() {
+        let fit = |attributes: &str| {
+            let svg = format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" {attributes}><rect width="9" height="9"/></svg>"#
+            );
+            Image::decode(svg.as_bytes()).unwrap().fit
+        };
+        let middle = Fit {
+            align: (0.5, 0.5),
+            slice: false,
+        };
+        assert_eq!(fit(r#"viewBox="0 0 200 50""#), Some(middle));
+        assert_eq!(
+            fit(r#"viewBox="0 0 200 50" preserveAspectRatio="xMinYMax slice""#),
+            Some(Fit {
+                align: (0.0, 1.0),
+                slice: true,
+            })
+        );
+        // Stretched to its box: `none`, or no view box to keep the shape of.
+        assert_eq!(
+            fit(r#"viewBox="0 0 200 50" preserveAspectRatio="none""#),
+            None
+        );
+        assert_eq!(fit(r#"width="200" height="50""#), None);
+
+        let rect = Rect::new(10.0, 20.0, 120.0, 120.0);
+        assert_eq!(
+            middle.place((200.0, 50.0), rect),
+            Rect::new(10.0, 65.0, 120.0, 30.0)
+        );
+        let slice = Fit {
+            align: (0.0, 0.5),
+            slice: true,
+        };
+        assert_eq!(
+            slice.place((200.0, 50.0), rect),
+            Rect::new(10.0, 20.0, 480.0, 120.0)
+        );
+    }
+
+    #[test]
+    fn svg_draws_images_it_holds_but_loads_no_files() {
+        let photo = png(image::RgbImage::from_pixel(2, 2, image::Rgb([0, 0, 255])).into());
+        let holding = |href: &str| {
+            let svg = format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><image href="{href}" width="20" height="20"/></svg>"#
+            );
+            Image::decode(svg.as_bytes()).unwrap()
+        };
+        let inside = holding(&format!("data:image/png;base64,{}", base64(&photo)));
+        assert_eq!(rgba(&inside, 500, 500), [0, 0, 255, 255]);
+
+        let path = std::env::temp_dir().join(format!("rustyprint-svg-{}.png", std::process::id()));
+        std::fs::write(&path, &photo).unwrap();
+        let outside = holding(path.to_str().unwrap());
+        let linked = holding(&format!("file://{}", path.display()));
+        std::fs::remove_file(&path).ok();
+        assert_eq!(rgba(&outside, 500, 500)[3], 0);
+        assert_eq!(rgba(&linked, 500, 500)[3], 0);
+    }
+
+    #[test]
+    fn svg_text_is_drawn() {
+        let svg = |content: &str| {
+            let svg = format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="20">{content}</svg>"#
+            );
+            Image::decode(svg.as_bytes()).unwrap()
+        };
+        // Black where the glyphs are, in pixels of the picture, four to a CSS pixel.
+        let inked = |image: &Image| {
+            (0..image.height)
+                .flat_map(|y| (0..image.width).map(move |x| (x, y)))
+                .filter(|&(x, y)| rgba(image, x, y) == [0, 0, 0, 255])
+                .count()
+        };
+        assert_eq!(inked(&svg("")), 0);
+        let regular = inked(&svg(
+            r#"<text x="2" y="15" font-size="12">Total 12%</text>"#,
+        ));
+        assert!(regular > 500, "{regular} pixels of text");
+        // A face of the bundled families is chosen as for page text.
+        let bold = inked(&svg(
+            r#"<text x="2" y="15" font-size="12" font-family="sans-serif" font-weight="bold">Total 12%</text>"#,
+        ));
+        assert!(bold > regular, "{bold} pixels of bold text");
+        // Text that sets no size is 16 pixels, `medium`, as in a browser.
+        let sized = |size: &str| inked(&svg(&format!(r#"<text x="2" y="15" {size}>Total</text>"#)));
+        assert_eq!(sized(""), sized(r#"font-size="16""#));
+        assert!(sized("") > sized(r#"font-size="12""#));
+    }
+
+    #[test]
+    fn svg_files_of_a_document_share_the_fonts_given_to_them() {
+        let load = |url: &str| {
+            Some(
+                format!(
+                    r#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="20"><text y="15">{url}</text></svg>"#
+                )
+                .into_bytes(),
+            )
+        };
+        let images = Images::new(&load);
+        assert!(images.get("one.svg").is_some() && images.get("two.svg").is_some());
+        assert!(images.warnings().is_empty());
+        assert_eq!(images.svg_fonts.given(), 1);
+    }
+
+    #[test]
+    fn markup_that_is_not_svg_warns() {
+        let load = |_: &str| Some(b"<!DOCTYPE html><html><body>Not found</body></html>".to_vec());
+        let images = Images::new(&load);
+        assert!(images.get("logo.svg").is_none());
+        let warnings = images.warnings();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("could not decode image `logo.svg`"));
     }
 }
