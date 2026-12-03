@@ -53,7 +53,8 @@ impl SvgLimits {
             | SvgLimit::StyleChecks
             | SvgLimit::StyleOperations
             | SvgLimit::StyleComments
-            | SvgLimit::Attributes => {
+            | SvgLimit::Attributes
+            | SvgLimit::Namespaces => {
                 return None;
             }
         };
@@ -145,6 +146,9 @@ pub(crate) enum SvgLimit {
     StyleComments,
     /// The attributes of one element, which the XML parser checks against each other.
     Attributes,
+    /// The distinct namespace prefixes declared, which the parser copies into the scope of
+    /// each element that declares one.
+    Namespaces,
 }
 
 /// The most path segments and glyphs the SVGs of one document are drawn with as shapes,

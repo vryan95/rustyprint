@@ -51,6 +51,7 @@ pub(crate) fn read<'a>(bytes: &'a [u8], limits: &SvgLimits) -> Result<Checked<'a
     tags::check(std::iter::once(body).chain(prolog.entities.iter().map(|entity| entity.value)))
         .map_err(|crowded| match crowded {
             tags::Crowded::Attributes => over(SvgLimit::Attributes, tags::MAX_ELEMENT_ATTRIBUTES),
+            tags::Crowded::Namespaces => over(SvgLimit::Namespaces, tags::MAX_NAMESPACE_PREFIXES),
         })?;
     let options = roxmltree::ParsingOptions {
         allow_dtd: true,
@@ -1374,6 +1375,33 @@ mod tests {
     }
 
     #[test]
+    fn namespaces_copied_into_every_element_are_refused_before_parsing() {
+        // 100 nested groups each declaring 100 prefixes, then 2,000 groups each declaring
+        // one: the parser copies the 10,000 in scope into each, checking each copy against
+        // the ones before it. Some 145 seconds of parsing for 200 kB, measured.
+        let mut open = String::new();
+        for depth in 0..100 {
+            open.push_str("<g");
+            for prefix in 0..100 {
+                open.push_str(&format!(" xmlns:p{depth}x{prefix}='u'"));
+            }
+            open.push('>');
+        }
+        let text = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg'>{open}{}{}</svg>",
+            "<g xmlns:z='u'/>".repeat(2_000),
+            "</g>".repeat(100)
+        );
+        assert!(matches!(
+            read_default(&text),
+            Err(SvgError::LimitExceeded {
+                limit: SvgLimit::Namespaces,
+                ..
+            })
+        ));
+    }
+
+    #[test]
     fn limit_errors_name_their_limits() {
         for (limit, max, text) in [
             (
@@ -1416,6 +1444,11 @@ mod tests {
                 SvgLimit::EntityNames,
                 8,
                 "the SVG's entity declarations take more than the limit of 8 bytes of names",
+            ),
+            (
+                SvgLimit::Namespaces,
+                13,
+                "the SVG declares more namespace prefixes than the limit of 13",
             ),
             (
                 SvgLimit::Attributes,

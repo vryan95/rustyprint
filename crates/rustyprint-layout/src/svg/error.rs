@@ -122,6 +122,9 @@ impl SvgLimit {
                 "a selector in the SVG's style sheets chains more comments than the limit of \
                  {max}"
             ),
+            Self::Namespaces => {
+                format!("the SVG declares more namespace prefixes than the limit of {max}")
+            }
             Self::Attributes => {
                 format!("the SVG has an element with more attributes than the limit of {max}")
             }

@@ -3,9 +3,12 @@
 //!
 //! The parser checks each attribute of an element against every one before it for a
 //! duplicate, which is quadratic in the attributes of one element: some 34 seconds for an
-//! element of 200,000 attributes, which cannot be interrupted. So the attributes of each
-//! start tag are counted first, in the document after its prolog and in the replacement
-//! text of every internal entity, where the parser reads start tags too.
+//! element of 200,000 attributes. Each element that declares a namespace also copies the
+//! namespaces in scope from its parent, checking each against those it holds so far,
+//! which is quadratic in the prefixes in scope. Neither can be interrupted. So the
+//! attributes of each start tag and the namespace prefixes declared are counted first, in
+//! the document after its prolog and in the replacement text of every internal entity,
+//! where the parser reads start tags too.
 //!
 //! The count never falls short of what the parser sees. Comments, CDATA sections and
 //! processing instructions are skipped to their ends, as the parser skips them, and quoted
@@ -15,11 +18,15 @@
 //! and the count stops. Anything else that is not well-formed is read on past, which can
 //! only count more.
 
+use std::collections::HashSet;
+
 /// What went past a limit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Crowded {
     /// An element with more attributes than [`MAX_ELEMENT_ATTRIBUTES`].
     Attributes,
+    /// More namespace prefixes declared than [`MAX_NAMESPACE_PREFIXES`].
+    Namespaces,
 }
 
 /// The most attributes, namespace declarations included, one element may have. The
@@ -28,11 +35,19 @@ pub(crate) enum Crowded {
 /// write have a few dozen at most.
 pub(crate) const MAX_ELEMENT_ATTRIBUTES: usize = 1024;
 
-/// Counts the attributes of each start tag in each of `texts`: the document after its
-/// prolog and the replacement texts of its entities.
+/// The most distinct namespace prefixes, the default namespace counting as one, an SVG may
+/// declare. The namespaces in scope for an element are at most these and `xml`, each
+/// distinct, so an element that declares one copies at most 33, making some five hundred
+/// comparisons: measured, 390,000 such elements parse in half a second, where with 63
+/// prefixes in scope they take 1.8 seconds. Drawing programs declare about ten.
+pub(crate) const MAX_NAMESPACE_PREFIXES: usize = 32;
+
+/// Counts the attributes of each start tag and the namespace prefixes declared in each of
+/// `texts`: the document after its prolog and the replacement texts of its entities.
 pub(crate) fn check<'a>(texts: impl IntoIterator<Item = &'a str>) -> Result<(), Crowded> {
+    let mut prefixes = HashSet::new();
     for text in texts {
-        scan(text)?;
+        scan(text, &mut prefixes)?;
     }
     Ok(())
 }
@@ -40,7 +55,7 @@ pub(crate) fn check<'a>(texts: impl IntoIterator<Item = &'a str>) -> Result<(), 
 /// How far a scan goes between checks of the render deadline.
 const STRIDE: usize = 64 * 1024;
 
-fn scan(text: &str) -> Result<(), Crowded> {
+fn scan<'a>(text: &'a str, prefixes: &mut HashSet<&'a str>) -> Result<(), Crowded> {
     let bytes = text.as_bytes();
     let mut at = 0usize;
     let mut checked = 0usize;
@@ -71,7 +86,7 @@ fn scan(text: &str) -> Result<(), Crowded> {
             Some(start + 2)
         } else {
             // A start tag, or what the parser fails on, which is counted as one.
-            start_tag(text, start + 1)?
+            start_tag(text, start + 1, prefixes)?
         };
         match next {
             Some(next) => at = next.max(start + 1),
@@ -85,10 +100,17 @@ fn scan(text: &str) -> Result<(), Crowded> {
 
 /// Counts the start tag whose name begins at `at`; where the scan goes on, or `None` if
 /// the parser stops inside it.
-fn start_tag(text: &str, at: usize) -> Result<Option<usize>, Crowded> {
+fn start_tag<'a>(
+    text: &'a str,
+    at: usize,
+    prefixes: &mut HashSet<&'a str>,
+) -> Result<Option<usize>, Crowded> {
     let bytes = text.as_bytes();
     let mut i = at;
     let mut attributes = 0usize;
+    // The name before the last `=`, which says what the next value is for.
+    let mut name_start = None;
+    let mut name: Option<&'a str> = None;
     while let Some(&c) = bytes.get(i) {
         match c {
             b'>' => return Ok(Some(i + 1)),
@@ -103,14 +125,44 @@ fn start_tag(text: &str, at: usize) -> Result<Option<usize>, Crowded> {
                 if attributes > MAX_ELEMENT_ATTRIBUTES {
                     return Err(Crowded::Attributes);
                 }
+                if let Some(declared) = name.take().and_then(namespace_prefix) {
+                    prefixes.insert(declared);
+                    if prefixes.len() > MAX_NAMESPACE_PREFIXES {
+                        return Err(Crowded::Namespaces);
+                    }
+                }
                 i += 1 + close + 1;
                 continue;
             }
-            _ => {}
+            b'=' => {
+                if let Some(start) = name_start.take() {
+                    name = text.get(start..i);
+                }
+            }
+            b' ' | b'\t' | b'\r' | b'\n' | b'/' => {
+                if name_start.is_some_and(|start| start < i) {
+                    name = name_start.and_then(|start| text.get(start..i));
+                }
+                name_start = None;
+            }
+            _ => {
+                if name_start.is_none() {
+                    name_start = Some(i);
+                }
+            }
         }
         i += 1;
     }
     Ok(None)
+}
+
+/// The prefix an attribute named `name` declares a namespace for: `""` for `xmlns`.
+fn namespace_prefix(name: &str) -> Option<&str> {
+    if name == "xmlns" {
+        Some("")
+    } else {
+        name.strip_prefix("xmlns:")
+    }
 }
 
 #[cfg(test)]
@@ -171,5 +223,40 @@ mod tests {
             check(["<svg>&crowd;</svg>", crowd.as_str()]),
             Err(Crowded::Attributes)
         );
+    }
+
+    #[test]
+    fn distinct_namespace_prefixes_are_counted_across_the_document() {
+        let declare = |from: usize, count: usize| -> String {
+            (from..from + count)
+                .map(|i| format!(" xmlns:p{i}='urn:p'"))
+                .collect()
+        };
+        let at = format!(
+            "<svg xmlns='urn:s'><g{}/><g{}/></svg>",
+            declare(0, 30),
+            declare(30, 1)
+        );
+        assert_eq!(check([at.as_str()]), Ok(()));
+        let over = format!(
+            "<svg xmlns='urn:s'><g{}/><g{}/></svg>",
+            declare(0, 30),
+            declare(30, 2)
+        );
+        assert_eq!(check([over.as_str()]), Err(Crowded::Namespaces));
+        // Declared again and again, a prefix is one.
+        let again = format!(
+            "<svg>{}</svg>",
+            "<g xmlns='urn:s' xmlns:x='urn:x'/>".repeat(10_000)
+        );
+        assert_eq!(check([again.as_str()]), Ok(()));
+        // Spaces around `=` do not hide a declaration.
+        let spaced = format!(
+            "<svg>{}</svg>",
+            (0..33)
+                .map(|i| format!("<g xmlns:q{i} = 'u'/>"))
+                .collect::<String>()
+        );
+        assert_eq!(check([spaced.as_str()]), Err(Crowded::Namespaces));
     }
 }

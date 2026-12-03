@@ -838,6 +838,29 @@ fn attribute_like_text_in_comments_cdata_and_values_is_not_counted() {
     assert_drawn(&render_asset("text.svg", file.as_bytes()));
 }
 
+/// The default limit on the namespace prefixes one SVG declares.
+const MAX_NAMESPACE_PREFIXES: usize = 32;
+
+#[test]
+fn many_namespace_prefixes_are_refused_before_they_are_parsed() {
+    let declare =
+        |count: usize| -> String { (0..count).map(|i| format!(" xmlns:p{i}='urn:p'")).collect() };
+    // The default namespace and 31 prefixes: drawn.
+    let at = svg(&format!("<g{}/>", declare(MAX_NAMESPACE_PREFIXES - 1)));
+    assert_drawn(&render_asset("prefixes.svg", at.as_bytes()));
+    let over = svg(&format!("<g{}/>", declare(MAX_NAMESPACE_PREFIXES)));
+    assert_refused(
+        &render_asset("prefixes.svg", over.as_bytes()),
+        &format!(
+            "could not decode image `prefixes.svg`: the SVG declares more namespace prefixes \
+             than the limit of {MAX_NAMESPACE_PREFIXES}"
+        ),
+    );
+    // The same prefixes declared again on many elements are no more.
+    let again = svg(&"<g xmlns='http://www.w3.org/2000/svg' xmlns:p='urn:p'/>".repeat(10_000));
+    assert_drawn(&render_asset("again.svg", again.as_bytes()));
+}
+
 // Malformed, truncated, binary and wrongly encoded input.
 
 #[test]
