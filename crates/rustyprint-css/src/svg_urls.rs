@@ -1,0 +1,211 @@
+//! Extracts URL references from SVG `<style>` sheets, inline `style` attributes, and
+//! URL-valued presentation attributes using the standard CSS tokenizer so CSS escapes,
+//! comments, and quoted strings are decoded accurately.
+
+use cssparser::{Parser, Token};
+
+/// Where a CSS URL reference appeared.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CssRefKind {
+    /// An `@import` rule target.
+    Import,
+    /// A `url(...)` inside an `@font-face` rule.
+    FontFace,
+    /// A `url(...)` in a rule declaration or inline `style` attribute.
+    Url,
+}
+
+/// A decoded URL reference found in CSS text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CssRef {
+    pub kind: CssRefKind,
+    /// The lowercased CSS property name when known (for example `"fill"`, `"marker-mid"`).
+    pub property: Option<String>,
+    /// The decoded URL string, trimmed of leading and trailing ASCII whitespace.
+    pub url: String,
+}
+
+/// Maximum nesting depth when descending into CSS blocks (`{...}`, `(...)`, `[...]`).
+const MAX_BLOCK_DEPTH: usize = 64;
+
+/// Scans an SVG `<style>` stylesheet for `@import`, `@font-face` sources, and `url(...)`
+/// references.
+pub fn scan_stylesheet(css: &str) -> Vec<CssRef> {
+    let mut parser = Parser::new(css);
+    let mut out = Vec::new();
+    let mut steps = 0usize;
+    scan_tokens(&mut parser, false, false, 0, &mut steps, &mut out);
+    out
+}
+
+/// Scans an inline `style="..."` declaration list for `url(...)` references.
+pub fn scan_declarations(css: &str) -> Vec<CssRef> {
+    let mut parser = Parser::new(css);
+    let mut out = Vec::new();
+    let mut steps = 0usize;
+    scan_tokens(&mut parser, false, true, 0, &mut steps, &mut out);
+    out
+}
+
+/// Extracts all `url(...)` values from a single presentation attribute value.
+pub fn scan_value(value: &str) -> Vec<String> {
+    let mut parser = Parser::new(value);
+    let mut out = Vec::new();
+    let mut steps = 0usize;
+    let mut refs = Vec::new();
+    scan_tokens(&mut parser, false, true, 0, &mut steps, &mut refs);
+    for r in refs {
+        out.push(r.url);
+    }
+    out
+}
+
+/// Reads the first URL or string argument from a `url(...)` function block.
+fn read_url_function(parser: &mut Parser<'_>) -> Option<String> {
+    while let Ok(token) = parser.next_including_whitespace() {
+        match token {
+            Token::WhiteSpace(_) | Token::Comment(_) => continue,
+            Token::QuotedString(s) | Token::UnquotedUrl(s) => return Some(s.trim().to_owned()),
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn scan_tokens(
+    parser: &mut Parser<'_>,
+    in_font_face: bool,
+    in_declarations: bool,
+    depth: usize,
+    steps: &mut usize,
+    out: &mut Vec<CssRef>,
+) {
+    if depth > MAX_BLOCK_DEPTH {
+        return;
+    }
+    let mut current_prop: Option<String> = None;
+    let mut expect_prop = in_declarations;
+    let mut seen_colon = false;
+    let mut pending_import = false;
+    let mut next_block_font_face = false;
+
+    while let Ok(token) = parser.next() {
+        *steps = steps.saturating_add(1);
+        if *steps % 4096 == 0 {
+            rustyprint_dom::budget::check_deadline();
+        }
+        match token {
+            Token::AtKeyword(name) => {
+                if name.eq_ignore_ascii_case("import") {
+                    pending_import = true;
+                } else if name.eq_ignore_ascii_case("font-face") {
+                    next_block_font_face = true;
+                }
+                current_prop = None;
+                seen_colon = false;
+                expect_prop = false;
+            }
+            Token::Semicolon => {
+                pending_import = false;
+                next_block_font_face = false;
+                current_prop = None;
+                seen_colon = false;
+                expect_prop = in_declarations;
+            }
+            Token::Colon => {
+                if current_prop.is_some() {
+                    seen_colon = true;
+                }
+                expect_prop = false;
+            }
+            Token::Ident(ident) => {
+                if expect_prop && !seen_colon {
+                    current_prop = Some(ident.to_ascii_lowercase());
+                }
+            }
+            Token::QuotedString(s) if pending_import => {
+                out.push(CssRef {
+                    kind: CssRefKind::Import,
+                    property: None,
+                    url: s.trim().to_owned(),
+                });
+                pending_import = false;
+            }
+            Token::UnquotedUrl(u) => {
+                let url = u.trim().to_owned();
+                if pending_import {
+                    out.push(CssRef {
+                        kind: CssRefKind::Import,
+                        property: None,
+                        url,
+                    });
+                    pending_import = false;
+                } else {
+                    out.push(CssRef {
+                        kind: if in_font_face {
+                            CssRefKind::FontFace
+                        } else {
+                            CssRefKind::Url
+                        },
+                        property: current_prop.clone(),
+                        url,
+                    });
+                }
+            }
+            Token::Function(name) => {
+                let is_url = name.eq_ignore_ascii_case("url") || name.eq_ignore_ascii_case("src");
+                let prop = current_prop.clone();
+                let was_import = pending_import;
+                if is_url {
+                    let parsed = parser.parse_nested_block(|nested| {
+                        Ok::<Option<String>, cssparser::ParseError<()>>(read_url_function(nested))
+                    });
+                    if let Ok(Some(url)) = parsed {
+                        if was_import {
+                            out.push(CssRef {
+                                kind: CssRefKind::Import,
+                                property: None,
+                                url,
+                            });
+                            pending_import = false;
+                        } else {
+                            out.push(CssRef {
+                                kind: if in_font_face {
+                                    CssRefKind::FontFace
+                                } else {
+                                    CssRefKind::Url
+                                },
+                                property: prop,
+                                url,
+                            });
+                        }
+                    }
+                } else {
+                    let _ = parser.parse_nested_block(|nested| {
+                        scan_tokens(nested, in_font_face, false, depth + 1, steps, out);
+                        Ok::<(), cssparser::ParseError<()>>(())
+                    });
+                }
+            }
+            Token::CurlyBracketBlock => {
+                let block_font_face = in_font_face || next_block_font_face;
+                next_block_font_face = false;
+                pending_import = false;
+                current_prop = None;
+                seen_colon = false;
+                expect_prop = in_declarations;
+                let _ = parser.parse_nested_block(|nested| {
+                    scan_tokens(nested, block_font_face, true, depth + 1, steps, out);
+                    Ok::<(), cssparser::ParseError<()>>(())
+                });
+            }
+            Token::ParenthesisBlock | Token::SquareBracketBlock => {
+                let _ = parser.parse_nested_block(|nested| {
+                    scan_tokens(nested, in_font_face, false, depth + 1, steps, out);
+                    Ok::<(), cssparser::ParseError<()>>(())
+                });
+            }
+            _ => {}
+        }
+    }
+}
