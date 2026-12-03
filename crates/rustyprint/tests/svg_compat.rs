@@ -433,6 +433,18 @@ fn non_svg_root_and_foreign_namespace_images_keep_v1_2_0_warning() {
             "foreign-default.img",
             br#"<svg xmlns="urn:example:other"/>"#,
         ),
+        (
+            "foreign-malformed.img",
+            br#"<svg xmlns="urn:example:other"><x></svg>"#,
+        ),
+        (
+            "foreign-prefix-malformed.img",
+            br#"<p:svg xmlns:p="urn:example:other"><x></p:svg>"#,
+        ),
+        (
+            "foreign-bad-utf8.img",
+            b"<svg xmlns=\"urn:example:other\"/>\xFF",
+        ),
         ("null-ns.img", b"<svg/>"),
         (
             "form-feed.img",
@@ -445,16 +457,100 @@ fn non_svg_root_and_foreign_namespace_images_keep_v1_2_0_warning() {
     ];
 
     for &(name, bytes) in cases {
+        for (mode, html) in [
+            ("img", format!("<img src='{name}' alt='fallback'>")),
+            (
+                "crop",
+                format!(
+                    "<div style=\"width:20px;height:20px;background-image:url('{name}#xywh=0,0,10,10')\"></div>"
+                ),
+            ),
+        ] {
+            let mut options = RenderOptions::default();
+            options.assets.files.insert(name.into(), bytes.to_vec());
+            let output = render(&html, &options).expect("renders fallback");
+            assert_eq!(
+                output.warnings,
+                [format!(
+                    "could not decode image `{name}`: The image format could not be determined"
+                )],
+                "{name} ({mode}) should fall through to the raster decoder with the v1.2.0 warning"
+            );
+        }
+    }
+}
+
+#[test]
+fn truncated_svg_prolog_preserves_svg_parse_diagnostic() {
+    for (name, bytes) in [
+        ("doctype-comment.img", b"<!DOCTYPE svg><!--" as &[u8]),
+        ("doctype-pi.img", b"<!DOCTYPE svg><?unfinished"),
+        ("doctype-only.img", b"<!DOCTYPE svg>"),
+        ("prefixed-eof.img", b"<s:svg"),
+    ] {
         let mut options = RenderOptions::default();
         options.assets.files.insert(name.into(), bytes.to_vec());
         let output = render(&format!("<img src='{name}' alt='fallback'>"), &options)
             .expect("renders fallback");
+        assert_eq!(output.warnings.len(), 1, "{name}: {:?}", output.warnings);
+        assert!(
+            !output.warnings[0].contains("The image format could not be determined"),
+            "{name} should report an SVG XML diagnostic, got {:?}",
+            output.warnings[0]
+        );
+    }
+}
+
+#[test]
+fn valid_svg_with_over_1mib_prolog_renders() {
+    let mut payload = Vec::with_capacity(1_048_700);
+    payload.extend_from_slice(b"<!--");
+    payload.resize(4 + 1_048_570, b'x');
+    payload.extend_from_slice(
+        br##"--><svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><rect width="20" height="20" fill="red"/></svg>"##,
+    );
+    let mut options = RenderOptions::default();
+    options.assets.files.insert("long-prolog.img".into(), payload);
+    let output = render("<img src='long-prolog.img' alt='fallback'>", &options)
+        .expect("large-prolog SVG renders");
+    assert!(
+        output.warnings.is_empty(),
+        "large-prolog SVG should render without warnings: {:?}",
+        output.warnings
+    );
+    let doc = lopdf::Document::load_mem(&output.pdf).expect("valid PDF");
+    let page = *doc.get_pages().values().next().expect("a page");
+    let content = lopdf::content::Content::decode(&doc.get_page_content(page)).expect("ops");
+    assert!(
+        content.operations.iter().any(|op| op.operator == "f"),
+        "large-prolog SVG should draw vector fill operator"
+    );
+}
+
+#[test]
+fn large_foreign_namespace_image_does_not_timeout_on_picture_or_crop() {
+    let mut payload = Vec::with_capacity(20_000_040);
+    payload.extend_from_slice(br#"<svg xmlns="urn:example:other"><!--"#);
+    payload.resize(payload.len() + 20_000_000, b'x');
+    for (mode, html) in [
+        ("img", "<img src='foreign.img' alt='fallback'>"),
+        (
+            "crop",
+            "<div style=\"width:20px;height:20px;background-image:url('foreign.img#xywh=0,0,10,10')\"></div>",
+        ),
+    ] {
+        let mut options = RenderOptions::default();
+        options.limits.timeout = Some(std::time::Duration::from_millis(500));
+        options
+            .assets
+            .files
+            .insert("foreign.img".into(), payload.clone());
+        let output = render(html, &options)
+            .expect("foreign-namespace image must be rejected before parsing body");
         assert_eq!(
             output.warnings,
-            [format!(
-                "could not decode image `{name}`: The image format could not be determined"
-            )],
-            "{name} should fall through to the raster decoder with the v1.2.0 warning"
+            ["could not decode image `foreign.img`: The image format could not be determined"],
+            "{mode} path should keep v1.2.0 warning"
         );
     }
 }
