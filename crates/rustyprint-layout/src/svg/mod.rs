@@ -168,7 +168,19 @@ fn held_svg(
                 .and_then(|nest| nest.limits.max_of(limit))
                 .unwrap_or(max),
         },
-        other => other,
+        // Every other error names no limit, and passes on as it is.
+        error @ (SvgError::Utf8(_)
+        | SvgError::Xml(_)
+        | SvgError::Svg(_)
+        | SvgError::TooManyPixels { .. }
+        | SvgError::NotDrawable { .. }
+        | SvgError::NoPixels
+        | SvgError::SourceSpan
+        | SvgError::UnsupportedEncoding(_)
+        | SvgError::ExternalEntity { .. }
+        | SvgError::ParameterEntity { .. }
+        | SvgError::EntityLoop { .. }
+        | SvgError::Doctype) => error,
     };
     let checked = guard::read(bytes, &left).map_err(full)?;
     let mut usage = guard::check_tree(&checked.xml, &left).map_err(full)?;
