@@ -45,8 +45,9 @@ pub(crate) struct Entry<'a> {
     /// The attributes applying those declarations writes: eighteen at most for `font`,
     /// three for `marker`, one for any other.
     pub inserts: u64,
-    /// Those of them whose value is `inherit`, which the library resolves by searching the
-    /// ancestors for the attribute.
+    /// Those of them whose value may be `inherit`, which the library resolves by searching
+    /// the ancestors for the attribute: those of a declaration with the word in its value,
+    /// one for `font`.
     pub inherits: u64,
 }
 
@@ -77,6 +78,18 @@ pub(crate) fn written(name: &str) -> u64 {
         "font" => 18,
         "marker" => 3,
         _ => 1,
+    }
+}
+
+/// The attributes the library may resolve as `inherit` for a declaration of the property
+/// `name` whose value has the word in it: of those `font` writes, the reset ones take fixed
+/// values and the style, variant, weight, stretch and size only keywords and lengths, so
+/// only the font family, which takes what follows the size; `marker` sets three to its
+/// value.
+fn inherited(name: &str) -> u64 {
+    match name {
+        "font" => 1,
+        _ => written(name),
     }
 }
 
@@ -224,23 +237,25 @@ fn rule_set<'a>(s: &mut Stream<'a>, sets: &mut Vec<RuleSet<'a>>, chain: &mut usi
     s.try_byte(b'{');
     let read = declarations(s);
     s.try_byte(b'}');
-    let inserts = |inheriting: bool| {
-        read.iter()
-            .filter(|&&(_, inherits)| inherits || !inheriting)
-            .fold(0u64, |sum, &(name, _)| sum.saturating_add(written(name)))
-    };
+    let inserts = read
+        .iter()
+        .fold(0u64, |sum, &(name, _)| sum.saturating_add(written(name)));
+    let inherits = read
+        .iter()
+        .filter(|&&(_, inherits)| inherits)
+        .fold(0u64, |sum, &(name, _)| sum.saturating_add(inherited(name)));
     sets.push(RuleSet {
         selectors,
         declarations: read.len() as u64,
-        inserts: inserts(false),
-        inherits: inserts(true),
+        inserts,
+        inherits,
         properties: read.iter().map(|&(name, _)| name).collect(),
     });
     Ok(())
 }
 
 /// The declarations of a block, up to its `}`, or to the end of the block after one that
-/// cannot be read: their property names, and whether their values are `inherit`.
+/// cannot be read: their property names, and whether their values may be `inherit`.
 fn declarations<'a>(s: &mut Stream<'a>) -> Vec<(&'a str, bool)> {
     let mut names = Vec::new();
     while !s.at_end() && s.curr() != Some(b'}') {
@@ -254,8 +269,8 @@ fn declarations<'a>(s: &mut Stream<'a>) -> Vec<(&'a str, bool)> {
     names
 }
 
-/// A declaration; its property name, and whether its value is `inherit`, as the library
-/// compares it.
+/// A declaration; its property name, and whether its value may set an attribute to
+/// `inherit`: whether the word is in it.
 fn declaration<'a>(s: &mut Stream<'a>) -> Step<(&'a str, bool)> {
     s.skip_spaces_and_comments()?;
     if s.curr() == Some(b'*') {
@@ -272,7 +287,10 @@ fn declaration<'a>(s: &mut Stream<'a>) -> Step<(&'a str, bool)> {
         s.skip_spaces_and_comments()?;
     }
     let value = s.text.get(start..end).unwrap_or_default().trim();
-    let (empty, inherits) = (value.is_empty(), value == "inherit");
+    // The library resolves a value of `inherit` by searching the ancestors, and the `font`
+    // shorthand sets the font family to what follows its size, which may be `inherit`.
+    // Any value with the word in it is taken as one that searches.
+    let (empty, inherits) = (value.is_empty(), value.contains("inherit"));
     s.skip_spaces_and_comments()?;
     if s.curr() == Some(b'!') {
         s.advance(1);

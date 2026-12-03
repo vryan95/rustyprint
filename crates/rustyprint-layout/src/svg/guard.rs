@@ -1389,104 +1389,108 @@ mod tests {
         assert!(tree(&few, &SvgLimits::DEFAULT).is_ok());
     }
 
+    /// Properties of the SVG library that inherit, none of which the ancestors below set.
+    const INHERITED: [&str; 40] = [
+        "fill",
+        "stroke",
+        "fill-opacity",
+        "stroke-opacity",
+        "stroke-width",
+        "stroke-linecap",
+        "stroke-linejoin",
+        "stroke-miterlimit",
+        "stroke-dasharray",
+        "stroke-dashoffset",
+        "fill-rule",
+        "clip-rule",
+        "color",
+        "color-interpolation",
+        "color-interpolation-filters",
+        "color-rendering",
+        "direction",
+        "font-family",
+        "font-size",
+        "font-size-adjust",
+        "font-stretch",
+        "font-style",
+        "font-variant",
+        "font-weight",
+        "image-rendering",
+        "letter-spacing",
+        "marker-start",
+        "marker-mid",
+        "marker-end",
+        "paint-order",
+        "shape-rendering",
+        "text-anchor",
+        "text-rendering",
+        "visibility",
+        "word-spacing",
+        "writing-mode",
+        "dominant-baseline",
+        "kerning",
+        "text-decoration",
+        "baseline-shift",
+    ];
+
+    /// Attributes the SVG library keeps on an element, written in three namespaces it reads.
+    const KEPT: [&str; 49] = [
+        "x",
+        "y",
+        "width",
+        "height",
+        "rx",
+        "ry",
+        "cx",
+        "cy",
+        "r",
+        "x1",
+        "x2",
+        "y1",
+        "y2",
+        "opacity",
+        "transform",
+        "viewBox",
+        "preserveAspectRatio",
+        "dx",
+        "dy",
+        "rotate",
+        "offset",
+        "points",
+        "d",
+        "pathLength",
+        "filter",
+        "mask",
+        "clip-path",
+        "stop-color",
+        "stop-opacity",
+        "flood-color",
+        "flood-opacity",
+        "lighting-color",
+        "overflow",
+        "display",
+        "fx",
+        "fy",
+        "fr",
+        "gradientUnits",
+        "gradientTransform",
+        "spreadMethod",
+        "patternUnits",
+        "patternContentUnits",
+        "patternTransform",
+        "markerUnits",
+        "markerWidth",
+        "markerHeight",
+        "refX",
+        "refY",
+        "orient",
+    ];
+
     #[test]
     fn inherited_values_searched_through_deep_ancestors_are_refused_before_matching() {
         // Every rect takes `inherit` for 40 properties that none of its 250 ancestors has:
         // each is looked for in every ancestor, through the 147 attributes each keeps.
         // Measured, the SVG library takes 9 seconds over this 632 kB with 20,000 rects.
-        const INHERITED: [&str; 40] = [
-            "fill",
-            "stroke",
-            "fill-opacity",
-            "stroke-opacity",
-            "stroke-width",
-            "stroke-linecap",
-            "stroke-linejoin",
-            "stroke-miterlimit",
-            "stroke-dasharray",
-            "stroke-dashoffset",
-            "fill-rule",
-            "clip-rule",
-            "color",
-            "color-interpolation",
-            "color-interpolation-filters",
-            "color-rendering",
-            "direction",
-            "font-family",
-            "font-size",
-            "font-size-adjust",
-            "font-stretch",
-            "font-style",
-            "font-variant",
-            "font-weight",
-            "image-rendering",
-            "letter-spacing",
-            "marker-start",
-            "marker-mid",
-            "marker-end",
-            "paint-order",
-            "shape-rendering",
-            "text-anchor",
-            "text-rendering",
-            "visibility",
-            "word-spacing",
-            "writing-mode",
-            "dominant-baseline",
-            "kerning",
-            "text-decoration",
-            "baseline-shift",
-        ];
-        const KEPT: [&str; 49] = [
-            "x",
-            "y",
-            "width",
-            "height",
-            "rx",
-            "ry",
-            "cx",
-            "cy",
-            "r",
-            "x1",
-            "x2",
-            "y1",
-            "y2",
-            "opacity",
-            "transform",
-            "viewBox",
-            "preserveAspectRatio",
-            "dx",
-            "dy",
-            "rotate",
-            "offset",
-            "points",
-            "d",
-            "pathLength",
-            "filter",
-            "mask",
-            "clip-path",
-            "stop-color",
-            "stop-opacity",
-            "flood-color",
-            "flood-opacity",
-            "lighting-color",
-            "overflow",
-            "display",
-            "fx",
-            "fy",
-            "fr",
-            "gradientUnits",
-            "gradientTransform",
-            "spreadMethod",
-            "patternUnits",
-            "patternContentUnits",
-            "patternTransform",
-            "markerUnits",
-            "markerWidth",
-            "markerHeight",
-            "refX",
-            "refY",
-            "orient",
-        ];
         let ancestor: String = KEPT
             .iter()
             .flat_map(|name| ["", "s:", "l:"].map(|prefix| format!(" {prefix}{name}='1'")))
@@ -1510,6 +1514,32 @@ mod tests {
         assert!(cost.checks <= MAX_STYLE_CHECKS, "{cost:?}");
         assert!(refused_for(&crowded, SvgLimit::StyleOperations));
         // A few such rects are fine.
+        assert!(tree(&text(10), &SvgLimits::DEFAULT).is_ok());
+    }
+
+    #[test]
+    fn inherit_in_the_font_shorthand_counts_as_a_search_through_the_ancestors() {
+        // `font: 12px inherit` sets the font family to `inherit`, which the SVG library
+        // looks for in every ancestor. Measured, it takes 4 seconds over these 631 kB.
+        let ancestor: String = KEPT
+            .iter()
+            .flat_map(|name| ["", "s:", "l:"].map(|prefix| format!(" {prefix}{name}='1'")))
+            .collect();
+        let sheet = format!("rect{{{}}}", "font:12px inherit;".repeat(15));
+        let text = |rects: usize| {
+            format!(
+                "<svg xmlns='http://www.w3.org/2000/svg' xmlns:s='http://www.w3.org/2000/svg' \
+                 xmlns:l='http://www.w3.org/1999/xlink'><style>{sheet}</style>{}{}{}</svg>",
+                format!("<g{ancestor}>").repeat(250),
+                "<rect/>".repeat(rects),
+                "</g>".repeat(250)
+            )
+        };
+        let crowded = text(20_000);
+        let searched: u64 = 20_000 * 15 * 250 * 147;
+        let cost = style_cost_of_unchecked(&crowded);
+        assert!(cost.operations >= searched, "{cost:?} for {searched}");
+        assert!(refused_for(&crowded, SvgLimit::StyleOperations));
         assert!(tree(&text(10), &SvgLimits::DEFAULT).is_ok());
     }
 
