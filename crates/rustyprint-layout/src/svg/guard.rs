@@ -926,6 +926,56 @@ mod tests {
         ));
     }
 
+    /// The path segments the SVG library reads `text` into.
+    fn segments_read(text: &str) -> u64 {
+        use resvg::usvg;
+        fn count(group: &usvg::Group) -> u64 {
+            group
+                .children()
+                .iter()
+                .map(|child| match child {
+                    usvg::Node::Group(group) => count(group),
+                    usvg::Node::Path(path) => path.data().verbs().len() as u64,
+                    usvg::Node::Image(_) | usvg::Node::Text(_) => 0,
+                })
+                .sum()
+        }
+        count(
+            usvg::Tree::from_str(text, &usvg::Options::default())
+                .unwrap()
+                .root(),
+        )
+    }
+
+    #[test]
+    fn segments_in_another_namespace_are_refused_at_their_limit() {
+        let text = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' xmlns:f='urn:foreign' width='10' \
+             height='10' stroke='black'>{}</svg>",
+            "<circle f:r='1' r='1e12'/><path d='M0 0L10 0ZL10 10Z'/>".repeat(10)
+        );
+        let counted = tree(&text, &SvgLimits::DEFAULT).unwrap().path_segments;
+        let read = segments_read(&text);
+        assert!(counted >= read, "counted {counted}, read {read}");
+        // At the limit it passes; one under it, it is refused before it is read.
+        let at = SvgLimits {
+            path_segments: counted,
+            ..SvgLimits::DEFAULT
+        };
+        assert!(tree(&text, &at).is_ok());
+        let under = SvgLimits {
+            path_segments: counted - 1,
+            ..SvgLimits::DEFAULT
+        };
+        assert!(matches!(
+            tree(&text, &under),
+            Err(SvgError::LimitExceeded {
+                limit: SvgLimit::PathSegments,
+                ..
+            })
+        ));
+    }
+
     #[test]
     fn style_sheet_work_is_rules_times_elements() {
         let text = |rules: usize, groups: usize| {

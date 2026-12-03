@@ -1186,6 +1186,37 @@ fn shapes_of_enormous_radius_count_the_curves_they_are_read_into() {
     ));
 }
 
+#[test]
+fn a_radius_in_another_namespace_does_not_hide_the_curves_read() {
+    // Each circle is read with `r='1e12'`, some 150 curves, whatever the attribute in another
+    // namespace before it says: 20,000 of them are past the limit.
+    let circles = "<circle xmlns:f='urn:foreign' f:r='1' r='1e12' fill='none'/>".repeat(20_000);
+    assert_refused(
+        &render_asset("radii.svg", svg(&circles).as_bytes()),
+        &format!(
+            "could not decode image `radii.svg`: the SVG has more path segments than the \
+             limit `max_svg_path_segments` of {MAX_SVG_PATH_SEGMENTS}"
+        ),
+    );
+}
+
+#[test]
+fn one_path_arc_of_many_curves_is_refused_before_it_is_read() {
+    // About 20,000 curves, a hundredth of the limit by number, but the parser moves its
+    // buffered curves n²/2 times while reading them: charged for that, it is refused.
+    let r = 20_000f64.powi(6) * 0.1 / 1.1163;
+    let file = svg(&format!(
+        "<path d='M0 0 A{r:e} {r:e} 0 1 1 {r:e} {r:e}' fill='none'/>"
+    ));
+    assert_refused(
+        &render_asset("arc.svg", file.as_bytes()),
+        &format!(
+            "could not decode image `arc.svg`: the SVG has more path segments than the \
+             limit `max_svg_path_segments` of {MAX_SVG_PATH_SEGMENTS}"
+        ),
+    );
+}
+
 // C3: what is not an SVG keeps its outcome.
 
 #[test]

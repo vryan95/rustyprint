@@ -9,6 +9,10 @@
 //! or an absolute unit gives it directly; a percentage is of a viewport, no larger than the
 //! largest the SVG sets; and `em` and `ex` are of a font size, no larger than the largest
 //! the SVG sets, grown by its largest relative font size at every level of nesting.
+//!
+//! Attributes are looked for by their local name in any namespace, all of them: the library
+//! reads one in no namespace or in the SVG, XLink or XML namespace, and the count must not
+//! take another of the same name for it.
 
 use resvg::usvg::roxmltree;
 
@@ -21,16 +25,45 @@ const MAX_RADIUS: f64 = f32::MAX as f64;
 /// CSS pixels for each unit of an absolute length, at most.
 const MAX_UNIT: f64 = 96.0;
 
-/// The curves a whole ellipse whose larger radius is `radius` is read into.
+/// The curves a whole ellipse whose larger radius is `radius` is read into, for a shape,
+/// whose lengths the library reads as 32-bit floats: past the largest, it drops the shape.
 fn ellipse_curves(radius: f64) -> u64 {
     let radius = if radius.is_finite() {
         radius.abs().min(MAX_RADIUS)
     } else {
         MAX_RADIUS
     };
-    let curves = (1.1163 * radius / ARC_TOLERANCE).powf(1.0 / 6.0).max(4.0);
-    // Each quarter of an ellipse rounds up on its own.
+    curves_of_radius(radius)
+}
+
+/// The curves a whole ellipse whose larger radius is `radius`, any 64-bit float, is read
+/// into, as the arc flattening works it out: `u64::MAX` for one that overflows.
+fn curves_of_radius(radius: f64) -> u64 {
+    let curves = (1.1163 * radius.abs() / ARC_TOLERANCE)
+        .powf(1.0 / 6.0)
+        .max(4.0);
+    if !curves.is_finite() {
+        return u64::MAX;
+    }
+    // Each quarter of an ellipse rounds up on its own. The cast saturates.
     (curves.ceil() as u64).saturating_add(4)
+}
+
+/// What an arc in path data read into `curves` curves is charged. The path parser buffers
+/// an arc's curves and takes them from the front of the buffer one at a time, moving all
+/// the rest each time: `curves²/2` moves. Charging a sixty-fourth of the square as well
+/// keeps those moves, for all the arcs an SVG has, within 32 times its segment limit, and
+/// adds almost nothing for the arcs of a drawing.
+fn path_arc_charge(curves: u64) -> u64 {
+    curves.saturating_add(curves.saturating_mul(curves) / 64)
+}
+
+/// The values of the attributes of `element` with the local name `name`, in any namespace.
+fn values<'a>(element: roxmltree::Node<'a, '_>, name: &'a str) -> impl Iterator<Item = &'a str> {
+    element
+        .attributes()
+        .filter(move |attribute| attribute.name() == name)
+        .map(|attribute| attribute.value())
 }
 
 /// Every node of `xml` in document order, with its depth: 1 for the outermost element.
@@ -82,24 +115,22 @@ impl Bounds {
                 "svg" | "symbol" | "use" | "image" | "pattern" | "marker" | "foreignObject"
             ) {
                 for name in ["width", "height"] {
-                    if let Some(value) = node.attribute(name) {
-                        viewport.add_length(value);
-                    }
+                    values(node, name).for_each(|value| viewport.add_length(value));
                 }
-                if let Some(view_box) = node.attribute("viewBox") {
+                for view_box in values(node, "viewBox") {
                     numbers(view_box).for_each(|n| viewport.absolute(n.abs()));
                 }
             }
-            if let Some(value) = node.attribute("font-size") {
-                font.add_length(value);
-            }
-            if let Some(style) = node.attribute("style") {
-                font_sizes(style, &mut font);
-            }
+            values(node, "font-size").for_each(|value| font.add_length(value));
+            values(node, "style").for_each(|style| font_sizes(style, &mut font));
             if node.tag_name().name() == "style" {
-                for text in node.children().filter_map(|child| child.text()) {
-                    font_sizes(text, &mut font);
-                }
+                // The library joins the text of a style sheet that comments split.
+                let text: String = node
+                    .children()
+                    .filter(roxmltree::Node::is_text)
+                    .filter_map(|child| child.text())
+                    .collect();
+                font_sizes(&text, &mut font);
             }
         }
         let depth = deepest;
@@ -224,20 +255,22 @@ impl Length {
 
 /// The path segments `element` is read into, by itself.
 pub(crate) fn of_element(element: roxmltree::Node, bounds: &Bounds) -> u64 {
-    // `auto`, for an ellipse, takes the other radius.
-    let length = |name: &str| {
-        element
-            .attribute(name)
+    // The largest of the lengths `name` gives. `auto`, for an ellipse, takes the other radius.
+    let length = |name: &'static str| {
+        values(element, name)
             .filter(|value| !value.trim().eq_ignore_ascii_case("auto"))
             .map(|value| bounds.length(value))
+            .reduce(f64::max)
+    };
+    // Each attribute of the name counted, as any of them may be the one read.
+    let sum = |name: &'static str, count: fn(&str) -> u64| {
+        values(element, name).fold(0u64, |sum, value| sum.saturating_add(count(value)))
     };
     match element.tag_name().name() {
-        "path" => element.attribute("d").map_or(0, path_data),
+        "path" => sum("d", path_data),
         // A move and a line to each further point, and for a polygon a close.
-        "polyline" => element
-            .attribute("points")
-            .map_or(0, |points| numbers(points).count() as u64 / 2),
-        "polygon" => element.attribute("points").map_or(0, |points| {
+        "polyline" => sum("points", |points| numbers(points).count() as u64 / 2),
+        "polygon" => sum("points", |points| {
             (numbers(points).count() as u64 / 2).saturating_add(1)
         }),
         "line" => 2,
@@ -274,6 +307,9 @@ pub(crate) fn path_data(d: &str) -> u64 {
     let mut filled = 0usize;
     // The largest any coordinate can be: every number so far added up.
     let mut extent = 0.0f64;
+    // Whether the last command was a close, after which the parser puts in a move before
+    // any command but a move or a close.
+    let mut closed = false;
     loop {
         while at < bytes.len() && matches!(bytes.get(at), Some(b' ' | b'\t' | b'\r' | b'\n' | b','))
         {
@@ -284,8 +320,17 @@ pub(crate) fn path_data(d: &str) -> u64 {
         };
         if byte.is_ascii_alphabetic() {
             match byte.to_ascii_uppercase() {
-                b'Z' => count = count.saturating_add(1),
-                b'M' | b'L' | b'H' | b'V' | b'C' | b'S' | b'Q' | b'T' | b'A' => {}
+                b'Z' => {
+                    count = count.saturating_add(1);
+                    closed = true;
+                }
+                b'M' => closed = false,
+                b'L' | b'H' | b'V' | b'C' | b'S' | b'Q' | b'T' | b'A' => {
+                    if closed {
+                        count = count.saturating_add(1);
+                        closed = false;
+                    }
+                }
                 // The parser stops at what is not a command.
                 _ => break,
             }
@@ -298,8 +343,17 @@ pub(crate) fn path_data(d: &str) -> u64 {
             // A number before any command: the parser stops.
             break;
         };
-        // After a close, numbers start an implicit line, as far as counting goes.
-        let current = if current == b'Z' { b'L' } else { current };
+        // After a close, numbers start an implicit line, as far as counting goes, after the
+        // move put in.
+        let current = if current == b'Z' {
+            if closed {
+                count = count.saturating_add(1);
+                closed = false;
+            }
+            b'L'
+        } else {
+            current
+        };
         let arity = arity(current);
         // The two flags of an arc may be written as single digits with nothing between.
         let flag = current == b'A' && matches!(filled, 3 | 4);
@@ -345,18 +399,23 @@ fn arity(command: u8) -> usize {
     }
 }
 
-/// The curves an arc with radii `rx` and `ry` is read into, where no coordinate is larger
-/// than `extent`. Radii too small to reach from one end to the other are scaled up until
-/// they do, which can make the larger radius as large as the distance between the ends
-/// times the ratio of the radii.
+/// What an arc with radii `rx` and `ry` is charged, where no coordinate is larger than
+/// `extent`: its curves, and the moves the parser makes for them. The parser works in
+/// 64-bit floats, so the radii are not bounded by a 32-bit float. Radii too small to reach
+/// from one end to the other are scaled up until they do, which can make the larger radius
+/// as large as the distance between the ends times the ratio of the radii.
 fn arc_curves(rx: f64, ry: f64, extent: f64) -> u64 {
     let (small, large) = (rx.abs().min(ry.abs()), rx.abs().max(ry.abs()));
-    if small == 0.0 || !small.is_finite() {
+    if small == 0.0 {
         // Read as a line.
         return 1;
     }
+    // Infinite or not a number: as many as can be.
     let scaled = large * (2.0 * extent / small).max(1.0);
-    ellipse_curves(scaled)
+    if !scaled.is_finite() {
+        return u64::MAX;
+    }
+    path_arc_charge(curves_of_radius(scaled))
 }
 
 /// Where the number starting at `at` ends: an optional sign, digits with an optional point,
@@ -444,7 +503,10 @@ mod tests {
     fn arcs_count_the_curves_their_radii_make() {
         // Radii of 10 in a drawing of size 20: four curves at the least, plus rounding.
         let small = path_data("M0 0 A10 10 0 0 1 20 0");
-        assert_eq!(small, 1 + ellipse_curves(10.0 * 40.0 / 10.0));
+        assert_eq!(
+            small,
+            1 + path_arc_charge(curves_of_radius(10.0 * 40.0 / 10.0))
+        );
         assert!(small <= 12, "{small}");
         // Flags written as single digits.
         assert_eq!(path_data("M0 0a10 10 0 1020 0"), small);
@@ -587,6 +649,80 @@ mod tests {
             let read = segments_read(&svg);
             assert!(counted >= read, "{inner}: counted {counted}, read {read}");
         }
+    }
+
+    /// SVGs whose count was once below what the SVG library reads them into.
+    const UNDERCOUNTED: [&str; 8] = [
+        // An attribute in another namespace comes first, and has the same local name as the
+        // one the library reads.
+        "<circle xmlns:f='urn:foreign' f:r='1' r='1e12'/>",
+        "<ellipse xmlns:f='urn:foreign' f:rx='1' f:ry='1' rx='1e12' ry='1e12'/>",
+        "<rect xmlns:f='urn:foreign' width='1e12' height='1e12' f:rx='1' rx='1e12'/>",
+        "<path xmlns:f='urn:foreign' f:d='M0 0' d='M0 0 A1e12 1e12 0 1 1 1 0'/>",
+        "<polyline xmlns:f='urn:foreign' f:points='0 0' points='0,0 1,1 2,2 3,3'/>",
+        // A line after a close starts with a move the parser puts in.
+        "<path d='M0 0L10 0ZL10 10L0 10Z'/>",
+        // What a percentage or an `em` is of, set in another namespace first.
+        "<g xmlns:f='urn:foreign' f:font-size='1' font-size='1e20'><circle r='1e10em'/></g>",
+        // A font size in a style sheet split by a comment, which the library joins.
+        "<style>g{font-<!-- -->size:1e20px}</style><g><circle r='1e10em'/></g>",
+    ];
+
+    #[test]
+    fn the_count_reads_attributes_as_the_library_does() {
+        for inner in UNDERCOUNTED {
+            let svg = format!(
+                "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 1e30 1e30' width='10' \
+                 height='10' stroke='black'>{inner}</svg>"
+            );
+            let counted = segments_of(&svg);
+            let read = segments_read(&svg);
+            assert!(counted >= read, "{inner}: counted {counted}, read {read}");
+        }
+        // A viewport set in another namespace first.
+        let viewport = segments_of(
+            "<svg xmlns='http://www.w3.org/2000/svg' xmlns:f='urn:foreign' \
+             f:viewBox='0 0 1 1' viewBox='0 0 1e36 1e36'><circle r='40%'/></svg>",
+        );
+        assert!(viewport > 1_000_000, "{viewport}");
+    }
+
+    #[test]
+    fn a_close_followed_by_a_line_counts_the_move_put_in() {
+        // Move, line, close, the move put in, two lines, close.
+        assert_eq!(path_data("M0 0L10 0ZL10 10L0 10Z"), 7);
+        // No move is put in before a move or a close.
+        assert_eq!(path_data("M0 0L1 1ZM5 5L6 6Z"), 6);
+        assert_eq!(path_data("M0 0L1 1ZZ"), 4);
+    }
+
+    #[test]
+    fn path_arcs_are_bounded_through_the_parser_s_own_arithmetic() {
+        // Radii past the largest 32-bit float are kept as 64-bit floats while the arc is
+        // flattened, and make more curves than any limit.
+        for d in [
+            "M0 0 A1e300 1e300 0 1 1 1 0",
+            "M0 0 A1e60 1e60 0 1 1 1 0",
+            // Scaled up to reach an end point far away.
+            "M0 0 A1 1e-200 0 1 1 1e100 0",
+            // A radius that overflows.
+            "M0 0 A1e400 1e400 0 1 1 1 0",
+        ] {
+            assert!(path_data(d) > u64::MAX / 128, "{d}");
+        }
+    }
+
+    #[test]
+    fn a_path_arc_counts_the_moves_its_curves_take_in_the_parser() {
+        // The parser buffers an arc's curves and takes them from the front one at a time,
+        // moving the rest each time: n²/2 moves for n curves. An arc of about 100,000
+        // curves is charged for them.
+        let r = 100_000f64.powi(6) * ARC_TOLERANCE / 1.1163;
+        let count = path_data(&format!("M0 0 A{r:e} {r:e} 0 1 1 1 0"));
+        assert!(count >= 100_000u64.pow(2) / 64, "{count}");
+        // An arc of a drawing is barely charged more than its curves.
+        let small = path_data("M0 0 A10 10 0 0 1 20 0");
+        assert!(small <= 16, "{small}");
     }
 
     #[test]
