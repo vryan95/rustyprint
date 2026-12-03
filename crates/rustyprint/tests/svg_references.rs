@@ -1,0 +1,1475 @@
+//! Security and reference-hardening tests for SVG content:
+//! - X1: no network access from any element, attribute, style or processing instruction;
+//! - X2: no direct file access from SVG content, including through the document asset loader;
+//! - X3: same-document `#fragment` references and allowed `data:` URIs only;
+//! - X5 / L2 / L4: `<use>` expansion limit (`max_svg_use_elements`), `<use>` cycles and chains,
+//!   self- and mutually-referencing patterns/masks/clipPaths/filters/gradients/markers, and
+//!   path-segment multiplication through `<use>`, `<marker>` and `<pattern>`;
+//! - X9 / X10: `<script>`, `on*` event handlers, and SVG `<a>` links produce no PDF actions and
+//!   never copy script content into the PDF;
+//! - `<foreignObject>`: not drawn, warns, cannot restyle SVG siblings, and in inline `<svg>` has
+//!   no effect on host layout, title, bookmarks, links/anchors, forms, writing-mode, stylesheets,
+//!   or `:has()` matching.
+
+use std::io::Write;
+use std::net::TcpListener;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use rustyprint::{Remote, RenderOptions, render};
+
+/// A box drawn after the test SVG, proving the rest of the page still renders.
+const MARK: &str = "<div style='width:10px;height:10px;background:#123456'></div>";
+const MARK_COLOR: [u8; 3] = [0x12, 0x34, 0x56];
+/// Safe sibling rectangle inside test SVGs.
+const SAFE_COLOR: [u8; 3] = [0x1F, 0x4E, 0x9C];
+/// Forbidden color that must NOT appear when an unsafe element/rule is refused.
+const UNSAFE_COLOR: [u8; 3] = [0xDD, 0x22, 0x11];
+
+/// A valid 1×1 green PNG as raw bytes.
+fn one_by_one_png() -> Vec<u8> {
+    let mut img = image::RgbaImage::new(1, 1);
+    img.put_pixel(0, 0, image::Rgba([0x00, 0xCC, 0x44, 0xFF]));
+    let mut out = Vec::new();
+    let encoder = image::codecs::png::PngEncoder::new(&mut out);
+    image::ImageEncoder::write_image(encoder, &img, 1, 1, image::ExtendedColorType::Rgba8).unwrap();
+    out
+}
+
+/// Base64 data URL of a valid 1×1 blue PNG.
+const DATA_PNG: &str = "data:image/png;base64,\
+iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYPgPAAEDAQAIicLsAAAAAElFTkSuQmCC";
+
+/// A local TCP listener that counts every connection attempt and closes it cleanly.
+struct ProbeServer {
+    port: u16,
+    hits: Arc<AtomicUsize>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl ProbeServer {
+    fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let hits_bg = hits.clone();
+        let stop_bg = stop.clone();
+        let thread = std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        hits_bg.fetch_add(1, Ordering::SeqCst);
+                        let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Self {
+            port,
+            hits,
+            stop,
+            thread: Some(thread),
+        }
+    }
+
+    fn hits(&self) -> usize {
+        self.hits.load(Ordering::SeqCst)
+    }
+
+    fn allow_options(&self) -> RenderOptions {
+        let mut options = RenderOptions::default();
+        let mut remote = Remote::allowing(["127.0.0.1"]);
+        remote.allow_http = true;
+        options.assets.remote = Some(remote);
+        options
+    }
+}
+
+impl Drop for ProbeServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// Temporary directory cleaned up on drop.
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "rustyprint-svg-refs-{label}-{}-{id}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        Self(dir)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// All fill RGB colors set in page content streams.
+fn fill_colors(pdf: &[u8]) -> Vec<[u8; 3]> {
+    let doc = lopdf::Document::load_mem(pdf).expect("valid PDF");
+    let mut colors = Vec::new();
+    for page in doc.get_pages().values() {
+        let content = doc.get_page_content(*page);
+        let content = lopdf::content::Content::decode(&content).expect("operations");
+        for operation in content.operations {
+            if operation.operator == "rg" && operation.operands.len() == 3 {
+                let ch = |i: usize| {
+                    let v = operation.operands[i].as_float().unwrap_or(-1.0);
+                    (v * 255.0).round() as u8
+                };
+                colors.push([ch(0), ch(1), ch(2)]);
+            }
+        }
+    }
+    colors
+}
+
+/// Count of PDF Image XObjects.
+fn image_count(pdf: &[u8]) -> usize {
+    let doc = lopdf::Document::load_mem(pdf).expect("valid PDF");
+    doc.objects
+        .values()
+        .filter_map(|obj| obj.as_stream().ok())
+        .filter(|stream| {
+            stream
+                .dict
+                .get(b"Subtype")
+                .and_then(|s| s.as_name())
+                .is_ok_and(|name| name == b"Image")
+        })
+        .count()
+}
+
+/// Structural check: walks every dictionary and stream in the PDF and returns any forbidden
+/// action keys (`/A`, `/URI`, `/JS`, `/JavaScript`, `/Launch`, `/OpenAction`, `/AA`, `/Annots`).
+fn find_pdf_actions(pdf: &[u8]) -> Vec<String> {
+    let doc = lopdf::Document::load_mem(pdf).expect("valid PDF");
+    let mut found = Vec::new();
+    let forbidden: &[&[u8]] = &[
+        b"A",
+        b"URI",
+        b"JS",
+        b"JavaScript",
+        b"Launch",
+        b"OpenAction",
+        b"AA",
+        b"Annots",
+    ];
+    fn walk_dict(
+        dict: &lopdf::Dictionary,
+        forbidden: &[&[u8]],
+        found: &mut Vec<String>,
+        depth: usize,
+    ) {
+        if depth > 32 {
+            return;
+        }
+        for (k, v) in dict.iter() {
+            if forbidden.contains(&k.as_slice()) {
+                found.push(String::from_utf8_lossy(k).into_owned());
+            }
+            walk_obj(v, forbidden, found, depth + 1);
+        }
+    }
+    fn walk_obj(obj: &lopdf::Object, forbidden: &[&[u8]], found: &mut Vec<String>, depth: usize) {
+        if depth > 32 {
+            return;
+        }
+        match obj {
+            lopdf::Object::Dictionary(d) => walk_dict(d, forbidden, found, depth),
+            lopdf::Object::Stream(s) => walk_dict(&s.dict, forbidden, found, depth),
+            lopdf::Object::Array(arr) => {
+                for item in arr {
+                    walk_obj(item, forbidden, found, depth + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+    for obj in doc.objects.values() {
+        walk_obj(obj, forbidden, &mut found, 0);
+    }
+    found
+}
+
+/// Checks whether any decompressed PDF stream or raw PDF object contains `needle` (ASCII
+/// case-insensitive).
+fn pdf_contains_text(pdf: &[u8], needle: &str) -> bool {
+    let lower_needle = needle.to_ascii_lowercase();
+    if String::from_utf8_lossy(pdf)
+        .to_ascii_lowercase()
+        .contains(&lower_needle)
+    {
+        return true;
+    }
+    let doc = lopdf::Document::load_mem(pdf).expect("valid PDF");
+    for obj in doc.objects.values() {
+        if let Ok(stream) = obj.as_stream() {
+            let bytes = stream
+                .decompressed_content()
+                .unwrap_or_else(|_| stream.content.clone());
+            if String::from_utf8_lossy(&bytes)
+                .to_ascii_lowercase()
+                .contains(&lower_needle)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Extracts the PDF `/Info` `/Title` string, if any.
+fn pdf_title(pdf: &[u8]) -> Option<String> {
+    let doc = lopdf::Document::load_mem(pdf).expect("valid PDF");
+    let info_id = doc.trailer.get(b"Info").ok()?.as_reference().ok()?;
+    let info = doc.get_dictionary(info_id).ok()?;
+    let title = info.get(b"Title").ok()?.as_str().ok()?;
+    Some(String::from_utf8_lossy(title).into_owned())
+}
+
+/// Whether the PDF catalog contains an `/Outlines` entry (bookmarks).
+fn pdf_has_outlines(pdf: &[u8]) -> bool {
+    let doc = lopdf::Document::load_mem(pdf).expect("valid PDF");
+    doc.catalog()
+        .ok()
+        .and_then(|cat| cat.get(b"Outlines").ok())
+        .is_some()
+}
+
+/// Renders an SVG both as `<img src='test.svg'>` (asset) and inline `<svg>`.
+fn render_both(svg_markup: &str, base_options: &RenderOptions) -> [rustyprint::Output; 2] {
+    let mut img_opts = base_options.clone();
+    img_opts
+        .assets
+        .files
+        .insert("test.svg".into(), svg_markup.as_bytes().to_vec());
+    let as_img =
+        render(&format!("<img src='test.svg'>{MARK}"), &img_opts).expect("image SVG renders");
+    let as_inline =
+        render(&format!("{svg_markup}{MARK}"), base_options).expect("inline SVG renders");
+    [as_img, as_inline]
+}
+
+// ---------------------------------------------------------------------------
+// 1. External network references (X1, X3, §10.3)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn external_image_href_and_xlink_href_are_refused() {
+    let server = ProbeServer::start();
+    let opts = server.allow_options();
+    let urls = [
+        format!("http://127.0.0.1:{}/img.png", server.port),
+        "https://example.invalid/img.png".to_owned(),
+        format!("//127.0.0.1:{}/proto.png", server.port),
+    ];
+    for url in &urls {
+        for attr in ["href", "xlink:href"] {
+            let svg = format!(
+                "<svg xmlns='http://www.w3.org/2000/svg' \
+                      xmlns:xlink='http://www.w3.org/1999/xlink' width='40' height='20'>\
+                   <image {attr}='{url}' width='20' height='20'/>\
+                   <rect x='20' width='20' height='20' fill='#1F4E9C'/>\
+                 </svg>"
+            );
+            for (mode, out) in ["image", "inline"]
+                .into_iter()
+                .zip(render_both(&svg, &opts))
+            {
+                assert!(
+                    !out.warnings.is_empty(),
+                    "{mode} {attr}={url}: expected warning, got none"
+                );
+                assert_eq!(
+                    image_count(&out.pdf),
+                    0,
+                    "{mode} {attr}={url}: external image must not be drawn"
+                );
+                let colors = fill_colors(&out.pdf);
+                assert!(
+                    colors.contains(&MARK_COLOR),
+                    "{mode} {attr}={url}: rest of page must render"
+                );
+                assert!(
+                    colors.contains(&SAFE_COLOR),
+                    "{mode} {attr}={url}: safe sibling must render"
+                );
+            }
+        }
+    }
+    assert_eq!(server.hits(), 0, "no network connection may be attempted");
+}
+
+#[test]
+fn external_use_href_is_refused() {
+    let server = ProbeServer::start();
+    let opts = server.allow_options();
+    let urls = [
+        format!("http://127.0.0.1:{}/defs.svg#shape", server.port),
+        "https://example.invalid/defs.svg#shape".to_owned(),
+        format!("//127.0.0.1:{}/defs.svg#shape", server.port),
+    ];
+    for url in &urls {
+        for attr in ["href", "xlink:href"] {
+            let svg = format!(
+                "<svg xmlns='http://www.w3.org/2000/svg' \
+                      xmlns:xlink='http://www.w3.org/1999/xlink' width='40' height='20'>\
+                   <use {attr}='{url}'/>\
+                   <rect x='20' width='20' height='20' fill='#1F4E9C'/>\
+                 </svg>"
+            );
+            for (mode, out) in ["image", "inline"]
+                .into_iter()
+                .zip(render_both(&svg, &opts))
+            {
+                assert!(
+                    !out.warnings.is_empty(),
+                    "{mode} <use {attr}={url}>: expected warning"
+                );
+                let colors = fill_colors(&out.pdf);
+                assert!(colors.contains(&MARK_COLOR));
+                assert!(colors.contains(&SAFE_COLOR));
+            }
+        }
+    }
+    assert_eq!(server.hits(), 0, "no network connection may be attempted");
+}
+
+#[test]
+fn external_feimage_href_is_refused() {
+    let server = ProbeServer::start();
+    let opts = server.allow_options();
+    let urls = [
+        format!("http://127.0.0.1:{}/fe.png", server.port),
+        "https://example.invalid/fe.png".to_owned(),
+        format!("//127.0.0.1:{}/fe.png", server.port),
+    ];
+    for url in &urls {
+        let svg = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' \
+                  xmlns:xlink='http://www.w3.org/1999/xlink' width='40' height='20'>\
+               <defs><filter id='f'><feImage href='{url}'/></filter></defs>\
+               <rect width='20' height='20' filter='url(#f)'/>\
+               <rect x='20' width='20' height='20' fill='#1F4E9C'/>\
+             </svg>"
+        );
+        for (mode, out) in ["image", "inline"]
+            .into_iter()
+            .zip(render_both(&svg, &opts))
+        {
+            assert!(
+                !out.warnings.is_empty(),
+                "{mode} <feImage href={url}>: expected warning"
+            );
+            assert!(fill_colors(&out.pdf).contains(&MARK_COLOR));
+        }
+    }
+    assert_eq!(server.hits(), 0, "no network connection may be attempted");
+}
+
+#[test]
+fn external_link_href_is_refused_and_not_drawn() {
+    let server = ProbeServer::start();
+    let opts = server.allow_options();
+    let urls = [
+        format!("http://127.0.0.1:{}/page", server.port),
+        "https://example.invalid/page".to_owned(),
+        format!("//127.0.0.1:{}/page", server.port),
+    ];
+    for url in &urls {
+        let svg = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='20'>\
+               <a href='{url}'><rect width='20' height='20' fill='#DD2211'/></a>\
+               <rect x='20' width='20' height='20' fill='#1F4E9C'/>\
+             </svg>"
+        );
+        for (mode, out) in ["image", "inline"]
+            .into_iter()
+            .zip(render_both(&svg, &opts))
+        {
+            assert!(
+                !out.warnings.is_empty(),
+                "{mode} <a href={url}>: expected warning"
+            );
+            let colors = fill_colors(&out.pdf);
+            assert!(
+                !colors.contains(&UNSAFE_COLOR),
+                "{mode} <a href={url}>: external link subtree must not be drawn"
+            );
+            assert!(colors.contains(&SAFE_COLOR));
+            assert!(colors.contains(&MARK_COLOR));
+            assert!(
+                find_pdf_actions(&out.pdf).is_empty(),
+                "{mode}: SVG <a> must emit no PDF actions"
+            );
+        }
+    }
+    assert_eq!(server.hits(), 0);
+}
+
+#[test]
+fn external_style_url_is_refused() {
+    let server = ProbeServer::start();
+    let opts = server.allow_options();
+    let urls = [
+        format!("http://127.0.0.1:{}/paint.svg#p", server.port),
+        "https://example.invalid/paint.svg#p".to_owned(),
+        format!("//127.0.0.1:{}/paint.svg#p", server.port),
+    ];
+    for url in &urls {
+        let cases = [
+            // Inline style attribute
+            format!(
+                "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='20'>\
+                   <rect width='20' height='20' style='filter: url(\"{url}\")'/>\
+                   <rect x='20' width='20' height='20' fill='#1F4E9C'/>\
+                 </svg>"
+            ),
+            // <style> element
+            format!(
+                "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='20'>\
+                   <style>.x {{ fill: url('{url}'); }}</style>\
+                   <rect class='x' width='20' height='20'/>\
+                   <rect x='20' width='20' height='20' fill='#1F4E9C'/>\
+                 </svg>"
+            ),
+            // <style> with CDATA
+            format!(
+                "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='20'>\
+                   <style><![CDATA[.x {{ mask: url({url}); }}]]></style>\
+                   <rect class='x' width='20' height='20'/>\
+                   <rect x='20' width='20' height='20' fill='#1F4E9C'/>\
+                 </svg>"
+            ),
+        ];
+        for (i, svg) in cases.iter().enumerate() {
+            // Note: CDATA in HTML5 inline <svg> is handled as text/bogus comment by HTML parser,
+            // so test CDATA on SVG image and the first two on both image and inline.
+            if i == 2 {
+                let mut img_opts = opts.clone();
+                img_opts
+                    .assets
+                    .files
+                    .insert("cdata.svg".into(), svg.as_bytes().to_vec());
+                let out = render(&format!("<img src='cdata.svg'>{MARK}"), &img_opts).unwrap();
+                assert!(!out.warnings.is_empty(), "CDATA {url}: expected warning");
+                assert!(fill_colors(&out.pdf).contains(&MARK_COLOR));
+            } else {
+                for (mode, out) in ["image", "inline"].into_iter().zip(render_both(svg, &opts)) {
+                    assert!(
+                        !out.warnings.is_empty(),
+                        "{mode} case {i} {url}: expected warning"
+                    );
+                    assert!(fill_colors(&out.pdf).contains(&MARK_COLOR));
+                }
+            }
+        }
+    }
+    assert_eq!(server.hits(), 0);
+}
+
+#[test]
+fn external_presentation_url_is_refused() {
+    let server = ProbeServer::start();
+    let opts = server.allow_options();
+    let url = format!("http://127.0.0.1:{}/res.svg#r", server.port);
+    for attr in [
+        "fill",
+        "stroke",
+        "clip-path",
+        "mask",
+        "filter",
+        "marker-start",
+    ] {
+        let svg = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='20'>\
+               <rect width='20' height='20' {attr}='url({url})'/>\
+               <rect x='20' width='20' height='20' fill='#1F4E9C'/>\
+             </svg>"
+        );
+        for (mode, out) in ["image", "inline"]
+            .into_iter()
+            .zip(render_both(&svg, &opts))
+        {
+            assert!(
+                !out.warnings.is_empty(),
+                "{mode} {attr}=url({url}): expected warning"
+            );
+            assert!(fill_colors(&out.pdf).contains(&MARK_COLOR));
+        }
+    }
+    assert_eq!(server.hits(), 0);
+}
+
+#[test]
+fn external_style_import_is_refused() {
+    let server = ProbeServer::start();
+    let opts = server.allow_options();
+    let imports = [
+        format!("@import url('http://127.0.0.1:{}/a.css');", server.port),
+        "@import url('https://example.invalid/b.css');".to_owned(),
+        format!("@import '//127.0.0.1:{}/c.css';", server.port),
+    ];
+    for rule in &imports {
+        let svg = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='20' height='20'>\
+               <style>{rule}</style>\
+               <rect width='20' height='20' fill='#1F4E9C'/>\
+             </svg>"
+        );
+        for (mode, out) in ["image", "inline"]
+            .into_iter()
+            .zip(render_both(&svg, &opts))
+        {
+            assert!(
+                !out.warnings.is_empty(),
+                "{mode} {rule}: expected warning for @import"
+            );
+            assert!(fill_colors(&out.pdf).contains(&MARK_COLOR));
+        }
+    }
+    assert_eq!(server.hits(), 0);
+}
+
+#[test]
+fn external_font_face_source_is_refused() {
+    let server = ProbeServer::start();
+    let opts = server.allow_options();
+    let urls = [
+        format!("http://127.0.0.1:{}/font.woff2", server.port),
+        "https://example.invalid/font.woff2".to_owned(),
+        format!("//127.0.0.1:{}/font.ttf", server.port),
+    ];
+    for url in &urls {
+        let svg = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='20'>\
+               <style>@font-face {{ font-family: Ext; src: url('{url}'); }}</style>\
+               <text x='2' y='14' font-family='Ext'>Hi</text>\
+               <rect x='20' width='20' height='20' fill='#1F4E9C'/>\
+             </svg>"
+        );
+        for (mode, out) in ["image", "inline"]
+            .into_iter()
+            .zip(render_both(&svg, &opts))
+        {
+            assert!(
+                !out.warnings.is_empty(),
+                "{mode} @font-face {url}: expected warning"
+            );
+            assert!(fill_colors(&out.pdf).contains(&MARK_COLOR));
+        }
+    }
+    assert_eq!(server.hits(), 0);
+}
+
+#[test]
+fn external_xml_stylesheet_pi_is_refused() {
+    let server = ProbeServer::start();
+    let opts = server.allow_options();
+    let urls = [
+        format!("http://127.0.0.1:{}/s.css", server.port),
+        "https://example.invalid/s.css".to_owned(),
+        format!("//127.0.0.1:{}/s.css", server.port),
+    ];
+    for url in &urls {
+        let svg = format!(
+            "<?xml version='1.0'?>\
+             <?xml-stylesheet type='text/css' href='{url}'?>\
+             <svg xmlns='http://www.w3.org/2000/svg' width='20' height='20'>\
+               <rect width='20' height='20' fill='#1F4E9C'/>\
+             </svg>"
+        );
+        let mut img_opts = opts.clone();
+        img_opts
+            .assets
+            .files
+            .insert("pi.svg".into(), svg.as_bytes().to_vec());
+        let out = render(&format!("<img src='pi.svg'>{MARK}"), &img_opts).unwrap();
+        assert!(
+            !out.warnings.is_empty(),
+            "xml-stylesheet {url}: expected warning"
+        );
+        let colors = fill_colors(&out.pdf);
+        assert!(colors.contains(&MARK_COLOR));
+        assert!(colors.contains(&SAFE_COLOR));
+    }
+    assert_eq!(server.hits(), 0);
+}
+
+// ---------------------------------------------------------------------------
+// 2. File references (X2, X3, §10.3)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn file_references_to_sentinel_are_refused() {
+    let root = TempDir::new("file-sentinel");
+    let assets_dir = root.0.join("assets");
+    std::fs::create_dir_all(&assets_dir).unwrap();
+    let sentinel = root.0.join("sentinel.png");
+    std::fs::write(&sentinel, one_by_one_png()).unwrap();
+    // Also place a file INSIDE the asset dir to verify X2/X3 refuses it from inside SVG too.
+    let inside = assets_dir.join("inside.png");
+    std::fs::write(&inside, one_by_one_png()).unwrap();
+
+    let abs = sentinel.to_string_lossy().replace('\\', "/");
+    let file_url = format!("file://{abs}");
+    let encoded_abs = abs.replace('/', "%2F");
+    let encoded_parent = "..%2Fsentinel.png".to_owned();
+    let encoded_file_url = format!("file://{}", abs.replace("sentinel", "%73entinel"));
+
+    let refs = [
+        ("absolute", abs),
+        ("parent-traversal", "../sentinel.png".to_owned()),
+        ("file-url", file_url),
+        ("percent-encoded-abs", encoded_abs),
+        ("percent-encoded-parent", encoded_parent),
+        ("percent-encoded-file-url", encoded_file_url),
+        ("relative-inside-assets", "inside.png".to_owned()),
+    ];
+
+    let mut base_opts = RenderOptions::default();
+    base_opts.assets.directory = Some(assets_dir.clone());
+    base_opts
+        .assets
+        .files
+        .insert("mapped.png".into(), one_by_one_png());
+
+    for (label, href) in refs
+        .into_iter()
+        .chain([("mapped-asset", "mapped.png".to_owned())])
+    {
+        let svg = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='20'>\
+               <image href='{href}' width='20' height='20'/>\
+               <rect x='20' width='20' height='20' fill='#1F4E9C'/>\
+             </svg>"
+        );
+        for (mode, out) in ["image", "inline"]
+            .into_iter()
+            .zip(render_both(&svg, &base_opts))
+        {
+            assert!(
+                !out.warnings.is_empty(),
+                "{mode} {label} ({href}): expected refusal warning"
+            );
+            assert_eq!(
+                image_count(&out.pdf),
+                0,
+                "{mode} {label} ({href}): sentinel/local image must not be drawn"
+            );
+            let colors = fill_colors(&out.pdf);
+            assert!(colors.contains(&MARK_COLOR));
+            assert!(colors.contains(&SAFE_COLOR));
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. <use> cycles, chains, exponential expansion, and max_svg_use_elements (X5, L2, L4)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn use_self_and_mutual_cycles_terminate_with_warning() {
+    let cases = [
+        (
+            "self-cycle",
+            "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='20'>\
+               <g id='a'><use href='#a'/></g>\
+               <rect x='20' width='20' height='20' fill='#1F4E9C'/>\
+             </svg>",
+        ),
+        (
+            "two-node-cycle",
+            "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='20'>\
+               <defs>\
+                 <g id='a'><use href='#b'/></g>\
+                 <g id='b'><use href='#a'/></g>\
+               </defs>\
+               <use href='#a'/>\
+               <rect x='20' width='20' height='20' fill='#1F4E9C'/>\
+             </svg>",
+        ),
+        (
+            "three-node-cycle",
+            "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='20'>\
+               <defs>\
+                 <g id='a'><use href='#b'/></g>\
+                 <g id='b'><use href='#c'/></g>\
+                 <g id='c'><use href='#a'/></g>\
+               </defs>\
+               <use href='#a'/>\
+               <rect x='20' width='20' height='20' fill='#1F4E9C'/>\
+             </svg>",
+        ),
+    ];
+    let opts = RenderOptions::default();
+    for (label, svg) in cases {
+        for (mode, out) in ["image", "inline"].into_iter().zip(render_both(svg, &opts)) {
+            assert!(
+                out.warnings.iter().any(|w| w.contains("cycle")),
+                "{mode} {label}: expected cycle warning, got {:?}",
+                out.warnings
+            );
+            let colors = fill_colors(&out.pdf);
+            assert!(colors.contains(&MARK_COLOR), "{mode} {label}: page renders");
+            assert!(
+                colors.contains(&SAFE_COLOR),
+                "{mode} {label}: safe sibling renders"
+            );
+        }
+    }
+}
+
+#[test]
+fn use_long_chain_exceeds_depth_limit_while_shallow_copies_succeed() {
+    let opts = RenderOptions::default();
+    // 300-deep chain: XML depth is 3, effective <use> depth > 256.
+    let mut defs = String::from("<rect id='u0' width='10' height='10' fill='#1F4E9C'/>");
+    for i in 1..=300 {
+        defs.push_str(&format!("<use id='u{i}' href='#u{}'/>", i - 1));
+    }
+    let chain = format!(
+        "<svg xmlns='http://www.w3.org/2000/svg' width='20' height='20'>\
+           <defs>{defs}</defs><use href='#u300'/></svg>"
+    );
+    for (mode, out) in ["image", "inline"]
+        .into_iter()
+        .zip(render_both(&chain, &opts))
+    {
+        assert!(
+            out.warnings.iter().any(|w| w.contains("max_svg_depth")),
+            "{mode}: expected max_svg_depth warning, got {:?}",
+            out.warnings
+        );
+        let colors = fill_colors(&out.pdf);
+        assert!(
+            !colors.contains(&SAFE_COLOR),
+            "{mode}: over-depth SVG must be skipped"
+        );
+        assert!(colors.contains(&MARK_COLOR));
+    }
+
+    // 500 independent shallow copies of one element: depth is 3, well within 256.
+    let shallow_uses: String = (0..500)
+        .map(|i| format!("<use href='#s' x='{}'/>", i % 20))
+        .collect();
+    let shallow = format!(
+        "<svg xmlns='http://www.w3.org/2000/svg' width='20' height='20'>\
+           <defs><rect id='s' width='1' height='1' fill='#1F4E9C'/></defs>{shallow_uses}</svg>"
+    );
+    for (mode, out) in ["image", "inline"]
+        .into_iter()
+        .zip(render_both(&shallow, &opts))
+    {
+        assert!(
+            out.warnings.is_empty(),
+            "{mode}: independent shallow copies must not warn, got {:?}",
+            out.warnings
+        );
+        let colors = fill_colors(&out.pdf);
+        assert!(colors.contains(&SAFE_COLOR));
+        assert!(colors.contains(&MARK_COLOR));
+    }
+}
+
+#[test]
+fn use_exponential_expansion_is_refused_before_conversion() {
+    let mut defs = String::from("<g id='g0'><rect width='1' height='1' fill='#1F4E9C'/></g>");
+    for level in 1..=6 {
+        defs.push_str(&format!("<g id='g{level}'>"));
+        for _ in 0..10 {
+            defs.push_str(&format!("<use href='#g{}'/>", level - 1));
+        }
+        defs.push_str("</g>");
+    }
+    let svg = format!(
+        "<svg xmlns='http://www.w3.org/2000/svg' width='20' height='20'>\
+           <defs>{defs}</defs><use href='#g6'/></svg>"
+    );
+    let opts = RenderOptions::default();
+    for (mode, out) in ["image", "inline"]
+        .into_iter()
+        .zip(render_both(&svg, &opts))
+    {
+        assert!(
+            out.warnings
+                .iter()
+                .any(|w| w.contains("max_svg_use_elements")),
+            "{mode}: expected max_svg_use_elements warning, got {:?}",
+            out.warnings
+        );
+        let colors = fill_colors(&out.pdf);
+        assert!(
+            !colors.contains(&SAFE_COLOR),
+            "{mode}: bomb must be skipped"
+        );
+        assert!(colors.contains(&MARK_COLOR));
+    }
+}
+
+#[test]
+fn use_expansion_just_under_and_just_over_limit() {
+    // A <g id='b'> with 99 <g/> children = 100 elements.
+    // 1,000 <use href='#b'/> instantiates exactly 100,000 elements (at limit).
+    // Adding 1 more <use href='#r'/> of a 1-element <rect id='r'/> = 100,001 (1 over limit).
+    let inner = "<g/>".repeat(99);
+    let uses = "<use href='#b'/>".repeat(1_000);
+    let at_limit = format!(
+        "<svg xmlns='http://www.w3.org/2000/svg' width='20' height='20'>\
+           <defs><g id='b'>{inner}</g><rect id='r' width='5' height='5' fill='#1F4E9C'/></defs>\
+           {uses}<rect width='20' height='20' fill='#1F4E9C'/></svg>"
+    );
+    let over_limit = format!(
+        "<svg xmlns='http://www.w3.org/2000/svg' width='20' height='20'>\
+           <defs><g id='b'>{inner}</g><rect id='r' width='5' height='5' fill='#1F4E9C'/></defs>\
+           {uses}<use href='#r'/><rect width='20' height='20' fill='#1F4E9C'/></svg>"
+    );
+    let opts = RenderOptions::default();
+
+    let mut at_opts = opts.clone();
+    at_opts
+        .assets
+        .files
+        .insert("at.svg".into(), at_limit.into_bytes());
+    let at_out = render(&format!("<img src='at.svg'>{MARK}"), &at_opts).unwrap();
+    assert!(
+        at_out.warnings.is_empty(),
+        "at limit (100,000) must succeed without warnings: {:?}",
+        at_out.warnings
+    );
+    assert!(fill_colors(&at_out.pdf).contains(&SAFE_COLOR));
+
+    let mut over_opts = opts.clone();
+    over_opts
+        .assets
+        .files
+        .insert("over.svg".into(), over_limit.into_bytes());
+    let over_out = render(&format!("<img src='over.svg'>{MARK}"), &over_opts).unwrap();
+    assert!(
+        over_out
+            .warnings
+            .iter()
+            .any(|w| w.contains("max_svg_use_elements")),
+        "over limit (100,001) must warn with max_svg_use_elements: {:?}",
+        over_out.warnings
+    );
+    let colors = fill_colors(&over_out.pdf);
+    assert!(!colors.contains(&SAFE_COLOR));
+    assert!(colors.contains(&MARK_COLOR));
+}
+
+// ---------------------------------------------------------------------------
+// 4. Self-referencing and mutually-referencing resources (X5, §10.3)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn self_and_mutual_pattern_references_terminate_with_warning() {
+    let cases = [
+        (
+            "self-fill",
+            "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='20'>\
+               <defs><pattern id='p' width='10' height='10' patternUnits='userSpaceOnUse'>\
+                 <rect width='10' height='10' fill='url(#p)'/>\
+               </pattern></defs>\
+               <rect width='20' height='20' fill='url(#p)'/>\
+               <rect x='20' width='20' height='20' fill='#1F4E9C'/>\
+             </svg>",
+        ),
+        (
+            "self-href",
+            "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='20'>\
+               <defs><pattern id='p' href='#p' width='10' height='10'/></defs>\
+               <rect width='20' height='20' fill='url(#p)'/>\
+               <rect x='20' width='20' height='20' fill='#1F4E9C'/>\
+             </svg>",
+        ),
+        (
+            "mutual",
+            "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='20'>\
+               <defs>\
+                 <pattern id='p1' width='10' height='10' patternUnits='userSpaceOnUse'>\
+                   <rect width='10' height='10' fill='url(#p2)'/></pattern>\
+                 <pattern id='p2' width='10' height='10' patternUnits='userSpaceOnUse'>\
+                   <rect width='10' height='10' fill='url(#p1)'/></pattern>\
+               </defs>\
+               <rect width='20' height='20' fill='url(#p1)'/>\
+               <rect x='20' width='20' height='20' fill='#1F4E9C'/>\
+             </svg>",
+        ),
+    ];
+    let opts = RenderOptions::default();
+    for (label, svg) in cases {
+        let mut o = opts.clone();
+        o.assets
+            .files
+            .insert("p.svg".into(), svg.as_bytes().to_vec());
+        let out = render(&format!("<img src='p.svg'>{MARK}"), &o).unwrap();
+        assert!(
+            out.warnings.iter().any(|w| w.contains("cycle")),
+            "{label}: expected cycle warning, got {:?}",
+            out.warnings
+        );
+        assert!(fill_colors(&out.pdf).contains(&MARK_COLOR));
+    }
+}
+
+#[test]
+fn self_and_mutual_mask_references_terminate_with_warning() {
+    let cases = [
+        (
+            "self",
+            "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='20'>\
+               <defs><mask id='m' mask='url(#m)'><rect width='20' height='20' fill='white'/></mask></defs>\
+               <rect width='20' height='20' fill='#1F4E9C' mask='url(#m)'/>\
+             </svg>",
+        ),
+        (
+            "mutual",
+            "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='20'>\
+               <defs>\
+                 <mask id='m1'><rect width='20' height='20' fill='white' mask='url(#m2)'/></mask>\
+                 <mask id='m2'><rect width='20' height='20' fill='white' mask='url(#m1)'/></mask>\
+               </defs>\
+               <rect width='20' height='20' fill='#1F4E9C' mask='url(#m1)'/>\
+             </svg>",
+        ),
+    ];
+    let opts = RenderOptions::default();
+    for (label, svg) in cases {
+        let mut o = opts.clone();
+        o.assets
+            .files
+            .insert("m.svg".into(), svg.as_bytes().to_vec());
+        let out = render(&format!("<img src='m.svg'>{MARK}"), &o).unwrap();
+        assert!(
+            out.warnings.iter().any(|w| w.contains("cycle")),
+            "{label}: expected cycle warning, got {:?}",
+            out.warnings
+        );
+        assert!(fill_colors(&out.pdf).contains(&MARK_COLOR));
+    }
+}
+
+#[test]
+fn self_and_mutual_clip_path_references_terminate_with_warning() {
+    let cases = [
+        (
+            "self",
+            "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='20'>\
+               <defs><clipPath id='c' clip-path='url(#c)'><rect width='20' height='20'/></clipPath></defs>\
+               <rect width='20' height='20' fill='#1F4E9C' clip-path='url(#c)'/>\
+             </svg>",
+        ),
+        (
+            "mutual",
+            "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='20'>\
+               <defs>\
+                 <clipPath id='c1'><rect width='20' height='20' clip-path='url(#c2)'/></clipPath>\
+                 <clipPath id='c2'><rect width='20' height='20' clip-path='url(#c1)'/></clipPath>\
+               </defs>\
+               <rect width='20' height='20' fill='#1F4E9C' clip-path='url(#c1)'/>\
+             </svg>",
+        ),
+    ];
+    let opts = RenderOptions::default();
+    for (label, svg) in cases {
+        let mut o = opts.clone();
+        o.assets
+            .files
+            .insert("c.svg".into(), svg.as_bytes().to_vec());
+        let out = render(&format!("<img src='c.svg'>{MARK}"), &o).unwrap();
+        assert!(
+            out.warnings.iter().any(|w| w.contains("cycle")),
+            "{label}: expected cycle warning, got {:?}",
+            out.warnings
+        );
+        assert!(fill_colors(&out.pdf).contains(&MARK_COLOR));
+    }
+}
+
+#[test]
+fn self_and_mutual_filter_references_terminate_with_warning() {
+    let cases = [
+        (
+            "self-href",
+            "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='20'>\
+               <defs><filter id='f' href='#f'/></defs>\
+               <rect width='20' height='20' fill='#1F4E9C' filter='url(#f)'/>\
+             </svg>",
+        ),
+        (
+            "feimage-cycle",
+            "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='20'>\
+               <defs><filter id='f'><feImage href='#target'/></filter></defs>\
+               <g id='target' filter='url(#f)'><rect width='20' height='20' fill='#1F4E9C'/></g>\
+             </svg>",
+        ),
+    ];
+    let opts = RenderOptions::default();
+    for (label, svg) in cases {
+        let mut o = opts.clone();
+        o.assets
+            .files
+            .insert("f.svg".into(), svg.as_bytes().to_vec());
+        let out = render(&format!("<img src='f.svg'>{MARK}"), &o).unwrap();
+        assert!(
+            out.warnings.iter().any(|w| w.contains("cycle")),
+            "{label}: expected cycle warning, got {:?}",
+            out.warnings
+        );
+        assert!(fill_colors(&out.pdf).contains(&MARK_COLOR));
+    }
+}
+
+#[test]
+fn self_and_mutual_gradient_references_terminate_with_warning() {
+    let cases = [
+        (
+            "linear-self",
+            "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='20'>\
+               <defs><linearGradient id='g' href='#g'/></defs>\
+               <rect width='20' height='20' fill='url(#g)'/>\
+               <rect x='20' width='20' height='20' fill='#1F4E9C'/>\
+             </svg>",
+        ),
+        (
+            "radial-mutual",
+            "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='20'>\
+               <defs>\
+                 <radialGradient id='g1' href='#g2'/>\
+                 <radialGradient id='g2' href='#g1'/>\
+               </defs>\
+               <rect width='20' height='20' fill='url(#g1)'/>\
+               <rect x='20' width='20' height='20' fill='#1F4E9C'/>\
+             </svg>",
+        ),
+    ];
+    let opts = RenderOptions::default();
+    for (label, svg) in cases {
+        let mut o = opts.clone();
+        o.assets
+            .files
+            .insert("g.svg".into(), svg.as_bytes().to_vec());
+        let out = render(&format!("<img src='g.svg'>{MARK}"), &o).unwrap();
+        assert!(
+            out.warnings.iter().any(|w| w.contains("cycle")),
+            "{label}: expected cycle warning, got {:?}",
+            out.warnings
+        );
+        assert!(fill_colors(&out.pdf).contains(&MARK_COLOR));
+    }
+}
+
+#[test]
+fn self_and_mutual_marker_references_terminate_with_warning() {
+    let svg = "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='20'>\
+                 <defs><marker id='mk' markerWidth='4' markerHeight='4'>\
+                   <path d='M0 0 L4 4' stroke='black' marker-start='url(#mk)'/>\
+                 </marker></defs>\
+                 <path d='M0 10 L20 10' stroke='black' marker-start='url(#mk)'/>\
+                 <rect x='20' width='20' height='20' fill='#1F4E9C'/>\
+               </svg>";
+    let mut o = RenderOptions::default();
+    o.assets
+        .files
+        .insert("mk.svg".into(), svg.as_bytes().to_vec());
+    let out = render(&format!("<img src='mk.svg'>{MARK}"), &o).unwrap();
+    assert!(
+        out.warnings.iter().any(|w| w.contains("cycle")),
+        "expected cycle warning for marker, got {:?}",
+        out.warnings
+    );
+    assert!(fill_colors(&out.pdf).contains(&MARK_COLOR));
+}
+
+// ---------------------------------------------------------------------------
+// 5. Path-segment limit after <use>, <marker>, and <pattern> repetition
+// ---------------------------------------------------------------------------
+
+#[test]
+fn path_segments_multiplied_by_use_are_refused_before_conversion() {
+    // 2,000 segments in one path × 1,100 <use> = 2,202,000 > 2,000,000.
+    // Note: use count is only 1,100 (well under max_svg_use_elements = 100,000).
+    let path = "l1 1".repeat(2_000);
+    let uses = "<use href='#p'/>".repeat(1_100);
+    let svg = format!(
+        "<svg xmlns='http://www.w3.org/2000/svg' width='20' height='20'>\
+           <defs><path id='p' d='M0 0{path}' fill='none' stroke='#1F4E9C'/></defs>\
+           {uses}<rect width='20' height='20' fill='#1F4E9C'/></svg>"
+    );
+    let mut opts = RenderOptions::default();
+    opts.assets
+        .files
+        .insert("use-seg.svg".into(), svg.into_bytes());
+    let out = render(&format!("<img src='use-seg.svg'>{MARK}"), &opts).unwrap();
+    assert!(
+        out.warnings
+            .iter()
+            .any(|w| w.contains("max_svg_path_segments")),
+        "expected max_svg_path_segments warning, got {:?}",
+        out.warnings
+    );
+    let colors = fill_colors(&out.pdf);
+    assert!(!colors.contains(&SAFE_COLOR));
+    assert!(colors.contains(&MARK_COLOR));
+}
+
+#[test]
+fn path_segments_multiplied_by_marker_are_refused_before_conversion() {
+    // Marker with 1,500 segments placed via marker-mid on a path with 1,500 vertices
+    // = > 2,250,000 segments > 2,000,000.
+    let marker_path = "l1 0".repeat(1_500);
+    let host_path = "l1 1".repeat(1_500);
+    let svg = format!(
+        "<svg xmlns='http://www.w3.org/2000/svg' width='20' height='20'>\
+           <defs><marker id='m' markerWidth='4' markerHeight='4'>\
+             <path d='M0 0{marker_path}' stroke='black'/></marker></defs>\
+           <path d='M0 0{host_path}' fill='none' stroke='black' marker-mid='url(#m)'/>\
+           <rect width='20' height='20' fill='#1F4E9C'/></svg>"
+    );
+    let mut opts = RenderOptions::default();
+    opts.assets
+        .files
+        .insert("mk-seg.svg".into(), svg.into_bytes());
+    let out = render(&format!("<img src='mk-seg.svg'>{MARK}"), &opts).unwrap();
+    assert!(
+        out.warnings
+            .iter()
+            .any(|w| w.contains("max_svg_path_segments")),
+        "expected max_svg_path_segments warning for marker repetition, got {:?}",
+        out.warnings
+    );
+    let colors = fill_colors(&out.pdf);
+    assert!(!colors.contains(&SAFE_COLOR));
+    assert!(colors.contains(&MARK_COLOR));
+}
+
+#[test]
+fn path_segments_multiplied_by_pattern_are_refused_before_conversion() {
+    // Pattern with 2,000 segments referenced by 1,100 shapes = > 2,200,000 segments > 2,000,000.
+    let pat_path = "l1 0".repeat(2_000);
+    let rects = "<rect width='5' height='5' fill='url(#pat)'/>".repeat(1_100);
+    let svg = format!(
+        "<svg xmlns='http://www.w3.org/2000/svg' width='20' height='20'>\
+           <defs><pattern id='pat' width='10' height='10' patternUnits='userSpaceOnUse'>\
+             <path d='M0 0{pat_path}' stroke='black'/></pattern></defs>\
+           {rects}<rect width='20' height='20' fill='#1F4E9C'/></svg>"
+    );
+    let mut opts = RenderOptions::default();
+    opts.assets
+        .files
+        .insert("pat-seg.svg".into(), svg.into_bytes());
+    let out = render(&format!("<img src='pat-seg.svg'>{MARK}"), &opts).unwrap();
+    assert!(
+        out.warnings
+            .iter()
+            .any(|w| w.contains("max_svg_path_segments")),
+        "expected max_svg_path_segments warning for pattern repetition, got {:?}",
+        out.warnings
+    );
+    let colors = fill_colors(&out.pdf);
+    assert!(!colors.contains(&SAFE_COLOR));
+    assert!(colors.contains(&MARK_COLOR));
+}
+
+// ---------------------------------------------------------------------------
+// 6. <script>, on* handlers, and zero PDF actions (X9, X10, §10.3)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn script_element_is_inert_and_absent_from_pdf() {
+    let svg = "<svg xmlns='http://www.w3.org/2000/svg' width='20' height='20'>\
+                 <script>SENTINEL_SCRIPT_PAYLOAD_98765()</script>\
+                 <rect width='20' height='20' fill='#1F4E9C'/>\
+               </svg>";
+    let opts = RenderOptions::default();
+    for (mode, out) in ["image", "inline"].into_iter().zip(render_both(svg, &opts)) {
+        assert!(
+            out.warnings.iter().any(|w| w.contains("<script>")),
+            "{mode}: expected <script> warning, got {:?}",
+            out.warnings
+        );
+        assert!(
+            find_pdf_actions(&out.pdf).is_empty(),
+            "{mode}: PDF must contain no actions"
+        );
+        assert!(
+            !pdf_contains_text(&out.pdf, "SENTINEL_SCRIPT_PAYLOAD_98765"),
+            "{mode}: script payload must not appear in PDF"
+        );
+        assert!(
+            !pdf_contains_text(&out.pdf, "<script"),
+            "{mode}: <script tag must not appear in PDF"
+        );
+        let colors = fill_colors(&out.pdf);
+        assert!(colors.contains(&SAFE_COLOR));
+        assert!(colors.contains(&MARK_COLOR));
+    }
+}
+
+#[test]
+fn event_handler_attributes_are_inert_and_absent_from_pdf() {
+    let svg = "<svg xmlns='http://www.w3.org/2000/svg' width='20' height='20' \
+                    onload='SENTINEL_ONLOAD_111()'>\
+                 <rect width='20' height='20' fill='#1F4E9C' \
+                       onclick='SENTINEL_ONCLICK_222()' onmouseover='SENTINEL_ONOVER_333()'/>\
+               </svg>";
+    let opts = RenderOptions::default();
+    for (mode, out) in ["image", "inline"].into_iter().zip(render_both(svg, &opts)) {
+        assert!(
+            out.warnings
+                .iter()
+                .any(|w| w.contains("onload") || w.contains("onclick")),
+            "{mode}: expected event handler warning, got {:?}",
+            out.warnings
+        );
+        assert!(find_pdf_actions(&out.pdf).is_empty());
+        for marker in [
+            "SENTINEL_ONLOAD_111",
+            "SENTINEL_ONCLICK_222",
+            "SENTINEL_ONOVER_333",
+        ] {
+            assert!(
+                !pdf_contains_text(&out.pdf, marker),
+                "{mode}: handler marker {marker} must not appear in PDF"
+            );
+        }
+        let colors = fill_colors(&out.pdf);
+        assert!(colors.contains(&SAFE_COLOR));
+        assert!(colors.contains(&MARK_COLOR));
+    }
+}
+
+#[test]
+fn same_document_svg_link_emits_no_pdf_actions() {
+    let svg = "<svg xmlns='http://www.w3.org/2000/svg' width='20' height='20'>\
+                 <a href='#local'><rect id='local' width='20' height='20' fill='#1F4E9C'/></a>\
+               </svg>";
+    let opts = RenderOptions::default();
+    for (mode, out) in ["image", "inline"].into_iter().zip(render_both(svg, &opts)) {
+        assert!(
+            find_pdf_actions(&out.pdf).is_empty(),
+            "{mode}: SVG <a> must emit zero PDF actions"
+        );
+        let colors = fill_colors(&out.pdf);
+        assert!(colors.contains(&SAFE_COLOR));
+        assert!(colors.contains(&MARK_COLOR));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 7. <foreignObject> in SVG image and inline <svg> (item 6, §10.3)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn foreign_object_in_svg_image_is_not_drawn_and_cannot_restyle_siblings() {
+    let svg = "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='20'>\
+                 <foreignObject width='20' height='20'>\
+                   <div xmlns='http://www.w3.org/1999/xhtml'>\
+                     <style>rect { fill: #DD2211 !important; }</style>\
+                     <p style='background:#DD2211'>FOREIGN_HIDDEN_TEXT</p>\
+                   </div>\
+                 </foreignObject>\
+                 <rect x='20' width='20' height='20' fill='#1F4E9C'/>\
+               </svg>";
+    let mut opts = RenderOptions::default();
+    opts.assets
+        .files
+        .insert("fo.svg".into(), svg.as_bytes().to_vec());
+    let out = render(&format!("<img src='fo.svg'>{MARK}"), &opts).unwrap();
+    assert!(
+        out.warnings.iter().any(|w| w.contains("<foreignObject>")),
+        "expected <foreignObject> warning, got {:?}",
+        out.warnings
+    );
+    let colors = fill_colors(&out.pdf);
+    assert!(
+        !colors.contains(&UNSAFE_COLOR),
+        "style inside <foreignObject> must not restyle sibling <rect>"
+    );
+    assert!(
+        !pdf_contains_text(&out.pdf, "FOREIGN_HIDDEN_TEXT"),
+        "<foreignObject> HTML text must not appear in PDF"
+    );
+    assert!(colors.contains(&SAFE_COLOR));
+    assert!(colors.contains(&MARK_COLOR));
+}
+
+#[test]
+fn foreign_object_in_inline_svg_has_no_host_page_effects() {
+    let server = ProbeServer::start();
+    let opts = server.allow_options();
+    let leak_css = format!("http://127.0.0.1:{}/leak.css", server.port);
+    let leak_img = format!("http://127.0.0.1:{}/leak.png", server.port);
+    let leak_has = format!("http://127.0.0.1:{}/has.png", server.port);
+
+    // 1. Title, bookmarks, links/anchors, image maps, styles, writing-mode, and :has()
+    let html = format!(
+        "<!doctype html><html><head>\
+           <style>\
+             body:has(.foreign-marker) #has-probe {{ background: #DD2211; background-image: url('{leak_has}'); }}\
+             #has-probe {{ width: 10px; height: 10px; }}\
+           </style>\
+         </head><body>\
+           <svg width='40' height='20'>\
+             <foreignObject width='20' height='20'>\
+               <title>HIJACKED_TITLE</title>\
+               <base href='http://127.0.0.1:{port}/'>\
+               <link rel='stylesheet' href='{leak_css}'>\
+               <style>body {{ background: #DD2211 !important; }}</style>\
+               <h1 style='writing-mode: vertical-rl'>HIJACKED_BOOKMARK</h1>\
+               <div class='foreign-marker' id='anchor-target'>FOREIGN_TEXT</div>\
+               <a href='https://example.invalid/foreign-link'>LINK</a>\
+               <img src='{leak_img}'>\
+               <map name='m'><area shape='rect' coords='0,0,20,20' href='https://example.invalid/area'></map>\
+             </foreignObject>\
+             <rect x='20' width='20' height='20' fill='#1F4E9C'/>\
+           </svg>\
+           <div id='has-probe'></div>\
+           <img src='{DATA_PNG}' width='20' height='20' usemap='#m'>\
+           {MARK}\
+         </body></html>",
+        port = server.port,
+    );
+    let out = render(&html, &opts).unwrap();
+    assert!(
+        out.warnings.iter().any(|w| w.contains("<foreignObject>")),
+        "expected <foreignObject> warning, got {:?}",
+        out.warnings
+    );
+    assert_eq!(
+        server.hits(),
+        0,
+        "nothing inside <foreignObject> or :has(.foreign-marker) may trigger network requests"
+    );
+    assert_eq!(
+        pdf_title(&out.pdf),
+        None,
+        "<title> inside <foreignObject> must not set PDF /Title"
+    );
+    assert!(
+        !pdf_has_outlines(&out.pdf),
+        "<h1> inside <foreignObject> must not create PDF bookmarks"
+    );
+    assert!(
+        find_pdf_actions(&out.pdf).is_empty(),
+        "<a> and <map><area> inside <foreignObject> must not create PDF links"
+    );
+    let colors = fill_colors(&out.pdf);
+    assert!(
+        !colors.contains(&UNSAFE_COLOR),
+        "<style> and :has(.foreign-marker) inside <foreignObject> must not paint host elements"
+    );
+    assert!(colors.contains(&SAFE_COLOR));
+    assert!(colors.contains(&MARK_COLOR));
+}
+
+#[test]
+fn foreign_object_in_inline_svg_cannot_affect_host_forms() {
+    // Host radio 'r1' is checked; a second checked radio of the same name inside <foreignObject>
+    // must NOT uncheck 'r1'. An invalid required input inside <foreignObject> inside a host
+    // <form> must NOT make the host <form> match :invalid.
+    let html = "<!doctype html><html><head><style>\
+                  input#r1:checked { background: #1F4E9C; width: 10px; height: 10px; appearance: none; }\
+                  input#r1:not(:checked) { background: #DD2211; width: 10px; height: 10px; appearance: none; }\
+                  form#f:invalid { background: #DD2211; }\
+                  form#f:valid { background: #1F4E9C; }\
+                  button#b1:default { background: #1F4E9C; }\
+                  button#b1:not(:default) { background: #DD2211; }\
+                </style></head><body>\
+                  <form id='f'>\
+                    <input id='r1' type='radio' name='grp' checked>\
+                    <svg width='20' height='20'>\
+                      <foreignObject width='20' height='20'>\
+                        <button type='submit' form='f'>HIJACK_DEFAULT</button>\
+                        <input type='radio' name='grp' checked>\
+                        <input required>\
+                      </foreignObject>\
+                    </svg>\
+                    <button id='b1' type='submit'>OK</button>\
+                  </form>\
+                </body></html>";
+    let out = render(&format!("{html}{MARK}"), &RenderOptions::default()).unwrap();
+    assert!(
+        out.warnings.iter().any(|w| w.contains("<foreignObject>")),
+        "expected <foreignObject> warning, got {:?}",
+        out.warnings
+    );
+    let colors = fill_colors(&out.pdf);
+    assert!(
+        !colors.contains(&UNSAFE_COLOR),
+        "form controls inside <foreignObject> must not alter host radio/default/validity state"
+    );
+    assert!(colors.contains(&SAFE_COLOR));
+    assert!(colors.contains(&MARK_COLOR));
+}
+
+// ---------------------------------------------------------------------------
+// 8. Positive controls: ordinary SVG drawings still work
+// ---------------------------------------------------------------------------
+
+#[test]
+fn ordinary_same_document_references_and_data_png_still_work() {
+    let uses: String = (0..100)
+        .map(|i| {
+            format!(
+                "<use href='#sym' x='{}' y='{}' width='4' height='4'/>",
+                (i % 10) * 5,
+                (i / 10) * 5
+            )
+        })
+        .collect();
+    let svg = format!(
+        "<svg xmlns='http://www.w3.org/2000/svg' width='120' height='60'>\
+           <defs>\
+             <symbol id='sym' viewBox='0 0 4 4'><rect width='4' height='4' fill='#1F4E9C'/></symbol>\
+             <linearGradient id='grad'><stop offset='0' stop-color='#1F4E9C'/><stop offset='1' stop-color='#123456'/></linearGradient>\
+             <pattern id='pat' width='5' height='5' patternUnits='userSpaceOnUse'>\
+               <rect width='5' height='5' fill='#1F4E9C'/></pattern>\
+           </defs>\
+           {uses}\
+           <rect x='60' y='0' width='20' height='20' fill='url(#grad)'/>\
+           <rect x='85' y='0' width='20' height='20' fill='url(#pat)'/>\
+           <image href='{DATA_PNG}' x='60' y='25' width='20' height='20'/>\
+         </svg>"
+    );
+    let opts = RenderOptions::default();
+    for (mode, out) in ["image", "inline"]
+        .into_iter()
+        .zip(render_both(&svg, &opts))
+    {
+        assert!(
+            out.warnings.is_empty(),
+            "{mode}: ordinary SVG must produce zero warnings, got {:?}",
+            out.warnings
+        );
+        assert!(
+            image_count(&out.pdf) >= 1,
+            "{mode}: ordinary SVG with gradient/pattern/data-PNG must render"
+        );
+        assert!(fill_colors(&out.pdf).contains(&MARK_COLOR));
+    }
+}
