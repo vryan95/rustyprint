@@ -188,8 +188,55 @@ impl Growth {
                 self.font_relative = self.font_relative.max(n.abs());
             }
             // A named size such as `xx-large`, or what cannot be read: at most three steps
-            // of a fifth larger.
-            None => self.relative = self.relative.max(MAX_NAMED_GROWTH),
+            // of a fifth larger, or any number in it, wherever it is.
+            None => {
+                self.relative = self.relative.max(MAX_NAMED_GROWTH);
+                self.any_number(value);
+            }
+        }
+    }
+
+    /// Adds every number in `text` as a length, in the unit that starts what follows it,
+    /// whatever comes before it. A number is read from every place one can start, inside a
+    /// longer one too, so how the text is split into terms does not matter. A run of the
+    /// characters numbers are made of longer than [`MAX_NUMBER_RUN`] counts as infinite,
+    /// which keeps the reading linear in the length of the text.
+    fn any_number(&mut self, text: &str) {
+        let is_number_char =
+            |c: char| c.is_ascii_digit() || matches!(c, '.' | '+' | '-' | 'e' | 'E');
+        if text
+            .split(|c| !is_number_char(c))
+            .any(|run| run.len() > MAX_NUMBER_RUN)
+        {
+            self.relative = f64::INFINITY;
+            self.font_relative = f64::INFINITY;
+            return;
+        }
+        let bytes = text.as_bytes();
+        for at in 0..bytes.len() {
+            let end = number_end(bytes, at);
+            if end == at {
+                continue;
+            }
+            // Infinite past the largest float, which is bounded as the largest size.
+            let number = text
+                .get(at..end)
+                .and_then(|number| number.parse::<f64>().ok())
+                .map_or(f64::INFINITY, f64::abs);
+            let unit = bytes.get(end..).unwrap_or_default();
+            let unit_is = |name: &str| {
+                unit.get(..name.len())
+                    .is_some_and(|start| start.eq_ignore_ascii_case(name.as_bytes()))
+            };
+            if unit_is("%") {
+                self.relative = self.relative.max(number / 100.0);
+            } else if unit_is("em") || unit_is("ex") || unit_is("rem") {
+                self.relative = self.relative.max(number);
+                self.font_relative = self.font_relative.max(number);
+            } else {
+                // An absolute unit, or none: the library reads the number alone as pixels.
+                self.absolute(number);
+            }
         }
     }
 
@@ -207,20 +254,38 @@ impl Growth {
 /// steps of a fifth larger.
 const MAX_NAMED_GROWTH: f64 = 1.2 * 1.2 * 1.2;
 
+/// The longest run of the characters numbers are made of that [`Growth::any_number`] reads.
+const MAX_NUMBER_RUN: usize = 128;
+
 /// Adds the font sizes set in CSS declarations to `font`: those of `font-size` and of the
-/// `font` shorthand, where every number counts, as any may be the size.
+/// `font` shorthand.
+///
+/// The value of a `font` shorthand is not split into terms to find its size, which the
+/// library may read from text written in more ways than one: any shorthand counts as the
+/// largest named size, and every number in it counts too, as any may be the size. A
+/// `font-size` value counts as its length if it is all a number and a known unit, and
+/// otherwise in the same way as a shorthand.
 ///
 /// The CSS parser skips comments between the name, the colon and the terms of a value, so
-/// they are skipped here too, wherever they are. Every place the text could hold such a
-/// declaration counts, inside a comment or a string as well: counting one the library does
-/// not read only makes the bound larger.
+/// they are skipped here too. Every place the text could hold such a declaration counts,
+/// inside a comment or a string as well: counting one the library does not read only makes
+/// the bound larger.
 fn font_sizes(css: &str, font: &mut Growth) {
     let mut rest = css;
     while let Some(at) = rest.find("font") {
         rest = rest.get(at + "font".len()..).unwrap_or_default();
-        let name_end = rest.strip_prefix("-size").unwrap_or(rest);
+        let (shorthand, name_end) = match rest.strip_prefix("-size") {
+            Some(after) => (false, after),
+            None => (true, rest),
+        };
         if let Some(value) = skip_blanks(name_end).strip_prefix(':') {
-            font_size_terms(value, font);
+            let value = declared_value(skip_blanks(value));
+            if shorthand {
+                font.relative = font.relative.max(MAX_NAMED_GROWTH);
+                font.any_number(value);
+            } else {
+                font.add_length(value);
+            }
         }
     }
 }
@@ -239,63 +304,26 @@ fn skip_blanks(css: &str) -> &str {
     rest
 }
 
-/// Adds the font sizes the terms of the value `value` can set to `font`. The value ends
-/// where the CSS parser ends it at the latest: at a `;`, a `}` or a `!` outside a comment.
-/// Terms are split at white space, slashes, commas and comments, each of which the size
-/// can only end at.
-fn font_size_terms(value: &str, font: &mut Growth) {
-    let is_end = |c: char| c.is_ascii_whitespace() || matches!(c, '/' | ',' | ';' | '}' | '!');
-    let mut rest = value;
-    loop {
-        rest = skip_blanks(rest);
-        match rest.chars().next() {
-            None | Some(';' | '}' | '!') => break,
-            Some('/' | ',') => rest = rest.get(1..).unwrap_or_default(),
-            Some(_) => {
-                let (term, after) = rest.split_at(rest.find(is_end).unwrap_or(rest.len()));
-                font_size_term(term, font);
-                rest = after;
+/// The start of `value` up to where the CSS parser ends a declaration's value at the
+/// latest: a `;`, a `}` or a `!` outside a comment. A string or a function holding one of
+/// them may carry the value further, but the size comes before any string or function in
+/// a value the library takes as a font size.
+fn declared_value(value: &str) -> &str {
+    let bytes = value.as_bytes();
+    let mut i = 0;
+    while let Some(&byte) = bytes.get(i) {
+        match byte {
+            b';' | b'}' | b'!' => break,
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                i = value
+                    .get(i + 2..)
+                    .and_then(|comment| comment.find("*/"))
+                    .map_or(bytes.len(), |end| i + 2 + end + 2);
             }
+            _ => i += 1,
         }
     }
-}
-
-/// Adds the font size the term `term` can set to `font`: a number, read as far as the
-/// library reads one, in the unit that starts what follows it, or none; or a named size.
-fn font_size_term(term: &str, font: &mut Growth) {
-    let end = number_end(term.as_bytes(), 0);
-    if end == 0 {
-        if matches!(
-            term,
-            "xx-small"
-                | "x-small"
-                | "small"
-                | "medium"
-                | "large"
-                | "x-large"
-                | "xx-large"
-                | "larger"
-                | "smaller"
-        ) {
-            font.relative = font.relative.max(MAX_NAMED_GROWTH);
-        }
-        return;
-    }
-    // Infinite past the largest float, which is bounded as the largest size.
-    let number = term
-        .get(..end)
-        .and_then(|number| number.parse::<f64>().ok())
-        .map_or(f64::INFINITY, f64::abs);
-    let unit = term.get(end..).unwrap_or_default().to_ascii_lowercase();
-    if unit.starts_with('%') {
-        font.relative = font.relative.max(number / 100.0);
-    } else if unit.starts_with("em") || unit.starts_with("ex") || unit.starts_with("rem") {
-        font.relative = font.relative.max(number);
-        font.font_relative = font.font_relative.max(number);
-    } else {
-        // An absolute unit, or none: the library reads the number alone as pixels.
-        font.absolute(number);
-    }
+    value.get(..i).unwrap_or(value)
 }
 
 /// A length as written: a number and what it is relative to.
@@ -768,21 +796,69 @@ mod tests {
     fn named_font_sizes_grow_as_much_as_the_library_grows_them() {
         // `xx-large` is the font size it is in made larger by a fifth three times over, at
         // each level of nesting.
-        for (open, close) in [
-            ("<g font-size='xx-large'>", "</g>"),
-            ("<g style='font-size:xx-large'>", "</g>"),
-            ("<g style='font:xx-large serif'>", "</g>"),
+        // The size may be written directly against the family, with nothing between them.
+        for (sheet, open) in [
+            ("", "<g font-size='xx-large'>"),
+            ("", "<g style='font-size:xx-large'>"),
+            ("", "<g style='font:xx-large serif'>"),
+            ("", "<g style='font:xx-large\"serif\"'>"),
+            ("", "<g style='font:italic xx-large\"serif\"'>"),
+            ("<style>g{font:xx-large\"serif\"}</style>", "<g>"),
+            ("<style>g{font:bold xx-large'serif'}</style>", "<g>"),
         ] {
             let svg = format!(
                 "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 1e30 1e30' width='10' \
-                 height='10' stroke='black'>{}<circle r='1e20em'/>{}</svg>",
+                 height='10' stroke='black'>{sheet}{}<circle r='1e20em'/>{}</svg>",
                 open.repeat(40),
-                close.repeat(40)
+                "</g>".repeat(40)
             );
             let counted = segments_of(&svg);
             let read = segments_read(&svg);
-            assert!(counted >= read, "{open}: counted {counted}, read {read}");
+            assert!(
+                counted >= read,
+                "{sheet}{open}: counted {counted}, read {read}"
+            );
         }
+    }
+
+    #[test]
+    fn font_values_count_every_number_and_named_size_however_they_are_written() {
+        // What the size of a `font` shorthand or a `font-size` declaration may be, whatever
+        // separates it from what is next to it.
+        let bound = |css: &str| {
+            let mut font = Growth::new(16.0);
+            font_sizes(css, &mut font);
+            font.bound(0, MAX_RADIUS)
+        };
+        for css in [
+            "font:1e20px\"serif\"",
+            "font:bold 1e20px'serif'",
+            "font:x1e20px",
+            "font:0.1e21px",
+            "font-size:1e20px/**/",
+            "font-size:a1e20",
+            "font-size : 1e20px!important",
+        ] {
+            assert!(bound(css) >= 1e20, "{css}: {}", bound(css));
+        }
+        for css in [
+            "font:xx-large\"serif\"",
+            "font:larger",
+            "font:anything",
+            "font-size:xx-large",
+            "font-size:XX-LARGE",
+        ] {
+            assert!(
+                bound(css) >= 16.0 * MAX_NAMED_GROWTH,
+                "{css}: {}",
+                bound(css)
+            );
+        }
+        // A length read as a whole is taken as it is.
+        assert_eq!(bound("font-size:12px"), 12.0 * MAX_UNIT);
+        // A run of number characters too long to read every number in counts as infinite.
+        let long = format!("font:{}px serif", "1".repeat(MAX_NUMBER_RUN + 1));
+        assert_eq!(bound(&long), MAX_RADIUS);
     }
 
     #[test]
