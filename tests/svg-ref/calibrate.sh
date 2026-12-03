@@ -38,7 +38,7 @@ echo "| case | expected | result | bad_frac | win8_max | t_flat | t_edge | ink_m
 echo "|---|---|---|---|---|---|---|---|---|---|"
 for svg in "$here"/calibration/base/*.svg; do
   name="$(basename "$svg" .svg)"
-  "$here/render.sh" "$svg" "$out/$name.ref.png" 400 300 2>/dev/null
+  "$here/render.sh" "$svg" "$out/$name.ref.png" 400 300
   "$here/candidate.sh" "$svg" "$out/$name.cand.png" 200 150
   line="$("$compare" "$out/$name.ref.png" "$out/$name.cand.png" --diff "$out/$name.diff.png" || true)"
   row "$name" pass "$line"

@@ -23,9 +23,11 @@ It does not honour `@font-face` with a `data:` source; it does follow `direction
 exactly its CSS size with no margin, renders the PDF with the engine's CLI and rasterises it with
 `pdftoppm` at 768 dpi (`SUPERSAMPLE=4`). Each 4×4 block is averaged back to one pixel by the
 comparison tool, giving 192 dpi: 2 device pixels per CSS pixel, the reference's grid. Poppler
-snaps strokes, rectangle edges and image bounds to whole pixels; rasterising at 192 dpi directly
-moves them by up to half a device pixel, which hides the removal of one of two adjacent
-1-device-pixel strokes. At 768 dpi the snapping is an eighth of a device pixel.
+snaps strokes to whole pixels and widens thinner ones to one pixel (both backends); its Splash
+backend, used by `pdftoppm`, also snaps rectangle fill edges and misplaces scaled images.
+Rasterising at 192 dpi directly moves strokes by up to half a device pixel, which hides the
+removal of one of two adjacent 1-device-pixel strokes. At 768 dpi the snapping is at most an
+eighth of a device pixel, and only strokes under a quarter of a device pixel are widened.
 
 ## Metric and tolerance
 
@@ -75,5 +77,6 @@ Measured on librsvg 2.62.4 and Poppler 26.04 (`pdftoppm`, 4× supersampling):
 Margins: flat threshold 10 against healthy ≤ 1 and a 20-level fill shift; edge threshold 48
 against healthy ≤ 16 (≤ 10 in the calibration set) and ≥ 182 for a missing stroke, mirrored group
 or moved label; ink ratio 0.20 against healthy ≤ 0.111 and ≥ 0.298 for a removed stroke.
-Filtered content is the exception: the two renderers' blurs differ, giving an ink ratio of 0.194
-on `capability/filter-blend.svg`, so the ink check has no margin there.
+Two exceptions have no ink-check margin: filtered content, where the two renderers' blurs differ
+(ink ratio 0.194 on `capability/filter-blend.svg`), and strokes under a quarter of a device pixel
+wide, which Poppler widens (0.194 for a 0.125-device-pixel stroke).
