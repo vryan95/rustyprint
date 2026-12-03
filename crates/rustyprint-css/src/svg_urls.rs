@@ -66,7 +66,33 @@ fn read_url_function(parser: &mut Parser<'_>) -> Option<String> {
         match token {
             Token::WhiteSpace(_) | Token::Comment(_) => continue,
             Token::QuotedString(s) | Token::UnquotedUrl(s) => return Some(s.trim().to_owned()),
-            _ => return None,
+            Token::Ident(_)
+            | Token::AtKeyword(_)
+            | Token::Hash(_)
+            | Token::IDHash(_)
+            | Token::Delim(_)
+            | Token::Number { .. }
+            | Token::Percentage { .. }
+            | Token::Dimension { .. }
+            | Token::Colon
+            | Token::Semicolon
+            | Token::Comma
+            | Token::IncludeMatch
+            | Token::DashMatch
+            | Token::PrefixMatch
+            | Token::SuffixMatch
+            | Token::SubstringMatch
+            | Token::CDO
+            | Token::CDC
+            | Token::Function(_)
+            | Token::ParenthesisBlock
+            | Token::SquareBracketBlock
+            | Token::CurlyBracketBlock
+            | Token::BadUrl(_)
+            | Token::BadString(_)
+            | Token::CloseParenthesis
+            | Token::CloseSquareBracket
+            | Token::CloseCurlyBracket => return None,
         }
     }
     None
@@ -205,7 +231,27 @@ fn scan_tokens(
                     Ok::<(), cssparser::ParseError<()>>(())
                 });
             }
-            _ => {}
+            Token::QuotedString(_)
+            | Token::Hash(_)
+            | Token::IDHash(_)
+            | Token::Delim(_)
+            | Token::Number { .. }
+            | Token::Percentage { .. }
+            | Token::Dimension { .. }
+            | Token::WhiteSpace(_)
+            | Token::Comment(_)
+            | Token::Comma
+            | Token::IncludeMatch
+            | Token::DashMatch
+            | Token::PrefixMatch
+            | Token::SuffixMatch
+            | Token::SubstringMatch
+            | Token::CDO
+            | Token::CDC
+            | Token::BadString(_)
+            | Token::CloseParenthesis
+            | Token::CloseSquareBracket
+            | Token::CloseCurlyBracket => {}
         }
     }
 }
