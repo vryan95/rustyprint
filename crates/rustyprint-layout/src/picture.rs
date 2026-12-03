@@ -20,14 +20,13 @@ use crate::paginate::LaidPage;
 use crate::svg::SvgPicture;
 
 /// The image types `image-set()` options may name and that can be decoded.
-const SUPPORTED_TYPES: [&str; 7] = [
+const SUPPORTED_TYPES: [&str; 6] = [
     "image/png",
     "image/jpeg",
     "image/gif",
     "image/webp",
     "image/bmp",
     "image/x-bmp",
-    "image/svg+xml",
 ];
 
 /// An image ready to paint.
