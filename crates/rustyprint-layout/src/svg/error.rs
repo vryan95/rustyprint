@@ -114,6 +114,14 @@ impl SvgLimit {
             Self::EntityNames => format!(
                 "the SVG's entity declarations take more than the limit of {max} bytes of names"
             ),
+            Self::StyleOperations => format!(
+                "the SVG's style sheets would take more operations to match against its \
+                 elements than the limit of {max}"
+            ),
+            Self::StyleComments => format!(
+                "a selector in the SVG's style sheets chains more comments than the limit of \
+                 {max}"
+            ),
             Self::StyleChecks => format!(
                 "the SVG's style sheets would be checked against its elements more times than \
                  the limit of {max}"

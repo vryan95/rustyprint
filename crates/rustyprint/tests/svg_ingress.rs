@@ -745,6 +745,35 @@ fn a_small_style_sheet_with_descendant_selectors_is_drawn() {
     assert_drawn(&render_asset("styled.svg", file.as_bytes()));
 }
 
+#[test]
+fn class_rules_looked_up_through_a_crowded_element_are_refused() {
+    // Few tests by number, but each looks `class` up through 10,000 attributes.
+    let rules = ".x{fill:red}".repeat(20_000);
+    let attributes: String = (0..10_000).map(|i| format!(" a{i:05}=''")).collect();
+    let file = svg(&format!("<style>{rules}</style><g{attributes}/>"));
+    assert_refused(
+        &render_asset("crowded.svg", file.as_bytes()),
+        "could not decode image `crowded.svg`: the SVG's style sheets would take more \
+         operations to match against its elements than the limit of 1000000000",
+    );
+}
+
+#[test]
+fn a_selector_chaining_comments_is_refused_before_the_style_sheet_is_parsed() {
+    // Close to a million comments one after another in a selector: the style sheet parser
+    // would recurse once for each, which overflows the render's stack in a build that does
+    // not turn the recursion into a loop. (More text than this has the SVG left blank as
+    // too many glyphs before its style sheet is read.)
+    let chain = "/**/".repeat(990_000);
+    let file = svg(&format!("<style>g{chain}g{{fill:red}}</style>"));
+    assert!(file.len() < MAX_SVG_BYTES);
+    assert_refused(
+        &render_asset("chain.svg", file.as_bytes()),
+        "could not decode image `chain.svg`: a selector in the SVG's style sheets chains more \
+         comments than the limit of 64",
+    );
+}
+
 // Malformed, truncated, binary and wrongly encoded input.
 
 #[test]

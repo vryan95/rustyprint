@@ -19,8 +19,8 @@ use resvg::usvg::roxmltree;
 
 use super::error::{Encoding, SvgError, SvgWarning};
 use super::limits::{
-    MAX_ENTITY_BYTES, MAX_ENTITY_NAMES, MAX_ENTITY_REFERENCES, MAX_STYLE_CHECKS, SvgLimit,
-    SvgLimits, SvgUsage,
+    MAX_ENTITY_BYTES, MAX_ENTITY_NAMES, MAX_ENTITY_REFERENCES, MAX_STYLE_CHECKS,
+    MAX_STYLE_OPERATIONS, SvgLimit, SvgLimits, SvgUsage,
 };
 use super::{segments, style};
 
@@ -597,25 +597,180 @@ pub(crate) fn check_tree(
             style_sheets.push(node);
         }
     }
-    // Every element is tested against every rule entry, and the elements with the most
-    // ancestors are the deepest.
-    let ancestors = usage.depth.saturating_sub(1);
-    let mut work = 0u64;
-    for sheet in style_sheets {
-        rustyprint_dom::budget::check_deadline();
-        // The library reads the text of a style sheet that comments split as one.
-        let text: String = sheet
-            .children()
-            .filter(roxmltree::Node::is_text)
-            .filter_map(|child| child.text())
-            .collect();
-        work = work.saturating_add(style::work_per_element(&text, ancestors));
-    }
     let elements = u64::try_from(usage.elements).unwrap_or(u64::MAX);
-    if work.saturating_mul(elements) > MAX_STYLE_CHECKS {
+    let cost = style_cost(xml, &style_sheets, usage.depth, elements)?;
+    if cost.checks > MAX_STYLE_CHECKS {
         return Err(over(SvgLimit::StyleChecks, MAX_STYLE_CHECKS));
     }
+    if cost.operations > MAX_STYLE_OPERATIONS {
+        return Err(over(SvgLimit::StyleOperations, MAX_STYLE_OPERATIONS));
+    }
     Ok(usage)
+}
+
+/// The most attribute names the SVG library knows, more than it has: the attributes it
+/// keeps for one element, each name in at most four namespaces it reads.
+const KNOWN_ATTRIBUTES: u64 = 512;
+
+/// What matching an SVG's style sheets against its elements costs, at most.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct StyleCost {
+    /// Elements times, for each rule entry, the steps one test of it takes and its
+    /// declarations: bounded by [`MAX_STYLE_CHECKS`].
+    checks: u64,
+    /// The byte comparisons and steps inside those tests and in applying declarations:
+    /// bounded by [`MAX_STYLE_OPERATIONS`].
+    operations: u64,
+}
+
+/// What matching the style sheets `sheets` of `xml`, `depth` deep with `elements` elements,
+/// against its elements costs, at most.
+///
+/// Each test of a rule entry is one of `c · C(a + k, k)` steps (see [`style`]); each step
+/// tests one compound selector against one element, which costs, at most:
+/// - for each class, id or attribute selector, a look-up of the attribute by local name
+///   through all the element's attributes, comparing names (`M`: the most attributes plus
+///   bytes of attribute names on any element), then reading the value against the
+///   selector's (`2·V`: twice the longest value of an attribute of that name anywhere);
+/// - for each `:first-child` or adjacent sibling step, a step back over the nodes before
+///   the element to the element before it (`R + 1`: the longest run of nodes other than
+///   elements before an element, and one).
+///
+/// Applying a matched entry writes its declarations' attributes, each after a search
+/// through the attributes the library keeps for the element (`K`: the most attributes on
+/// an element, up to four for each name the library knows, and one for each property the
+/// style sheets write, up to one for each name).
+///
+/// `operations = elements · Σ entries (tests · (Σ attributes (M + 2·V + 1) + siblings ·
+/// (R + 1)) + inserts · K)`.
+fn style_cost(
+    xml: &roxmltree::Document,
+    sheets: &[roxmltree::Node],
+    depth: usize,
+    elements: u64,
+) -> Result<StyleCost, SvgError> {
+    // The library reads the text of a style sheet that comments split as one.
+    let texts: Vec<String> = sheets
+        .iter()
+        .map(|sheet| {
+            sheet
+                .children()
+                .filter(roxmltree::Node::is_text)
+                .filter_map(|child| child.text())
+                .collect()
+        })
+        .collect();
+    let mut entries = Vec::new();
+    let mut properties = HashSet::new();
+    for text in &texts {
+        rustyprint_dom::budget::check_deadline();
+        let read = style::sheet(text).map_err(|style::CommentChain| {
+            over(SvgLimit::StyleComments, style::MAX_COMMENT_CHAIN)
+        })?;
+        entries.extend(read.entries);
+        properties.extend(read.properties);
+    }
+    if entries.is_empty() {
+        return Ok(StyleCost {
+            checks: 0,
+            operations: 0,
+        });
+    }
+    // The elements with the most ancestors are the deepest.
+    let ancestors = depth.saturating_sub(1);
+    let shape = Shape::of(xml, &entries);
+    // An attribute written again replaces the one before, so an element keeps one for
+    // each property the style sheets write, at most.
+    let written = properties
+        .iter()
+        .fold(0u64, |sum, name| sum.saturating_add(style::written(name)));
+    let kept = shape
+        .most_attributes
+        .min(4 * KNOWN_ATTRIBUTES)
+        .saturating_add(written.min(KNOWN_ATTRIBUTES));
+    let (mut checks, mut operations) = (0u64, 0u64);
+    for entry in &entries {
+        let tests = entry.tests(ancestors);
+        checks = checks
+            .saturating_add(tests)
+            .saturating_add(entry.declarations);
+        let per_test = entry
+            .attributes
+            .iter()
+            .fold(0u64, |sum, name| {
+                let value = shape.longest_value.get(name).copied().unwrap_or(0);
+                sum.saturating_add(
+                    shape
+                        .most_names
+                        .saturating_add(value.saturating_mul(2))
+                        .saturating_add(1),
+                )
+            })
+            .saturating_add(
+                entry
+                    .siblings
+                    .saturating_mul(shape.longest_run.saturating_add(1)),
+            );
+        operations = operations
+            .saturating_add(tests.saturating_mul(per_test))
+            .saturating_add(entry.inserts.saturating_mul(kept));
+    }
+    Ok(StyleCost {
+        checks: checks.saturating_mul(elements),
+        operations: operations.saturating_mul(elements),
+    })
+}
+
+/// What in an SVG's elements makes testing a selector against them slow.
+struct Shape<'a> {
+    /// The most attributes plus bytes of attribute names on any element.
+    most_names: u64,
+    /// The most attributes on any element.
+    most_attributes: u64,
+    /// For each attribute name a selector looks up, the longest value of an attribute of
+    /// that local name, in any namespace.
+    longest_value: HashMap<&'a str, u64>,
+    /// The longest run of nodes other than elements before an element among its siblings.
+    longest_run: u64,
+}
+
+impl<'a> Shape<'a> {
+    fn of(xml: &roxmltree::Document, entries: &[style::Entry<'a>]) -> Self {
+        let mut shape = Shape {
+            most_names: 0,
+            most_attributes: 0,
+            longest_value: entries
+                .iter()
+                .flat_map(|entry| entry.attributes.iter().map(|&name| (name, 0)))
+                .collect(),
+            longest_run: 0,
+        };
+        let length = |text: &str| u64::try_from(text.len()).unwrap_or(u64::MAX);
+        for (visited, node) in xml.descendants().filter(|n| n.is_element()).enumerate() {
+            if visited % 4096 == 0 {
+                rustyprint_dom::budget::check_deadline();
+            }
+            let (mut count, mut names) = (0u64, 0u64);
+            for attribute in node.attributes() {
+                count += 1;
+                names = names.saturating_add(length(attribute.name()));
+                if let Some(longest) = shape.longest_value.get_mut(attribute.name()) {
+                    *longest = (*longest).max(length(attribute.value()));
+                }
+            }
+            shape.most_attributes = shape.most_attributes.max(count);
+            shape.most_names = shape.most_names.max(count.saturating_add(names));
+            // Each node other than an element is counted once, for the element after it.
+            let mut run = 0u64;
+            let mut before = node.prev_sibling();
+            while let Some(sibling) = before.filter(|sibling| !sibling.is_element()) {
+                run += 1;
+                before = sibling.prev_sibling();
+            }
+            shape.longest_run = shape.longest_run.max(run);
+        }
+        shape
+    }
 }
 
 #[cfg(test)]
@@ -1127,6 +1282,90 @@ mod tests {
         assert!(tree(&drawing, &SvgLimits::DEFAULT).is_ok());
     }
 
+    fn style_cost_of(text: &str) -> StyleCost {
+        let checked = read_default(text).unwrap();
+        let usage = check_tree(&checked.xml, &SvgLimits::DEFAULT).unwrap();
+        let sheets: Vec<_> = checked
+            .xml
+            .descendants()
+            .filter(|node| node.has_tag_name("style"))
+            .collect();
+        style_cost(&checked.xml, &sheets, usage.depth, usage.elements as u64).unwrap()
+    }
+
+    fn refused_for(text: &str, limit: SvgLimit) -> bool {
+        matches!(
+            tree(text, &SvgLimits::DEFAULT),
+            Err(SvgError::LimitExceeded { limit: found, .. }) if found == limit
+        )
+    }
+
+    #[test]
+    fn a_drawing_with_class_rules_is_far_within_the_operation_budget() {
+        // 10,000 elements: the svg, the style and 9,998 paths, styled by 50 class rules.
+        let rules: String = (0..50).map(|i| format!(".st{i}{{fill:#1F4E9C}}")).collect();
+        let paths: String = (0..9_998)
+            .map(|i| {
+                format!(
+                    "<path class='st{}' fill-rule='evenodd' d='M{i} 0L{i} 10L0 10Z \
+                     M1 1L2 2L3 1Z'/>",
+                    i % 50
+                )
+            })
+            .collect();
+        let text =
+            format!("<svg xmlns='http://www.w3.org/2000/svg'><style>{rules}</style>{paths}</svg>");
+        assert!(tree(&text, &SvgLimits::DEFAULT).is_ok());
+        let cost = style_cost_of(&text);
+        assert!(
+            cost.operations.saturating_mul(20) < MAX_STYLE_OPERATIONS,
+            "{cost:?}"
+        );
+    }
+
+    #[test]
+    fn attribute_look_ups_through_a_crowded_element_are_refused_before_matching() {
+        // 20,000 class rules, a few tens of thousands of tests, but each one looks `class`
+        // up through the 10,000 attributes of one element. (Many more attributes on one
+        // element make the XML parser itself slow; see the record.)
+        let rules = ".x{fill:red}".repeat(20_000);
+        let attributes: String = (0..10_000).map(|i| format!(" a{i:05}=''")).collect();
+        let text = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg'><style>{rules}</style>\
+             <g{attributes}/></svg>"
+        );
+        assert!(text.len() < SvgLimits::DEFAULT.bytes);
+        assert!(refused_for(&text, SvgLimit::StyleOperations));
+    }
+
+    #[test]
+    fn sibling_steps_over_long_runs_of_comments_are_refused_before_matching() {
+        // 4,000 `:first-child` rules, each stepping back over 300,000 comments.
+        let rules = "g:first-child{fill:red}".repeat(4_000);
+        let text = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg'><style>{rules}</style>{}<g/></svg>",
+            "<!---->".repeat(300_000)
+        );
+        assert!(refused_for(&text, SvgLimit::StyleOperations));
+        // The same rules over a few comments are fine.
+        let few = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg'><style>{rules}</style><!----><g/></svg>"
+        );
+        assert!(tree(&few, &SvgLimits::DEFAULT).is_ok());
+    }
+
+    #[test]
+    fn comments_chained_in_a_selector_are_refused_before_the_sheet_is_parsed() {
+        let text = |n: usize| {
+            format!(
+                "<svg xmlns='http://www.w3.org/2000/svg'><style>a{}b{{fill:red}}</style></svg>",
+                "/**/".repeat(n)
+            )
+        };
+        assert!(tree(&text(10), &SvgLimits::DEFAULT).is_ok());
+        assert!(refused_for(&text(100_000), SvgLimit::StyleComments));
+    }
+
     #[test]
     fn limit_errors_name_their_limits() {
         for (limit, max, text) in [
@@ -1170,6 +1409,17 @@ mod tests {
                 SvgLimit::EntityNames,
                 8,
                 "the SVG's entity declarations take more than the limit of 8 bytes of names",
+            ),
+            (
+                SvgLimit::StyleOperations,
+                10,
+                "the SVG's style sheets would take more operations to match against its \
+                 elements than the limit of 10",
+            ),
+            (
+                SvgLimit::StyleComments,
+                11,
+                "a selector in the SVG's style sheets chains more comments than the limit of 11",
             ),
             (
                 SvgLimit::StyleChecks,

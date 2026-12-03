@@ -50,7 +50,9 @@ impl SvgLimits {
             SvgLimit::EntityReferences
             | SvgLimit::EntityBytes
             | SvgLimit::EntityNames
-            | SvgLimit::StyleChecks => {
+            | SvgLimit::StyleChecks
+            | SvgLimit::StyleOperations
+            | SvgLimit::StyleComments => {
                 return None;
             }
         };
@@ -117,6 +119,13 @@ pub(crate) const MAX_ENTITY_NAMES: u64 = 4096;
 /// every entry against every element is what makes style sheets slow. See [`super::style`].
 pub(crate) const MAX_STYLE_CHECKS: u64 = 10_000_000;
 
+/// The most byte comparisons and steps matching an SVG's style sheets against its elements
+/// may take inside the tests [`MAX_STYLE_CHECKS`] counts and in applying what matches:
+/// attribute look-ups and the values read, steps back over the nodes before an element,
+/// and searches through an element's attributes. About a second at most. A drawing of ten
+/// thousand elements with fifty class rules takes a few percent of it.
+pub(crate) const MAX_STYLE_OPERATIONS: u64 = 1_000_000_000;
+
 /// A limit an SVG went past, named in the warning.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SvgLimit {
@@ -130,6 +139,9 @@ pub(crate) enum SvgLimit {
     EntityBytes,
     EntityNames,
     StyleChecks,
+    StyleOperations,
+    /// Comments chained in a selector, which the style sheet parser recurses for.
+    StyleComments,
 }
 
 /// The most path segments and glyphs the SVGs of one document are drawn with as shapes,

@@ -14,25 +14,91 @@
 //! descendant step, in a block of `d` declarations, testing one element whose ancestors
 //! number at most `a` takes at most `c · C(a + k, k)` steps, and applying it at most `d`.
 
-/// The work the style sheet `text` makes for each element tested against it, in an SVG
-/// whose elements have at most `ancestors` ancestors: the sum, over its rule entries that
-/// have declarations, of the steps one test of the entry can take and its declarations.
-pub(crate) fn work_per_element(text: &str, ancestors: usize) -> u64 {
-    let mut work = 0u64;
-    for set in rule_sets(text) {
+/// The most comments the library's selector tokenizer may read one after another before
+/// it gives the next token. It recurses once for each, and for the white space and the
+/// commas and braces it stops at, with no limit, so a long chain of comments in a selector
+/// overflows the stack of a build that does not turn that recursion into a loop. Selectors
+/// people write chain a comment or two.
+pub(crate) const MAX_COMMENT_CHAIN: usize = 64;
+
+/// A selector in which the library's tokenizer would recurse more than
+/// [`MAX_COMMENT_CHAIN`] times for one token.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct CommentChain;
+
+/// A rule entry the library tests every element against: one selector of a list, with the
+/// declarations of its block.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Entry<'a> {
+    /// Its compound selectors.
+    pub components: u64,
+    /// How many of them come after a descendant step.
+    pub descendants: usize,
+    /// The local names of the attributes its class, id and attribute selectors look up,
+    /// once for each such selector.
+    pub attributes: Vec<&'a str>,
+    /// Its `:first-child` selectors and adjacent sibling steps, each of which steps back
+    /// over the nodes before an element to the element before it.
+    pub siblings: u64,
+    /// The declarations of its block.
+    pub declarations: u64,
+    /// The attributes applying those declarations writes: eighteen at most for `font`,
+    /// three for `marker`, one for any other.
+    pub inserts: u64,
+}
+
+impl Entry<'_> {
+    /// The most steps one test of the entry against an element with at most `ancestors`
+    /// ancestors takes: `c · C(a + k, k)`.
+    pub fn tests(&self, ancestors: usize) -> u64 {
+        self.components.saturating_mul(choose(
+            ancestors.saturating_add(self.descendants),
+            self.descendants,
+        ))
+    }
+}
+
+/// A style sheet as the library reads it, for what matching it costs.
+#[derive(Debug, Default)]
+pub(crate) struct Sheet<'a> {
+    /// The rule entries the library tests elements against: those with declarations.
+    pub entries: Vec<Entry<'a>>,
+    /// The property names its declarations set.
+    pub properties: std::collections::HashSet<&'a str>,
+}
+
+/// The attributes the library writes for a declaration of the property `name`: `font`
+/// resets twelve properties and sets up to six; `marker` sets three.
+pub(crate) fn written(name: &str) -> u64 {
+    match name {
+        "font" => 18,
+        "marker" => 3,
+        _ => 1,
+    }
+}
+
+/// The style sheet `text` as the library reads it, or [`CommentChain`] if reading it would
+/// recurse too deeply.
+pub(crate) fn sheet(text: &str) -> Result<Sheet<'_>, CommentChain> {
+    let mut sheet = Sheet::default();
+    for set in rule_sets(text)? {
         if set.declarations == 0 {
             // The library drops entries without declarations before testing any.
             continue;
         }
-        for selector in &set.selectors {
-            let tests = selector.components.saturating_mul(choose(
-                ancestors.saturating_add(selector.descendants),
-                selector.descendants,
-            ));
-            work = work.saturating_add(tests).saturating_add(set.declarations);
+        sheet.properties.extend(set.properties);
+        for selector in set.selectors {
+            sheet.entries.push(Entry {
+                components: selector.components,
+                descendants: selector.descendants,
+                attributes: selector.attributes,
+                siblings: selector.siblings,
+                declarations: set.declarations,
+                inserts: set.inserts,
+            });
         }
     }
-    work
+    Ok(sheet)
 }
 
 /// `C(n, k)`, or `u64::MAX` if it is larger.
@@ -52,41 +118,49 @@ fn choose(n: usize, k: usize) -> u64 {
     u64::try_from(value).unwrap_or(u64::MAX)
 }
 
-/// A selector as the library reads it: how many compound selectors it has, and how many of
-/// them come after a descendant step.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Selector {
+/// A selector as the library reads it: how many compound selectors it has, how many of
+/// them come after a descendant step, the attributes it looks up and its sibling steps.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Selector<'a> {
     components: u64,
     descendants: usize,
+    attributes: Vec<&'a str>,
+    siblings: u64,
 }
 
 /// One rule set: the selectors of its comma-separated list that the library reads, and
 /// the declarations of its block.
 #[derive(Debug, PartialEq, Eq)]
-struct RuleSet {
-    selectors: Vec<Selector>,
+struct RuleSet<'a> {
+    selectors: Vec<Selector<'a>>,
     declarations: u64,
+    inserts: u64,
+    properties: Vec<&'a str>,
 }
 
 /// The rule sets of the style sheet `text`, as the library's parser finds them.
-fn rule_sets(text: &str) -> Vec<RuleSet> {
+fn rule_sets(text: &str) -> Result<Vec<RuleSet<'_>>, CommentChain> {
     let mut sets = Vec::new();
     let mut s = Stream::new(text);
+    let mut chain = 0;
     if s.skip_spaces_and_comments().is_err() {
-        return sets;
+        return Ok(sets);
     }
     while !s.at_end() {
         if s.skip_spaces_and_comments().is_err() {
             break;
         }
         let before = s.pos;
-        let _ = statement(&mut s, &mut sets);
+        let _ = statement(&mut s, &mut sets, &mut chain);
+        if chain > MAX_COMMENT_CHAIN {
+            return Err(CommentChain);
+        }
         if s.pos == before {
             // The library's parser always moves on; this never happens.
             s.advance(1);
         }
     }
-    sets
+    Ok(sets)
 }
 
 /// The failure of a step of the parse, after which the library's parser moves on.
@@ -95,12 +169,12 @@ struct Failed;
 
 type Step<T = ()> = Result<T, Failed>;
 
-fn statement(s: &mut Stream, sets: &mut Vec<RuleSet>) -> Step {
+fn statement<'a>(s: &mut Stream<'a>, sets: &mut Vec<RuleSet<'a>>, chain: &mut usize) -> Step {
     if s.curr() == Some(b'@') {
         s.advance(1);
         at_rule(s)
     } else {
-        rule_set(s, sets)
+        rule_set(s, sets, chain)
     }
 }
 
@@ -121,14 +195,15 @@ fn at_rule(s: &mut Stream) -> Step {
 
 /// A rule set: selectors separated by commas, then a block of declarations. Selectors read
 /// before the text ends are dropped with it: they have no declarations.
-fn rule_set(s: &mut Stream, sets: &mut Vec<RuleSet>) -> Step {
+fn rule_set<'a>(s: &mut Stream<'a>, sets: &mut Vec<RuleSet<'a>>, chain: &mut usize) -> Step {
     let mut selectors = Vec::new();
     // The library reads selectors while a comma follows, or while it has read none.
     while s.curr().ok_or(Failed)? == b',' || selectors.is_empty() {
         if s.curr() == Some(b',') {
             s.advance(1);
         }
-        let (read, offset) = selector(s.tail());
+        let (read, offset, longest) = selector(s.tail());
+        *chain = (*chain).max(longest);
         s.advance(offset);
         s.skip_spaces();
         selectors.extend(read);
@@ -142,36 +217,41 @@ fn rule_set(s: &mut Stream, sets: &mut Vec<RuleSet>) -> Step {
         }
     }
     s.try_byte(b'{');
-    let declarations = declarations(s);
+    let properties = declarations(s);
     s.try_byte(b'}');
     sets.push(RuleSet {
         selectors,
-        declarations,
+        declarations: properties.len() as u64,
+        inserts: properties
+            .iter()
+            .fold(0u64, |sum, name| sum.saturating_add(written(name))),
+        properties,
     });
     Ok(())
 }
 
-/// The declarations of a block, up to its `}`, or to the end of the block after one that
-/// cannot be read.
-fn declarations(s: &mut Stream) -> u64 {
-    let mut count = 0u64;
+/// The property names of the declarations of a block, up to its `}`, or to the end of the
+/// block after one that cannot be read.
+fn declarations<'a>(s: &mut Stream<'a>) -> Vec<&'a str> {
+    let mut names = Vec::new();
     while !s.at_end() && s.curr() != Some(b'}') {
-        if declaration(s).is_ok() {
-            count = count.saturating_add(1);
+        if let Ok(name) = declaration(s) {
+            names.push(name);
         } else {
             until_block_end(s);
             break;
         }
     }
-    count
+    names
 }
 
-fn declaration(s: &mut Stream) -> Step {
+/// A declaration; its property name.
+fn declaration<'a>(s: &mut Stream<'a>) -> Step<&'a str> {
     s.skip_spaces_and_comments()?;
     if s.curr() == Some(b'*') {
         s.advance(1);
     }
-    s.ident()?;
+    let name = s.ident()?;
     s.skip_spaces_and_comments()?;
     s.byte(b':')?;
     s.skip_spaces_and_comments()?;
@@ -199,7 +279,7 @@ fn declaration(s: &mut Stream) -> Step {
         s.skip_spaces_and_comments()?;
     }
     s.skip_spaces_and_comments()?;
-    if empty { Err(Failed) } else { Ok(()) }
+    if empty { Err(Failed) } else { Ok(name) }
 }
 
 fn term(s: &mut Stream) -> Step {
@@ -257,14 +337,27 @@ fn until_block_end(s: &mut Stream) {
 
 /// A token of a selector, as the library's selector tokenizer reads it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Token {
+enum Token<'a> {
     /// A type or universal selector, which starts a compound selector.
     Compound,
     /// A class, id, attribute or pseudo-class selector, which adds to a compound one.
-    Sub,
+    Sub(Sub<'a>),
     Descendant,
-    /// A child or adjacent sibling step, which tries one element only.
-    Single,
+    /// A child step, or with `sibling` an adjacent sibling step: either tries one element.
+    Single {
+        sibling: bool,
+    },
+}
+
+/// What a class, id, attribute or pseudo-class selector does when tested.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Sub<'a> {
+    /// Looks up the attribute of this local name: `class`, `id`, or one named.
+    Attribute(&'a str),
+    /// `:first-child`: steps back to the element before.
+    FirstChild,
+    /// Another pseudo-class, which the library answers at once.
+    Other,
 }
 
 /// A combinator before a compound selector.
@@ -275,16 +368,19 @@ enum Step2 {
     Single,
 }
 
-/// The selector at the start of `text`, if the library reads one there, and where reading
-/// it stopped.
-fn selector(text: &str) -> (Option<Selector>, usize) {
+/// The selector at the start of `text`, if the library reads one there, where reading it
+/// stopped, and the most times the library's tokenizer recursed for one token.
+fn selector(text: &str) -> (Option<Selector<'_>>, usize, usize) {
     let mut tokens = Tokens {
         s: Stream::new(text),
         after_combinator: true,
         finished: false,
+        chain: 0,
     };
     let mut components = 0u64;
     let mut descendants = 0usize;
+    let mut attributes = Vec::new();
+    let mut siblings = 0u64;
     let mut first_combinator = Step2::None;
     let mut combinator = Step2::None;
     let mut push = |combinator: Step2, components: &mut u64| {
@@ -298,48 +394,67 @@ fn selector(text: &str) -> (Option<Selector>, usize) {
     };
     while let Some(token) = tokens.next() {
         match token {
-            Err(Failed) => return (None, tokens.s.pos),
+            Err(Failed) => return (None, tokens.s.pos, tokens.chain),
             Ok(Token::Compound) => {
                 push(combinator, &mut components);
                 combinator = Step2::None;
             }
-            Ok(Token::Sub) => {
+            Ok(Token::Sub(sub)) => {
+                match sub {
+                    Sub::Attribute(name) => attributes.push(name),
+                    Sub::FirstChild => siblings = siblings.saturating_add(1),
+                    Sub::Other => {}
+                }
                 if combinator != Step2::None || components == 0 {
                     push(combinator, &mut components);
                     combinator = Step2::None;
                 }
             }
             Ok(Token::Descendant) => combinator = Step2::Descendant,
-            Ok(Token::Single) => combinator = Step2::Single,
+            Ok(Token::Single { sibling }) => {
+                if sibling {
+                    siblings = siblings.saturating_add(1);
+                }
+                combinator = Step2::Single;
+            }
         }
     }
     if components == 0 || first_combinator != Step2::None {
-        return (None, tokens.s.pos);
+        return (None, tokens.s.pos, tokens.chain);
     }
     (
         Some(Selector {
             components,
             descendants,
+            attributes,
+            siblings,
         }),
         tokens.s.pos,
+        tokens.chain,
     )
 }
 
-/// The library's selector tokenizer, written as a loop.
+/// The library's selector tokenizer, written as a loop. Where the library calls itself
+/// again for the next token, this goes round the loop, and counts it in `chain`.
 struct Tokens<'a> {
     s: Stream<'a>,
     after_combinator: bool,
     finished: bool,
+    /// The most times the library would have called itself for one token.
+    chain: usize,
 }
 
-impl Tokens<'_> {
-    fn fail(&mut self) -> Option<Step<Token>> {
+impl<'a> Tokens<'a> {
+    fn fail(&mut self) -> Option<Step<Token<'a>>> {
         self.finished = true;
         Some(Err(Failed))
     }
 
-    fn next(&mut self) -> Option<Step<Token>> {
+    fn next(&mut self) -> Option<Step<Token<'a>>> {
+        let mut depth = 0usize;
         loop {
+            self.chain = self.chain.max(depth);
+            depth += 1;
             if self.finished || self.s.at_end() {
                 if self.after_combinator {
                     self.after_combinator = false;
@@ -363,21 +478,22 @@ impl Tokens<'_> {
                     if self.s.ident().is_err() {
                         return self.fail();
                     }
-                    return Some(Ok(Token::Sub));
+                    let name = if c == b'#' { "id" } else { "class" };
+                    return Some(Ok(Token::Sub(Sub::Attribute(name))));
                 }
                 b'[' => {
                     self.after_combinator = false;
                     self.s.advance(1);
-                    if self.attribute().is_err() {
-                        return self.fail();
-                    }
-                    return Some(Ok(Token::Sub));
+                    return match self.attribute() {
+                        Ok(name) => Some(Ok(Token::Sub(Sub::Attribute(name)))),
+                        Err(Failed) => self.fail(),
+                    };
                 }
                 b':' => {
                     self.after_combinator = false;
                     self.s.advance(1);
                     return Some(match self.pseudo_class() {
-                        Ok(()) => Ok(Token::Sub),
+                        Ok(sub) => Ok(Token::Sub(sub)),
                         Err(Failed) => {
                             self.finished = true;
                             Err(Failed)
@@ -391,7 +507,7 @@ impl Tokens<'_> {
                     }
                     self.s.advance(1);
                     self.after_combinator = true;
-                    return Some(Ok(Token::Single));
+                    return Some(Ok(Token::Single { sibling: c == b'+' }));
                 }
                 b' ' | b'\t' | b'\n' | b'\r' | b'\x0C' => {
                     self.s.skip_spaces();
@@ -433,9 +549,9 @@ impl Tokens<'_> {
         }
     }
 
-    /// An attribute selector after `[`.
-    fn attribute(&mut self) -> Step {
-        self.s.ident()?;
+    /// An attribute selector after `[`; the attribute's name.
+    fn attribute(&mut self) -> Step<&'a str> {
+        let name = self.s.ident()?;
         match self.s.curr().ok_or(Failed)? {
             b']' => {}
             b'=' => {
@@ -449,11 +565,12 @@ impl Tokens<'_> {
             }
             _ => return Err(Failed),
         }
-        self.s.byte(b']')
+        self.s.byte(b']')?;
+        Ok(name)
     }
 
     /// A pseudo-class after `:`: those the library knows, and `lang(…)`.
-    fn pseudo_class(&mut self) -> Step {
+    fn pseudo_class(&mut self) -> Step<Sub<'a>> {
         let ident = self.s.ident()?;
         if ident == "lang" {
             self.s.byte(b'(')?;
@@ -464,10 +581,11 @@ impl Tokens<'_> {
             if lang.trim().is_empty() {
                 return Err(Failed);
             }
-            return Ok(());
+            return Ok(Sub::Other);
         }
         match ident {
-            "first-child" | "link" | "visited" | "hover" | "active" | "focus" => Ok(()),
+            "first-child" => Ok(Sub::FirstChild),
+            "link" | "visited" | "hover" | "active" | "focus" => Ok(Sub::Other),
             _ => Err(Failed),
         }
     }
@@ -616,6 +734,7 @@ mod tests {
 
     fn shape(text: &str) -> Vec<(Vec<(u64, usize)>, u64)> {
         rule_sets(text)
+            .unwrap()
             .into_iter()
             .map(|set| {
                 (
@@ -693,12 +812,44 @@ mod tests {
     }
 
     #[test]
-    fn work_counts_entries_tests_and_declarations() {
-        // Three entries of one compound each, two declarations: three times (1 + 2).
-        assert_eq!(work_per_element("a,b,c{fill:red;stroke:blue}", 10), 9);
-        // Two descendant steps under at most 10 ancestors: 3 · C(12, 2) + 1.
-        assert_eq!(work_per_element("svg g path{fill:red}", 10), 3 * 66 + 1);
-        // Entries without declarations are not tested.
-        assert_eq!(work_per_element("a,b{}", 10), 0);
+    fn entries_say_what_testing_and_applying_them_takes() {
+        let read = sheet("a,b{fill:red;font:12px serif} svg g path{marker:url(#m)} c{}").unwrap();
+        assert_eq!(read.properties.len(), 3);
+        let all = read.entries;
+        assert_eq!(all.len(), 3, "the entry without declarations is left out");
+        assert_eq!((all[0].declarations, all[0].inserts), (2, 19));
+        // Two descendant steps under at most 10 ancestors: 3 · C(12, 2).
+        assert_eq!(all[2].tests(10), 3 * 66);
+        assert_eq!(all[2].inserts, 3);
+        assert_eq!(all[0].tests(10), 1);
+    }
+
+    #[test]
+    fn entries_name_the_attributes_they_look_up_and_their_sibling_steps() {
+        let all = sheet(".a#b[fill~='x'] rect:first-child + g:hover{fill:red}")
+            .unwrap()
+            .entries;
+        assert_eq!(all[0].attributes, ["class", "id", "fill"]);
+        assert_eq!(all[0].siblings, 2);
+        assert_eq!(all[0].components, 3);
+    }
+
+    #[test]
+    fn a_long_chain_of_comments_in_a_selector_is_refused() {
+        let chained = |n: usize| format!("a{}b{{fill:red}}", "/**/".repeat(n));
+        // The tokenizer reads the chain from the `/` after `a`: one recursion per comment,
+        // and one more for the name after it, which is then a type selector without a
+        // combinator, as in the library.
+        assert!(sheet(&chained(MAX_COMMENT_CHAIN - 1)).is_ok());
+        assert_eq!(
+            sheet(&chained(MAX_COMMENT_CHAIN + 1)).err(),
+            Some(CommentChain)
+        );
+        // Comments after white space are read in a loop by the library too.
+        let spaced = format!("a {}b{{fill:red}}", "/**/".repeat(10_000));
+        assert!(sheet(&spaced).is_ok());
+        // A chain between rules is skipped by a loop, not the tokenizer.
+        let between = format!("a{{fill:red}}{}b{{fill:red}}", "/**/".repeat(10_000));
+        assert!(sheet(&between).is_ok());
     }
 }
