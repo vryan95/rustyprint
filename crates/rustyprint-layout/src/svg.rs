@@ -470,28 +470,36 @@ impl SvgPicture {
         };
         match &self.content {
             Content::Items(drawing) => {
-                items.push(DisplayItem::PushClip(rect));
-                items.push(DisplayItem::PushTransform([
+                let clip = DisplayItem::PushClip(rect);
+                let transform = DisplayItem::PushTransform([
                     placed.width / width,
                     0.0,
                     0.0,
                     placed.height / height,
                     placed.x,
                     placed.y,
-                ]));
+                ]);
+                if !clip.is_drawable() || !transform.is_drawable() {
+                    return;
+                }
+                items.push(clip);
+                items.push(transform);
                 items.extend(drawing.iter().cloned());
                 items.push(DisplayItem::PopClip);
                 items.push(DisplayItem::PopClip);
             }
             Content::Pixels { .. } => {
                 if let Some(image) = self.pixels(rect, placed) {
-                    items.push(DisplayItem::Image {
+                    let item = DisplayItem::Image {
                         image,
                         rect,
                         smooth,
                         orientation: 1,
                         alpha: 255,
-                    });
+                    };
+                    if item.is_drawable() {
+                        items.push(item);
+                    }
                 }
             }
         }

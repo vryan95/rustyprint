@@ -168,6 +168,7 @@ impl Painter<'_> {
                         blend,
                         isolated: true,
                         mask: None,
+                        svg_scoped_bbox: true,
                     }));
                 }
                 for child in children {

@@ -245,6 +245,10 @@ pub struct Group {
     pub isolated: bool,
     /// A mask whose luminance gives the group's alpha.
     pub mask: Option<SoftMask>,
+    /// Whether the group comes from an SVG drawing and should derive its PDF form `/BBox`
+    /// from the active transform rather than the fixed page reach, and apply SVG-scoped
+    /// coordinate filtering in the PDF writer.
+    pub svg_scoped_bbox: bool,
 }
 
 impl Group {
@@ -254,6 +258,7 @@ impl Group {
         blend: BlendMode::Normal,
         isolated: true,
         mask: None,
+        svg_scoped_bbox: false,
     };
 }
 

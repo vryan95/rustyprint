@@ -222,7 +222,13 @@ impl Writer {
                 marks(&mut content, page.marks, width, height, bleed);
             }
             let mut used = Resources::default();
-            self.render(&mut content, &mut used, &page.items, height, IDENTITY);
+            self.render(
+                &mut content,
+                &mut used,
+                &page.items,
+                height,
+                RenderScope::PAGE,
+            );
             let content_id = self.refs.next();
             pending.push((content_id, content.finish().into_vec()));
 
@@ -330,11 +336,11 @@ impl Writer {
         res: &mut Resources,
         items: &[DisplayItem],
         height: f32,
-        outer: Matrix,
+        scope: RenderScope,
     ) {
         // The transformation from the coordinates being written to the page's, and what
         // it was before each open clip and transform.
-        let mut to_page = outer;
+        let mut to_page = scope.to_page;
         let mut before: Vec<Matrix> = Vec::new();
         let mut index = 0;
         while index < items.len() {
@@ -342,13 +348,26 @@ impl Writer {
             index += 1;
             if let DisplayItem::PushGroup(group) = item {
                 let end = group_end(items, index);
-                self.group(content, res, group, &items[index..end], height, to_page);
+                self.group(
+                    content,
+                    res,
+                    group,
+                    &items[index..end],
+                    height,
+                    RenderScope {
+                        to_page,
+                        svg_scoped: scope.svg_scoped,
+                    },
+                );
                 index = (end + 1).min(items.len());
                 continue;
             }
-            // A number that is not one, or that overflows when it is placed on the page,
-            // is never written: the item is left out, and so is what it would clip or move.
-            if !item.is_drawable() {
+            // For SVG-originated content, a number that is not one, or that overflows when
+            // placed on the page, is never written: the item is left out, and so is what it
+            // would clip or move. Non-SVG items are left untouched to preserve v1.2.0 bytes.
+            let check_drawable =
+                scope.svg_scoped || matches!(item, DisplayItem::StrokePath { shape: Some(_), .. });
+            if check_drawable && !item.is_drawable() {
                 if opens(item) {
                     before.push(to_page);
                     content.save_state();
@@ -614,12 +633,20 @@ impl Writer {
         group: &Group,
         items: &[DisplayItem],
         height: f32,
-        to_page: Matrix,
+        scope: RenderScope,
     ) {
+        let inner_scope = RenderScope {
+            to_page: scope.to_page,
+            svg_scoped: scope.svg_scoped || group.svg_scoped_bbox,
+        };
         let mut inner = Content::new();
         let mut used = Resources::default();
-        self.render(&mut inner, &mut used, items, height, to_page);
-        let bbox = group_box(to_page);
+        self.render(&mut inner, &mut used, items, height, inner_scope);
+        let bbox = if inner_scope.svg_scoped {
+            group_box(inner_scope.to_page)
+        } else {
+            Rect::new(-GROUP_REACH, -GROUP_REACH, GROUP_REACH, GROUP_REACH)
+        };
         let data = compress_to_vec_zlib(&inner.finish(), COMPRESSION_LEVEL);
         let form_id = self.refs.next();
         let mut form = self.pdf.form_xobject(form_id, &data);
@@ -1104,6 +1131,20 @@ impl Writer {
             }
         }
     }
+}
+
+/// Active transform and SVG-scoping state carried into [`Writer::render`] and [`Writer::group`].
+#[derive(Clone, Copy)]
+struct RenderScope {
+    to_page: Matrix,
+    svg_scoped: bool,
+}
+
+impl RenderScope {
+    const PAGE: Self = Self {
+        to_page: IDENTITY,
+        svg_scoped: false,
+    };
 }
 
 /// Whether `item` starts a clip or a transform, which a `PopClip` ends.
