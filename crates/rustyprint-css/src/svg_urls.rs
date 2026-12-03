@@ -32,7 +32,7 @@ const MAX_BLOCK_DEPTH: usize = 64;
 /// [`SvgSelector::Any`] so matching stays bounded and sound.
 const MAX_SELECTOR_COMBINATORS: usize = 8;
 
-/// A CSS combinator joining two compound selectors.
+/// A CSS combinator joining two compound selectors (matching the subset implemented by `simplecss`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SelectorCombinator {
     /// `A B`
@@ -41,20 +41,16 @@ pub enum SelectorCombinator {
     Child,
     /// `A + B`
     NextSibling,
-    /// `A ~ B`
-    SubsequentSibling,
 }
 
-/// Attribute comparison operator inside `[name ...]` selectors.
+/// Attribute comparison operator inside `[name ...]` selectors (matching the subset implemented by
+/// `simplecss`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AttrOp {
     Exists,
     Exact(String),
     Includes(String),
     DashMatch(String),
-    Prefix(String),
-    Suffix(String),
-    Substring(String),
 }
 
 /// A single attribute condition inside a compound selector.
@@ -468,8 +464,16 @@ fn parse_single_selector(parser: &mut Parser<'_>, steps: &mut usize) -> Option<S
     let mut pending_comb: Option<SelectorCombinator> = None;
     let mut fallback_any = false;
     let mut saw_any_token = false;
+    let sel_start = parser.position();
+    let mut sel_end = sel_start;
 
-    while let Ok(token) = parser.next_including_whitespace() {
+    loop {
+        let tok_start = parser.position();
+        let token = match parser.next_including_whitespace() {
+            Ok(tok) => tok.clone(),
+            Err(_) => break,
+        };
+        let tok_end = parser.position();
         *steps = steps.saturating_add(1);
         if (*steps).is_multiple_of(4096) {
             rustyprint_dom::budget::check_deadline();
@@ -477,9 +481,11 @@ fn parse_single_selector(parser: &mut Parser<'_>, steps: &mut usize) -> Option<S
         if matches!(token, Token::Comma) {
             break;
         }
+        sel_end = tok_end;
         if fallback_any {
             continue;
         }
+        let tok_raw = parser.slice(tok_start..tok_end);
         match token {
             Token::WhiteSpace(_) => {
                 if has_current && pending_comb.is_none() {
@@ -489,7 +495,12 @@ fn parse_single_selector(parser: &mut Parser<'_>, steps: &mut usize) -> Option<S
             Token::Comment(_) => {}
             Token::Delim('>') => {
                 saw_any_token = true;
-                if !has_current {
+                if !has_current
+                    || matches!(
+                        pending_comb,
+                        Some(SelectorCombinator::Child | SelectorCombinator::NextSibling)
+                    )
+                {
                     fallback_any = true;
                 } else {
                     pending_comb = Some(SelectorCombinator::Child);
@@ -497,18 +508,15 @@ fn parse_single_selector(parser: &mut Parser<'_>, steps: &mut usize) -> Option<S
             }
             Token::Delim('+') => {
                 saw_any_token = true;
-                if !has_current {
+                if !has_current
+                    || matches!(
+                        pending_comb,
+                        Some(SelectorCombinator::Child | SelectorCombinator::NextSibling)
+                    )
+                {
                     fallback_any = true;
                 } else {
                     pending_comb = Some(SelectorCombinator::NextSibling);
-                }
-            }
-            Token::Delim('~') => {
-                saw_any_token = true;
-                if !has_current {
-                    fallback_any = true;
-                } else {
-                    pending_comb = Some(SelectorCombinator::SubsequentSibling);
                 }
             }
             Token::Delim('*') => {
@@ -525,7 +533,7 @@ fn parse_single_selector(parser: &mut Parser<'_>, steps: &mut usize) -> Option<S
                     compounds.push(std::mem::take(&mut current));
                     combinators.push(comb);
                 }
-                if current.tag.is_some() {
+                if current.tag.is_some() || tok_raw != name.as_ref() || tok_raw.contains('\\') {
                     fallback_any = true;
                 } else {
                     current.tag = Some(name.as_ref().to_owned());
@@ -538,8 +546,12 @@ fn parse_single_selector(parser: &mut Parser<'_>, steps: &mut usize) -> Option<S
                     compounds.push(std::mem::take(&mut current));
                     combinators.push(comb);
                 }
-                current.ids.push(id.as_ref().to_owned());
-                has_current = true;
+                if tok_raw.contains('\\') || tok_raw.strip_prefix('#') != Some(id.as_ref()) {
+                    fallback_any = true;
+                } else {
+                    current.ids.push(id.as_ref().to_owned());
+                    has_current = true;
+                }
             }
             Token::Delim('.') => {
                 saw_any_token = true;
@@ -547,86 +559,23 @@ fn parse_single_selector(parser: &mut Parser<'_>, steps: &mut usize) -> Option<S
                     compounds.push(std::mem::take(&mut current));
                     combinators.push(comb);
                 }
-                match parser.next_including_whitespace() {
-                    Ok(Token::Ident(cls)) => {
+                let cls_start = parser.position();
+                let next_tok = parser.next_including_whitespace().ok().cloned();
+                let cls_end = parser.position();
+                let cls_raw = parser.slice(cls_start..cls_end);
+                match next_tok {
+                    Some(Token::Ident(cls))
+                        if cls_raw == cls.as_ref() && !cls_raw.contains('\\') =>
+                    {
+                        sel_end = cls_end;
                         current.classes.push(cls.as_ref().to_owned());
                         has_current = true;
                     }
-                    Ok(Token::Comma) => {
+                    Some(Token::Comma) => {
                         fallback_any = true;
                         break;
                     }
-                    Ok(
-                        Token::AtKeyword(_)
-                        | Token::Hash(_)
-                        | Token::IDHash(_)
-                        | Token::QuotedString(_)
-                        | Token::UnquotedUrl(_)
-                        | Token::Delim(_)
-                        | Token::Number { .. }
-                        | Token::Percentage { .. }
-                        | Token::Dimension { .. }
-                        | Token::WhiteSpace(_)
-                        | Token::Comment(_)
-                        | Token::Colon
-                        | Token::Semicolon
-                        | Token::IncludeMatch
-                        | Token::DashMatch
-                        | Token::PrefixMatch
-                        | Token::SuffixMatch
-                        | Token::SubstringMatch
-                        | Token::CDO
-                        | Token::CDC
-                        | Token::Function(_)
-                        | Token::ParenthesisBlock
-                        | Token::SquareBracketBlock
-                        | Token::CurlyBracketBlock
-                        | Token::BadUrl(_)
-                        | Token::BadString(_)
-                        | Token::CloseParenthesis
-                        | Token::CloseSquareBracket
-                        | Token::CloseCurlyBracket,
-                    )
-                    | Err(_) => {
-                        fallback_any = true;
-                    }
-                }
-            }
-            Token::SquareBracketBlock => {
-                saw_any_token = true;
-                if let Some(comb) = pending_comb.take() {
-                    compounds.push(std::mem::take(&mut current));
-                    combinators.push(comb);
-                }
-                let parsed = parser.parse_nested_block(|nested| {
-                    Ok::<Option<AttrMatch>, cssparser::ParseError<()>>(parse_attr_selector(nested))
-                });
-                match parsed {
-                    Ok(Some(attr)) => {
-                        current.attrs.push(attr);
-                        has_current = true;
-                    }
-                    Ok(None) | Err(_) => {
-                        fallback_any = true;
-                    }
-                }
-            }
-            Token::Colon => {
-                saw_any_token = true;
-                if let Some(comb) = pending_comb.take() {
-                    compounds.push(std::mem::take(&mut current));
-                    combinators.push(comb);
-                }
-                match parser.next_including_whitespace() {
-                    Ok(Token::Ident(pseudo)) if pseudo.eq_ignore_ascii_case("first-child") => {
-                        current.first_child = true;
-                        has_current = true;
-                    }
-                    Ok(Token::Comma) => {
-                        fallback_any = true;
-                        break;
-                    }
-                    Ok(
+                    Some(
                         Token::Ident(_)
                         | Token::AtKeyword(_)
                         | Token::Hash(_)
@@ -658,7 +607,88 @@ fn parse_single_selector(parser: &mut Parser<'_>, steps: &mut usize) -> Option<S
                         | Token::CloseSquareBracket
                         | Token::CloseCurlyBracket,
                     )
-                    | Err(_) => {
+                    | None => {
+                        sel_end = cls_end;
+                        fallback_any = true;
+                    }
+                }
+            }
+            Token::SquareBracketBlock => {
+                saw_any_token = true;
+                if let Some(comb) = pending_comb.take() {
+                    compounds.push(std::mem::take(&mut current));
+                    combinators.push(comb);
+                }
+                let parsed = parser.parse_nested_block(|nested| {
+                    Ok::<Option<AttrMatch>, cssparser::ParseError<()>>(parse_attr_selector(nested))
+                });
+                sel_end = parser.position();
+                match parsed {
+                    Ok(Some(attr)) => {
+                        current.attrs.push(attr);
+                        has_current = true;
+                    }
+                    Ok(None) | Err(_) => {
+                        fallback_any = true;
+                    }
+                }
+            }
+            Token::Colon => {
+                saw_any_token = true;
+                if let Some(comb) = pending_comb.take() {
+                    compounds.push(std::mem::take(&mut current));
+                    combinators.push(comb);
+                }
+                let pseudo_start = parser.position();
+                let next_tok = parser.next_including_whitespace().ok().cloned();
+                let pseudo_end = parser.position();
+                let pseudo_raw = parser.slice(pseudo_start..pseudo_end);
+                match next_tok {
+                    Some(Token::Ident(pseudo))
+                        if pseudo.as_ref() == "first-child" && pseudo_raw == "first-child" =>
+                    {
+                        sel_end = pseudo_end;
+                        current.first_child = true;
+                        has_current = true;
+                    }
+                    Some(Token::Comma) => {
+                        fallback_any = true;
+                        break;
+                    }
+                    Some(
+                        Token::Ident(_)
+                        | Token::AtKeyword(_)
+                        | Token::Hash(_)
+                        | Token::IDHash(_)
+                        | Token::QuotedString(_)
+                        | Token::UnquotedUrl(_)
+                        | Token::Delim(_)
+                        | Token::Number { .. }
+                        | Token::Percentage { .. }
+                        | Token::Dimension { .. }
+                        | Token::WhiteSpace(_)
+                        | Token::Comment(_)
+                        | Token::Colon
+                        | Token::Semicolon
+                        | Token::IncludeMatch
+                        | Token::DashMatch
+                        | Token::PrefixMatch
+                        | Token::SuffixMatch
+                        | Token::SubstringMatch
+                        | Token::CDO
+                        | Token::CDC
+                        | Token::Function(_)
+                        | Token::ParenthesisBlock
+                        | Token::SquareBracketBlock
+                        | Token::CurlyBracketBlock
+                        | Token::BadUrl(_)
+                        | Token::BadString(_)
+                        | Token::CloseParenthesis
+                        | Token::CloseSquareBracket
+                        | Token::CloseCurlyBracket,
+                    )
+                    | None => {
+                        sel_end = pseudo_end;
                         fallback_any = true;
                     }
                 }
@@ -696,15 +726,16 @@ fn parse_single_selector(parser: &mut Parser<'_>, steps: &mut usize) -> Option<S
     if !saw_any_token {
         return None;
     }
+    let raw_sel = parser.slice(sel_start..sel_end);
+    // `simplecss`'s string scanner checks only the single preceding byte for `\` before a quote,
+    // so a trailing `\\"` or `\\'` can scan past the closing quote; do not narrow such selectors.
     if fallback_any
         || !has_current
+        || raw_sel.contains(r#"\\""#)
+        || raw_sel.contains(r#"\\'"#)
         || matches!(
             pending_comb,
-            Some(
-                SelectorCombinator::Child
-                    | SelectorCombinator::NextSibling
-                    | SelectorCombinator::SubsequentSibling
-            )
+            Some(SelectorCombinator::Child | SelectorCombinator::NextSibling)
         )
         || combinators.len() > MAX_SELECTOR_COMBINATORS
     {
@@ -719,10 +750,25 @@ fn parse_single_selector(parser: &mut Parser<'_>, steps: &mut usize) -> Option<S
     Some(SvgSelector::Chain { subject, rest })
 }
 
+fn next_token_with_raw<'i>(parser: &mut Parser<'i>) -> Option<(Token<'i>, &'i str)> {
+    loop {
+        let start = parser.position();
+        let tok = parser.next_including_whitespace().ok()?.clone();
+        let raw = parser.slice(start..parser.position());
+        if !matches!(tok, Token::WhiteSpace(_) | Token::Comment(_)) {
+            return Some((tok, raw));
+        }
+    }
+}
+
 fn parse_attr_selector(parser: &mut Parser<'_>) -> Option<AttrMatch> {
-    let name = match parser.next().ok()? {
-        Token::Ident(name) => name.as_ref().to_owned(),
-        Token::AtKeyword(_)
+    let (name_tok, name_raw) = next_token_with_raw(parser)?;
+    let name = match name_tok {
+        Token::Ident(name) if name_raw == name.as_ref() && !name_raw.contains('\\') => {
+            name.as_ref().to_owned()
+        }
+        Token::Ident(_)
+        | Token::AtKeyword(_)
         | Token::Hash(_)
         | Token::IDHash(_)
         | Token::QuotedString(_)
@@ -753,17 +799,30 @@ fn parse_attr_selector(parser: &mut Parser<'_>) -> Option<AttrMatch> {
         | Token::CloseSquareBracket
         | Token::CloseCurlyBracket => return None,
     };
-    let op_token = match parser.next() {
-        Ok(tok) => tok.clone(),
-        Err(_) => {
-            return Some(AttrMatch {
-                name,
-                op: AttrOp::Exists,
-            });
-        }
+    let Some((op_token, _)) = next_token_with_raw(parser) else {
+        return Some(AttrMatch {
+            name,
+            op: AttrOp::Exists,
+        });
     };
-    let val = match parser.next().ok()? {
-        Token::Ident(v) | Token::QuotedString(v) => v.as_ref().to_owned(),
+    let (val_tok, val_raw) = next_token_with_raw(parser)?;
+    let (val, exact_unescaped) = match val_tok {
+        Token::Ident(v) => {
+            let exact = val_raw == v.as_ref() && !val_raw.contains('\\');
+            (v.as_ref().to_owned(), exact)
+        }
+        Token::QuotedString(v) => {
+            let unquoted_raw = val_raw
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .or_else(|| {
+                    val_raw
+                        .strip_prefix('\'')
+                        .and_then(|s| s.strip_suffix('\''))
+                });
+            let exact = unquoted_raw == Some(v.as_ref()) && !val_raw.contains('\\');
+            (v.as_ref().to_owned(), exact)
+        }
         Token::AtKeyword(_)
         | Token::Hash(_)
         | Token::IDHash(_)
@@ -794,20 +853,37 @@ fn parse_attr_selector(parser: &mut Parser<'_>) -> Option<AttrMatch> {
         | Token::CloseSquareBracket
         | Token::CloseCurlyBracket => return None,
     };
-    // Any trailing modifier (such as case-insensitivity `i`) safely relaxes to `Exists`.
-    if !parser.is_exhausted() {
+    // Any trailing modifier (such as case-insensitivity `i`) or CSS escape safely relaxes to
+    // `Exists` so `simplecss`'s literal string matching can never out-match us.
+    if next_token_with_raw(parser).is_some() {
         return Some(AttrMatch {
             name,
             op: AttrOp::Exists,
         });
     }
     let op = match op_token {
-        Token::Delim('=') => AttrOp::Exact(val),
-        Token::IncludeMatch => AttrOp::Includes(val),
-        Token::DashMatch => AttrOp::DashMatch(val),
-        Token::PrefixMatch => AttrOp::Prefix(val),
-        Token::SuffixMatch => AttrOp::Suffix(val),
-        Token::SubstringMatch => AttrOp::Substring(val),
+        Token::Delim('=') => {
+            if exact_unescaped {
+                AttrOp::Exact(val)
+            } else {
+                AttrOp::Exists
+            }
+        }
+        Token::IncludeMatch => {
+            if exact_unescaped {
+                AttrOp::Includes(val)
+            } else {
+                AttrOp::Exists
+            }
+        }
+        Token::DashMatch => {
+            if exact_unescaped {
+                AttrOp::DashMatch(val)
+            } else {
+                AttrOp::Exists
+            }
+        }
+        Token::PrefixMatch | Token::SuffixMatch | Token::SubstringMatch => AttrOp::Exists,
         Token::Ident(_)
         | Token::AtKeyword(_)
         | Token::Hash(_)
@@ -905,8 +981,10 @@ mod tests {
             }]
         );
 
-        // a + b, c ~ d
+        // a + b, c ~ d: `+` is narrowed, `~` (not in simplecss) relaxes to Any.
         assert_eq!(rules[3].selectors.len(), 2);
+        assert!(matches!(rules[3].selectors[0], SvgSelector::Chain { .. }));
+        assert_eq!(rules[3].selectors[1], SvgSelector::Any);
 
         // Unknown pseudo-class falls back soundly to Any.
         assert_eq!(rules[4].selectors, vec![SvgSelector::Any]);
@@ -917,6 +995,72 @@ mod tests {
             vec![SvgSelector::Chain {
                 subject: CompoundSelector {
                     ids: vec!["box".into()],
+                    ..CompoundSelector::default()
+                },
+                rest: vec![],
+            }]
+        );
+    }
+
+    #[test]
+    fn relaxes_escaped_and_unsupported_selector_features_soundly() {
+        let css = r#"
+            path[data-label="East\West"] { marker-end: url(#a); }
+            path[data-label="a\\"] { marker-end: url(#b); }
+            path[data-k^="pre"] { marker-end: url(#c); }
+            path:FIRST-CHILD { marker-end: url(#d); }
+            path.\68 it { marker-end: url(#e); }
+            path[data-k~=""] { marker-end: url(#f); }
+        "#;
+        let (_refs, rules) = scan_stylesheet_with_rules(css);
+        assert_eq!(rules.len(), 6);
+
+        // Quoted value containing a backslash relaxes to AttrOp::Exists.
+        assert_eq!(
+            rules[0].selectors,
+            vec![SvgSelector::Chain {
+                subject: CompoundSelector {
+                    tag: Some("path".into()),
+                    attrs: vec![AttrMatch {
+                        name: "data-label".into(),
+                        op: AttrOp::Exists,
+                    }],
+                    ..CompoundSelector::default()
+                },
+                rest: vec![],
+            }]
+        );
+        // Trailing `\\"` can make simplecss scan past the closing quote: relaxes to Any.
+        assert_eq!(rules[1].selectors, vec![SvgSelector::Any]);
+        // `^=` is not in simplecss: relaxes to AttrOp::Exists.
+        assert_eq!(
+            rules[2].selectors,
+            vec![SvgSelector::Chain {
+                subject: CompoundSelector {
+                    tag: Some("path".into()),
+                    attrs: vec![AttrMatch {
+                        name: "data-k".into(),
+                        op: AttrOp::Exists,
+                    }],
+                    ..CompoundSelector::default()
+                },
+                rest: vec![],
+            }]
+        );
+        // Case-mismatched `:FIRST-CHILD` is not narrowed: relaxes to Any.
+        assert_eq!(rules[3].selectors, vec![SvgSelector::Any]);
+        // Escaped class ident is not narrowed: relaxes to Any.
+        assert_eq!(rules[4].selectors, vec![SvgSelector::Any]);
+        // Unescaped empty `~=` value is preserved so `refs.rs` matches simplecss's `split(' ')`.
+        assert_eq!(
+            rules[5].selectors,
+            vec![SvgSelector::Chain {
+                subject: CompoundSelector {
+                    tag: Some("path".into()),
+                    attrs: vec![AttrMatch {
+                        name: "data-k".into(),
+                        op: AttrOp::Includes(String::new()),
+                    }],
                     ..CompoundSelector::default()
                 },
                 rest: vec![],

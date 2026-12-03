@@ -585,26 +585,12 @@ fn chain_matches(
         SelectorCombinator::NextSibling => node
             .prev_sibling_element()
             .is_some_and(|s| compound_matches(s, compound) && chain_matches(s, tail, budget)),
-        SelectorCombinator::SubsequentSibling => {
-            let mut cur = node.prev_sibling_element();
-            while let Some(sib) = cur {
-                if *budget == 0 {
-                    return true;
-                }
-                *budget -= 1;
-                if compound_matches(sib, compound) && chain_matches(sib, tail, budget) {
-                    return true;
-                }
-                cur = sib.prev_sibling_element();
-            }
-            false
-        }
     }
 }
 
 fn compound_matches(node: roxmltree::Node, compound: &CompoundSelector) -> bool {
     if let Some(tag) = compound.tag.as_deref()
-        && !node.tag_name().name().eq_ignore_ascii_case(tag)
+        && node.tag_name().name() != tag
     {
         return false;
     }
@@ -621,7 +607,7 @@ fn compound_matches(node: roxmltree::Node, compound: &CompoundSelector) -> bool 
             return false;
         };
         for cls in &compound.classes {
-            if !class_attr.split_whitespace().any(|w| w == cls) {
+            if !class_attr.split(' ').any(|w| w == cls) {
                 return false;
             }
         }
@@ -633,18 +619,13 @@ fn compound_matches(node: roxmltree::Node, compound: &CompoundSelector) -> bool 
         let ok = match &attr.op {
             AttrOp::Exists => true,
             AttrOp::Exact(expected) => val == expected,
-            AttrOp::Includes(expected) => {
-                !expected.is_empty() && val.split_whitespace().any(|w| w == expected)
-            }
+            AttrOp::Includes(expected) => val.split(' ').any(|w| w == expected),
             AttrOp::DashMatch(expected) => {
                 val == expected
                     || val
                         .strip_prefix(expected.as_str())
                         .is_some_and(|r| r.starts_with('-'))
             }
-            AttrOp::Prefix(expected) => !expected.is_empty() && val.starts_with(expected.as_str()),
-            AttrOp::Suffix(expected) => !expected.is_empty() && val.ends_with(expected.as_str()),
-            AttrOp::Substring(expected) => !expected.is_empty() && val.contains(expected.as_str()),
         };
         if !ok {
             return false;
@@ -1488,5 +1469,246 @@ mod tests {
                 "ancestor {attr}: estimate {est} < usvg actual {actual}"
             );
         }
+    }
+
+    #[test]
+    fn stylesheet_selector_estimates_never_undercount_usvg() {
+        let marker_def = "<defs>\
+            <marker id='arrow' markerWidth='4' markerHeight='4' refX='3' refY='2' orient='auto'>\
+              <path d='M0 0 L4 2 L0 4 Z' fill='#2468a0'/>\
+            </marker>\
+          </defs>";
+
+        // Helper wrapping a style and body in a small SVG with the 4-segment arrow marker.
+        let wrap = |style: &str, body: &str| {
+            format!(
+                "<svg xmlns='http://www.w3.org/2000/svg' width='120' height='60' viewBox='0 0 120 60'>\
+                   <style>{style}</style>\
+                   {marker_def}\
+                   {body}\
+                 </svg>"
+            )
+        };
+
+        let three_escaped_paths = "\
+            <path data-label='East\\West' d='M10 15 H105' stroke='#2468a0' fill='none'/>\
+            <path data-label='East\\West' d='M10 30 H105' stroke='#2468a0' fill='none'/>\
+            <path data-label='East\\West' d='M10 45 H105' stroke='#2468a0' fill='none'/>";
+
+        let cases: &[(&str, &str, &str)] = &[
+            // Type selector
+            (
+                "type selector",
+                "path { marker-end: url(#arrow) }",
+                "<path d='M0 10 H80' stroke='#2468a0' fill='none'/>\
+                 <path d='M0 20 H80' stroke='#2468a0' fill='none'/>",
+            ),
+            // Universal selector
+            (
+                "universal selector",
+                "* { marker-end: url(#arrow) }",
+                "<path d='M0 10 H80' stroke='#2468a0' fill='none'/>\
+                 <path d='M0 20 H80' stroke='#2468a0' fill='none'/>",
+            ),
+            // ID selector (two paths inside a matched group so marker-end is inherited by both)
+            (
+                "id selector",
+                "#target { marker-end: url(#arrow) }",
+                "<g id='target'>\
+                   <path d='M0 10 H80' stroke='#2468a0' fill='none'/>\
+                   <path d='M0 20 H80' stroke='#2468a0' fill='none'/>\
+                 </g>\
+                 <path id='other' d='M0 30 H80' stroke='#2468a0' fill='none'/>",
+            ),
+            // Class selector (space-separated and tab-separated)
+            (
+                "class selector space-separated",
+                ".hit { marker-end: url(#arrow) }",
+                "<path class='a hit b' d='M0 10 H80' stroke='#2468a0' fill='none'/>\
+                 <path class='a hit b' d='M0 20 H80' stroke='#2468a0' fill='none'/>\
+                 <path class='miss' d='M0 30 H80' stroke='#2468a0' fill='none'/>",
+            ),
+            (
+                "class selector tab-separated",
+                ".hit { marker-end: url(#arrow) }",
+                "<path class='a&#9;hit' d='M0 10 H80' stroke='#2468a0' fill='none'/>\
+                 <path class='a&#9;hit' d='M0 20 H80' stroke='#2468a0' fill='none'/>",
+            ),
+            // Attribute forms and operators
+            (
+                "attr exists",
+                "path[data-k] { marker-end: url(#arrow) }",
+                "<path data-k='' d='M0 10 H80' stroke='#2468a0' fill='none'/>\
+                 <path data-k='x' d='M0 20 H80' stroke='#2468a0' fill='none'/>\
+                 <path d='M0 30 H80' stroke='#2468a0' fill='none'/>",
+            ),
+            (
+                "attr exact unquoted",
+                "path[data-k=hit] { marker-end: url(#arrow) }",
+                "<path data-k='hit' d='M0 10 H80' stroke='#2468a0' fill='none'/>\
+                 <path data-k='hit' d='M0 20 H80' stroke='#2468a0' fill='none'/>",
+            ),
+            (
+                "attr exact double-quoted",
+                "path[data-k=\"hit\"] { marker-end: url(#arrow) }",
+                "<path data-k='hit' d='M0 10 H80' stroke='#2468a0' fill='none'/>\
+                 <path data-k='hit' d='M0 20 H80' stroke='#2468a0' fill='none'/>",
+            ),
+            (
+                "attr exact single-quoted",
+                "path[data-k='hit'] { marker-end: url(#arrow) }",
+                "<path data-k='hit' d='M0 10 H80' stroke='#2468a0' fill='none'/>\
+                 <path data-k='hit' d='M0 20 H80' stroke='#2468a0' fill='none'/>",
+            ),
+            (
+                "attr includes word",
+                "path[data-k~=hit] { marker-end: url(#arrow) }",
+                "<path data-k='a hit b' d='M0 10 H80' stroke='#2468a0' fill='none'/>\
+                 <path data-k='hit' d='M0 20 H80' stroke='#2468a0' fill='none'/>",
+            ),
+            (
+                "attr includes empty value",
+                "path[data-k~=\"\"] { marker-end: url(#arrow) }",
+                "<path data-k='' d='M0 10 H80' stroke='#2468a0' fill='none'/>\
+                 <path data-k='a  b' d='M0 20 H80' stroke='#2468a0' fill='none'/>",
+            ),
+            (
+                "attr includes tab inside token",
+                "path[data-k~=\"a\tb\"] { marker-end: url(#arrow) }",
+                "<path data-k='a&#9;b' d='M0 10 H80' stroke='#2468a0' fill='none'/>\
+                 <path data-k='a&#9;b' d='M0 20 H80' stroke='#2468a0' fill='none'/>",
+            ),
+            (
+                "attr dash-match",
+                "path[data-k|=en] { marker-end: url(#arrow) }",
+                "<path data-k='en' d='M0 10 H80' stroke='#2468a0' fill='none'/>\
+                 <path data-k='en-US' d='M0 20 H80' stroke='#2468a0' fill='none'/>",
+            ),
+            (
+                "attr prefix/suffix/substring/flag not narrowed",
+                "path[data-k^=\"en\"], path[data-k$=\"US\"], path[data-k*=\"n-\"], path[data-k=\"en\" i] { marker-end: url(#arrow) }",
+                "<path data-k='en-US' d='M0 10 H80' stroke='#2468a0' fill='none'/>\
+                 <path data-k='en-US' d='M0 20 H80' stroke='#2468a0' fill='none'/>",
+            ),
+            // Quoting and escapes
+            (
+                "quoted attr with backslash (double quotes)",
+                "path[data-label=\"East\\West\"] { marker-end: url(#arrow) }",
+                three_escaped_paths,
+            ),
+            (
+                "quoted attr with backslash (single quotes)",
+                "path[data-label='East\\West'] { marker-end: url(#arrow) }",
+                three_escaped_paths,
+            ),
+            (
+                "quoted attr with hex escape sequence",
+                "path[data-label=\"a\\62 c\"] { marker-end: url(#arrow) }",
+                "<path data-label='a\\62 c' d='M0 10 H80' stroke='#2468a0' fill='none'/>\
+                 <path data-label='a\\62 c' d='M0 20 H80' stroke='#2468a0' fill='none'/>",
+            ),
+            (
+                "quoted attr with escaped quote",
+                "path[data-label=\"a\\\"b\"] { marker-end: url(#arrow) }",
+                "<path data-label='a\\\"b' d='M0 10 H80' stroke='#2468a0' fill='none'/>\
+                 <path data-label='a\\\"b' d='M0 20 H80' stroke='#2468a0' fill='none'/>",
+            ),
+            (
+                "quoted attr with trailing double backslash",
+                "path[data-label=\"a\\\\\"] { marker-end: url(#arrow) }",
+                "<path data-label='a\\\\' d='M0 10 H80' stroke='#2468a0' fill='none'/>\
+                 <path data-label='a\\\\' d='M0 20 H80' stroke='#2468a0' fill='none'/>",
+            ),
+            (
+                "escaped ident in class and id",
+                "path.\\68 it, #\\61 { marker-end: url(#arrow) }",
+                "<path id='a' class='hit' d='M0 10 H80' stroke='#2468a0' fill='none'/>\
+                 <path class='hit' d='M0 20 H80' stroke='#2468a0' fill='none'/>",
+            ),
+            // Letter case
+            (
+                "letter case type/id/class/attr/pseudo",
+                "PATH, #Hit, .Hit, path[data-K=\"Hit\"], path:FIRST-CHILD { marker-end: url(#arrow) }",
+                "<path id='Hit' class='Hit' data-K='Hit' d='M0 10 H80' stroke='#2468a0' fill='none'/>\
+                 <path class='Hit' data-K='Hit' d='M0 20 H80' stroke='#2468a0' fill='none'/>",
+            ),
+            // Pseudo-classes
+            (
+                "first-child pseudo-class",
+                "path:first-child { marker-end: url(#arrow) }",
+                "<g><path d='M0 10 H80' stroke='#2468a0' fill='none'/>\
+                 <path d='M0 20 H80' stroke='#2468a0' fill='none'/></g>\
+                 <g><path d='M0 30 H80' stroke='#2468a0' fill='none'/></g>",
+            ),
+            (
+                "unsupported pseudo-classes",
+                "path:hover, path:lang(en), path:not(.miss), path:is(.hit) { marker-end: url(#arrow) }",
+                "<path class='hit' d='M0 10 H80' stroke='#2468a0' fill='none'/>\
+                 <path class='hit' d='M0 20 H80' stroke='#2468a0' fill='none'/>",
+            ),
+            // Combinators
+            (
+                "descendant combinator",
+                "g.wrap path { marker-end: url(#arrow) }",
+                "<g class='wrap'><g>\
+                   <path d='M0 10 H80' stroke='#2468a0' fill='none'/>\
+                   <path d='M0 20 H80' stroke='#2468a0' fill='none'/>\
+                 </g></g>",
+            ),
+            (
+                "child combinator",
+                "g.wrap > path { marker-end: url(#arrow) }",
+                "<g class='wrap'>\
+                   <path d='M0 10 H80' stroke='#2468a0' fill='none'/>\
+                   <path d='M0 20 H80' stroke='#2468a0' fill='none'/>\
+                 </g>",
+            ),
+            (
+                "next-sibling combinator",
+                "rect + path { marker-end: url(#arrow) }",
+                "<rect width='5' height='5'/><path d='M0 10 H80' stroke='#2468a0' fill='none'/>\
+                 <rect width='5' height='5'/><path d='M0 20 H80' stroke='#2468a0' fill='none'/>",
+            ),
+            (
+                "subsequent-sibling combinator",
+                "rect ~ path { marker-end: url(#arrow) }",
+                "<rect width='5' height='5'/><g/>\
+                 <path d='M0 10 H80' stroke='#2468a0' fill='none'/>\
+                 <path d='M0 20 H80' stroke='#2468a0' fill='none'/>",
+            ),
+            (
+                "comments inside compound and around combinator",
+                "g /*c*/ path/*c*/.hit { marker-end: url(#arrow) }",
+                "<g>\
+                   <path class='hit' d='M0 10 H80' stroke='#2468a0' fill='none'/>\
+                   <path class='hit' d='M0 20 H80' stroke='#2468a0' fill='none'/>\
+                 </g>",
+            ),
+        ];
+
+        let mut failures = Vec::new();
+        for (label, style, body) in cases {
+            let svg = wrap(style, body);
+            let actual = usvg_segments(&svg);
+            let est = estimated_segments(&svg);
+            if est < actual {
+                failures.push(format!("{label}: estimate {est} < usvg actual {actual}"));
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "selector estimate undercounted usvg:\n{}",
+            failures.join("\n")
+        );
+
+        // Verify narrowing still excludes non-matching shapes for supported selectors.
+        let non_matching = wrap(
+            "path[data-label=\"North\"] { marker-end: url(#arrow) }",
+            "<path data-label='South' d='M10 15 H105' stroke='#2468a0' fill='none'/>\
+             <path data-label='South' d='M10 30 H105' stroke='#2468a0' fill='none'/>\
+             <path data-label='South' d='M10 45 H105' stroke='#2468a0' fill='none'/>",
+        );
+        assert_eq!(usvg_segments(&non_matching), 6);
+        assert_eq!(estimated_segments(&non_matching), 10);
     }
 }
