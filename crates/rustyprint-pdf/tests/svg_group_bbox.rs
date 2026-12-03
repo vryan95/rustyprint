@@ -81,16 +81,51 @@ fn non_svg_group_uses_fixed_bbox_while_svg_group_uses_transform_scoped_bbox() {
 
 #[test]
 fn writer_drawable_filter_applies_only_to_svg_content() {
-    let huge_non_svg = doc_with(vec![DisplayItem::Rect {
-        rect: Rect::new(2.0e15, 0.0, 10.0, 10.0),
-        color: Color::rgb(255, 0, 0),
-    }]);
+    let huge_non_svg = doc_with(vec![
+        DisplayItem::Rect {
+            rect: Rect::new(2.0e15, 0.0, 10.0, 10.0),
+            color: Color::rgb(255, 0, 0),
+        },
+        DisplayItem::PushGroup(Group {
+            opacity: 0.5,
+            blend: BlendMode::Normal,
+            isolated: true,
+            mask: None,
+            svg_scoped_bbox: false,
+        }),
+        DisplayItem::Rect {
+            rect: Rect::new(2.0e15, 0.0, 10.0, 10.0),
+            color: Color::rgb(0, 0, 255),
+        },
+        DisplayItem::PopGroup,
+    ]);
     let doc = lopdf::Document::load_mem(&huge_non_svg).expect("valid PDF");
     let page = *doc.get_pages().values().next().expect("page");
     let content = lopdf::content::Content::decode(&doc.get_page_content(page)).expect("ops");
     assert!(
         content.operations.iter().any(|op| op.operator == "re"),
-        "non-SVG items must not be filtered by the SVG drawable guard"
+        "non-SVG page items must not be filtered by the SVG drawable guard"
+    );
+    let non_svg_form_has_re = doc
+        .objects
+        .values()
+        .filter_map(|object| object.as_stream().ok())
+        .filter(|stream| {
+            stream
+                .dict
+                .get(b"Subtype")
+                .and_then(|s| s.as_name())
+                .is_ok_and(|name| name == b"Form")
+        })
+        .any(|stream| {
+            let ops =
+                lopdf::content::Content::decode(&stream.decompressed_content().expect("stream"))
+                    .expect("ops");
+            ops.operations.iter().any(|op| op.operator == "re")
+        });
+    assert!(
+        non_svg_form_has_re,
+        "non-SVG group items must not be filtered by the SVG drawable guard"
     );
 
     let huge_in_svg_group = doc_with(vec![

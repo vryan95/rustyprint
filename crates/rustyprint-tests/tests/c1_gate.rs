@@ -1,26 +1,28 @@
-//! C1 compatibility gate: verifies that every test file, fixture file, and inline
-//! `#[cfg(test)]` unit-test block that already existed at the baseline git ref (`v1.2.0`
-//! by default, or `RUSTYPRINT_C1_BASE` when overridden) stays byte-identical to that
-//! baseline, except for the two explicitly enumerated additive schema-list hunks:
+//! C1 compatibility gate: verifies that every test file, fixture file, sample/bench
+//! corpus input, and inline `#[cfg(test)]` unit-test block that already existed at the
+//! baseline git ref (`v1.2.0` by default, or `RUSTYPRINT_C1_BASE` when overridden) stays
+//! byte-identical to that baseline, except for the two explicitly enumerated additive
+//! schema-list hunks:
 //!
-//! 1. `crates/rustyprint/tests/options.rs`: additive option/limit key string literals in
-//!    `schema_describes_every_option`.
-//! 2. `bindings/dotnet/tests/Rustyprint.Tests/OptionsSchemaTests.cs`: additive option or
-//!    limit property initializers in `Covers_every_option_in_the_schema` (and `Examples`
-//!    when top-level options are added).
+//! 1. `crates/rustyprint/tests/options.rs`: inserting `"max_svg_pixels",` directly after
+//!    `"max_pages",` in `schema_describes_every_option`.
+//! 2. `bindings/dotnet/tests/Rustyprint.Tests/OptionsSchemaTests.cs`: inserting
+//!    `MaxSvgPixels = 1_000_000,` directly after `MaxImagePixels = 1_000_000,` in
+//!    `Covers_every_option_in_the_schema`.
 //!
 //! ## How inline `#[cfg(test)]` modules are compared
 //!
 //! For every `.rs` source file under `crates/*/src/` that exists at the baseline ref and
 //! differs in the working tree, a Rust lexer scans both versions (skipping line comments,
-//! nested block comments, normal/byte strings, raw strings `r#"..."#`, and char literals)
-//! and extracts every `#[cfg(test)]`-annotated item (from the attribute through its
-//! matching closing `}` or `;`) as well as any standalone `#[test]` item outside a
-//! `#[cfg(test)]` block. Line endings are normalized (`\r\n` -> `\n`) for cross-platform
-//! comparison. The extracted sequences must match exactly; modifying, deleting, or adding
-//! tests inside a base-existing source file fails this gate (new unit tests belong in new
-//! source files or new integration test files).
+//! nested block comments, normal/byte/c strings, raw strings `r#"..."#`, and single- or
+//! multi-byte UTF-8 char literals) and extracts every `#[cfg(...test...)]`-annotated item
+//! (from the attribute through its matching closing `}` or `;`) as well as any standalone
+//! `#[test]` item outside a `#[cfg(test)]` block. Line endings are normalized (`\r\n` ->
+//! `\n`) for cross-platform comparison. The extracted sequences must match exactly;
+//! modifying, deleting, or adding tests inside a base-existing source file fails this gate
+//! (new unit tests belong in new source files or new integration test files).
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -58,7 +60,12 @@ fn normalize_newlines(bytes: &[u8]) -> Vec<u8> {
 
 fn is_test_or_fixture_path(path: &str) -> bool {
     path.starts_with("tests/")
-        || path.starts_with("crates/") && path.contains("/tests/")
+        || path.starts_with("bench/")
+        || path.starts_with("demos/samples/")
+        || path.starts_with("demos/dotnet/RustyprintDemo.Tests/")
+        || path.starts_with("demos/node/test/")
+        || path.starts_with("demos/rails/test/")
+        || path.starts_with("crates/") && (path.contains("/tests/") || path.contains("/benches/"))
         || path.starts_with("bindings/")
             && (path.contains("/tests/") || path.contains("/test/") || path.contains("/spec/"))
 }
@@ -67,50 +74,34 @@ fn is_source_rs_path(path: &str) -> bool {
     path.starts_with("crates/") && path.contains("/src/") && path.ends_with(".rs")
 }
 
-/// Checks whether a modified base-existing test file differs ONLY by the enumerated
-/// additive lines allowed for that specific file.
+/// Applies an exact single-occurrence anchored hunk to `base` and checks whether the
+/// resulting text matches `current` verbatim (no edits, no deletions, no duplicates, no
+/// out-of-place insertions).
 fn allowed_schema_test_diff(path: &str, base: &str, current: &str) -> bool {
-    let allowed_additions: &[&str] = match path {
-        "crates/rustyprint/tests/options.rs" => &[r#"            "max_svg_pixels","#],
-        "bindings/dotnet/tests/Rustyprint.Tests/OptionsSchemaTests.cs" => {
-            &["                MaxSvgPixels = 1_000_000,"]
-        }
+    let hunk: (&str, &str) = match path {
+        "crates/rustyprint/tests/options.rs" => (
+            "            \"max_pages\",\n            \"timeout_ms\"\n",
+            "            \"max_pages\",\n            \"max_svg_pixels\",\n            \"timeout_ms\"\n",
+        ),
+        "bindings/dotnet/tests/Rustyprint.Tests/OptionsSchemaTests.cs" => (
+            "                MaxImagePixels = 1_000_000,\n                Timeout = TimeSpan.FromSeconds(30),\n",
+            "                MaxImagePixels = 1_000_000,\n                MaxSvgPixels = 1_000_000,\n                Timeout = TimeSpan.FromSeconds(30),\n",
+        ),
         _ => return false,
     };
 
-    // Removing every enumerated additive line from `current` must reproduce `base`
-    // verbatim (zero deletions, zero edits to any existing line, zero unenumerated lines).
-    let base_lines: Vec<&str> = base.lines().collect();
-    let cur_lines: Vec<&str> = current.lines().collect();
-    let mut bi = 0usize;
-    let mut ci = 0usize;
-    let mut saw_allowed = false;
-
-    while bi < base_lines.len() && ci < cur_lines.len() {
-        if base_lines[bi] == cur_lines[ci] {
-            bi += 1;
-            ci += 1;
-        } else if allowed_additions.contains(&cur_lines[ci]) {
-            saw_allowed = true;
-            ci += 1;
-        } else {
-            return false;
-        }
+    let (before, after) = hunk;
+    if base.matches(before).count() != 1 {
+        return false;
     }
-    while ci < cur_lines.len() {
-        if allowed_additions.contains(&cur_lines[ci]) {
-            saw_allowed = true;
-            ci += 1;
-        } else {
-            return false;
-        }
-    }
-    bi == base_lines.len() && saw_allowed && base.ends_with('\n') == current.ends_with('\n')
+    base.replacen(before, after, 1) == current
 }
 
-/// Skips a Rust string, raw string, char literal, line comment, or nested block comment
-/// starting at `i` in `bytes`, returning the index immediately after the token.
-fn skip_rust_non_code(bytes: &[u8], i: usize) -> Option<usize> {
+/// Skips a Rust string, raw string, char literal (ASCII or multi-byte UTF-8), line comment,
+/// or nested block comment starting at `i` in `source`, returning the byte index immediately
+/// after the token.
+fn skip_rust_non_code(source: &str, i: usize) -> Option<usize> {
+    let bytes = source.as_bytes();
     let n = bytes.len();
     if i >= n {
         return None;
@@ -194,7 +185,7 @@ fn skip_rust_non_code(bytes: &[u8], i: usize) -> Option<usize> {
         }
         return Some(n);
     }
-    // Char literal: 'x', '\n', '\x7f', '\u{...}', b'x' (distinguished from lifetimes like 'a)
+    // Char literal: 'x', '×', '\n', '\x7f', '\u{...}', b'x' (distinguished from lifetimes)
     let char_quote = if bytes[i] == b'\'' {
         Some(i)
     } else if bytes[i] == b'b' && i + 1 < n && bytes[i + 1] == b'\'' {
@@ -215,15 +206,37 @@ fn skip_rust_non_code(bytes: &[u8], i: usize) -> Option<usize> {
             if j < n && bytes[j] == b'\'' {
                 return Some(j + 1);
             }
-        } else if q + 2 < n && bytes[q + 2] == b'\'' {
-            return Some(q + 3);
+        } else if let Some(rest) = source.get(q + 1..)
+            && let Some(ch) = rest.chars().next()
+        {
+            let after = q + 1 + ch.len_utf8();
+            if ch != '\'' && ch != '\n' && after < n && bytes[after] == b'\'' {
+                return Some(after + 1);
+            }
         }
     }
     None
 }
 
-/// Extracts all `#[cfg(test)]` items (and any standalone `#[test]` items outside them)
-/// from Rust source text using lexical brace matching.
+fn is_test_attribute(attr: &str) -> bool {
+    let compact: String = attr.chars().filter(|c| !c.is_whitespace()).collect();
+    if compact == "#[test]" || compact == "#[cfg(test)]" {
+        return true;
+    }
+    let Some(inner) = compact
+        .strip_prefix("#[cfg(")
+        .and_then(|s| s.strip_suffix(")]"))
+    else {
+        return false;
+    };
+    // Match standalone `test` token inside compound `#[cfg(...)]` expressions.
+    inner
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .any(|tok| tok == "test")
+}
+
+/// Extracts all `#[cfg(...test...)]` items (and any standalone `#[test]` items outside
+/// them) from Rust source text using lexical brace matching.
 fn extract_inline_test_blocks(source: &str) -> Vec<String> {
     let bytes = source.as_bytes();
     let n = bytes.len();
@@ -231,7 +244,7 @@ fn extract_inline_test_blocks(source: &str) -> Vec<String> {
     let mut i = 0usize;
 
     while i < n {
-        if let Some(next) = skip_rust_non_code(bytes, i) {
+        if let Some(next) = skip_rust_non_code(source, i) {
             i = next;
             continue;
         }
@@ -240,7 +253,7 @@ fn extract_inline_test_blocks(source: &str) -> Vec<String> {
             let mut j = i + 2;
             let mut bracket_depth = 1usize;
             while j < n && bracket_depth > 0 {
-                if let Some(next) = skip_rust_non_code(bytes, j) {
+                if let Some(next) = skip_rust_non_code(source, j) {
                     j = next;
                     continue;
                 }
@@ -251,15 +264,13 @@ fn extract_inline_test_blocks(source: &str) -> Vec<String> {
                 }
                 j += 1;
             }
-            let attr = &source[i..j];
-            let compact: String = attr.chars().filter(|c| !c.is_whitespace()).collect();
-            if compact == "#[cfg(test)]" || compact == "#[test]" {
+            if is_test_attribute(&source[i..j]) {
                 // Consume the attached item until its balanced `{ ... }` or terminating `;`.
                 let mut k = j;
                 let mut brace_depth = 0usize;
                 let mut saw_brace = false;
                 while k < n {
-                    if let Some(next) = skip_rust_non_code(bytes, k) {
+                    if let Some(next) = skip_rust_non_code(source, k) {
                         k = next;
                         continue;
                     }
@@ -319,15 +330,26 @@ fn c1_existing_tests_fixtures_and_inline_tests_are_unchanged() {
 
     let tree_bytes =
         git(&root, &["ls-tree", "-r", "--name-only", base_ref]).expect("git ls-tree succeeds");
-    let base_files: Vec<String> = String::from_utf8(tree_bytes)
+    let base_files: BTreeSet<String> = String::from_utf8(tree_bytes)
         .expect("UTF-8 paths")
         .lines()
         .map(str::to_owned)
         .collect();
 
+    // Only inspect base-existing files that actually differ between `base_ref` and the
+    // working tree (includes both committed and uncommitted changes).
+    let diff_bytes =
+        git(&root, &["diff", "--name-only", base_ref]).expect("git diff --name-only succeeds");
+    let changed_base_files: Vec<String> = String::from_utf8(diff_bytes)
+        .expect("UTF-8 paths")
+        .lines()
+        .filter(|path| base_files.contains(*path))
+        .map(str::to_owned)
+        .collect();
+
     let mut violations = Vec::new();
 
-    for path in &base_files {
+    for path in &changed_base_files {
         let fs_path = root.join(path);
 
         if is_test_or_fixture_path(path) {
@@ -357,7 +379,6 @@ fn c1_existing_tests_fixtures_and_inline_tests_are_unchanged() {
             let base_bytes =
                 git(&root, &["show", &format!("{base_ref}:{path}")]).expect("base source exists");
             let Ok(cur_bytes) = fs::read(&fs_path) else {
-                // A moved/deleted source file with inline tests would be caught below.
                 let base_text =
                     String::from_utf8_lossy(&normalize_newlines(&base_bytes)).into_owned();
                 if !extract_inline_test_blocks(&base_text).is_empty() {
@@ -391,4 +412,60 @@ fn c1_existing_tests_fixtures_and_inline_tests_are_unchanged() {
         "C1 compatibility gate failed against {base_ref}:\n  - {}",
         violations.join("\n  - ")
     );
+}
+
+#[test]
+fn inline_test_extractor_handles_strings_comments_unicode_chars_and_compound_cfg() {
+    let src = r##"
+fn prod() {
+    let _ = "#[cfg(test)] mod fake { }";
+    /* nested /* comment } */ #[cfg(test)] mod fake2 {} */
+    let _c = '×';
+    let _b = '}';
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn t() {
+        let _s = r#"}}"#;
+        let _ch = '×';
+    }
+}
+
+#[cfg(all(test, unix))]
+fn helper_test_only() {}
+"##;
+    let blocks = extract_inline_test_blocks(src);
+    assert_eq!(blocks.len(), 2, "{blocks:?}");
+    assert!(blocks[0].starts_with("#[cfg(test)]\nmod tests {"));
+    assert!(blocks[0].ends_with('}'));
+    assert_eq!(
+        blocks[1],
+        "#[cfg(all(test, unix))]\nfn helper_test_only() {}"
+    );
+}
+
+#[test]
+fn allowed_schema_hunk_rejects_out_of_place_or_extra_edits() {
+    let base = "fn f() {\n    let x = [\n            \"max_pages\",\n            \"timeout_ms\"\n    ];\n}\n";
+    let valid = "fn f() {\n    let x = [\n            \"max_pages\",\n            \"max_svg_pixels\",\n            \"timeout_ms\"\n    ];\n}\n";
+    let duplicate = "fn f() {\n    let x = [\n            \"max_pages\",\n            \"max_svg_pixels\",\n            \"max_svg_pixels\",\n            \"timeout_ms\"\n    ];\n}\n";
+    let wrong_place = "            \"max_svg_pixels\",\nfn f() {\n    let x = [\n            \"max_pages\",\n            \"timeout_ms\"\n    ];\n}\n";
+
+    assert!(allowed_schema_test_diff(
+        "crates/rustyprint/tests/options.rs",
+        base,
+        valid
+    ));
+    assert!(!allowed_schema_test_diff(
+        "crates/rustyprint/tests/options.rs",
+        base,
+        duplicate
+    ));
+    assert!(!allowed_schema_test_diff(
+        "crates/rustyprint/tests/options.rs",
+        base,
+        wrong_place
+    ));
 }

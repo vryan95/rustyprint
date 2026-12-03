@@ -140,6 +140,11 @@ fn skip_doctype(bytes: &[u8]) -> Option<&[u8]> {
             i += 4 + end + 3;
             continue;
         }
+        if in_subset && bytes[i..].starts_with(b"<?") {
+            let end = find_bytes(&bytes[i + 2..], b"?>")?;
+            i += 2 + end + 2;
+            continue;
+        }
         match b {
             b'\'' | b'"' => quote = Some(b),
             b'[' => in_subset = true,
@@ -1081,5 +1086,48 @@ mod tests {
         let warnings = images.warnings();
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert!(warnings[0].contains("could not decode image `logo.svg`"));
+    }
+
+    #[test]
+    fn is_svg_distinguishes_svg_from_other_markup_and_binary() {
+        for yes in [
+            b"<svg>" as &[u8],
+            b"<svg/>",
+            b"<svg\nwidth='10'>",
+            b"<svg",
+            b"<s:svg xmlns:s='http://www.w3.org/2000/svg'/>",
+            b"\xEF\xBB\xBF  <?xml version='1.0'?><!-- c --><svg/>",
+            b"<!DOCTYPE svg PUBLIC '-//W3C//DTD SVG 1.1//EN' 'x'><svg/>",
+            b"<!DOCTYPE foo [ <?pi ]?> <!ENTITY a ']'> ]><svg/>",
+        ] {
+            assert!(
+                is_svg(yes),
+                "expected SVG for {:?}",
+                String::from_utf8_lossy(yes)
+            );
+        }
+
+        for no in [
+            b"" as &[u8],
+            b"<",
+            b"<svgx/>",
+            b"<:svg/>",
+            b"<1:svg/>",
+            b"<a:b:svg/>",
+            b"<html><body>Not found</body></html>",
+            b"<!DOCTYPE html><p>404</p>",
+            b"<!doctype html><svg/>",
+            b"<?xml version='1.0'?><html></html>",
+            b"<!-- unterminated <svg>",
+            b"<?unterminated <svg>",
+            b"<!DOCTYPE html [ unterminated <svg>",
+            b"\x89PNG\r\n\x1a\n",
+        ] {
+            assert!(
+                !is_svg(no),
+                "expected non-SVG for {:?}",
+                String::from_utf8_lossy(no)
+            );
+        }
     }
 }
