@@ -30,9 +30,12 @@ RUST_TOOLCHAIN="1.98"
 
 # debian:trixie-slim (multi-arch index), for running the release binaries.
 RUN_BASE="debian@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0"
-# ruby:3.2.11 and ruby:4.0.6 (multi-arch indexes). 4.0.6 is demos/rails/.ruby-version.
+# Multi-arch indexes. The `ruby` jobs ask setup-ruby for "3.2" and "4.0", which resolve to the
+# newest patch release: ruby:3.2.11 and ruby:4.0.10. The `ruby-demo` job uses the version in
+# demos/rails/.ruby-version, ruby:4.0.6; the job checks that the two agree.
 RUBY_32_IMAGE="ruby@sha256:84184c9e2c368885a1d0c93ad1953c33d81081058d274b87b4aa6f3e209e5d16"
-RUBY_40_IMAGE="ruby@sha256:58479f164d5947f852da27a4436c89bb986a811f959c40552bc7f6ccaabcc9c9"
+RUBY_40_IMAGE="ruby@sha256:34cb94836236c710488cf96895df06baedd934d4b313a164d26854794d5912d9"
+RUBY_DEMO_IMAGE="ruby@sha256:58479f164d5947f852da27a4436c89bb986a811f959c40552bc7f6ccaabcc9c9"
 
 REGISTRY_ARM64_VOL="rustyprint-ci-registry-arm64"
 REGISTRY_AMD64_VOL="rustyprint-ci-registry-amd64"
@@ -63,6 +66,8 @@ build_images() {
     --build-arg RUBY_IMAGE="${RUBY_32_IMAGE}" -t rustyprint-ci-ruby:3.2 "${SCRIPT_DIR}"
   "${b[@]}" --platform linux/arm64 -f "${SCRIPT_DIR}/Dockerfile.ruby" \
     --build-arg RUBY_IMAGE="${RUBY_40_IMAGE}" -t rustyprint-ci-ruby:4.0 "${SCRIPT_DIR}"
+  "${b[@]}" --platform linux/arm64 -f "${SCRIPT_DIR}/Dockerfile.ruby" \
+    --build-arg RUBY_IMAGE="${RUBY_DEMO_IMAGE}" -t rustyprint-ci-ruby:demo "${SCRIPT_DIR}"
 }
 
 # Copies the read-only checkout at /src to a writable /work, without build output.
@@ -187,7 +192,13 @@ fetch_demo_pages() {
 }
 
 job_ruby_demo() {
-  run_in_container linux/arm64 rustyprint-ci-ruby:4.0 '
+  run_in_container linux/arm64 rustyprint-ci-ruby:demo '
+    want=$(cat demos/rails/.ruby-version)
+    have="ruby-$(ruby -e "print RUBY_VERSION")"
+    if [ "$have" != "$want" ]; then
+      echo "the image has $have, but demos/rails/.ruby-version asks for $want" >&2
+      exit 1
+    fi
     cargo build --release --locked -p rustyprint-ffi
     export RUSTYPRINT_LIBRARY=/cargo-target/release/librustyprint_ffi.so
     cd demos/rails
