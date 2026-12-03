@@ -1,88 +1,130 @@
 #!/usr/bin/env bash
 # Verifies requirements X1 and X7 on the resolved dependency graph relative to v1.2.0:
-# 1. No network client crate has been added to Cargo.lock.
-# 2. No native-code or FFI binding crate (`*-sys`, `cc`, `cmake`, `bindgen`, etc.) has been
-#    added to Cargo.lock, and cached manifests for added crates declare no `links` key or
-#    build script compiling native code.
-# 3. Workspace lints still forbid `unsafe_code` and no `unsafe` block/fn was added in `crates/`.
+# 1. Every package added or changed in Cargo.lock relative to BASE_REF must match an explicit,
+#    reviewed entry (name, version, source, checksum) in dependency-allowlist.tsv, and every
+#    allowlisted entry must match the lockfile.
+# 2. Workspace lints still forbid `unsafe_code` and no `unsafe` block/fn was added in `crates/`.
+#
+# Usage: check-dependencies.sh [base_ref [lockfile_path]]
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 BASE_REF="${1:-v1.2.0}"
+LOCKFILE_PATH="${2:-}"
+ALLOWLIST_PATH="${SCRIPT_DIR}/dependency-allowlist.tsv"
 
 cd "${REPO_ROOT}"
 
-python3 - "$BASE_REF" <<'PY'
-import glob
-import os
+python3 - "$BASE_REF" "$ALLOWLIST_PATH" "$LOCKFILE_PATH" <<'PY'
 import re
 import subprocess
 import sys
 
 base_ref = sys.argv[1]
+allowlist_path = sys.argv[2]
+lockfile_path = sys.argv[3]
 
-def lock_packages(ref):
-    text = subprocess.check_output(["git", "show", f"{ref}:Cargo.lock"], text=True)
+def parse_lock_packages(text):
+    """Parse [[package]] tables into (name, version, source, checksum) tuples."""
     pkgs = set()
-    name = None
-    for line in text.splitlines():
-        m = re.match(r'^name = "(.+)"$', line)
-        if m:
-            name = m.group(1)
+    current = None
+    in_pkg = False
+    for raw in text.splitlines():
+        line = raw.strip()
+        if line == "[[package]]":
+            if current is not None and "name" in current and "version" in current:
+                pkgs.add((
+                    current["name"],
+                    current["version"],
+                    current.get("source", ""),
+                    current.get("checksum", ""),
+                ))
+            current = {}
+            in_pkg = True
             continue
-        m2 = re.match(r'^version = "(.+)"$', line)
-        if m2 and name is not None:
-            pkgs.add((name, m2.group(1)))
-            name = None
+        if line.startswith("[") and line != "[[package]]":
+            if current is not None and "name" in current and "version" in current:
+                pkgs.add((
+                    current["name"],
+                    current["version"],
+                    current.get("source", ""),
+                    current.get("checksum", ""),
+                ))
+            current = None
+            in_pkg = False
+            continue
+        if not in_pkg or current is None:
+            continue
+        for key in ("name", "version", "source", "checksum"):
+            m = re.match(rf'^{key}\s*=\s*"([^"]*)"$', line)
+            if m:
+                current[key] = m.group(1)
+                break
+    if current is not None and "name" in current and "version" in current:
+        pkgs.add((
+            current["name"],
+            current["version"],
+            current.get("source", ""),
+            current.get("checksum", ""),
+        ))
     return pkgs
 
-base_pkgs = lock_packages(base_ref)
-head_pkgs = lock_packages("HEAD")
-added = sorted(head_pkgs - base_pkgs)
-removed = sorted(base_pkgs - head_pkgs)
+def load_allowlist(path):
+    entries = set()
+    errors = []
+    with open(path, "r", encoding="utf-8") as fh:
+        for lineno, raw in enumerate(fh, 1):
+            line = raw.rstrip("\r\n")
+            if not line or line.startswith("#"):
+                continue
+            parts = line.split("\t")
+            if len(parts) != 4:
+                errors.append(f"{path}:{lineno}: expected 4 tab-separated fields, got {len(parts)}")
+                continue
+            entry = tuple(parts)
+            if entry in entries:
+                errors.append(f"{path}:{lineno}: duplicate allowlist entry: {entry[0]} {entry[1]}")
+                continue
+            entries.add(entry)
+    return entries, errors
+
+base_text = subprocess.check_output(["git", "show", f"{base_ref}:Cargo.lock"], text=True)
+if lockfile_path:
+    with open(lockfile_path, "r", encoding="utf-8") as fh:
+        head_text = fh.read()
+else:
+    head_text = subprocess.check_output(["git", "show", "HEAD:Cargo.lock"], text=True)
+
+base_pkgs = parse_lock_packages(base_text)
+head_pkgs = parse_lock_packages(head_text)
+added_or_changed = head_pkgs - base_pkgs
+removed = base_pkgs - head_pkgs
+
+allowlist, errors = load_allowlist(allowlist_path)
 
 print(f"=== Cargo.lock diff relative to {base_ref}")
-print(f"Added ({len(added)}):")
-for name, ver in added:
-    print(f"  + {name} {ver}")
+print(f"Added or changed ({len(added_or_changed)}):")
+for name, ver, source, checksum in sorted(added_or_changed):
+    print(f"  + {name} {ver} ({source or 'local'}, {checksum[:12] or 'no-checksum'})")
 print(f"Removed ({len(removed)}):")
-for name, ver in removed:
+for name, ver, source, checksum in sorted(removed):
     print(f"  - {name} {ver}")
 
-forbidden_network = {
-    "reqwest", "hyper", "hyper-util", "curl", "surf", "isahc", "attohttpc",
-    "minreq", "ureq", "h2", "h3", "quinn", "rustls", "native-tls", "openssl",
-    "tokio-rustls", "tungstenite", "http-body", "reqwest-middleware",
-}
-forbidden_native = {
-    "cc", "cmake", "pkg-config", "bindgen", "cxx", "cxx-build", "libc",
-    "winapi", "windows-sys", "core-foundation-sys", "vcpkg", "autotools",
-}
+unexpected = sorted(added_or_changed - allowlist)
+missing_or_mismatched = sorted(allowlist - added_or_changed)
 
-errors = []
-cargo_src = os.path.expanduser("~/.cargo/registry/src")
+for name, ver, source, checksum in unexpected:
+    errors.append(
+        f"unreviewed added/changed package in Cargo.lock: "
+        f"{name} {ver} source={source!r} checksum={checksum!r}"
+    )
 
-for name, ver in added:
-    if name in forbidden_network:
-        errors.append(f"forbidden network client crate added: {name} {ver}")
-    if name in forbidden_native or name.endswith("-sys"):
-        errors.append(f"forbidden native/FFI crate added: {name} {ver}")
-    # Inspect cached crate Cargo.toml if available.
-    matches = glob.glob(os.path.join(cargo_src, "*", f"{name}-{ver}", "Cargo.toml"))
-    if matches:
-        with open(matches[0], "r", encoding="utf-8") as fh:
-            manifest = fh.read()
-        if re.search(r'(?m)^links\s*=', manifest):
-            errors.append(f"added crate declares native `links`: {name} {ver}")
-        build_rs = os.path.join(os.path.dirname(matches[0]), "build.rs")
-        if os.path.exists(build_rs):
-            with open(build_rs, "r", encoding="utf-8") as bfh:
-                bsrc = bfh.read()
-            if re.search(r'rustc-link-lib|rustc-link-search|\bcc::|\bcmake::|\bpkg_config::|\bbindgen::|Command::new', bsrc):
-                errors.append(f"added crate build.rs compiles/links native code: {name} {ver}")
-            else:
-                print(f"  note: {name} {ver} has pure-Rust cfg/version-check build.rs (no native code)")
+for name, ver, source, checksum in missing_or_mismatched:
+    errors.append(
+        f"allowlisted package missing or identity differs in Cargo.lock: "
+        f"{name} {ver} source={source!r} checksum={checksum!r}"
+    )
 
 # Check workspace unsafe_code = "forbid" lint.
 with open("Cargo.toml", "r", encoding="utf-8") as fh:
@@ -107,5 +149,8 @@ if errors:
         print(f"  - {err}")
     sys.exit(1)
 
-print("DEPENDENCY CHECK PASSED: zero network clients, zero native/FFI crates, zero unsafe added")
+print(
+    f"DEPENDENCY CHECK PASSED: all {len(added_or_changed)} added/changed packages match "
+    f"reviewed allowlist (name, version, source, checksum); zero unsafe added"
+)
 PY
