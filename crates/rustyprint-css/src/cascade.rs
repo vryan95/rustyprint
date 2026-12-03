@@ -27,7 +27,8 @@ use crate::properties::types::{
 };
 use crate::properties::{
     ComputeContext, ComputedValues, CssWideKeyword, CustomValue, EARLY, LonghandId,
-    PropertyDeclaration, parse_declaration, parse_substituted,
+    PropertyDeclaration, PropertyScope, parse_declaration, parse_declaration_with,
+    parse_substituted,
 };
 use crate::selector::{MatchContext, PseudoElement, Selector, SelectorList, Simple, Specificity};
 use crate::stylesheet::{
@@ -172,6 +173,15 @@ pub fn compute_styles(document: &Document, options: &StyleOptions) -> Styles {
     compute_styles_in(document, options, &ContainerSizes::new())
 }
 
+/// Whether `document` contains any inline `<svg>` element in the SVG namespace.
+fn document_has_inline_svg(document: &Document) -> bool {
+    document.descendants(document.root()).any(|node| {
+        document
+            .element(node)
+            .is_some_and(|e| e.name.ns == ns!(svg) && e.name.local == local_name!("svg"))
+    })
+}
+
 /// Computes the style of every element in `document`, with the content-box sizes of its
 /// size containers as layout found them.
 pub fn compute_styles_in(
@@ -179,7 +189,12 @@ pub fn compute_styles_in(
     options: &StyleOptions,
     containers: &ContainerSizes,
 ) -> Styles {
-    let mut collector = Collector::new(options);
+    let property_scope = if document_has_inline_svg(document) {
+        PropertyScope::WithSvg
+    } else {
+        PropertyScope::HtmlOnly
+    };
+    let mut collector = Collector::new(options, property_scope);
     collector.add_ua();
     collector.add_document(document);
     if let Some(css) = options.stylesheet {
@@ -208,6 +223,7 @@ pub fn compute_styles_in(
         document,
         rules: &rules,
         options,
+        property_scope,
         root: None,
         containers,
         ancestors: std::cell::RefCell::new(Vec::new()),
@@ -398,13 +414,15 @@ struct CompiledCounterStyle {
 
 struct Collector<'a> {
     options: &'a StyleOptions<'a>,
+    property_scope: PropertyScope,
     sheets: Vec<ParsedSheet>,
 }
 
 impl<'a> Collector<'a> {
-    fn new(options: &'a StyleOptions<'a>) -> Self {
+    fn new(options: &'a StyleOptions<'a>, property_scope: PropertyScope) -> Self {
         Self {
             options,
+            property_scope,
             sheets: Vec::new(),
         }
     }
@@ -509,6 +527,7 @@ impl<'a> Collector<'a> {
         };
         let mut flattener = Flattener {
             env,
+            property_scope: self.property_scope,
             rules: Vec::new(),
             pages: Vec::new(),
             fonts: FontRules::default(),
@@ -1003,6 +1022,7 @@ fn animatable(id: LonghandId) -> bool {
 
 struct Flattener<'a> {
     env: MediaEnvironment<'a>,
+    property_scope: PropertyScope,
     rules: Vec<CompiledRule>,
     pages: Vec<CompiledPage>,
     /// Feature values and palettes; faces load once every rule is found.
@@ -1075,8 +1095,9 @@ impl Flattener<'_> {
                     }
                 }
                 CssRule::Supports { condition, rules } => {
+                    let property_scope = self.property_scope;
                     let supported = condition.evaluate(ctx.namespaces, &|name, value| {
-                        parse_declaration(name, value).is_ok()
+                        parse_declaration_with(name, value, property_scope).is_ok()
                     });
                     if supported {
                         self.flatten(rules, ctx, layer, scope, container);
@@ -1505,7 +1526,8 @@ impl Flattener<'_> {
     ) -> Vec<(PropertyDeclaration, bool)> {
         let mut out = Vec::new();
         for declaration in declarations {
-            match parse_declaration(&declaration.name, &declaration.value) {
+            match parse_declaration_with(&declaration.name, &declaration.value, self.property_scope)
+            {
                 Ok(parsed) => out.extend(parsed.into_iter().map(|d| (d, declaration.important))),
                 Err(message) if ctx.origin != Origin::UserAgent => {
                     self.warnings.push(StyleWarning {
@@ -1635,6 +1657,7 @@ struct Engine<'a> {
     document: &'a Document,
     rules: &'a Rules,
     options: &'a StyleOptions<'a>,
+    property_scope: PropertyScope,
     /// The root element's style, for `rem` and `rlh`.
     root: Option<Arc<ComputedValues>>,
     /// The laid out sizes of size containers.
@@ -2044,7 +2067,9 @@ impl Engine<'_> {
     fn hints(&self, element: NodeId) -> Vec<PropertyDeclaration> {
         presentational_hints(self.document, element)
             .into_iter()
-            .flat_map(|(name, value)| parse_declaration(name, &value).unwrap_or_default())
+            .flat_map(|(name, value)| {
+                parse_declaration_with(name, &value, self.property_scope).unwrap_or_default()
+            })
             .collect()
     }
 
@@ -2066,7 +2091,8 @@ impl Engine<'_> {
             }));
         let mut out = Vec::new();
         for declaration in declarations {
-            match parse_declaration(&declaration.name, &declaration.value) {
+            match parse_declaration_with(&declaration.name, &declaration.value, self.property_scope)
+            {
                 Ok(parsed) => out.extend(parsed.into_iter().map(|d| (d, declaration.important))),
                 Err(message) => styles.warnings.push(StyleWarning {
                     source: source.clone(),
@@ -2376,7 +2402,8 @@ impl Engine<'_> {
             .into_iter()
             .filter_map(|(property, value)| match property {
                 Animated::Longhand(id) => {
-                    let mut parsed = parse_declaration(id.name(), &value).ok()?;
+                    let mut parsed =
+                        parse_declaration_with(id.name(), &value, self.property_scope).ok()?;
                     (parsed.len() == 1).then(|| parsed.pop().expect("one declaration"))
                 }
                 Animated::Custom(name) => Some(PropertyDeclaration::Custom {
@@ -2410,7 +2437,7 @@ impl Engine<'_> {
                 .parse_entirely(crate::supports::SupportsCondition::parse)
                 .is_ok_and(|condition| {
                     condition.evaluate(&crate::selector::Namespaces::default(), &|name, value| {
-                        parse_declaration(name, value).is_ok()
+                        parse_declaration_with(name, value, self.property_scope).is_ok()
                     })
                 })
         };
@@ -2636,7 +2663,10 @@ impl Engine<'_> {
             .collect();
         by_property.sort_by_key(|(id, _)| *id);
         for &id in LonghandId::ALL {
-            if EARLY.contains(&id) || id.is_logical() {
+            if EARLY.contains(&id)
+                || id.is_logical()
+                || (self.property_scope == PropertyScope::HtmlOnly && id.is_svg_only())
+            {
                 continue;
             }
             let start = by_property.partition_point(|(p, _)| *p < id);

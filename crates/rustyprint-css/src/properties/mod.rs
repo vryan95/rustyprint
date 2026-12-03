@@ -127,10 +127,19 @@ macro_rules! inherited {
     };
 }
 
+macro_rules! svg_only {
+    () => {
+        false
+    };
+    (svg) => {
+        true
+    };
+}
+
 macro_rules! longhands {
     (
         physical {
-            $($id:ident $name:literal $field:ident: $ty:ty = $initial:expr, $inherit:ident;)+
+            $($id:ident $name:literal $field:ident: $ty:ty = $initial:expr, $inherit:ident $(, $svg:ident)?;)+
         }
         logical {
             $($lid:ident $lname:literal: $lty:ty => [$($phys:ident),+] $which:ident;)+
@@ -190,6 +199,15 @@ macro_rules! longhands {
             /// Whether this longhand is a logical property that maps to a physical one.
             pub fn is_logical(self) -> bool {
                 matches!(self, $(LonghandId::$lid)|+)
+            }
+
+            /// Whether this longhand is an SVG-only painting/text property that is only
+            /// recognized when styling a document with inline `<svg>`.
+            pub fn is_svg_only(self) -> bool {
+                match self {
+                    $(LonghandId::$id => svg_only!($($svg)?),)+
+                    $(LonghandId::$lid => false,)+
+                }
             }
         }
 
@@ -403,15 +421,15 @@ longhands! {
         StrokeColor "stroke-color" stroke_color: ColorValue = crate::values::Color::Absolute(AbsoluteColor::TRANSPARENT), inherited;
         TextRendering "text-rendering" text_rendering: TextRendering = TextRendering::Auto, inherited;
         // SVG painting, which only the content of an `<svg>` element uses
-        Fill "fill" fill: Paint = Paint::Color(crate::values::Color::BLACK), inherited;
-        FillOpacity "fill-opacity" fill_opacity: Opacity = 1.0, inherited;
-        StrokeOpacity "stroke-opacity" stroke_opacity: Opacity = 1.0, inherited;
-        StrokeWidth "stroke-width" stroke_width: StrokeWidth = 1.0, inherited;
-        StrokeDasharray "stroke-dasharray" stroke_dasharray: StrokeDasharray = Arc::from([]), inherited;
-        StrokeLinecap "stroke-linecap" stroke_linecap: StrokeLinecap = StrokeLinecap::Butt, inherited;
-        StrokeLinejoin "stroke-linejoin" stroke_linejoin: StrokeLinejoin = StrokeLinejoin::Miter, inherited;
-        TextAnchor "text-anchor" text_anchor: TextAnchor = TextAnchor::Start, inherited;
-        ShapeRendering "shape-rendering" shape_rendering: ShapeRendering = ShapeRendering::Auto, inherited;
+        Fill "fill" fill: Paint = Paint::Color(crate::values::Color::BLACK), inherited, svg;
+        FillOpacity "fill-opacity" fill_opacity: Opacity = 1.0, inherited, svg;
+        StrokeOpacity "stroke-opacity" stroke_opacity: Opacity = 1.0, inherited, svg;
+        StrokeWidth "stroke-width" stroke_width: StrokeWidth = 1.0, inherited, svg;
+        StrokeDasharray "stroke-dasharray" stroke_dasharray: StrokeDasharray = Arc::from([]), inherited, svg;
+        StrokeLinecap "stroke-linecap" stroke_linecap: StrokeLinecap = StrokeLinecap::Butt, inherited, svg;
+        StrokeLinejoin "stroke-linejoin" stroke_linejoin: StrokeLinejoin = StrokeLinejoin::Miter, inherited, svg;
+        TextAnchor "text-anchor" text_anchor: TextAnchor = TextAnchor::Start, inherited, svg;
+        ShapeRendering "shape-rendering" shape_rendering: ShapeRendering = ShapeRendering::Auto, inherited, svg;
         // Display and box
         Display "display" display: Display = Display::INLINE, reset;
         Visibility "visibility" visibility: Visibility = Visibility::Visible, inherited;
@@ -935,9 +953,29 @@ pub fn resolve_alias(name: &str) -> &str {
     }
 }
 
+/// Which property registry scope declaration parsing uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PropertyScope {
+    /// HTML-only documents: SVG-only longhands are unrecognized, preserving `v1.2.0`
+    /// warnings, `@supports` results, and exit codes.
+    HtmlOnly,
+    /// Documents containing inline `<svg>`: SVG-only painting/text longhands are enabled.
+    WithSvg,
+}
+
 /// Parses a declaration into longhand (and custom property) declarations. Returns an error
 /// message if the property is unknown or the value invalid.
 pub fn parse_declaration(name: &str, value: &str) -> Result<Vec<PropertyDeclaration>, String> {
+    parse_declaration_with(name, value, PropertyScope::WithSvg)
+}
+
+/// Parses a declaration under `scope`, returning an error message if the property is
+/// unknown in that scope or the value is invalid.
+pub(crate) fn parse_declaration_with(
+    name: &str,
+    value: &str,
+    scope: PropertyScope,
+) -> Result<Vec<PropertyDeclaration>, String> {
     let name = resolve_alias(name);
     if name.starts_with("--") {
         let value = match CssWideKeyword::parse(value) {
@@ -949,17 +987,21 @@ pub fn parse_declaration(name: &str, value: &str) -> Result<Vec<PropertyDeclarat
             value,
         }]);
     }
-    let longhand = LonghandId::from_name(name);
+    let longhand = LonghandId::from_name(name)
+        .filter(|id| scope == PropertyScope::WithSvg || !id.is_svg_only());
     let shorthand = if longhand.is_none() {
         ShorthandId::from_name(name)
     } else {
         None
     };
-    let longhands: Vec<LonghandId> = match (longhand, shorthand) {
+    let mut longhands: Vec<LonghandId> = match (longhand, shorthand) {
         (Some(id), _) => vec![id],
         (None, Some(shorthand)) => shorthand.longhands(),
         (None, None) => return Err(format!("unsupported property `{name}`")),
     };
+    if scope == PropertyScope::HtmlOnly {
+        longhands.retain(|id| !id.is_svg_only());
+    }
     if let Some(keyword) = CssWideKeyword::parse(value) {
         return Ok(longhands
             .into_iter()

@@ -332,3 +332,69 @@ fn unhinted_image_set_svg_still_renders() {
         "unhinted image-set(url('icon.svg')) must resolve and render"
     );
 }
+
+#[test]
+fn html_only_svg_css_declarations_keep_v1_2_0_warnings_and_bytes() {
+    let output = render_probe("svg-css-html-only-warnings.html");
+    let expected_warnings = [
+        "<style>:3: unsupported property `fill`",
+        "<style>:4: unsupported property `fill-opacity`",
+        "<style>:5: unsupported property `stroke-opacity`",
+        "<style>:6: unsupported property `stroke-width`",
+        "<style>:7: unsupported property `stroke-dasharray`",
+        "<style>:8: unsupported property `stroke-linecap`",
+        "<style>:9: unsupported property `stroke-linejoin`",
+        "<style>:10: unsupported property `text-anchor`",
+        "<style>:11: unsupported property `shape-rendering`",
+        "style attribute:1: unsupported property `fill`",
+        "style attribute:1: unsupported property `stroke-width`",
+    ];
+    assert_eq!(output.warnings, expected_warnings);
+    if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        let actual = sha256_hex(&output.pdf);
+        assert_eq!(
+            actual, "97dc51dca7ea65c097a0ca507aa635639a98383e55701438fcd11f68e18e5703",
+            "svg-css-html-only-warnings.html PDF bytes diverged from v1.2.0"
+        );
+    }
+}
+
+#[test]
+fn html_only_svg_css_supports_and_conditionals_keep_v1_2_0_bytes() {
+    let output = render_probe("svg-css-supports-html-only.html");
+    assert!(
+        output.warnings.is_empty(),
+        "unexpected warnings: {:?}",
+        output.warnings
+    );
+    if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        let actual = sha256_hex(&output.pdf);
+        assert_eq!(
+            actual, "794e918481fad5560ea64ef6734c2203f1e17e3a3ddab0cb6e796f1b784fd36a",
+            "svg-css-supports-html-only.html PDF bytes diverged from v1.2.0"
+        );
+    }
+}
+
+#[test]
+fn iframe_gates_svg_css_independently_of_parent_document() {
+    // Parent has inline <svg>, but the child iframe is HTML-only and must still warn on `fill`.
+    let html_with_svg_parent = r#"
+        <svg width="10" height="10"><rect width="10" height="10" fill="green"/></svg>
+        <iframe srcdoc="<style>p{fill:red}</style><p>frame text</p>"></iframe>
+    "#;
+    let output = render(html_with_svg_parent, &RenderOptions::default()).expect("renders");
+    assert_eq!(
+        output.warnings,
+        ["frame <style>:1: unsupported property `fill`"]
+    );
+
+    // Parent is HTML-only (must warn on `fill`), while the child iframe has inline <svg> (no warning).
+    let html_only_parent = r#"
+        <style>p{fill:red}</style>
+        <p>parent</p>
+        <iframe srcdoc="<style>rect{fill:blue}</style><svg width='10' height='10'><rect width='10' height='10'/></svg>"></iframe>
+    "#;
+    let output = render(html_only_parent, &RenderOptions::default()).expect("renders");
+    assert_eq!(output.warnings, ["<style>:1: unsupported property `fill`"]);
+}
