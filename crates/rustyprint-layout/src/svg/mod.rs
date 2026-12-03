@@ -126,7 +126,7 @@ fn held_image(
         return known.clone();
     }
     let kind = if mime == "image/svg+xml" || is_svg_candidate(&bytes) {
-        held_svg(nest, &bytes, options).unwrap_or_else(|error| {
+        held_svg(nest, &bytes, options, &warn).unwrap_or_else(|error| {
             warn(SvgWarning::NestedSvgNotDrawn {
                 reason: error.to_string(),
             });
@@ -149,6 +149,7 @@ fn held_svg(
     nest: &Mutex<Nest>,
     bytes: &[u8],
     options: &usvg::Options,
+    warn: &dyn Fn(SvgWarning),
 ) -> Result<Option<usvg::ImageKind>, SvgError> {
     let Some((left, used)) = nest
         .lock()
@@ -172,7 +173,8 @@ fn held_svg(
     let checked = guard::read(bytes, &left).map_err(full)?;
     let mut usage = guard::check_tree(&checked.xml, &left).map_err(full)?;
     usage.bytes = bytes.len();
-    drop(checked);
+    // What its checks left out, such as an external document type definition.
+    checked.warnings.into_iter().for_each(warn);
     if let Ok(mut nest) = nest.lock() {
         nest.used = used.and(&usage);
     }
