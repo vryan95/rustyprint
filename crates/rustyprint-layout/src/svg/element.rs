@@ -17,7 +17,7 @@ use rustyprint_css::properties::{ComputedValues, LonghandId, Property};
 use rustyprint_dom::{Document, Element, NodeData, NodeId, local_name, ns};
 
 use crate::images::Images;
-use crate::svg::SvgPicture;
+use crate::svg::{SvgError, SvgLimit, SvgPicture};
 
 /// The properties an SVG element is written with, which are also the presentation
 /// attributes and `style` declarations it is written without, each with the way its
@@ -76,8 +76,18 @@ pub(crate) fn picture(
         files: HashMap::new(),
         empty: false,
         initial: ComputedValues::initial(),
+        max_bytes: images.svg_limits().bytes,
+        over: false,
     };
     writer.element(node, None);
+    if writer.over {
+        let error = SvgError::LimitExceeded {
+            limit: SvgLimit::Bytes,
+            max: u64::try_from(writer.max_bytes).unwrap_or(u64::MAX),
+        };
+        images.warn(format!("could not draw an `<svg>` element: {error}"));
+        return None;
+    }
     // An element without a size, as one that only holds definitions has, draws nothing.
     if writer.empty {
         return None;
@@ -97,12 +107,19 @@ struct Writer<'a> {
     empty: bool,
     /// The values of properties that do not inherit, where an element does not set them.
     initial: ComputedValues,
+    /// The most bytes the SVG file may have (`max_svg_bytes`).
+    max_bytes: usize,
+    /// Whether the file has grown past `max_bytes`, which stops the writing.
+    over: bool,
 }
 
 impl Writer<'_> {
     /// Writes an element inside the element whose style is `parent`, or the outermost
     /// `<svg>` without one.
     fn element(&mut self, node: NodeId, parent: Option<&ComputedValues>) {
+        if !self.room(0) {
+            return;
+        }
         let Some(element) = self.document.element(node) else {
             return;
         };
@@ -192,7 +209,13 @@ impl Writer<'_> {
         self.out.push('>');
         for child in self.document.children(node) {
             match self.document.node(child).data() {
-                NodeData::Text(text) => escape(&mut self.out, text),
+                NodeData::Text(text) => {
+                    // Escaping only lengthens the text, so one too long to fit is not
+                    // written at all.
+                    if self.room(text.len()) {
+                        escape(&mut self.out, text);
+                    }
+                }
                 NodeData::Element(_) => self.element(child, style.as_deref().or(parent)),
                 NodeData::Document
                 | NodeData::Doctype { .. }
@@ -203,6 +226,14 @@ impl Writer<'_> {
         self.out.push_str("</");
         self.out.push_str(name);
         self.out.push('>');
+    }
+
+    /// Whether `more` bytes still fit in the file; if not, the writing stops.
+    fn room(&mut self, more: usize) -> bool {
+        if self.out.len().saturating_add(more) > self.max_bytes {
+            self.over = true;
+        }
+        !self.over
     }
 
     /// Writes the size of the outermost element. One with a `viewBox` is written without a
@@ -256,6 +287,9 @@ impl Writer<'_> {
     }
 
     fn attribute(&mut self, name: &str, value: &str) {
+        if !self.room(name.len() + value.len()) {
+            return;
+        }
         self.out.push(' ');
         self.out.push_str(name);
         self.out.push_str("=\"");

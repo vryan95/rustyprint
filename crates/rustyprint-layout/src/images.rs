@@ -10,7 +10,7 @@ use rustyprint_css::ComputedValues;
 use rustyprint_css::properties::types::ImageOrientation;
 
 use crate::display::Rect;
-use crate::svg::{PixelBudget, SvgPicture};
+use crate::svg::{PixelBudget, SvgError, SvgLimit, SvgLimits, SvgPicture};
 
 /// A decoded raster image, as stored in the file: one image pixel is one CSS pixel unless
 /// `image-resolution` says otherwise.
@@ -90,10 +90,11 @@ impl Image {
         match crate::svg::classify(bytes) {
             crate::svg::Sniffed::NotSvg => Self::decode_raster(bytes),
             crate::svg::Sniffed::InvalidSvg(error) => Err(error.to_string()),
-            crate::svg::Sniffed::Svg { text, xml } => {
+            crate::svg::Sniffed::Svg(checked) => {
                 let unlimited = PixelBudget::new(u64::MAX);
                 let resources = crate::svg::Resources::default();
-                crate::svg::rasterize_document(text, xml, max_pixels, resources, &unlimited)
+                let limits = SvgLimits::DEFAULT;
+                crate::svg::rasterize_document(checked, max_pixels, &limits, resources, &unlimited)
                     .and_then(|drawn| drawn.ok_or(crate::svg::SvgError::NoPixels))
                     .map(|(image, _)| image)
                     .map_err(|error| error.to_string())
@@ -216,6 +217,43 @@ pub(crate) fn dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
         .ok()
 }
 
+/// Decodes the image file `bytes` in full, within `max_pixels` pixels, to check that it can
+/// be decoded, and says what format it is in. For an image held in an SVG, which is drawn
+/// from its bytes by more than one decoder: one that fails here is left out, with the reason.
+pub(crate) fn check_decodes(bytes: &[u8], max_pixels: u64) -> Result<image::ImageFormat, String> {
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|error| error.to_string())?;
+    let format = reader.format();
+    let mut limits = image::Limits::default();
+    // Room for eight bytes for each pixel allowed, as 16-bit RGBA takes, and the decoder's
+    // own buffers. The decoders check it against the size in the header before allocating.
+    limits.max_alloc = Some(
+        max_pixels
+            .saturating_mul(8)
+            .saturating_add(64 * 1024 * 1024),
+    );
+    reader.limits(limits);
+    reader.decode().map_err(|error| error.to_string())?;
+    format.ok_or_else(|| "The image format could not be determined".to_owned())
+}
+
+/// The kind of image the SVG library draws a checked image of `format` as, or `None` for a
+/// format it does not draw.
+pub(crate) fn held_image_kind(
+    format: image::ImageFormat,
+    bytes: Arc<Vec<u8>>,
+) -> Option<resvg::usvg::ImageKind> {
+    use resvg::usvg::ImageKind;
+    match format {
+        image::ImageFormat::Png => Some(ImageKind::PNG(bytes)),
+        image::ImageFormat::Jpeg => Some(ImageKind::JPEG(bytes)),
+        image::ImageFormat::Gif => Some(ImageKind::GIF(bytes)),
+        image::ImageFormat::WebP => Some(ImageKind::WEBP(bytes)),
+        _ => None,
+    }
+}
+
 fn exif_orientation(bytes: &[u8]) -> u8 {
     use image::ImageDecoder;
     image::ImageReader::new(std::io::Cursor::new(bytes))
@@ -327,6 +365,51 @@ impl PartialEq for Image {
 /// Fetches the bytes of a file by the URL the document uses, or `None` if it is unavailable.
 pub type LoadFile<'a> = &'a dyn Fn(&str) -> Option<Vec<u8>>;
 
+/// An image file as loaded: its bytes, or word that it is an SVG over the limit on bytes,
+/// found without reading it in full.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ImageFile {
+    Bytes(Vec<u8>),
+    /// An SVG of more bytes than the limit, which was not read in full.
+    SvgOverLimit,
+}
+
+/// Fetches an image file by the URL the document uses, given the most bytes an SVG may have,
+/// or `None` if it is unavailable. A file that shows itself to be an SVG over that limit in
+/// its first bytes is not read further ([`read_image`], [`svg_over_limit`]); any other file
+/// is read as it would be without the limit.
+pub type LoadImage<'a> = &'a dyn Fn(&str, usize) -> Option<ImageFile>;
+
+/// Whether the file `bytes` is an SVG of more than `max_svg_bytes` bytes, as its first
+/// `max_svg_bytes + 1` bytes show. A file whose start does not decide it, as one that starts
+/// with a comment longer than that does, is not, and is checked once it is read.
+pub fn svg_over_limit(bytes: &[u8], max_svg_bytes: usize) -> bool {
+    bytes.len() > max_svg_bytes
+        && bytes
+            .get(..max_svg_bytes.saturating_add(1))
+            .is_some_and(crate::svg::prefix_is_svg)
+}
+
+/// Reads an image file from `reader`, stopping after `max_svg_bytes + 1` bytes if they show
+/// it to be an SVG over that limit. Any other file is read to its end, as
+/// [`std::io::Read::read_to_end`] reads it, with the same errors.
+pub fn read_image(
+    mut reader: impl std::io::Read,
+    max_svg_bytes: usize,
+) -> std::io::Result<ImageFile> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    let first = u64::try_from(max_svg_bytes)
+        .unwrap_or(u64::MAX)
+        .saturating_add(1);
+    (&mut reader).take(first).read_to_end(&mut bytes)?;
+    if svg_over_limit(&bytes, max_svg_bytes) {
+        return Ok(ImageFile::SvgOverLimit);
+    }
+    reader.read_to_end(&mut bytes)?;
+    Ok(ImageFile::Bytes(bytes))
+}
+
 /// What tells two image files apart without keeping them: their length and two hashes of
 /// their bytes, which start from different states.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -360,6 +443,10 @@ pub(crate) enum FilePicture {
 /// Loads and decodes the images a document refers to, each once.
 pub struct Images<'a> {
     load: LoadFile<'a>,
+    /// Fetches image files without reading an SVG over the limit in full, if given.
+    load_image: Option<LoadImage<'a>>,
+    /// What one SVG may hold.
+    svg_limits: SvgLimits,
     cache: RefCell<HashMap<String, Option<Arc<Image>>>>,
     /// The pictures of SVG files, by URL.
     svg_file_urls: RefCell<HashMap<String, Arc<SvgPicture>>>,
@@ -398,6 +485,8 @@ impl<'a> Images<'a> {
     pub fn new(load: LoadFile<'a>) -> Self {
         Self {
             load,
+            load_image: None,
+            svg_limits: SvgLimits::DEFAULT,
             cache: RefCell::new(HashMap::new()),
             svg_file_urls: RefCell::new(HashMap::new()),
             svg_file_pictures: RefCell::new(HashMap::new()),
@@ -412,6 +501,38 @@ impl<'a> Images<'a> {
             max_pixels: u64::MAX,
             warnings: RefCell::new(Vec::new()),
         }
+    }
+
+    /// Fetches image files with `load`, which reads no more of an SVG over the limit on bytes
+    /// than it takes to see that it is one. Other files, such as style sheets and fonts, are
+    /// still fetched with the loader given to [`Images::new`].
+    pub fn with_image_loader(self, load: LoadImage<'a>) -> Self {
+        Self {
+            load_image: Some(load),
+            ..self
+        }
+    }
+
+    /// What one SVG may hold.
+    pub(crate) fn svg_limits(&self) -> &SvgLimits {
+        &self.svg_limits
+    }
+
+    /// The image file at `url`: bytes, an SVG over the limit on bytes, or `None`.
+    fn load_image_file(&self, url: &str) -> Option<ImageFile> {
+        match self.load_image {
+            Some(load) => load(url, self.svg_limits.bytes),
+            None => (self.load)(url).map(ImageFile::Bytes),
+        }
+    }
+
+    /// Warns that the image at `url` is an SVG over the limit on bytes.
+    fn warn_svg_over_limit(&self, url: &str) {
+        let error = SvgError::LimitExceeded {
+            limit: SvgLimit::Bytes,
+            max: u64::try_from(self.svg_limits.bytes).unwrap_or(u64::MAX),
+        };
+        self.warn(format!("could not decode image `{url}`: {error}"));
     }
 
     /// Skips images with more than `max` pixels, with a warning, without decoding them.
@@ -448,7 +569,15 @@ impl<'a> Images<'a> {
             return cached.clone();
         }
         let known_svg = self.svg_file_urls.borrow().contains_key(url);
-        self.decoded(url, (self.load)(url), known_svg)
+        match self.load_image_file(url) {
+            Some(ImageFile::SvgOverLimit) => {
+                self.warn_svg_over_limit(url);
+                self.cache.borrow_mut().insert(url.to_owned(), None);
+                None
+            }
+            Some(ImageFile::Bytes(bytes)) => self.decoded(url, Some(bytes), known_svg),
+            None => self.decoded(url, None, known_svg),
+        }
     }
 
     /// What the image file at `url` is drawn from, or `None` if it cannot be loaded or
@@ -461,9 +590,14 @@ impl<'a> Images<'a> {
         if let Some(cached) = self.cache.borrow().get(url) {
             return cached.clone().map(FilePicture::Image);
         }
-        match (self.load)(url) {
+        match self.load_image_file(url) {
             None => self.decoded_raster(url, None).map(FilePicture::Image),
-            Some(bytes) => {
+            Some(ImageFile::SvgOverLimit) => {
+                self.warn_svg_over_limit(url);
+                self.cache.borrow_mut().insert(url.to_owned(), None);
+                None
+            }
+            Some(ImageFile::Bytes(bytes)) => {
                 if crate::svg::is_svg_candidate(&bytes) {
                     let key = FileKey::of(&bytes);
                     if let Some(known) = self.svg_file_pictures.borrow().get(&key) {
@@ -476,7 +610,7 @@ impl<'a> Images<'a> {
                         }
                         return known.clone().map(FilePicture::Svg);
                     }
-                    match crate::svg::classify_candidate(&bytes) {
+                    match crate::svg::classify_candidate(&bytes, &self.svg_limits) {
                         crate::svg::Sniffed::NotSvg => self
                             .decoded_raster(url, Some(bytes))
                             .map(FilePicture::Image),
@@ -486,8 +620,8 @@ impl<'a> Images<'a> {
                             self.cache.borrow_mut().insert(url.to_owned(), None);
                             None
                         }
-                        crate::svg::Sniffed::Svg { text, xml } => {
-                            let svg = self.svg_file_parsed(url, key, text, xml);
+                        crate::svg::Sniffed::Svg(checked) => {
+                            let svg = self.svg_file_parsed(url, key, checked);
                             match &svg {
                                 Some(svg) => {
                                     let mut known = self.svg_file_urls.borrow_mut();
@@ -510,19 +644,20 @@ impl<'a> Images<'a> {
 
     /// The picture of an already-parsed SVG document loaded from `url`, cached by `key`.
     /// Files with the same bytes share one picture. `None` with a warning if it cannot be read.
-    fn svg_file_parsed<'b>(
+    fn svg_file_parsed(
         &self,
         url: &str,
         key: FileKey,
-        text: &'b str,
-        xml: resvg::usvg::roxmltree::Document<'b>,
+        checked: crate::svg::Checked<'_>,
     ) -> Option<Arc<SvgPicture>> {
         rustyprint_dom::budget::check_deadline();
         let resources = crate::svg::Resources {
             fonts: self.svg_fonts.clone(),
             ..Default::default()
         };
-        let picture = match crate::svg::parse_document(text, xml, self.max_pixels, resources) {
+        let parsed =
+            crate::svg::parse_document(checked, self.max_pixels, &self.svg_limits, resources);
+        let picture = match parsed {
             Ok(mut parsed) => {
                 for warning in std::mem::take(&mut parsed.warnings) {
                     self.warn(warning.to_string());
@@ -558,9 +693,9 @@ impl<'a> Images<'a> {
             }
             Some(bytes) => {
                 let sniffed = if known_svg {
-                    crate::svg::classify_candidate(&bytes)
+                    crate::svg::classify_candidate(&bytes, &self.svg_limits)
                 } else {
-                    crate::svg::classify(&bytes)
+                    crate::svg::classify_within(&bytes, &self.svg_limits)
                 };
                 match sniffed {
                     crate::svg::Sniffed::NotSvg => self.decode_raster_checked(url, &bytes),
@@ -568,15 +703,15 @@ impl<'a> Images<'a> {
                         self.warn(format!("could not decode image `{url}`: {error}"));
                         None
                     }
-                    crate::svg::Sniffed::Svg { text, xml } => {
+                    crate::svg::Sniffed::Svg(checked) => {
                         let resources = crate::svg::Resources {
                             fonts: self.svg_fonts.clone(),
                             ..Default::default()
                         };
                         match crate::svg::rasterize_document(
-                            text,
-                            xml,
+                            checked,
                             self.max_pixels,
+                            &self.svg_limits,
                             resources,
                             &self.svg_pixels,
                         ) {
@@ -650,7 +785,13 @@ impl<'a> Images<'a> {
             files,
             fonts: self.svg_fonts.clone(),
         };
-        let picture = match crate::svg::parse(markup.as_bytes(), self.max_pixels, resources) {
+        let parsed = crate::svg::parse_within(
+            markup.as_bytes(),
+            self.max_pixels,
+            &self.svg_limits,
+            resources,
+        );
+        let picture = match parsed {
             Ok(mut parsed) => {
                 for warning in std::mem::take(&mut parsed.warnings) {
                     self.warn(warning.to_string());
@@ -708,12 +849,18 @@ impl<'a> Images<'a> {
         if let Some(known) = self.svg_files.borrow().get(url) {
             return known.clone();
         }
-        let file = match (self.load)(url) {
+        let file = match self.load_image_file(url) {
             None => {
                 self.warn(format!("could not load image `{url}`"));
                 None
             }
-            Some(bytes) => (!self.too_large(url, &bytes)).then(|| Arc::new(bytes)),
+            Some(ImageFile::SvgOverLimit) => {
+                self.warn_svg_over_limit(url);
+                None
+            }
+            Some(ImageFile::Bytes(bytes)) => {
+                (!self.too_large(url, &bytes)).then(|| Arc::new(bytes))
+            }
         };
         self.svg_files
             .borrow_mut()

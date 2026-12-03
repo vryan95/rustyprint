@@ -5,7 +5,7 @@ use std::fmt;
 
 use resvg::usvg;
 
-use super::limits::MAX_SHAPES;
+use super::limits::{MAX_SHAPES, SvgLimit};
 
 /// Why an SVG cannot be read or drawn at all. The picture is then not drawn, with a warning
 /// that names the file or element and gives this.
@@ -38,6 +38,85 @@ pub(crate) enum SvgError {
     /// declared before it expands to.
     #[error("an SVG image whose outermost element cannot be found in its text")]
     SourceSpan,
+    /// The SVG goes past one of its limits, whose largest allowed value is `max`. It is not
+    /// read any further.
+    #[error("{}", limit.describe(*max))]
+    LimitExceeded { limit: SvgLimit, max: u64 },
+    /// The SVG is not in UTF-8, or says it is in an encoding that reads its text otherwise.
+    #[error("{}", .0.describe())]
+    UnsupportedEncoding(Encoding),
+    /// The SVG declares an entity whose text is in another file, which is never read.
+    #[error("the SVG declares the external entity `{name}`, which is not read")]
+    ExternalEntity { name: String },
+    /// The SVG declares a parameter entity, which only the document type declaration uses
+    /// and which is never expanded.
+    #[error("the SVG declares the parameter entity `{name}`, which is not read")]
+    ParameterEntity { name: String },
+    /// An entity of the SVG refers to itself, directly or through others.
+    #[error("the SVG's entity `{name}` refers to itself")]
+    EntityLoop { name: String },
+    /// The SVG's document type declaration cannot be read, so its entities cannot be bounded.
+    #[error("the SVG's document type declaration cannot be read")]
+    Doctype,
+}
+
+/// An encoding an SVG is in, or says it is in, other than UTF-8.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Encoding {
+    /// UTF-16, as its byte order mark says.
+    Utf16,
+    /// UTF-32, as its byte order mark says.
+    Utf32,
+    /// The encoding its XML declaration names, for text that is not plain ASCII and so would
+    /// read differently in it than in UTF-8.
+    Declared(String),
+}
+
+impl Encoding {
+    fn describe(&self) -> String {
+        match self {
+            Self::Utf16 => "the SVG is in UTF-16; only UTF-8 SVG files are read".into(),
+            Self::Utf32 => "the SVG is in UTF-32; only UTF-8 SVG files are read".into(),
+            Self::Declared(name) => format!(
+                "the SVG declares the encoding `{name}` but is not plain ASCII; only UTF-8 SVG \
+                 files are read"
+            ),
+        }
+    }
+}
+
+impl SvgLimit {
+    /// What going past the limit, whose largest allowed value is `max`, says.
+    fn describe(self, max: u64) -> String {
+        match self {
+            Self::Bytes => {
+                format!("the SVG is larger than the limit `max_svg_bytes` of {max} bytes")
+            }
+            Self::Depth => {
+                format!("the SVG nests elements deeper than the limit `max_svg_depth` of {max}")
+            }
+            Self::Elements => {
+                format!("the SVG has more elements than the limit `max_svg_elements` of {max}")
+            }
+            Self::Nodes => format!(
+                "the SVG has more nodes (elements, text and comments) than the limit of {max}, \
+                 set by `max_svg_elements`"
+            ),
+            Self::PathSegments => format!(
+                "the SVG has more path segments than the limit `max_svg_path_segments` of {max}"
+            ),
+            Self::EntityReferences => {
+                format!("the SVG's entities expand to more references than the limit of {max}")
+            }
+            Self::EntityBytes => {
+                format!("the SVG's entities expand to more text than the limit of {max} bytes")
+            }
+            Self::StyleChecks => format!(
+                "the SVG's style sheets would be checked against its elements more times than \
+                 the limit of {max}"
+            ),
+        }
+    }
 }
 
 /// What was left out of an SVG that is drawn, or why one was left blank.
@@ -57,6 +136,15 @@ pub(crate) enum SvgWarning {
         height: u32,
         max_pixels: u64,
     },
+    /// An image the SVG holds cannot be decoded, for the reason the decoder gives, and was
+    /// left out.
+    InvalidImage { reason: String },
+    /// An SVG held in the SVG, in an `<image>`, was not drawn, for the reason given: the
+    /// text of the [`SvgError`] that refused it.
+    NestedSvgNotDrawn { reason: String },
+    /// The SVG names an external document type definition other than SVG's own, which is
+    /// never read; the SVG is drawn without it.
+    ExternalDtdNotRead { system_id: String },
 }
 
 impl fmt::Display for SvgWarning {
@@ -84,6 +172,17 @@ impl fmt::Display for SvgWarning {
                 f,
                 "an image in an SVG is {width}×{height} pixels, more than the limit of \
                  {max_pixels}"
+            ),
+            Self::InvalidImage { reason } => {
+                write!(f, "could not decode an image in an SVG: {reason}")
+            }
+            Self::NestedSvgNotDrawn { reason } => {
+                write!(f, "an SVG in an SVG was not drawn: {reason}")
+            }
+            Self::ExternalDtdNotRead { system_id } => write!(
+                f,
+                "an SVG names the external document type definition `{system_id}`, which was \
+                 not read"
             ),
         }
     }

@@ -1,9 +1,124 @@
-//! Limits shared by the SVGs of one document: the path segments and glyphs they are drawn
-//! with as shapes, and the pixels they are drawn to where they cannot be.
+//! Limits on SVGs: what one SVG may hold before it is parsed and read into shapes, and what
+//! the SVGs of one document share: the path segments and glyphs they are drawn with as
+//! shapes, and the pixels they are drawn to where they cannot be.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::error::SvgWarning;
+
+/// What one SVG may hold. Each is checked before the work it bounds: the bytes before the
+/// file is read in full, decoded or parsed, the entities before they are expanded, and the
+/// nodes as the XML is parsed; the depth, elements, path segments and style sheet work
+/// before the XML is read into shapes. Past any of them the SVG is not drawn, with a
+/// warning that names the limit, and the rest of the document is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SvgLimits {
+    /// The size of the SVG file or markup in bytes (`max_svg_bytes`).
+    pub bytes: usize,
+    /// How deeply its elements nest, the outermost `<svg>` being 1 (`max_svg_depth`).
+    pub depth: usize,
+    /// How many elements it has (`max_svg_elements`).
+    pub elements: usize,
+    /// How many path segments its shapes are made of (`max_svg_path_segments`).
+    pub path_segments: u64,
+}
+
+impl SvgLimits {
+    /// The limits a document has unless it says otherwise.
+    pub const DEFAULT: Self = Self {
+        bytes: 8 * 1024 * 1024,
+        depth: 256,
+        elements: 100_000,
+        path_segments: 2_000_000,
+    };
+
+    /// The XML nodes the parser keeps at most, elements, text and comments together: four
+    /// for each element allowed, and 64 more. The parser stops at it, so a file of short
+    /// text nodes and comments takes no more memory than one of as many elements.
+    pub fn nodes(&self) -> usize {
+        self.elements.saturating_mul(4).saturating_add(64)
+    }
+
+    /// The largest allowed value of `limit` among these, for the limits that are options.
+    pub fn max_of(&self, limit: SvgLimit) -> Option<u64> {
+        let max = match limit {
+            SvgLimit::Bytes => self.bytes,
+            SvgLimit::Depth => self.depth,
+            SvgLimit::Elements => self.elements,
+            SvgLimit::Nodes => self.nodes(),
+            SvgLimit::PathSegments => return Some(self.path_segments),
+            SvgLimit::EntityReferences | SvgLimit::EntityBytes | SvgLimit::StyleChecks => {
+                return None;
+            }
+        };
+        Some(u64::try_from(max).unwrap_or(u64::MAX))
+    }
+
+    /// What is left of these limits for an SVG held in one that has used `used` of them:
+    /// an SVG in an `<image>` counts towards the limits of the SVG holding it.
+    pub fn after(&self, used: &SvgUsage) -> Self {
+        Self {
+            bytes: self.bytes.saturating_sub(used.bytes),
+            depth: self.depth.saturating_sub(used.depth),
+            elements: self.elements.saturating_sub(used.elements),
+            path_segments: self.path_segments.saturating_sub(used.path_segments),
+        }
+    }
+}
+
+impl Default for SvgLimits {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+/// How much of [`SvgLimits`] an SVG uses.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct SvgUsage {
+    pub bytes: usize,
+    pub depth: usize,
+    pub elements: usize,
+    pub path_segments: u64,
+}
+
+impl SvgUsage {
+    /// The usage of an SVG together with one it holds.
+    pub fn and(&self, other: &Self) -> Self {
+        Self {
+            bytes: self.bytes.saturating_add(other.bytes),
+            depth: self.depth.saturating_add(other.depth),
+            elements: self.elements.saturating_add(other.elements),
+            path_segments: self.path_segments.saturating_add(other.path_segments),
+        }
+    }
+}
+
+/// The most references to internal entities one SVG may expand, counting the references
+/// inside entities each time they are expanded. Not an option: entities are rare in SVG
+/// files, and those that drawing programs write are few and short.
+pub(crate) const MAX_ENTITY_REFERENCES: u64 = 10_000;
+
+/// The most text, in bytes, the internal entities of one SVG may expand to.
+pub(crate) const MAX_ENTITY_BYTES: u64 = 1024 * 1024;
+
+/// The most times the rules of an SVG's style sheets may be checked against its elements:
+/// rules times elements. Matching a rule against every element is what makes style sheets
+/// slow, and it is done before anything else is drawn.
+pub(crate) const MAX_STYLE_CHECKS: u64 = 10_000_000;
+
+/// A limit an SVG went past, named in the warning.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SvgLimit {
+    Bytes,
+    Depth,
+    Elements,
+    /// The nodes the parser keeps, which [`SvgLimits::nodes`] sets from the elements.
+    Nodes,
+    PathSegments,
+    EntityReferences,
+    EntityBytes,
+    StyleChecks,
+}
 
 /// The most path segments and glyphs the SVGs of one document are drawn with as shapes,
 /// counting each use of what `<use>` repeats. A segment takes 28 bytes in the display list

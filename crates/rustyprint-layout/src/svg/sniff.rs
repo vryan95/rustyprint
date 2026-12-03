@@ -4,6 +4,8 @@
 use resvg::usvg;
 
 use super::error::SvgError;
+use super::guard::{self, Checked};
+use super::limits::SvgLimits;
 
 /// The SVG namespace URI (SVG 1.1 / SVG 2).
 const SVG_NAMESPACE: &str = "http://www.w3.org/2000/svg";
@@ -15,14 +17,12 @@ pub(super) const SCAN_DEADLINE_STRIDE: usize = 1024 * 1024;
 pub(crate) enum Sniffed<'a> {
     /// Definitely not SVG: decode as a raster image without re-sniffing.
     NotSvg,
-    /// Valid XML whose root element's expanded name is `{http://www.w3.org/2000/svg}svg`.
-    /// Carries the already-parsed XML document so SVG conversion does not parse it twice.
-    Svg {
-        text: &'a str,
-        xml: usvg::roxmltree::Document<'a>,
-    },
-    /// Candidate SVG markup that failed UTF-8 or XML parsing (such as a truncated `<svg>`),
-    /// preserving SVG parse diagnostics.
+    /// Valid XML whose root element's expanded name is `{http://www.w3.org/2000/svg}svg`,
+    /// within the limits checked before parsing. Carries the already-parsed XML document so
+    /// SVG conversion does not parse it twice.
+    Svg(Checked<'a>),
+    /// Candidate SVG markup that failed the checks before parsing, UTF-8 or XML parsing
+    /// (such as a truncated `<svg>`), preserving SVG parse diagnostics.
     InvalidSvg(SvgError),
 }
 
@@ -31,29 +31,95 @@ pub(crate) enum Sniffed<'a> {
 /// [`Sniffed::NotSvg`] before parsing the body so it falls through to the raster decoder
 /// with unchanged `v1.2.0` diagnostics.
 pub(crate) fn classify(bytes: &[u8]) -> Sniffed<'_> {
+    classify_within(bytes, &SvgLimits::DEFAULT)
+}
+
+/// [`classify`] within `limits`.
+pub(crate) fn classify_within<'a>(bytes: &'a [u8], limits: &SvgLimits) -> Sniffed<'a> {
     if !is_svg_candidate(bytes) {
         return Sniffed::NotSvg;
     }
-    classify_candidate(bytes)
+    classify_candidate(bytes, limits)
 }
 
 /// Confirms the expanded root name of bytes already matched by [`is_svg_candidate`] using
 /// the XML parser so character references and entity declarations in namespace bindings work.
-pub(crate) fn classify_candidate(bytes: &[u8]) -> Sniffed<'_> {
-    let text = match std::str::from_utf8(bytes) {
-        Ok(text) => text,
-        Err(error) => return Sniffed::InvalidSvg(error.into()),
-    };
-    let xml = match parse_xml(text) {
-        Ok(xml) => xml,
+/// The bytes are first checked against `limits` and the rules for encodings and entities
+/// ([`guard::read`]): a candidate that fails them is refused before it is parsed, as an SVG,
+/// since what its root is cannot be known without parsing it.
+pub(crate) fn classify_candidate<'a>(bytes: &'a [u8], limits: &SvgLimits) -> Sniffed<'a> {
+    let checked = match guard::read(bytes, limits) {
+        Ok(checked) => checked,
         Err(error) => return Sniffed::InvalidSvg(error),
     };
-    let root = xml.root_element();
+    let root = checked.xml.root_element();
     if root.tag_name().name() == "svg" && root.tag_name().namespace() == Some(SVG_NAMESPACE) {
-        Sniffed::Svg { text, xml }
+        Sniffed::Svg(checked)
     } else {
         Sniffed::NotSvg
     }
+}
+
+/// How far past the point a scan of the prolog stops it may have looked: the longest token
+/// it compares, `<!DOCTYPE` and the byte after it, with room to spare.
+const PREFIX_MARGIN: usize = 16;
+
+/// The UTF-16 code units of a UTF-16 file's start that are looked at to find out whether it
+/// is an SVG.
+const UTF16_PREFIX_UNITS: usize = 64 * 1024;
+
+/// Whether `prefix`, the start of a longer file, shows that the file is an SVG candidate
+/// ([`is_svg_candidate`]) whatever follows it. `false` if it is not one, or if what follows
+/// could still decide either way, as when the prefix ends in a comment.
+///
+/// The scan only moves forward and looks at most [`PREFIX_MARGIN`] bytes past where it
+/// stands, so a verdict reached with that many bytes still unread is the verdict on the
+/// whole file.
+pub(crate) fn prefix_is_svg(prefix: &[u8]) -> bool {
+    if let Some(big_endian) = utf16_order(prefix) {
+        let units = UTF16_PREFIX_UNITS.min(prefix.len().saturating_sub(2) / 2);
+        let text = utf16_text(prefix, big_endian, units);
+        let (candidate, stop) = scan_candidate(text.as_bytes());
+        return candidate && stop.saturating_add(PREFIX_MARGIN) <= text.len();
+    }
+    let (candidate, stop) = scan_candidate(prefix);
+    candidate && stop.saturating_add(PREFIX_MARGIN) <= prefix.len()
+}
+
+/// The byte order of a file that starts with a UTF-16 byte order mark: `Some(true)` for big
+/// endian. A UTF-32 mark, which starts like UTF-16's little-endian one, is not UTF-16.
+fn utf16_order(bytes: &[u8]) -> Option<bool> {
+    if bytes.starts_with(&[0xFF, 0xFE, 0, 0]) {
+        None
+    } else if bytes.starts_with(&[0xFE, 0xFF]) {
+        Some(true)
+    } else if bytes.starts_with(&[0xFF, 0xFE]) {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// The text of the first `units` UTF-16 code units after the byte order mark, with any that
+/// are not text replaced.
+fn utf16_text(bytes: &[u8], big_endian: bool, units: usize) -> String {
+    let code_units = bytes
+        .get(2..)
+        .unwrap_or_default()
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .take(units)
+        .map(|&pair| {
+            if big_endian {
+                u16::from_be_bytes(pair)
+            } else {
+                u16::from_le_bytes(pair)
+            }
+        });
+    char::decode_utf16(code_units)
+        .map(|unit| unit.unwrap_or(char::REPLACEMENT_CHARACTER))
+        .collect()
 }
 
 /// Single-pass linear prolog and opening-tag check: whether `bytes` starts with an optional
@@ -68,56 +134,78 @@ pub(crate) fn classify_candidate(bytes: &[u8]) -> Sniffed<'_> {
 /// bindings) are rejected before hashing, UTF-8 validating, or XML-parsing the body, while
 /// unresolved bindings (character/entity references, DTD internal subsets) and genuinely
 /// truncated SVG candidates defer to [`classify_candidate`].
+///
+/// A file in UTF-16, which starts with its byte order mark, is a candidate if its start
+/// read as text is one: it is then refused as an SVG in an encoding that is not read, rather
+/// than passed to the raster decoder.
 pub(crate) fn is_svg_candidate(bytes: &[u8]) -> bool {
+    if let Some(big_endian) = utf16_order(bytes) {
+        let text = utf16_text(bytes, big_endian, UTF16_PREFIX_UNITS);
+        return scan_candidate(text.as_bytes()).0;
+    }
+    scan_candidate(bytes).0
+}
+
+/// [`is_svg_candidate`] for bytes in UTF-8, and the position the scan stopped at.
+fn scan_candidate(bytes: &[u8]) -> (bool, usize) {
     let mut scanner = PrologScanner::new(bytes);
-    let mut saw_svg_doctype = false;
-    let mut has_doctype_subset = false;
-    loop {
-        scanner.skip_xml_whitespace();
-        let rest = scanner.rest();
-        if rest.starts_with(b"<!--") {
-            scanner.advance(4);
-            if !scanner.skip_until_comment_end() {
-                return saw_svg_doctype;
-            }
-        } else if rest.starts_with(b"<?") {
-            scanner.advance(2);
-            if !scanner.skip_until_pi_end() {
-                return saw_svg_doctype;
-            }
-        } else if let Some(after) = rest.strip_prefix(b"<!DOCTYPE")
-            && after.first().is_some_and(|&b| is_xml_whitespace(b))
-        {
-            scanner.advance(9);
+    let candidate = scanner.is_candidate();
+    (candidate, scanner.pos)
+}
+
+impl PrologScanner<'_> {
+    /// The body of [`is_svg_candidate`] on this scanner's bytes.
+    fn is_candidate(&mut self) -> bool {
+        let scanner = self;
+        let mut saw_svg_doctype = false;
+        let mut has_doctype_subset = false;
+        loop {
             scanner.skip_xml_whitespace();
-            let doctype_name = scanner.scan_name(NameStop::Doctype);
-            let doctype_svg = svg_tag_prefix(doctype_name).is_some();
-            let Some(subset) = scanner.skip_doctype() else {
-                return doctype_svg || saw_svg_doctype;
-            };
-            saw_svg_doctype |= doctype_svg;
-            has_doctype_subset |= subset;
-        } else {
-            break;
+            let rest = scanner.rest();
+            if rest.starts_with(b"<!--") {
+                scanner.advance(4);
+                if !scanner.skip_until_comment_end() {
+                    return saw_svg_doctype;
+                }
+            } else if rest.starts_with(b"<?") {
+                scanner.advance(2);
+                if !scanner.skip_until_pi_end() {
+                    return saw_svg_doctype;
+                }
+            } else if let Some(after) = rest.strip_prefix(b"<!DOCTYPE")
+                && after.first().is_some_and(|&b| is_xml_whitespace(b))
+            {
+                scanner.advance(9);
+                scanner.skip_xml_whitespace();
+                let doctype_name = scanner.scan_name(NameStop::Doctype);
+                let doctype_svg = svg_tag_prefix(doctype_name).is_some();
+                let Some(subset) = scanner.skip_doctype() else {
+                    return doctype_svg || saw_svg_doctype;
+                };
+                saw_svg_doctype |= doctype_svg;
+                has_doctype_subset |= subset;
+            } else {
+                break;
+            }
         }
-    }
-    if scanner.rest().is_empty() {
-        return saw_svg_doctype;
-    }
-    if !scanner.rest().starts_with(b"<") {
-        return false;
-    }
-    scanner.advance(1);
-    let root_name = scanner.scan_name(NameStop::Tag);
-    let Some(prefix) = svg_tag_prefix(root_name) else {
-        return false;
-    };
-    if prefix == Some(b"xml" as &[u8]) {
-        return false;
-    }
-    match scanner.inspect_root_opening_tag(prefix, has_doctype_subset) {
-        OpeningTagNs::Candidate => true,
-        OpeningTagNs::DefinitelyForeign => false,
+        if scanner.rest().is_empty() {
+            return saw_svg_doctype;
+        }
+        if !scanner.rest().starts_with(b"<") {
+            return false;
+        }
+        scanner.advance(1);
+        let root_name = scanner.scan_name(NameStop::Tag);
+        let Some(prefix) = svg_tag_prefix(root_name) else {
+            return false;
+        };
+        if prefix == Some(b"xml" as &[u8]) {
+            return false;
+        }
+        match scanner.inspect_root_opening_tag(prefix, has_doctype_subset) {
+            OpeningTagNs::Candidate => true,
+            OpeningTagNs::DefinitelyForeign => false,
+        }
     }
 }
 
@@ -877,4 +965,158 @@ pub(super) fn parse_xml(text: &str) -> Result<usvg::roxmltree::Document<'_>, Svg
     Ok(usvg::roxmltree::Document::parse_with_options(
         text, options,
     )?)
+}
+
+#[cfg(test)]
+mod prefix_tests {
+    use super::*;
+    use crate::images::{ImageFile, read_image, svg_over_limit};
+
+    /// Files of every kind the prolog scan tells apart, each longer than its decision.
+    fn files() -> Vec<Vec<u8>> {
+        let pad = |head: &[u8]| {
+            let mut bytes = head.to_vec();
+            bytes.extend(std::iter::repeat_n(b' ', 40));
+            bytes.extend_from_slice(b"<rect/></svg>");
+            bytes
+        };
+        vec![
+            pad(b"<svg xmlns='http://www.w3.org/2000/svg'>"),
+            pad(b"<svg xmlns='urn:example:other'>"),
+            pad(b"<svg/>"),
+            pad(b"<svg xmlns='urn:example:other'/>"),
+            pad(b"<svg width='10' xmlns='http://www.w3.org/2000/svg'/>"),
+            pad(b"<?xml version='1.0'?><!-- c --><svg xmlns='http://www.w3.org/2000/svg'>"),
+            pad(b"<!DOCTYPE svg><html>"),
+            pad(b"<!DOCTYPE svg [<!ENTITY a 'b'>]><svg>"),
+            pad(b"<!DOCTYPE html><svg xmlns='http://www.w3.org/2000/svg'>"),
+            pad(b"<s:svg xmlns:s='http://www.w3.org/2000/svg'>"),
+            pad(b"<svg xmlns='&#104;ttp://www.w3.org/2000/svg'>"),
+            pad(b"\xEF\xBB\xBF<svg xmlns='http://www.w3.org/2000/svg'/>"),
+            pad(b"<html><body>"),
+            pad(b"\x89PNG\r\n\x1a\n"),
+            pad(b"<!-- long comment -->"),
+        ]
+    }
+
+    #[test]
+    fn a_prefix_verdict_holds_for_the_whole_file() {
+        for file in files() {
+            let whole = is_svg_candidate(&file);
+            let mut decided_at = None;
+            for cut in 0..=file.len() {
+                if prefix_is_svg(&file[..cut]) {
+                    assert!(
+                        whole,
+                        "a prefix of {cut} bytes says SVG, the whole file not: {:?}",
+                        String::from_utf8_lossy(&file)
+                    );
+                    decided_at.get_or_insert(cut);
+                }
+            }
+            // An SVG candidate is found from a prefix that stops short of the file.
+            if whole {
+                assert!(
+                    decided_at.is_some_and(|cut| cut < file.len()),
+                    "{:?}",
+                    String::from_utf8_lossy(&file)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_undecided_prefix_is_not_an_svg() {
+        assert!(!prefix_is_svg(b"<!-- the comment goes on"));
+        assert!(!prefix_is_svg(b"<!DOCTYPE svg>"));
+        assert!(!prefix_is_svg(b"<svg width='10'"));
+        assert!(!prefix_is_svg(b"<svg xmlns='http://www.w3.org/2000/svg' /"));
+    }
+
+    fn utf16(text: &str) -> Vec<u8> {
+        let mut bytes = vec![0xFF, 0xFE];
+        for unit in text.encode_utf16() {
+            bytes.extend(unit.to_le_bytes());
+        }
+        bytes
+    }
+
+    #[test]
+    fn utf16_files_are_candidates_by_their_text() {
+        let svg =
+            utf16("<svg xmlns='http://www.w3.org/2000/svg' width='1' height='1'><rect/></svg>    ");
+        assert!(is_svg_candidate(&svg));
+        assert!(prefix_is_svg(&svg));
+        assert!(matches!(
+            classify(&svg),
+            Sniffed::InvalidSvg(SvgError::UnsupportedEncoding(
+                crate::svg::error::Encoding::Utf16
+            ))
+        ));
+        let html = utf16("<html><body>not an image</body></html>");
+        assert!(!is_svg_candidate(&html));
+        assert!(matches!(classify(&html), Sniffed::NotSvg));
+        // A UTF-32 mark is not taken for UTF-16.
+        assert!(!is_svg_candidate(&[0xFF, 0xFE, 0, 0, b'<', 0, 0, 0]));
+    }
+
+    /// A reader that counts the bytes it hands out.
+    struct Counting<'a> {
+        bytes: &'a [u8],
+        read: usize,
+    }
+
+    impl std::io::Read for Counting<'_> {
+        fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+            let rest = self.bytes.get(self.read..).unwrap_or_default();
+            let n = rest.len().min(out.len());
+            out[..n].copy_from_slice(&rest[..n]);
+            self.read += n;
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn an_svg_over_the_limit_is_not_read_past_the_limit() {
+        let mut svg = b"<svg xmlns='http://www.w3.org/2000/svg'><!--".to_vec();
+        svg.resize(1 << 20, b'x');
+        let mut reader = Counting {
+            bytes: &svg,
+            read: 0,
+        };
+        assert_eq!(
+            read_image(&mut reader, 1000).unwrap(),
+            ImageFile::SvgOverLimit
+        );
+        assert_eq!(reader.read, 1001, "the limit and one byte more are read");
+        assert!(svg_over_limit(&svg, 1000));
+        // At the limit, it is read whole.
+        let mut reader = Counting {
+            bytes: &svg[..1000],
+            read: 0,
+        };
+        assert_eq!(
+            read_image(&mut reader, 1000).unwrap(),
+            ImageFile::Bytes(svg[..1000].to_vec())
+        );
+        assert!(!svg_over_limit(&svg[..1000], 1000));
+    }
+
+    #[test]
+    fn other_files_are_read_whole_whatever_their_size() {
+        for head in [&b"<svg xmlns='urn:example:other'>"[..], b"\x89PNG", b"<!--"] {
+            let mut file = head.to_vec();
+            file.resize(1 << 20, b'x');
+            let mut reader = Counting {
+                bytes: &file,
+                read: 0,
+            };
+            assert_eq!(
+                read_image(&mut reader, 1000).unwrap(),
+                ImageFile::Bytes(file.clone())
+            );
+            assert_eq!(reader.read, file.len());
+            assert!(!svg_over_limit(&file, 1000));
+        }
+    }
 }

@@ -1,0 +1,1016 @@
+//! What an SVG passes before it is drawn. Each check comes before the work it bounds:
+//!
+//! 1. its size in bytes, before it is parsed (the loaders check it before reading a file in
+//!    full, see [`crate::images::read_image`]);
+//! 2. its encoding: UTF-8, or a declared encoding that reads plain ASCII the same way;
+//! 3. its document type declaration: an external one is never read, external and parameter
+//!    entities are refused, and internal entities are bounded in the references and text
+//!    they expand to, all before the XML parser expands any of them;
+//! 4. the XML nodes the parser keeps, which the parser itself stops at;
+//! 5. how deeply its elements nest, how many there are, how many path segments its shapes
+//!    are made of, and how often its style sheets are checked against its elements, before
+//!    it is read into shapes.
+//!
+//! An SVG that fails a check is not drawn; the error names the limit or the cause.
+
+use std::collections::HashMap;
+
+use resvg::usvg::roxmltree;
+
+use super::error::{Encoding, SvgError, SvgWarning};
+use super::limits::{
+    MAX_ENTITY_BYTES, MAX_ENTITY_REFERENCES, MAX_STYLE_CHECKS, SvgLimit, SvgLimits, SvgUsage,
+};
+use super::segments;
+
+/// An SVG that has passed the checks before parsing, parsed.
+pub(crate) struct Checked<'a> {
+    pub text: &'a str,
+    pub xml: roxmltree::Document<'a>,
+    /// What the checks left out, such as an external document type definition.
+    pub warnings: Vec<SvgWarning>,
+}
+
+/// Checks the SVG file `bytes` against `limits` and parses it. Nothing is parsed or
+/// expanded before it is known to be within them.
+pub(crate) fn read<'a>(bytes: &'a [u8], limits: &SvgLimits) -> Result<Checked<'a>, SvgError> {
+    if bytes.len() > limits.bytes {
+        return Err(over(SvgLimit::Bytes, limits.bytes));
+    }
+    if let Some(encoding) = byte_order_mark(bytes) {
+        return Err(SvgError::UnsupportedEncoding(encoding));
+    }
+    let text = std::str::from_utf8(bytes)?;
+    check_declared_encoding(text)?;
+    let prolog = Prolog::read(text)?;
+    prolog.check_expansion(text)?;
+    let options = roxmltree::ParsingOptions {
+        allow_dtd: true,
+        nodes_limit: u32::try_from(limits.nodes()).unwrap_or(u32::MAX),
+        entity_resolver: None,
+    };
+    let xml = match roxmltree::Document::parse_with_options(text, options) {
+        Ok(xml) => xml,
+        Err(roxmltree::Error::NodesLimitReached) => {
+            return Err(over(SvgLimit::Nodes, limits.nodes()));
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let warnings = prolog
+        .external_dtd
+        .filter(|id| !id.is_svg())
+        .map(|id| SvgWarning::ExternalDtdNotRead {
+            system_id: id.system.to_owned(),
+        })
+        .into_iter()
+        .collect();
+    Ok(Checked {
+        text,
+        xml,
+        warnings,
+    })
+}
+
+fn over(limit: SvgLimit, max: impl TryInto<u64>) -> SvgError {
+    SvgError::LimitExceeded {
+        limit,
+        max: max.try_into().unwrap_or(u64::MAX),
+    }
+}
+
+/// The encoding a byte order mark other than UTF-8's says the bytes are in.
+fn byte_order_mark(bytes: &[u8]) -> Option<Encoding> {
+    if bytes.starts_with(&[0, 0, 0xFE, 0xFF]) || bytes.starts_with(&[0xFF, 0xFE, 0, 0]) {
+        Some(Encoding::Utf32)
+    } else if bytes.starts_with(&[0xFE, 0xFF]) || bytes.starts_with(&[0xFF, 0xFE]) {
+        Some(Encoding::Utf16)
+    } else {
+        None
+    }
+}
+
+/// Refuses text whose XML declaration names an encoding other than UTF-8 unless the text is
+/// plain ASCII, which every such encoding an SVG may name reads the same way.
+fn check_declared_encoding(text: &str) -> Result<(), SvgError> {
+    let Some(name) = declared_encoding(text) else {
+        return Ok(());
+    };
+    if name.eq_ignore_ascii_case("utf-8") || name.eq_ignore_ascii_case("utf8") || text.is_ascii() {
+        return Ok(());
+    }
+    Err(SvgError::UnsupportedEncoding(Encoding::Declared(
+        name.to_owned(),
+    )))
+}
+
+/// The encoding named in the XML declaration at the start of `text`, if any.
+fn declared_encoding(text: &str) -> Option<&str> {
+    let text = text.strip_prefix('\u{FEFF}').unwrap_or(text);
+    let rest = text.strip_prefix("<?xml")?;
+    if !rest.starts_with(is_xml_space) {
+        return None;
+    }
+    let declaration = rest.get(..rest.find("?>")?)?;
+    let after = declaration.get(declaration.find("encoding")? + "encoding".len()..)?;
+    let after = after.trim_start_matches(is_xml_space).strip_prefix('=')?;
+    let after = after.trim_start_matches(is_xml_space);
+    let quote = after.chars().next().filter(|c| matches!(c, '"' | '\''))?;
+    let value = after.get(1..)?;
+    value.get(..value.find(quote)?)
+}
+
+fn is_xml_space(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\r' | '\n')
+}
+
+/// An external identifier: the public identifier, if any, and the system identifier.
+#[derive(Debug, PartialEq)]
+struct ExternalId<'a> {
+    public: Option<&'a str>,
+    system: &'a str,
+}
+
+impl ExternalId<'_> {
+    /// Whether it names SVG's own document type definition, which every SVG may carry as a
+    /// marker of its format and which is never needed to read it.
+    fn is_svg(&self) -> bool {
+        self.public
+            .is_some_and(|public| public.starts_with("-//W3C//DTD SVG "))
+            || (self.public.is_none() && self.system.starts_with("http://www.w3.org/"))
+    }
+}
+
+/// An internal entity: its name and its replacement text as written.
+#[derive(Debug, PartialEq)]
+struct Entity<'a> {
+    name: &'a str,
+    value: &'a str,
+}
+
+/// What the prolog of an SVG declares: an external document type definition and internal
+/// entities, and where the document after it starts.
+#[derive(Debug, Default, PartialEq)]
+struct Prolog<'a> {
+    external_dtd: Option<ExternalId<'a>>,
+    entities: Vec<Entity<'a>>,
+    /// Where the prolog ends: entity references can only be expanded after it.
+    end: usize,
+}
+
+impl<'a> Prolog<'a> {
+    /// Reads the prolog of `text` as the XML parser does: comments, processing instructions
+    /// and document type declarations before the first element. A prolog the parser could
+    /// not read either is left to it, except inside an internal subset, where an entity this
+    /// reader missed could be one the parser declares: there it is refused.
+    fn read(text: &'a str) -> Result<Self, SvgError> {
+        let mut prolog = Prolog::default();
+        let mut cursor = Cursor::new(text);
+        cursor.eat("\u{FEFF}");
+        loop {
+            cursor.skip_spaces();
+            if cursor.rest().starts_with("<?") {
+                if !cursor.skip_past("?>") {
+                    break;
+                }
+            } else if cursor.rest().starts_with("<!--") {
+                if !cursor.skip_past("-->") {
+                    break;
+                }
+            } else if cursor.rest().starts_with("<!DOCTYPE") {
+                cursor.advance("<!DOCTYPE".len());
+                if !prolog.read_doctype(&mut cursor)? {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+        prolog.end = cursor.at;
+        Ok(prolog)
+    }
+
+    /// Reads a document type declaration after `<!DOCTYPE`. `false` if it cannot be read
+    /// before any internal subset, which leaves the error to the parser.
+    fn read_doctype(&mut self, cursor: &mut Cursor<'a>) -> Result<bool, SvgError> {
+        if !cursor.skip_spaces() || cursor.name().is_none() {
+            return Ok(false);
+        }
+        cursor.skip_spaces();
+        if let Some(id) = cursor.external_id() {
+            self.external_dtd = Some(id);
+            cursor.skip_spaces();
+        }
+        if cursor.eat(">") {
+            return Ok(true);
+        }
+        if !cursor.eat("[") {
+            return Ok(false);
+        }
+        self.read_internal_subset(cursor)?;
+        Ok(true)
+    }
+
+    /// Reads the internal subset after `[`, through `]` and the `>` after it.
+    fn read_internal_subset(&mut self, cursor: &mut Cursor<'a>) -> Result<(), SvgError> {
+        loop {
+            cursor.skip_spaces();
+            let rest = cursor.rest();
+            if rest.starts_with("<!ENTITY") {
+                cursor.advance("<!ENTITY".len());
+                self.read_entity(cursor)?;
+            } else if rest.starts_with("<!--") {
+                if !cursor.skip_past("-->") {
+                    return Err(SvgError::Doctype);
+                }
+            } else if rest.starts_with("<?") {
+                if !cursor.skip_past("?>") {
+                    return Err(SvgError::Doctype);
+                }
+            } else if rest.starts_with("<!ELEMENT")
+                || rest.starts_with("<!ATTLIST")
+                || rest.starts_with("<!NOTATION")
+            {
+                // As the parser reads them: to the first `>`, quoted or not.
+                if !cursor.skip_past(">") {
+                    return Err(SvgError::Doctype);
+                }
+            } else if cursor.eat("]") {
+                cursor.skip_spaces();
+                return if cursor.eat(">") {
+                    Ok(())
+                } else {
+                    Err(SvgError::Doctype)
+                };
+            } else {
+                return Err(SvgError::Doctype);
+            }
+        }
+    }
+
+    /// Reads an entity declaration after `<!ENTITY`.
+    fn read_entity(&mut self, cursor: &mut Cursor<'a>) -> Result<(), SvgError> {
+        if !cursor.skip_spaces() {
+            return Err(SvgError::Doctype);
+        }
+        let parameter = cursor.eat("%");
+        if parameter {
+            cursor.skip_spaces();
+        }
+        let name = cursor.name().ok_or(SvgError::Doctype)?;
+        if parameter {
+            return Err(SvgError::ParameterEntity {
+                name: name.to_owned(),
+            });
+        }
+        if !cursor.skip_spaces() {
+            return Err(SvgError::Doctype);
+        }
+        if cursor.external_id().is_some() {
+            return Err(SvgError::ExternalEntity {
+                name: name.to_owned(),
+            });
+        }
+        let value = cursor.quoted().ok_or(SvgError::Doctype)?;
+        cursor.skip_spaces();
+        if !cursor.eat(">") {
+            return Err(SvgError::Doctype);
+        }
+        // The parser uses the first declaration of a name, as XML says.
+        if !self.entities.iter().any(|entity| entity.name == name) {
+            self.entities.push(Entity { name, value });
+        }
+        Ok(())
+    }
+
+    /// Checks that expanding every reference to an internal entity in the document after
+    /// the prolog stays within [`MAX_ENTITY_REFERENCES`] and [`MAX_ENTITY_BYTES`].
+    ///
+    /// The count is an upper bound: a reference in a comment or a CDATA section counts
+    /// though the parser leaves it as it is, and an entity's own text counts in full though
+    /// its references are replaced.
+    fn check_expansion(&self, text: &str) -> Result<(), SvgError> {
+        if self.entities.is_empty() {
+            return Ok(());
+        }
+        let mut costs = Costs {
+            entities: self
+                .entities
+                .iter()
+                .map(|entity| (entity.name, entity.value))
+                .collect(),
+            known: HashMap::new(),
+        };
+        let mut total = Cost::default();
+        let body = text.get(self.end..).unwrap_or_default();
+        for (seen, (_, name)) in references(body).enumerate() {
+            if seen % 4096 == 0 {
+                rustyprint_dom::budget::check_deadline();
+            }
+            if !costs.entities.contains_key(name) {
+                continue;
+            }
+            total = total.and(&costs.of_reference(name, 0)?);
+            total.check()?;
+        }
+        Ok(())
+    }
+}
+
+/// How much expanding an entity reference makes: references expanded, the outer one
+/// included, and bytes of text.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct Cost {
+    references: u64,
+    bytes: u64,
+}
+
+impl Cost {
+    fn and(&self, other: &Self) -> Self {
+        Self {
+            references: self.references.saturating_add(other.references),
+            bytes: self.bytes.saturating_add(other.bytes),
+        }
+    }
+
+    fn check(&self) -> Result<(), SvgError> {
+        if self.references > MAX_ENTITY_REFERENCES {
+            return Err(over(SvgLimit::EntityReferences, MAX_ENTITY_REFERENCES));
+        }
+        if self.bytes > MAX_ENTITY_BYTES {
+            return Err(over(SvgLimit::EntityBytes, MAX_ENTITY_BYTES));
+        }
+        Ok(())
+    }
+}
+
+/// How deeply entity references inside entities are followed. The parser stops at ten.
+const MAX_ENTITY_DEPTH: usize = 16;
+
+/// The cost of each entity, worked out once.
+struct Costs<'a> {
+    entities: HashMap<&'a str, &'a str>,
+    /// `None` while an entity is being worked out, which finds one that refers to itself.
+    known: HashMap<&'a str, Option<Cost>>,
+}
+
+impl<'a> Costs<'a> {
+    /// The cost of a reference to the declared entity `name`, `depth` references deep.
+    fn of_reference(&mut self, name: &'a str, depth: usize) -> Result<Cost, SvgError> {
+        match self.known.get(name) {
+            Some(Some(cost)) => return Ok(*cost),
+            Some(None) => {
+                return Err(SvgError::EntityLoop {
+                    name: name.to_owned(),
+                });
+            }
+            None => {}
+        }
+        let Some(&value) = self.entities.get(name) else {
+            return Ok(Cost::default());
+        };
+        if depth > MAX_ENTITY_DEPTH {
+            // Deeper than the parser follows, which it refuses: as many as allowed and more.
+            return Err(over(SvgLimit::EntityReferences, MAX_ENTITY_REFERENCES));
+        }
+        self.known.insert(name, None);
+        let mut cost = Cost {
+            references: 1,
+            bytes: u64::try_from(value.len()).unwrap_or(u64::MAX),
+        };
+        for (_, inner) in references(value) {
+            if self.entities.contains_key(inner) {
+                cost = cost.and(&self.of_reference(inner, depth + 1)?);
+                cost.check()?;
+            }
+        }
+        self.known.insert(name, Some(cost));
+        Ok(cost)
+    }
+}
+
+/// The named entity references in `text` (`&name;`, not character references), with where
+/// each starts.
+fn references(text: &str) -> impl Iterator<Item = (usize, &str)> {
+    text.match_indices('&').filter_map(move |(at, _)| {
+        let rest = text.get(at + 1..)?;
+        let end = rest.find(';')?;
+        let name = rest.get(..end)?;
+        let valid = name
+            .chars()
+            .next()
+            .is_some_and(|c| c != '#' && is_name_start(c))
+            && name.chars().all(is_name_char);
+        valid.then_some((at, name))
+    })
+}
+
+/// XML 1.0 `NameStartChar`.
+fn is_name_start(c: char) -> bool {
+    matches!(c,
+        ':' | 'A'..='Z' | '_' | 'a'..='z'
+        | '\u{C0}'..='\u{D6}' | '\u{D8}'..='\u{F6}' | '\u{F8}'..='\u{2FF}'
+        | '\u{370}'..='\u{37D}' | '\u{37F}'..='\u{1FFF}' | '\u{200C}'..='\u{200D}'
+        | '\u{2070}'..='\u{218F}' | '\u{2C00}'..='\u{2FEF}' | '\u{3001}'..='\u{D7FF}'
+        | '\u{F900}'..='\u{FDCF}' | '\u{FDF0}'..='\u{FFFD}' | '\u{10000}'..='\u{EFFFF}')
+}
+
+/// XML 1.0 `NameChar`.
+fn is_name_char(c: char) -> bool {
+    is_name_start(c)
+        || matches!(c, '-' | '.' | '0'..='9' | '\u{B7}' | '\u{300}'..='\u{36F}'
+            | '\u{203F}'..='\u{2040}')
+}
+
+/// A position in the prolog, moving forward.
+struct Cursor<'a> {
+    text: &'a str,
+    at: usize,
+}
+
+impl<'a> Cursor<'a> {
+    fn new(text: &'a str) -> Self {
+        Self { text, at: 0 }
+    }
+
+    fn rest(&self) -> &'a str {
+        self.text.get(self.at..).unwrap_or_default()
+    }
+
+    /// Moves past `n` bytes, which the caller has seen to be whole characters.
+    fn advance(&mut self, n: usize) {
+        self.at = self.at.saturating_add(n).min(self.text.len());
+    }
+
+    /// Moves past `prefix` if the text continues with it.
+    fn eat(&mut self, prefix: &str) -> bool {
+        let found = self.rest().starts_with(prefix);
+        if found {
+            self.advance(prefix.len());
+        }
+        found
+    }
+
+    /// Moves past white space; whether there was any.
+    fn skip_spaces(&mut self) -> bool {
+        let rest = self.rest();
+        let skipped = rest.len() - rest.trim_start_matches(is_xml_space).len();
+        self.advance(skipped);
+        skipped > 0
+    }
+
+    /// Moves past the next `end`; `false`, at the end of the text, if there is none.
+    fn skip_past(&mut self, end: &str) -> bool {
+        match self.rest().find(end) {
+            Some(found) => {
+                self.advance(found + end.len());
+                true
+            }
+            None => {
+                self.at = self.text.len();
+                false
+            }
+        }
+    }
+
+    /// Reads an XML name.
+    fn name(&mut self) -> Option<&'a str> {
+        let rest = self.rest();
+        if !rest.chars().next().is_some_and(is_name_start) {
+            return None;
+        }
+        let end = rest
+            .char_indices()
+            .find(|&(_, c)| !is_name_char(c))
+            .map_or(rest.len(), |(at, _)| at);
+        self.advance(end);
+        rest.get(..end)
+    }
+
+    /// Reads a quoted literal, without its quotes.
+    fn quoted(&mut self) -> Option<&'a str> {
+        let rest = self.rest();
+        let quote = rest.chars().next().filter(|c| matches!(c, '"' | '\''))?;
+        let inner = rest.get(1..)?;
+        let end = inner.find(quote)?;
+        self.advance(end + 2);
+        inner.get(..end)
+    }
+
+    /// Reads an external identifier: `SYSTEM "uri"` or `PUBLIC "id" "uri"`.
+    fn external_id(&mut self) -> Option<ExternalId<'a>> {
+        let start = self.at;
+        let public = if self.eat("SYSTEM") {
+            false
+        } else if self.eat("PUBLIC") {
+            true
+        } else {
+            return None;
+        };
+        let id = (|| {
+            self.skip_spaces();
+            let first = self.quoted()?;
+            if !public {
+                return Some(ExternalId {
+                    public: None,
+                    system: first,
+                });
+            }
+            self.skip_spaces();
+            let system = self.quoted()?;
+            Some(ExternalId {
+                public: Some(first),
+                system,
+            })
+        })();
+        if id.is_none() {
+            self.at = start;
+        }
+        id
+    }
+}
+
+/// Checks the parsed SVG against the limits on depth, elements, path segments and style
+/// sheet work, before it is read into shapes, and says how much of them it uses.
+pub(crate) fn check_tree(
+    xml: &roxmltree::Document,
+    limits: &SvgLimits,
+) -> Result<SvgUsage, SvgError> {
+    let bounds = segments::Bounds::of(xml);
+    let mut usage = SvgUsage::default();
+    let mut style_rules = 0u64;
+    for (visited, (node, depth)) in segments::walk(xml).enumerate() {
+        if visited % 4096 == 0 {
+            rustyprint_dom::budget::check_deadline();
+        }
+        if !node.is_element() {
+            continue;
+        }
+        if depth > limits.depth {
+            return Err(over(SvgLimit::Depth, limits.depth));
+        }
+        usage.depth = usage.depth.max(depth);
+        usage.elements += 1;
+        if usage.elements > limits.elements {
+            return Err(over(SvgLimit::Elements, limits.elements));
+        }
+        usage.path_segments = usage
+            .path_segments
+            .saturating_add(segments::of_element(node, &bounds));
+        if usage.path_segments > limits.path_segments {
+            return Err(over(SvgLimit::PathSegments, limits.path_segments));
+        }
+        if node.tag_name().name() == "style" {
+            style_rules = style_rules.saturating_add(rules(node));
+        }
+    }
+    let elements = u64::try_from(usage.elements).unwrap_or(u64::MAX);
+    if style_rules.saturating_mul(elements) > MAX_STYLE_CHECKS {
+        return Err(over(SvgLimit::StyleChecks, MAX_STYLE_CHECKS));
+    }
+    Ok(usage)
+}
+
+/// About how many rules a `<style>` element holds, and no fewer: one for each `{`.
+fn rules(style: roxmltree::Node) -> u64 {
+    style
+        .children()
+        .filter_map(|child| child.text())
+        .map(|text| text.bytes().filter(|&b| b == b'{').count())
+        .fold(0u64, |sum, count| {
+            sum.saturating_add(u64::try_from(count).unwrap_or(u64::MAX))
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn read_default(text: &str) -> Result<Checked<'_>, SvgError> {
+        read(text.as_bytes(), &SvgLimits::DEFAULT)
+    }
+
+    const SVG: &str = "<svg xmlns='http://www.w3.org/2000/svg' width='10' height='10'/>";
+
+    #[test]
+    fn bytes_over_the_limit_are_refused_before_anything_else() {
+        let limits = SvgLimits {
+            bytes: 10,
+            ..SvgLimits::DEFAULT
+        };
+        // Not even UTF-8: the size is what is checked first.
+        let error = read(&[0xFF; 11], &limits).err();
+        assert!(matches!(
+            error,
+            Some(SvgError::LimitExceeded {
+                limit: SvgLimit::Bytes,
+                max: 10
+            })
+        ));
+        assert!(read(&b"<svg/>    "[..], &limits).is_ok());
+    }
+
+    #[test]
+    fn byte_order_marks_name_the_encoding() {
+        for (bytes, encoding) in [
+            (&[0xFF, 0xFE, b'<', 0][..], Encoding::Utf16),
+            (&[0xFE, 0xFF, 0, b'<'][..], Encoding::Utf16),
+            (&[0xFF, 0xFE, 0, 0, b'<', 0, 0, 0][..], Encoding::Utf32),
+            (&[0, 0, 0xFE, 0xFF, 0, 0, 0, b'<'][..], Encoding::Utf32),
+        ] {
+            match read(bytes, &SvgLimits::DEFAULT) {
+                Err(SvgError::UnsupportedEncoding(found)) => assert_eq!(found, encoding),
+                other => panic!("{bytes:?}: {:?}", other.err()),
+            }
+        }
+        // UTF-8's own mark is read past.
+        assert!(read_default(&format!("\u{FEFF}{SVG}")).is_ok());
+    }
+
+    #[test]
+    fn declared_encodings() {
+        assert_eq!(
+            declared_encoding("<?xml version='1.0' encoding = \"latin1\"?><svg/>"),
+            Some("latin1")
+        );
+        assert_eq!(declared_encoding("<?xml version='1.0'?><svg/>"), None);
+        assert_eq!(declared_encoding("<?xml-stylesheet encoding='x'?>"), None);
+        assert_eq!(declared_encoding("<svg/>"), None);
+        assert_eq!(declared_encoding("<?xml encoding='x'"), None);
+        assert!(check_declared_encoding("<?xml version='1.0' encoding='UTF-8'?>é").is_ok());
+        assert!(check_declared_encoding("<?xml version='1.0' encoding='ascii'?><a/>").is_ok());
+        assert!(matches!(
+            check_declared_encoding("<?xml version='1.0' encoding='windows-1252'?>é"),
+            Err(SvgError::UnsupportedEncoding(Encoding::Declared(name))) if name == "windows-1252"
+        ));
+    }
+
+    #[test]
+    fn prologs_are_read_as_the_parser_reads_them() {
+        let prolog = Prolog::read(
+            "<?xml version='1.0'?><!-- <!ENTITY no 'x'> -->\n\
+             <!DOCTYPE svg PUBLIC \"-//W3C//DTD SVG 1.1//EN\" \"http://www.w3.org/x.dtd\" [\n\
+               <!-- <!ENTITY no2 'x'> --><?pi <!ENTITY no3 'x'> ?>\n\
+               <!ATTLIST svg a CDATA 'x'>\n\
+               <!ENTITY a \"one ] > two\">\n\
+               <!ENTITY a 'second'>\n\
+               <!ENTITY b '&a;'>\n\
+             ]><svg/>",
+        )
+        .unwrap();
+        assert_eq!(
+            prolog.external_dtd,
+            Some(ExternalId {
+                public: Some("-//W3C//DTD SVG 1.1//EN"),
+                system: "http://www.w3.org/x.dtd",
+            })
+        );
+        assert_eq!(
+            prolog.entities,
+            [
+                Entity {
+                    name: "a",
+                    value: "one ] > two"
+                },
+                Entity {
+                    name: "b",
+                    value: "&a;"
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_doctype_the_parser_cannot_read_is_left_to_it() {
+        for text in [
+            "<!DOCTYPE svg PUBLIC 'x'",
+            "<!DOCTYPE",
+            "<!DOCTYPEsvg>",
+            "<!DOCTYPE svg junk>",
+        ] {
+            let prolog = Prolog::read(text).unwrap();
+            assert!(prolog.entities.is_empty(), "{text}");
+            assert!(read_default(text).is_err(), "{text}");
+        }
+    }
+
+    #[test]
+    fn an_internal_subset_that_cannot_be_read_is_refused() {
+        for text in [
+            "<!DOCTYPE svg [ <!ENTITY a 'x' ",
+            "<!DOCTYPE svg [ <!ENTITY a x> ]><svg/>",
+            "<!DOCTYPE svg [ junk ]><svg/>",
+            "<!DOCTYPE svg [ <!-- unterminated",
+            "<!DOCTYPE svg [ ] junk><svg/>",
+            "<!DOCTYPE svg [ <!ENTITYa 'x'> ]><svg/>",
+        ] {
+            assert!(
+                matches!(Prolog::read(text), Err(SvgError::Doctype)),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn external_and_parameter_entities_are_refused() {
+        for (text, external) in [
+            ("<!DOCTYPE svg [<!ENTITY e SYSTEM 'x.ent'>]><svg/>", true),
+            (
+                "<!DOCTYPE svg [<!ENTITY e PUBLIC 'p' 'x.ent'>]><svg/>",
+                true,
+            ),
+            (
+                "<!DOCTYPE svg [<!ENTITY e SYSTEM 'x' NDATA gif>]><svg/>",
+                true,
+            ),
+            ("<!DOCTYPE svg [<!ENTITY % e 'x'>]><svg/>", false),
+            ("<!DOCTYPE svg [<!ENTITY % e SYSTEM 'x'>]><svg/>", false),
+        ] {
+            match Prolog::read(text) {
+                Err(SvgError::ExternalEntity { name }) if external => assert_eq!(name, "e"),
+                Err(SvgError::ParameterEntity { name }) if !external => assert_eq!(name, "e"),
+                other => panic!("{text}: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn standard_document_types_are_known() {
+        let svg = |public, system| ExternalId { public, system }.is_svg();
+        assert!(svg(Some("-//W3C//DTD SVG 1.1//EN"), "x"));
+        assert!(svg(Some("-//W3C//DTD SVG 1.0//EN"), "x"));
+        assert!(svg(
+            None,
+            "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd"
+        ));
+        assert!(!svg(None, "file:///etc/x.dtd"));
+        assert!(!svg(None, "https://example.com/svg11.dtd"));
+        assert!(!svg(Some("-//X//DTD Other//EN"), "http://www.w3.org/x.dtd"));
+    }
+
+    #[test]
+    fn an_external_dtd_is_a_warning_and_the_standard_one_is_not() {
+        let text = format!("<!DOCTYPE svg SYSTEM 'local.dtd'>{SVG}");
+        let checked = read_default(&text).unwrap();
+        assert_eq!(
+            checked.warnings,
+            [SvgWarning::ExternalDtdNotRead {
+                system_id: "local.dtd".into()
+            }]
+        );
+        let text = format!(
+            "<!DOCTYPE svg PUBLIC '-//W3C//DTD SVG 1.1//EN' \
+             'http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd'>{SVG}"
+        );
+        let checked = read_default(&text).unwrap();
+        assert!(checked.warnings.is_empty());
+    }
+
+    /// The entity expansion checked for `subset` and the document `body`.
+    fn expansion(subset: &str, body: &str) -> Result<(), SvgError> {
+        let text = format!("<!DOCTYPE svg [{subset}]>{body}");
+        let prolog = Prolog::read(&text)?;
+        prolog.check_expansion(&text)
+    }
+
+    #[test]
+    fn expansion_counts_references_and_text() {
+        // Exactly at the limits, then one over.
+        let refs = |n: usize| "&a;".repeat(n);
+        assert!(expansion("<!ENTITY a 'x'>", &refs(10_000)).is_ok());
+        assert!(matches!(
+            expansion("<!ENTITY a 'x'>", &refs(10_001)),
+            Err(SvgError::LimitExceeded {
+                limit: SvgLimit::EntityReferences,
+                ..
+            })
+        ));
+        let big = "y".repeat(1024);
+        let subset = format!("<!ENTITY a '{big}'>");
+        assert!(expansion(&subset, &refs(1024)).is_ok());
+        assert!(matches!(
+            expansion(&subset, &refs(1025)),
+            Err(SvgError::LimitExceeded {
+                limit: SvgLimit::EntityBytes,
+                ..
+            })
+        ));
+        // References inside entities count each time they are expanded.
+        assert!(matches!(
+            expansion(
+                "<!ENTITY a 'xxxx'><!ENTITY b '&a;&a;&a;&a;'><!ENTITY c '&b;&b;&b;&b;'>",
+                &"&c;".repeat(500)
+            ),
+            Err(SvgError::LimitExceeded {
+                limit: SvgLimit::EntityReferences,
+                ..
+            })
+        ));
+        // Undeclared names, character references and text without references cost nothing.
+        assert!(expansion("<!ENTITY a 'x'>", &"&#38;&#x26;&b;&amp; a".repeat(5_000)).is_ok());
+        assert!(expansion("", &"&a;".repeat(20_000)).is_ok());
+    }
+
+    #[test]
+    fn entities_that_refer_to_themselves_are_refused() {
+        for subset in [
+            "<!ENTITY a '&a;'>",
+            "<!ENTITY a '&b;'><!ENTITY b '&c;'><!ENTITY c '&a;'>",
+        ] {
+            assert!(
+                matches!(expansion(subset, "&a;"), Err(SvgError::EntityLoop { name }) if name == "a"),
+                "{subset}"
+            );
+        }
+        // Unreferenced, they expand to nothing.
+        assert!(expansion("<!ENTITY a '&a;'>", "").is_ok());
+    }
+
+    #[test]
+    fn a_chain_deeper_than_the_parser_follows_is_refused() {
+        let mut subset = String::new();
+        for i in 0..40 {
+            subset.push_str(&format!("<!ENTITY e{i} '&e{};'>", i + 1));
+        }
+        assert!(matches!(
+            expansion(&subset, "&e0;"),
+            Err(SvgError::LimitExceeded {
+                limit: SvgLimit::EntityReferences,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn the_parser_stops_at_the_node_limit() {
+        let limits = SvgLimits {
+            elements: 2,
+            ..SvgLimits::DEFAULT
+        };
+        // Four nodes for each element allowed, and 64 more: 72.
+        let body = |nodes: usize| {
+            format!(
+                "<svg xmlns='http://www.w3.org/2000/svg'>{}</svg>",
+                "<!---->".repeat(nodes)
+            )
+        };
+        assert!(read(body(60).as_bytes(), &limits).is_ok());
+        assert!(matches!(
+            read(body(80).as_bytes(), &limits),
+            Err(SvgError::LimitExceeded {
+                limit: SvgLimit::Nodes,
+                max: 72
+            })
+        ));
+        // Arithmetic on the largest limits does not overflow.
+        let unlimited = SvgLimits {
+            elements: usize::MAX,
+            ..SvgLimits::DEFAULT
+        };
+        assert_eq!(unlimited.nodes(), usize::MAX);
+        assert!(read(body(80).as_bytes(), &unlimited).is_ok());
+    }
+
+    fn tree(text: &str, limits: &SvgLimits) -> Result<SvgUsage, SvgError> {
+        let checked = read(text.as_bytes(), &SvgLimits::DEFAULT)?;
+        check_tree(&checked.xml, limits)
+    }
+
+    #[test]
+    fn depth_and_elements_are_checked_at_their_limits() {
+        let text = "<svg xmlns='http://www.w3.org/2000/svg'><g><g/><rect/></g></svg>";
+        let usage = tree(text, &SvgLimits::DEFAULT).unwrap();
+        assert_eq!((usage.depth, usage.elements), (3, 4));
+        let exact = SvgLimits {
+            depth: 3,
+            elements: 4,
+            ..SvgLimits::DEFAULT
+        };
+        assert!(tree(text, &exact).is_ok());
+        for (limits, limit) in [
+            (SvgLimits { depth: 2, ..exact }, SvgLimit::Depth),
+            (
+                SvgLimits {
+                    elements: 3,
+                    ..exact
+                },
+                SvgLimit::Elements,
+            ),
+        ] {
+            assert!(
+                matches!(tree(text, &limits), Err(SvgError::LimitExceeded { limit: found, .. }) if found == limit),
+                "{limit:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn path_segments_are_checked_at_their_limit() {
+        // A move and three lines.
+        let text = "<svg xmlns='http://www.w3.org/2000/svg'><path d='M0 0 L1 1 2 2 h3'/></svg>";
+        assert_eq!(tree(text, &SvgLimits::DEFAULT).unwrap().path_segments, 4);
+        let at = SvgLimits {
+            path_segments: 4,
+            ..SvgLimits::DEFAULT
+        };
+        assert!(tree(text, &at).is_ok());
+        let under = SvgLimits {
+            path_segments: 3,
+            ..SvgLimits::DEFAULT
+        };
+        assert!(matches!(
+            tree(text, &under),
+            Err(SvgError::LimitExceeded {
+                limit: SvgLimit::PathSegments,
+                max: 3
+            })
+        ));
+    }
+
+    #[test]
+    fn style_sheet_work_is_rules_times_elements() {
+        let text = |rules: usize, groups: usize| {
+            format!(
+                "<svg xmlns='http://www.w3.org/2000/svg'><style><![CDATA[{}]]></style>{}</svg>",
+                "a{fill:red}".repeat(rules),
+                "<g/>".repeat(groups)
+            )
+        };
+        // 1,000 rules for 10,000 elements: the svg, the style and 9,998 groups.
+        assert!(tree(&text(1_000, 9_998), &SvgLimits::DEFAULT).is_ok());
+        assert!(matches!(
+            tree(&text(1_000, 9_999), &SvgLimits::DEFAULT),
+            Err(SvgError::LimitExceeded {
+                limit: SvgLimit::StyleChecks,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn limit_errors_name_their_limits() {
+        for (limit, max, text) in [
+            (
+                SvgLimit::Bytes,
+                8,
+                "the SVG is larger than the limit `max_svg_bytes` of 8 bytes",
+            ),
+            (
+                SvgLimit::Depth,
+                3,
+                "the SVG nests elements deeper than the limit `max_svg_depth` of 3",
+            ),
+            (
+                SvgLimit::Elements,
+                4,
+                "the SVG has more elements than the limit `max_svg_elements` of 4",
+            ),
+            (
+                SvgLimit::Nodes,
+                72,
+                "the SVG has more nodes (elements, text and comments) than the limit of 72, \
+                 set by `max_svg_elements`",
+            ),
+            (
+                SvgLimit::PathSegments,
+                5,
+                "the SVG has more path segments than the limit `max_svg_path_segments` of 5",
+            ),
+            (
+                SvgLimit::EntityReferences,
+                6,
+                "the SVG's entities expand to more references than the limit of 6",
+            ),
+            (
+                SvgLimit::EntityBytes,
+                7,
+                "the SVG's entities expand to more text than the limit of 7 bytes",
+            ),
+            (
+                SvgLimit::StyleChecks,
+                9,
+                "the SVG's style sheets would be checked against its elements more times \
+                 than the limit of 9",
+            ),
+        ] {
+            assert_eq!(SvgError::LimitExceeded { limit, max }.to_string(), text);
+        }
+        assert_eq!(
+            SvgError::UnsupportedEncoding(Encoding::Utf32).to_string(),
+            "the SVG is in UTF-32; only UTF-8 SVG files are read"
+        );
+        assert_eq!(
+            SvgWarning::InvalidImage {
+                reason: "bad".into()
+            }
+            .to_string(),
+            "could not decode an image in an SVG: bad"
+        );
+        assert_eq!(
+            SvgWarning::NestedSvgNotDrawn {
+                reason: "why".into()
+            }
+            .to_string(),
+            "an SVG in an SVG was not drawn: why"
+        );
+    }
+}

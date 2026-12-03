@@ -10,13 +10,18 @@ pub(crate) mod draw;
 pub(crate) mod element;
 mod error;
 mod fonts;
+mod guard;
 mod limits;
+mod segments;
 mod sniff;
 
 pub(crate) use error::{SvgError, SvgWarning};
 pub(crate) use fonts::{Fonts, font_style};
-pub(crate) use limits::{MAX_SHAPES, PixelBudget};
-pub(crate) use sniff::{Sniffed, classify, classify_candidate, is_svg_candidate};
+pub(crate) use guard::Checked;
+pub(crate) use limits::{MAX_SHAPES, PixelBudget, SvgLimit, SvgLimits};
+pub(crate) use sniff::{
+    Sniffed, classify, classify_candidate, classify_within, is_svg_candidate, prefix_is_svg,
+};
 
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -66,59 +71,192 @@ pub(crate) struct Parsed {
     pub warnings: Vec<SvgWarning>,
 }
 
-/// Reads an SVG file, whose images may have at most `max_pixels` pixels each.
+/// Reads an SVG file, whose images may have at most `max_pixels` pixels each, within the
+/// default [`SvgLimits`].
 ///
 /// As for an SVG image in a browser, nothing outside the file is loaded: an image the SVG
 /// links to by URL is drawn only if `resources` holds it, which it does for an `<svg>`
 /// element in a document.
+#[cfg(test)]
 pub(crate) fn parse(
     bytes: &[u8],
     max_pixels: u64,
     resources: Resources,
 ) -> Result<Parsed, SvgError> {
-    let text = std::str::from_utf8(bytes)?;
-    let xml = parse_xml(text)?;
-    parse_document(text, xml, max_pixels, resources)
+    parse_within(bytes, max_pixels, &SvgLimits::DEFAULT, resources)
 }
 
-/// Converts an already-parsed SVG XML document into shapes.
-pub(crate) fn parse_document<'a>(
-    text: &'a str,
-    xml: usvg::roxmltree::Document<'a>,
+/// Reads an SVG file within `limits`, whose images may have at most `max_pixels` pixels each.
+pub(crate) fn parse_within(
+    bytes: &[u8],
     max_pixels: u64,
+    limits: &SvgLimits,
     resources: Resources,
 ) -> Result<Parsed, SvgError> {
+    let checked = guard::read(bytes, limits)?;
+    parse_document(checked, max_pixels, limits, resources)
+}
+
+/// What the SVGs that one SVG holds in `<image>` elements share: the limits, what the SVG
+/// and those read so far have used of them, and what each image it holds came to, by its
+/// bytes, so that one used many times is read once.
+struct Nest {
+    limits: SvgLimits,
+    used: limits::SvgUsage,
+    max_pixels: u64,
+    known: HashMap<Vec<u8>, Option<usvg::ImageKind>>,
+}
+
+/// What an image held in an SVG is read into, if anything, with what was left out of it
+/// told to `refused`. An SVG is checked as the SVG holding it was, against what is left of
+/// the limits; a raster image is decoded once to check it, within the limit on pixels.
+fn held_image(
+    nest: &Mutex<Nest>,
+    refused: &Mutex<Vec<SvgWarning>>,
+    mime: &str,
+    bytes: Arc<Vec<u8>>,
+    options: &usvg::Options,
+) -> Option<usvg::ImageKind> {
+    let warn = |warning: SvgWarning| {
+        if let Ok(mut refused) = refused.lock() {
+            refused.push(warning);
+        }
+    };
+    if let Some(known) = nest.lock().ok()?.known.get(bytes.as_slice()) {
+        return known.clone();
+    }
+    let kind = if mime == "image/svg+xml" || is_svg_candidate(&bytes) {
+        held_svg(nest, &bytes, options).unwrap_or_else(|error| {
+            warn(SvgWarning::NestedSvgNotDrawn {
+                reason: error.to_string(),
+            });
+            None
+        })
+    } else {
+        held_raster(nest.lock().ok()?.max_pixels, bytes.clone(), &warn)
+    };
+    nest.lock()
+        .ok()?
+        .known
+        .insert(bytes.as_ref().clone(), kind.clone());
+    kind
+}
+
+/// An SVG held in an SVG, checked against what is left of the limits of the SVG holding
+/// it. Its bytes, elements and path segments count towards those limits, and its depth is
+/// added to that of the SVG holding it while it is read.
+fn held_svg(
+    nest: &Mutex<Nest>,
+    bytes: &[u8],
+    options: &usvg::Options,
+) -> Result<Option<usvg::ImageKind>, SvgError> {
+    let Some((left, used)) = nest
+        .lock()
+        .ok()
+        .map(|nest| (nest.limits.after(&nest.used), nest.used))
+    else {
+        return Ok(None);
+    };
+    // An error names the limit as set, not what was left of it.
+    let full = |error: SvgError| match error {
+        SvgError::LimitExceeded { limit, max } => SvgError::LimitExceeded {
+            limit,
+            max: nest
+                .lock()
+                .ok()
+                .and_then(|nest| nest.limits.max_of(limit))
+                .unwrap_or(max),
+        },
+        other => other,
+    };
+    let checked = guard::read(bytes, &left).map_err(full)?;
+    let mut usage = guard::check_tree(&checked.xml, &left).map_err(full)?;
+    usage.bytes = bytes.len();
+    drop(checked);
+    if let Ok(mut nest) = nest.lock() {
+        nest.used = used.and(&usage);
+    }
+    // Read again by the SVG library, which is bounded now that the text has passed the
+    // same checks; the images it holds come back through the same resolver.
+    let tree = usvg::Tree::from_data_nested(bytes, options);
+    if let Ok(mut nest) = nest.lock() {
+        // What the SVG held used stays used, except its depth: an SVG held beside it is
+        // not inside it.
+        nest.used.depth = used.depth;
+    }
+    Ok(Some(usvg::ImageKind::SVG(tree?)))
+}
+
+/// A raster image held in an SVG: refused if its header says it has more than
+/// `max_pixels` pixels, and decoded once, within that limit, to check that it can be.
+fn held_raster(
+    max_pixels: u64,
+    bytes: Arc<Vec<u8>>,
+    warn: &dyn Fn(SvgWarning),
+) -> Option<usvg::ImageKind> {
+    if let Some((width, height)) = crate::images::dimensions(&bytes)
+        && u64::from(width) * u64::from(height) > max_pixels
+    {
+        warn(SvgWarning::ImageOverLimit {
+            width,
+            height,
+            max_pixels,
+        });
+        return None;
+    }
+    match crate::images::check_decodes(&bytes, max_pixels) {
+        Ok(format) => crate::images::held_image_kind(format, bytes),
+        Err(reason) => {
+            warn(SvgWarning::InvalidImage { reason });
+            None
+        }
+    }
+}
+
+/// Converts an already-parsed SVG XML document into shapes, after checking it against
+/// `limits`.
+pub(crate) fn parse_document(
+    checked: Checked<'_>,
+    max_pixels: u64,
+    limits: &SvgLimits,
+    resources: Resources,
+) -> Result<Parsed, SvgError> {
+    let Checked {
+        text,
+        xml,
+        warnings: checked_warnings,
+    } = checked;
+    let mut usage = guard::check_tree(&xml, limits)?;
+    usage.bytes = text.len();
     let Resources {
         style,
         files,
         fonts,
     } = resources;
-    let warnings: Arc<Mutex<Vec<SvgWarning>>> = Arc::default();
-    let refused = warnings.clone();
-    let data = usvg::ImageHrefResolver::default_data_resolver();
-    let file = usvg::ImageHrefResolver::default_data_resolver();
+    let warnings: Arc<Mutex<Vec<SvgWarning>>> = Arc::new(Mutex::new(checked_warnings));
+    let nest = Arc::new(Mutex::new(Nest {
+        limits: *limits,
+        used: usage,
+        max_pixels,
+        known: HashMap::new(),
+    }));
+    let resolve = {
+        let warnings = warnings.clone();
+        Arc::new(
+            move |mime: &str, bytes: Arc<Vec<u8>>, options: &usvg::Options| {
+                held_image(&nest, &warnings, mime, bytes, options)
+            },
+        )
+    };
+    let data = resolve.clone();
     let options = usvg::Options {
         image_href_resolver: usvg::ImageHrefResolver {
             // An image held in the SVG, or in an SVG it holds, is under the limit on any
-            // image. Its size is read from its header, before anything is decoded.
-            resolve_data: Box::new(move |mime, bytes, options| {
-                if let Some((width, height)) = crate::images::dimensions(&bytes)
-                    && u64::from(width) * u64::from(height) > max_pixels
-                {
-                    if let Ok(mut refused) = refused.lock() {
-                        refused.push(SvgWarning::ImageOverLimit {
-                            width,
-                            height,
-                            max_pixels,
-                        });
-                    }
-                    return None;
-                }
-                data(mime, bytes, options)
-            }),
+            // image, and an SVG it holds under the same limits as the SVG itself.
+            resolve_data: Box::new(move |mime, bytes, options| data(mime, bytes, options)),
             // The kind of file is read from its bytes.
             resolve_string: Box::new(move |href, options| {
-                file("text/plain", files.get(href)?.clone(), options)
+                resolve("text/plain", files.get(href)?.clone(), options)
             }),
         },
         fontdb: fonts.database(),
@@ -260,14 +398,14 @@ fn expanded_shapes(xml: &usvg::roxmltree::Document) -> u64 {
 /// Draws an already-parsed SVG document with at most `max_pixels` pixels, taken from
 /// `budget`, and says what was left out of it. `None` if the budget has too few pixels left,
 /// which it warns of. Text is drawn in the fonts the engine draws page text in.
-pub(crate) fn rasterize_document<'a>(
-    text: &'a str,
-    xml: usvg::roxmltree::Document<'a>,
+pub(crate) fn rasterize_document(
+    checked: Checked<'_>,
     max_pixels: u64,
+    limits: &SvgLimits,
     resources: Resources,
     budget: &PixelBudget,
 ) -> Result<Option<(Image, Vec<SvgWarning>)>, SvgError> {
-    let parsed = parse_document(text, xml, max_pixels, resources)?;
+    let parsed = parse_document(checked, max_pixels, limits, resources)?;
     let (width, height) = (parsed.tree.size().width(), parsed.tree.size().height());
     let long = width.max(height);
     let scale = SCALE.max(MIN_LONG_SIDE / long).min(MAX_LONG_SIDE / long);
