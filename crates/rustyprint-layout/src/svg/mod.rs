@@ -424,10 +424,24 @@ pub(crate) fn parse_document(
             .unwrap_or(u32::MAX),
         ..usvg::Options::default()
     };
+    let clean_xml = match report.stripped_xml.as_deref() {
+        Some(clean) => {
+            let parse_opts = usvg::roxmltree::ParsingOptions {
+                allow_dtd: false,
+                nodes_limit: u32::try_from(limits.nodes()).unwrap_or(u32::MAX),
+                entity_resolver: None,
+            };
+            Some(usvg::roxmltree::Document::parse_with_options(
+                clean, parse_opts,
+            )?)
+        }
+        None => None,
+    };
+    let effective_xml = clean_xml.as_ref().unwrap_or(&xml);
     // One that would be read into more shapes than a document may draw is not read at
     // all, since reading is what takes the time and the memory: `<use>` can repeat a
     // large path ten thousand times. It keeps its size, and is blank.
-    let too_many = expanded_shapes(&xml) > MAX_SHAPES;
+    let too_many = expanded_shapes(effective_xml) > MAX_SHAPES;
     let (tree, shape_only, fit) = if too_many {
         let blank = root_alone(text, &xml)?;
         let blank_xml = parse_xml(&blank)?;
@@ -438,11 +452,11 @@ pub(crate) fn parse_document(
             fit(blank_xml.root_element()),
         )
     } else {
-        let tree = convert_xml(&xml, report.stripped_xml.as_deref(), limits, &options)?;
+        let tree = usvg::Tree::from_xmltree(effective_xml, &options)?;
         (
             tree,
-            shape_only(xml.root_element()),
-            fit(xml.root_element()),
+            shape_only(effective_xml.root_element()),
+            fit(effective_xml.root_element()),
         )
     };
     drop(options);

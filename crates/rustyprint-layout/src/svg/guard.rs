@@ -636,13 +636,10 @@ pub(crate) fn check_tree_full(
     usage.depth = usage.depth.max(ref_report.effective_depth);
     usage.use_elements = ref_report.use_elements;
     usage.path_segments = usage.path_segments.max(ref_report.expanded_segments);
-    let stripped_xml = ref_report
-        .needs_strip()
-        .then(|| refs::strip_xml(xml, &ref_report));
     Ok(TreeReport {
         usage,
         warnings: ref_report.warnings,
-        stripped_xml,
+        stripped_xml: ref_report.stripped_xml,
     })
 }
 

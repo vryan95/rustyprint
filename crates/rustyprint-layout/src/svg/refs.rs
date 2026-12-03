@@ -20,32 +20,26 @@ pub(crate) struct RefReport {
     pub use_elements: u64,
     pub expanded_segments: u64,
     pub effective_depth: usize,
-    /// Element subtrees that must be omitted before `usvg` conversion (`<foreignObject>`,
-    /// `<script>`, external `<a>`, and cycle-closing `<use>`).
-    pub stripped_nodes: HashSet<roxmltree::NodeId>,
-    /// Whether any `on*` event-handler attribute was seen and must be omitted.
-    pub strip_event_handlers: bool,
+    /// Sanitized XML with `<foreignObject>`, `<script>`, external `<a>`, cycle-closing `<use>`,
+    /// and `on*` event handlers removed, when any were present.
+    pub stripped_xml: Option<String>,
 }
 
-impl RefReport {
-    /// Whether the XML needs to be re-serialized without stripped subtrees/attributes before
-    /// handing it to `usvg`.
-    pub(crate) fn needs_strip(&self) -> bool {
-        !self.stripped_nodes.is_empty() || self.strip_event_handlers
-    }
+struct Pass1Data<'a, 'input> {
+    stripped_nodes: HashSet<roxmltree::NodeId>,
+    strip_event_handlers: bool,
+    id_map: HashMap<&'a str, roxmltree::Node<'a, 'input>>,
+    node_refs: HashMap<roxmltree::NodeId, ElementRefs>,
+    style_rules: Vec<StyleRule>,
 }
 
-/// Checks all references, scripts, event handlers, `<foreignObject>` elements, cycles,
-/// `<use>` expansion, linked effect chain depth, and multiplied path segments.
-pub(crate) fn check(
-    xml: &roxmltree::Document,
-    bounds: &segments::Bounds,
-    limits: &SvgLimits,
-) -> Result<RefReport, SvgError> {
-    let mut warnings = WarningSet::default();
+fn scan_pass1<'a, 'input>(
+    xml: &'a roxmltree::Document<'input>,
+    warnings: &mut WarningSet,
+) -> Pass1Data<'a, 'input> {
     let mut stripped_nodes = HashSet::new();
     let mut strip_event_handlers = false;
-    let mut id_map: HashMap<&str, roxmltree::Node> = HashMap::new();
+    let mut id_map: HashMap<&'a str, roxmltree::Node<'a, 'input>> = HashMap::new();
     let mut node_refs: HashMap<roxmltree::NodeId, ElementRefs> = HashMap::new();
     let mut style_rules: Vec<StyleRule> = Vec::new();
 
@@ -238,29 +232,119 @@ pub(crate) fn check(
         }
     }
 
+    Pass1Data {
+        stripped_nodes,
+        strip_event_handlers,
+        id_map,
+        node_refs,
+        style_rules,
+    }
+}
+
+/// Checks all references, scripts, event handlers, `<foreignObject>` elements, cycles,
+/// `<use>` expansion, linked effect chain depth, and multiplied path segments.
+///
+/// When stripping is required, the resource-cycle and path-segment estimates are computed on the
+/// exact rewritten XML handed to `usvg`, so selector matching and ID resolution agree with the
+/// converted tree.
+pub(crate) fn check(
+    xml: &roxmltree::Document,
+    bounds: &segments::Bounds,
+    limits: &SvgLimits,
+) -> Result<RefReport, SvgError> {
+    let mut warnings = WarningSet::default();
+    let mut pass1 = scan_pass1(xml, &mut warnings);
+
     // Pass 2: `<use>` cycles, effective depth, and `max_svg_use_elements`.
     let use_result = check_uses(
         xml,
-        &id_map,
-        &node_refs,
-        &mut stripped_nodes,
+        &pass1.id_map,
+        &pass1.node_refs,
+        &mut pass1.stripped_nodes,
         limits,
         &mut warnings,
     )?;
 
+    if !pass1.stripped_nodes.is_empty() || pass1.strip_event_handlers {
+        let nodes_limit = u32::try_from(limits.nodes()).unwrap_or(u32::MAX);
+        let mut clean = strip_xml(xml, &pass1.stripped_nodes, pass1.strip_event_handlers);
+        loop {
+            let next_clean = {
+                let parse_opts = roxmltree::ParsingOptions {
+                    allow_dtd: false,
+                    nodes_limit,
+                    entity_resolver: None,
+                };
+                let clean_xml = roxmltree::Document::parse_with_options(&clean, parse_opts)?;
+                let mut clean_pass1 = scan_pass1(&clean_xml, &mut warnings);
+                let clean_use = check_uses(
+                    &clean_xml,
+                    &clean_pass1.id_map,
+                    &clean_pass1.node_refs,
+                    &mut clean_pass1.stripped_nodes,
+                    limits,
+                    &mut warnings,
+                )?;
+                if !clean_pass1.stripped_nodes.is_empty() || clean_pass1.strip_event_handlers {
+                    Some(strip_xml(
+                        &clean_xml,
+                        &clean_pass1.stripped_nodes,
+                        clean_pass1.strip_event_handlers,
+                    ))
+                } else {
+                    let clean_bounds = segments::Bounds::of(&clean_xml);
+                    let broken_resource_edges = check_resource_cycles(
+                        &clean_xml,
+                        &clean_pass1.id_map,
+                        &clean_pass1.node_refs,
+                        &clean_pass1.stripped_nodes,
+                        &mut warnings,
+                    )?;
+                    let expanded_segments = check_expanded_segments(
+                        &clean_xml,
+                        &clean_bounds,
+                        &clean_pass1.id_map,
+                        &clean_pass1.node_refs,
+                        &clean_pass1.style_rules,
+                        &clean_pass1.stripped_nodes,
+                        &broken_resource_edges,
+                        limits,
+                    )?;
+                    drop(clean_pass1);
+                    drop(clean_xml);
+                    return Ok(RefReport {
+                        warnings: warnings.into_vec(),
+                        use_elements: clean_use.use_created,
+                        expanded_segments,
+                        effective_depth: clean_use.effective_depth,
+                        stripped_xml: Some(clean),
+                    });
+                }
+            };
+            if let Some(next) = next_clean {
+                clean = next;
+            }
+        }
+    }
+
     // Pass 3: resource cycles (`pattern`, `mask`, `clipPath`, `filter`, gradients, `marker`)
     // and linked effect chain depth.
-    let broken_resource_edges =
-        check_resource_cycles(xml, &id_map, &node_refs, &stripped_nodes, &mut warnings)?;
+    let broken_resource_edges = check_resource_cycles(
+        xml,
+        &pass1.id_map,
+        &pass1.node_refs,
+        &pass1.stripped_nodes,
+        &mut warnings,
+    )?;
 
     // Pass 4: expanded path-segment bound accounting for `<use>`, `<marker>`, and `<pattern>`.
     let expanded_segments = check_expanded_segments(
         xml,
         bounds,
-        &id_map,
-        &node_refs,
-        &style_rules,
-        &stripped_nodes,
+        &pass1.id_map,
+        &pass1.node_refs,
+        &pass1.style_rules,
+        &pass1.stripped_nodes,
         &broken_resource_edges,
         limits,
     )?;
@@ -270,14 +354,17 @@ pub(crate) fn check(
         use_elements: use_result.use_created,
         expanded_segments,
         effective_depth: use_result.effective_depth,
-        stripped_nodes,
-        strip_event_handlers,
+        stripped_xml: None,
     })
 }
 
 /// Serializes `xml` back into clean XML while omitting every element subtree in
-/// `report.stripped_nodes` and every `on*` event-handler attribute.
-pub(crate) fn strip_xml(xml: &roxmltree::Document, report: &RefReport) -> String {
+/// `stripped_nodes` and every `on*` event-handler attribute when `strip_event_handlers` is set.
+fn strip_xml(
+    xml: &roxmltree::Document,
+    stripped_nodes: &HashSet<roxmltree::NodeId>,
+    strip_event_handlers: bool,
+) -> String {
     enum Step<'a, 'input> {
         Enter(roxmltree::Node<'a, 'input>),
         Close(String),
@@ -301,11 +388,11 @@ pub(crate) fn strip_xml(xml: &roxmltree::Document, report: &RefReport) -> String
             Step::Enter(node) => {
                 if node.is_text() {
                     if let Some(text) = node.text() {
-                        escape_xml(&mut out, text);
+                        escape_xml_text(&mut out, text);
                     }
                     continue;
                 }
-                if !node.is_element() || report.stripped_nodes.contains(&node.id()) {
+                if !node.is_element() || stripped_nodes.contains(&node.id()) {
                     continue;
                 }
                 let qname = element_qname(node);
@@ -341,21 +428,22 @@ pub(crate) fn strip_xml(xml: &roxmltree::Document, report: &RefReport) -> String
                         None => out.push_str(" xmlns"),
                     }
                     out.push_str("=\"");
-                    escape_xml(&mut out, uri);
+                    escape_xml_attr(&mut out, uri);
                     out.push('"');
                 }
 
                 // Emit attributes, dropping `on*` event handlers.
                 for attr in node.attributes() {
-                    if report.strip_event_handlers && is_event_handler(attr.name()) {
+                    if strip_event_handlers && is_event_handler(attr.name()) {
                         continue;
                     }
                     out.push(' ');
                     if let Some(ns_uri) = attr.namespace() {
-                        if ns_uri == "http://www.w3.org/XML/1998/namespace" {
+                        if ns_uri == XML_NS {
                             out.push_str("xml:");
                         } else if let Some(prefix) = node
                             .namespaces()
+                            .rev()
                             .find(|ns| ns.uri() == ns_uri && ns.name().is_some())
                             .and_then(|ns| ns.name())
                         {
@@ -365,7 +453,7 @@ pub(crate) fn strip_xml(xml: &roxmltree::Document, report: &RefReport) -> String
                     }
                     out.push_str(attr.name());
                     out.push_str("=\"");
-                    escape_xml(&mut out, attr.value());
+                    escape_xml_attr(&mut out, attr.value());
                     out.push('"');
                 }
 
@@ -408,13 +496,32 @@ fn element_qname(node: roxmltree::Node) -> String {
     local.to_owned()
 }
 
-fn escape_xml(out: &mut String, text: &str) {
+/// Escapes XML text content, preserving literal `\r` via character reference so XML 1.0
+/// end-of-line normalization does not alter it across a re-parse.
+fn escape_xml_text(out: &mut String, text: &str) {
+    for c in text.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '\r' => out.push_str("&#13;"),
+            c => out.push(c),
+        }
+    }
+}
+
+/// Escapes XML attribute values, preserving tabs, newlines, and carriage returns as XML
+/// character references so XML 1.0 attribute-value normalization does not turn them into spaces.
+fn escape_xml_attr(out: &mut String, text: &str) {
     for c in text.chars() {
         match c {
             '&' => out.push_str("&amp;"),
             '<' => out.push_str("&lt;"),
             '>' => out.push_str("&gt;"),
             '"' => out.push_str("&quot;"),
+            '\t' => out.push_str("&#9;"),
+            '\n' => out.push_str("&#10;"),
+            '\r' => out.push_str("&#13;"),
             c => out.push(c),
         }
     }
@@ -1710,5 +1817,104 @@ mod tests {
         );
         assert_eq!(usvg_segments(&non_matching), 6);
         assert_eq!(estimated_segments(&non_matching), 10);
+    }
+
+    fn checked_and_actual_segments(svg: &str) -> (u64, u64, Option<String>) {
+        let xml = roxmltree::Document::parse(svg).unwrap();
+        let limits = SvgLimits::default();
+        let report = super::super::guard::check_tree_full(&xml, &limits).unwrap();
+        let effective = report.stripped_xml.as_deref().unwrap_or(svg);
+        let actual = usvg_segments(effective);
+        (report.usage.path_segments, actual, report.stripped_xml)
+    }
+
+    #[test]
+    fn rewritten_svg_selector_estimates_never_undercount_usvg() {
+        let cases = [
+            (
+                "tab in class attribute after script strip",
+                "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='55'>\
+                   <style>.hit {marker-end:url(#arrow)}</style>\
+                   <defs><marker id='arrow' markerWidth='5' markerHeight='5' viewBox='0 0 5 5' refX='4' refY='2'>\
+                     <path class='hit&#9;second' d='M0 0 L4 2 L0 4 Z' fill='red'/>\
+                   </marker></defs>\
+                   <g><script/><path class='hit&#9;second' d='M10 10 H75' stroke='blue'/></g>\
+                   <g><script/><path class='hit&#9;second' d='M10 20 H75' stroke='blue'/></g>\
+                   <g><script/><path class='hit&#9;second' d='M10 30 H75' stroke='blue'/></g>\
+                 </svg>",
+            ),
+            (
+                "first-child after removed script sibling",
+                "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='55'>\
+                   <style>g > path:first-child {marker-end:url(#arrow)}</style>\
+                   <defs><marker id='arrow' markerWidth='5' markerHeight='5' viewBox='0 0 5 5' refX='4' refY='2'>\
+                     <path d='M0 0 L4 2 L0 4 Z' fill='red'/>\
+                   </marker></defs>\
+                   <g><script/><path d='M10 10 H75' stroke='blue'/></g>\
+                   <g><script/><path d='M10 20 H75' stroke='blue'/></g>\
+                   <g><script/><path d='M10 30 H75' stroke='blue'/></g>\
+                 </svg>",
+            ),
+            (
+                "adjacent-sibling after removed script sibling",
+                "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='55'>\
+                   <style>rect + path {marker-end:url(#arrow)}</style>\
+                   <defs><marker id='arrow' markerWidth='5' markerHeight='5' viewBox='0 0 5 5' refX='4' refY='2'>\
+                     <path d='M0 0 L4 2 L0 4 Z' fill='red'/>\
+                   </marker></defs>\
+                   <rect width='3' height='3'/><script/><path d='M10 10 H75' stroke='blue'/>\
+                   <rect width='3' height='3'/><script/><path d='M10 20 H75' stroke='blue'/>\
+                   <rect width='3' height='3'/><script/><path d='M10 30 H75' stroke='blue'/>\
+                 </svg>",
+            ),
+        ];
+
+        let mut failures = Vec::new();
+        for (label, svg) in cases {
+            let (est, actual, stripped) = checked_and_actual_segments(svg);
+            assert!(stripped.is_some(), "{label}: expected SVG to be rewritten");
+            if est < actual {
+                failures.push(format!("{label}: estimate {est} < usvg actual {actual}"));
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "rewritten SVG estimates undercounted usvg:\n{}",
+            failures.join("\n")
+        );
+    }
+
+    #[test]
+    fn strip_xml_preserves_attribute_whitespace_values() {
+        let svg = "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='20'>\
+                     <script/>\
+                     <path id='p' class='a&#9;b' data-nl='line1&#10;line2' \
+                           data-cr='x&#13;y' data-crlf='u&#13;&#10;v' \
+                           data-mix='&#9;lead&#10;mid&#13;tail&#9;' d='M0 0 H10'/>\
+                   </svg>";
+        let before_xml = roxmltree::Document::parse(svg).unwrap();
+        let report =
+            super::super::guard::check_tree_full(&before_xml, &SvgLimits::default()).unwrap();
+        let rewritten = report
+            .stripped_xml
+            .expect("SVG with <script/> must be rewritten");
+        let after_xml = roxmltree::Document::parse(&rewritten).unwrap();
+
+        let before_path = before_xml
+            .descendants()
+            .find(|n| n.attribute("id") == Some("p"))
+            .unwrap();
+        let after_path = after_xml
+            .descendants()
+            .find(|n| n.attribute("id") == Some("p"))
+            .unwrap();
+
+        for attr in ["class", "data-nl", "data-cr", "data-crlf", "data-mix"] {
+            assert_eq!(
+                after_path.attribute(attr),
+                before_path.attribute(attr),
+                "attribute `{attr}` changed meaning across rewrite:\nrewritten={rewritten}"
+            );
+        }
     }
 }
