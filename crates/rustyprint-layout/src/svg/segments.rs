@@ -204,27 +204,92 @@ impl Growth {
 
 /// Adds the font sizes set in CSS declarations to `font`: those of `font-size` and of the
 /// `font` shorthand, where every number counts, as any may be the size.
+///
+/// The CSS parser skips comments between the name, the colon and the terms of a value, so
+/// they are skipped here too, wherever they are. Every place the text could hold such a
+/// declaration counts, inside a comment or a string as well: counting one the library does
+/// not read only makes the bound larger.
 fn font_sizes(css: &str, font: &mut Growth) {
     let mut rest = css;
     while let Some(at) = rest.find("font") {
         rest = rest.get(at + "font".len()..).unwrap_or_default();
-        let value_start = rest
-            .strip_prefix("-size")
-            .unwrap_or(rest)
-            .trim_start()
-            .strip_prefix(':');
-        let Some(value) = value_start else {
-            continue;
-        };
-        let end = value.find([';', '}']).unwrap_or(value.len());
-        let value = value.get(..end).unwrap_or_default();
-        for token in value.split(|c: char| c.is_whitespace() || c == '/' || c == ',') {
-            let size = token.starts_with(|c: char| c.is_ascii_digit() || c == '.')
-                || matches!(token, "larger" | "smaller");
-            if size {
-                font.add_length(token);
+        let name_end = rest.strip_prefix("-size").unwrap_or(rest);
+        if let Some(value) = skip_blanks(name_end).strip_prefix(':') {
+            font_size_terms(value, font);
+        }
+    }
+}
+
+/// `css` past any white space and comments at its start; an unclosed comment runs to the
+/// end.
+fn skip_blanks(css: &str) -> &str {
+    let mut rest = css.trim_start_matches(|c: char| c.is_ascii_whitespace());
+    while let Some(comment) = rest.strip_prefix("/*") {
+        rest = comment
+            .find("*/")
+            .and_then(|end| comment.get(end + 2..))
+            .unwrap_or_default()
+            .trim_start_matches(|c: char| c.is_ascii_whitespace());
+    }
+    rest
+}
+
+/// Adds the font sizes the terms of the value `value` can set to `font`. The value ends
+/// where the CSS parser ends it at the latest: at a `;`, a `}` or a `!` outside a comment.
+/// Terms are split at white space, slashes, commas and comments, each of which the size
+/// can only end at.
+fn font_size_terms(value: &str, font: &mut Growth) {
+    let is_end = |c: char| c.is_ascii_whitespace() || matches!(c, '/' | ',' | ';' | '}' | '!');
+    let mut rest = value;
+    loop {
+        rest = skip_blanks(rest);
+        match rest.chars().next() {
+            None | Some(';' | '}' | '!') => break,
+            Some('/' | ',') => rest = rest.get(1..).unwrap_or_default(),
+            Some(_) => {
+                let (term, after) = rest.split_at(rest.find(is_end).unwrap_or(rest.len()));
+                font_size_term(term, font);
+                rest = after;
             }
         }
+    }
+}
+
+/// Adds the font size the term `term` can set to `font`: a number, read as far as the
+/// library reads one, in the unit that starts what follows it, or none; or a named size.
+fn font_size_term(term: &str, font: &mut Growth) {
+    let end = number_end(term.as_bytes(), 0);
+    if end == 0 {
+        if matches!(
+            term,
+            "xx-small"
+                | "x-small"
+                | "small"
+                | "medium"
+                | "large"
+                | "x-large"
+                | "xx-large"
+                | "larger"
+                | "smaller"
+        ) {
+            font.relative = font.relative.max(1.2);
+        }
+        return;
+    }
+    // Infinite past the largest float, which is bounded as the largest size.
+    let number = term
+        .get(..end)
+        .and_then(|number| number.parse::<f64>().ok())
+        .map_or(f64::INFINITY, f64::abs);
+    let unit = term.get(end..).unwrap_or_default().to_ascii_lowercase();
+    if unit.starts_with('%') {
+        font.relative = font.relative.max(number / 100.0);
+    } else if unit.starts_with("em") || unit.starts_with("ex") || unit.starts_with("rem") {
+        font.relative = font.relative.max(number);
+        font.font_relative = font.font_relative.max(number);
+    } else {
+        // An absolute unit, or none: the library reads the number alone as pixels.
+        font.absolute(number);
     }
 }
 
@@ -652,7 +717,7 @@ mod tests {
     }
 
     /// SVGs whose count was once below what the SVG library reads them into.
-    const UNDERCOUNTED: [&str; 8] = [
+    const UNDERCOUNTED: [&str; 14] = [
         // An attribute in another namespace comes first, and has the same local name as the
         // one the library reads.
         "<circle xmlns:f='urn:foreign' f:r='1' r='1e12'/>",
@@ -666,6 +731,13 @@ mod tests {
         "<g xmlns:f='urn:foreign' f:font-size='1' font-size='1e20'><circle r='1e10em'/></g>",
         // A font size in a style sheet split by a comment, which the library joins.
         "<style>g{font-<!-- -->size:1e20px}</style><g><circle r='1e10em'/></g>",
+        // A font size with a comment in its declaration, or a sign.
+        "<style>g{font-size/*x*/:1e20px}</style><g><circle r='1e10em'/></g>",
+        "<style>g{font-size:/*;*/1e20px}</style><g><circle r='1e10em'/></g>",
+        "<style>g{font-size:+1e20px}</style><g><circle r='1e10em'/></g>",
+        "<g style='font-size/*x*/:1e20px'><circle r='1e10em'/></g>",
+        "<g style='font-size:/*;*/1e20px'><circle r='1e10em'/></g>",
+        "<g style='font-size:+1e20px'><circle r='1e10em'/></g>",
     ];
 
     #[test]

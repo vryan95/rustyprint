@@ -1676,6 +1676,41 @@ mod tests {
     }
 
     #[test]
+    fn font_sizes_hidden_by_comments_or_signs_are_refused_before_conversion() {
+        // Each circle is read into 3,220,802 segments by the SVG library, as its font size
+        // is 10^30: written with a comment or a sign, the size must still count.
+        for style in [
+            "<style>g{font-size/*x*/:1e30px}</style><g>",
+            "<style>g{font-size:/*;*/1e30px}</style><g>",
+            "<style>g{font-size:+1e30px}</style><g>",
+            "<g style='font-size/*x*/:1e30px'>",
+            "<g style='font-size:/*;*/1e30px'>",
+            "<g style='font-size:+1e30px'>",
+        ] {
+            let text = format!(
+                "<svg xmlns='http://www.w3.org/2000/svg'>{style}{}</g></svg>",
+                "<circle r='1e8em' fill='none'/>".repeat(10)
+            );
+            assert!(refused_for(&text, SvgLimit::PathSegments), "{style}");
+        }
+    }
+
+    #[test]
+    fn a_drawing_with_inline_font_styles_on_many_elements_is_accepted() {
+        let text = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 800 600'>\
+             <style>.label{{fill:#333}} g text{{font-family:sans-serif}}</style>{}</svg>",
+            "<g style='font: italic bold 12px/1.4 serif; stroke: none'>\
+             <text class='label' x='10' y='20' style='font-size: 14px; fill: red'>A</text>\
+             <text x='10' y='40' style='font: 10pt sans-serif; font-weight: bold'>B</text>\
+             <circle r='1.5em' style='font-size: 1.2em'/></g>"
+                .repeat(2_000)
+        );
+        let usage = tree(&text, &SvgLimits::DEFAULT).unwrap();
+        assert!(usage.path_segments < 100_000, "{}", usage.path_segments);
+    }
+
+    #[test]
     fn comments_chained_in_a_selector_are_refused_before_the_sheet_is_parsed() {
         let text = |n: usize| {
             format!(
