@@ -1161,23 +1161,105 @@ mod tests {
         );
     }
 
+    fn escape_xml_attr(value: &str) -> String {
+        let mut out = String::with_capacity(value.len());
+        for ch in value.chars() {
+            match ch {
+                '&' => out.push_str("&amp;"),
+                '"' => out.push_str("&quot;"),
+                '\'' => out.push_str("&apos;"),
+                '<' => out.push_str("&lt;"),
+                '>' => out.push_str("&gt;"),
+                _ => out.push(ch),
+            }
+        }
+        out
+    }
+
+    fn percent_encode_segment(segment: &str, out: &mut String) {
+        use std::fmt::Write as _;
+        for b in segment.bytes() {
+            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+                out.push(b as char);
+            } else {
+                let _ = write!(out, "%{b:02X}");
+            }
+        }
+    }
+
+    fn path_to_file_uri(raw: &str) -> String {
+        let mut out = String::from("file://");
+        if let Some(rest) = raw.strip_prefix(r"\\") {
+            let mut parts = rest.split('\\').filter(|s| !s.is_empty());
+            if let Some(host) = parts.next() {
+                percent_encode_segment(host, &mut out);
+                for seg in parts {
+                    out.push('/');
+                    percent_encode_segment(seg, &mut out);
+                }
+            }
+            return out;
+        }
+        let bytes = raw.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            out.push('/');
+            out.push(bytes[0] as char);
+            out.push(':');
+            for seg in raw[2..].split(['\\', '/']).filter(|s| !s.is_empty()) {
+                out.push('/');
+                percent_encode_segment(seg, &mut out);
+            }
+            return out;
+        }
+        for seg in raw.split('/').filter(|s| !s.is_empty()) {
+            out.push('/');
+            percent_encode_segment(seg, &mut out);
+        }
+        out
+    }
+
+    #[test]
+    fn file_uri_handles_unix_windows_and_special_characters() {
+        assert_eq!(
+            path_to_file_uri("/tmp/a&b/c d.png"),
+            "file:///tmp/a%26b/c%20d.png"
+        );
+        assert_eq!(
+            path_to_file_uri(r"C:\Temp\a&b\img #1.png"),
+            "file:///C:/Temp/a%26b/img%20%231.png"
+        );
+        assert_eq!(
+            path_to_file_uri(r"\\files\share\a&b\img.png"),
+            "file://files/share/a%26b/img.png"
+        );
+        assert_eq!(
+            escape_xml_attr(r#"a&b<"c">'d'"#),
+            "a&amp;b&lt;&quot;c&quot;&gt;&apos;d&apos;"
+        );
+    }
+
     #[test]
     fn svg_draws_images_it_holds_but_loads_no_files() {
         let photo = png(image::RgbImage::from_pixel(2, 2, image::Rgb([0, 0, 255])).into());
         let holding = |href: &str| {
+            let escaped = escape_xml_attr(href);
             let svg = format!(
-                r#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><image href="{href}" width="20" height="20"/></svg>"#
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><image href="{escaped}" width="20" height="20"/></svg>"#
             );
             Image::decode(svg.as_bytes()).unwrap()
         };
         let inside = holding(&format!("data:image/png;base64,{}", base64(&photo)));
         assert_eq!(rgba(&inside, 500, 500), [0, 0, 255, 255]);
 
-        let path = std::env::temp_dir().join(format!("rustyprint-svg-{}.png", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("rustyprint-svg-a&b-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("img&1.png");
         std::fs::write(&path, &photo).unwrap();
-        let outside = holding(path.to_str().unwrap());
-        let linked = holding(&format!("file://{}", path.display()));
+        let path_str = path.to_str().unwrap();
+        let outside = holding(path_str);
+        let linked = holding(&path_to_file_uri(path_str));
         std::fs::remove_file(&path).ok();
+        std::fs::remove_dir(&dir).ok();
         assert_eq!(rgba(&outside, 500, 500)[3], 0);
         assert_eq!(rgba(&linked, 500, 500)[3], 0);
     }
