@@ -52,19 +52,30 @@ eighth of a device pixel, and only strokes under a quarter of a device pixel are
    **32** device pixels long and **4** across, lying horizontally or vertically, and divided by
    32. It must not exceed **80/255**. Ink moved across the window, as anti-aliasing and
    sub-pixel placement move it, cancels; removed or added ink does not. A removed horizontal or
-   vertical 1-device-pixel stroke at least 32 device pixels long gives exactly its contrast,
-   whatever lies beside it. A shorter stroke gives proportionally less, and so does a diagonal
-   one, because the window holds less of it.
+   vertical 1-device-pixel stroke at least 32 device pixels long gives its contrast when the
+   difference of the two images holds the stroke's full contrast per unit of length and nothing
+   offsets it. That is the case for the pixel-aligned probes below. It is not the case when
+   the removed stroke shares a raster row with a neighbour: the images then differ by the net
+   change of the composited row, which is less. A shorter stroke gives proportionally less,
+   and so does a diagonal one, because the window holds less of it.
 
 Detection limits, measured with scratch variants of `calibration/base/strokes.svg` (each
-healthy variant passes):
+healthy variant passes). They hold for strokes aligned to the device-pixel grid as those
+probes are, and not for other placements:
 
-- An isolated 1-device-pixel stroke on white is caught from contrast **32**, by check 2.
-  Contrasts 28, 30 and 31 pass. Its `t_edge` equals its contrast, so check 1 alone would catch
-  it only above 48.
-- A 1-device-pixel stroke beside a black one is caught above contrast **80**, by check 3.
-  Contrast 81 fails; 64, 72 and 80 pass. Check 2 would need a contrast above 153
+- An isolated, pixel-aligned 1-device-pixel stroke on white is caught from contrast **32**,
+  by check 2. Contrasts 28, 30 and 31 pass. For this probe `t_edge` equals the contrast, so
+  check 1 alone would catch it only above 48.
+- A pixel-aligned 1-device-pixel stroke beside a black one is caught above contrast **80**,
+  by check 3. Contrast 81 fails; 64, 72 and 80 pass. Check 2 would need a contrast above 153
   (0.20 × 3 × 255).
+- Moved by half a device pixel (0.25 CSS px), the same deletions pass: the isolated
+  contrast-32 stroke splits over two rows (`t_edge` 16, below the spread floor of check 2),
+  and the stroke beside black measures line ink 63 at contrast 81 and 77 at contrast 100.
+
+A contrast floor alone is therefore not a rule for fixtures. Whether the comparison detects
+the removal of a given thin stroke depends on where the stroke lies, and is established by
+rendering that fixture with the stroke removed.
 
 The line-ink limit cannot go much lower. Where two thin strokes meet inside one device pixel,
 the reference renderer anti-aliases each separately and leaves a seam: the shared pixel is
