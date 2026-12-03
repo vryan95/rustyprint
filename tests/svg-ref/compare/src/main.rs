@@ -5,8 +5,8 @@
 //! The candidate is the reference's size, or a whole multiple n of it in both directions,
 //! in which case each n x n block is averaged into one pixel first (a supersampled
 //! rasterisation brought back to the reference's grid). Both images are flattened onto
-//! white and compared in 8-bit sRGB, channel by channel. Two checks run, and the
-//! comparison fails if either does:
+//! white and compared in 8-bit sRGB, channel by channel. Three checks run, and the
+//! comparison fails if any does:
 //!
 //! 1. Neighbourhood range. For each reference pixel and channel, the excess is how far
 //!    the reference value lies outside the range (minimum to maximum) of the candidate's
@@ -29,13 +29,24 @@
 //!    `MAX_INK_RATIO` anywhere. Moving coverage between neighbouring pixels, as
 //!    anti-aliasing does, changes the blurred image little, whereas removing or adding
 //!    ink does not cancel: removing one 1-device-pixel stroke gives 3/9 of its contrast,
-//!    whatever the contrast. This catches one of two adjacent thin strokes removed, which
-//!    the first check cannot see, and ink the candidate has that the reference lacks.
+//!    whatever the contrast, as long as the removed stroke itself sets the local spread
+//!    (no stronger feature lies within two pixels) and that spread is at least
+//!    `MIN_SPREAD`. This catches one of two adjacent thin strokes removed, which the first
+//!    check cannot see, and ink the candidate has that the reference lacks.
+//! 3. Line ink. For each channel, the difference of the images is summed over every
+//!    window `LINE_LENGTH` pixels long and `LINE_WIDTH` across, lying either way, and
+//!    divided by `LINE_LENGTH`; the check fails when that is more than `MAX_LINE_INK`
+//!    anywhere. Ink moved across the window's width, as anti-aliasing and sub-pixel
+//!    placement move it, cancels; ink removed or added does not. A removed horizontal or
+//!    vertical 1-device-pixel stroke at least `LINE_LENGTH` long gives its contrast,
+//!    whatever lies beside it. This catches a stroke removed next to a stronger one, where
+//!    the second check's spread is set by the neighbour.
 //!
 //! Prints the measured values and PASS or FAIL. For calibration, `t_flat` and `t_edge`
 //! are the smallest flat and edge thresholds at which the first check would pass on the
 //! flat and the edge pixels alone ("none" if no threshold would), and `ink_max` is the
-//! largest difference of the blurred images, out of 255. Exit status: 0 pass, 1 fail,
+//! largest difference of the blurred images, out of 255; `line_ink` is the third check's
+//! measure. Exit status: 0 pass, 1 fail,
 //! 2 error.
 
 use std::fs::File;
@@ -60,6 +71,12 @@ const MAX_INK_RATIO: f64 = 0.20;
 const MIN_SPREAD: u8 = 32;
 /// Tent filter weights of the local ink check.
 const TENT: [f64; 5] = [1.0, 2.0, 3.0, 2.0, 1.0];
+/// Length, in device pixels, of the windows the line ink check sums over.
+const LINE_LENGTH: usize = 32;
+/// Width across of those windows.
+const LINE_WIDTH: usize = 4;
+/// Largest line ink, out of 255 per device pixel of window length.
+const MAX_LINE_INK: f64 = 80.0;
 
 struct Image {
     width: usize,
@@ -297,6 +314,37 @@ fn local_spread(reference: &Image, candidate: &Image, k: usize) -> Vec<u8> {
     out
 }
 
+/// For channel `k`, the largest difference of the images summed over a `LINE_LENGTH` x
+/// `LINE_WIDTH` window, lying either way, divided by `LINE_LENGTH`, and that window's corner.
+fn line_ink(reference: &Image, candidate: &Image, k: usize) -> (f64, usize, usize) {
+    let (w, h) = (reference.width, reference.height);
+    let stride = w + 1;
+    let mut sums = vec![0i64; stride * (h + 1)];
+    for y in 0..h {
+        for x in 0..w {
+            let d = i64::from(reference.at(x, y)[k]) - i64::from(candidate.at(x, y)[k]);
+            sums[(y + 1) * stride + x + 1] =
+                d + sums[y * stride + x + 1] + sums[(y + 1) * stride + x] - sums[y * stride + x];
+        }
+    }
+    let mut best = (0.0f64, 0, 0);
+    for (ww, wh) in [(LINE_LENGTH, LINE_WIDTH), (LINE_WIDTH, LINE_LENGTH)] {
+        let (ww, wh) = (ww.min(w), wh.min(h));
+        for y in 0..=h - wh {
+            for x in 0..=w - ww {
+                let s = sums[(y + wh) * stride + x + ww] + sums[y * stride + x]
+                    - sums[y * stride + x + ww]
+                    - sums[(y + wh) * stride + x];
+                let v = s.unsigned_abs() as f64 / LINE_LENGTH as f64;
+                if v > best.0 {
+                    best = (v, x, y);
+                }
+            }
+        }
+    }
+    best
+}
+
 fn write_diff(path: &str, reference: &Image, bad: &[bool]) -> Result<(), String> {
     let file = File::create(path).map_err(|e| format!("{path}: {e}"))?;
     let mut encoder = png::Encoder::new(
@@ -363,7 +411,12 @@ fn run() -> Result<bool, String> {
 
     let mut ink = (0.0f64, 0, 0);
     let mut ratio = (0.0f64, 0, 0);
+    let mut line = (0.0f64, 0, 0);
     for k in 0..3 {
+        let l = line_ink(&reference, &candidate, k);
+        if l.0 > line.0 {
+            line = l;
+        }
         let (br, bc) = (blur(&reference, k), blur(&candidate, k));
         let spread = local_spread(&reference, &candidate, k);
         for (i, (r, c)) in br.iter().zip(&bc).enumerate() {
@@ -387,9 +440,20 @@ fn run() -> Result<bool, String> {
     let pass_fraction = range.fraction <= MAX_BAD_FRACTION;
     let pass_window = range.window.0 < MAX_BAD_IN_WINDOW;
     let pass_ink = ratio.0 <= MAX_INK_RATIO;
-    let pass = pass_fraction && pass_window && pass_ink;
+    let pass_line = line.0 <= MAX_LINE_INK;
+    let pass = pass_fraction && pass_window && pass_ink && pass_line;
+    let fails: Vec<&str> = [
+        (pass_fraction, "fraction"),
+        (pass_window, "window"),
+        (pass_ink, "ink"),
+        (pass_line, "line"),
+    ]
+    .iter()
+    .filter(|(ok, _)| !ok)
+    .map(|&(_, name)| name)
+    .collect();
     println!(
-        "{} bad={} bad_frac={:.5} win8_max={} at=({},{}) t_flat={} t_edge={} ink_max={:.1} at=({},{}) ink_ratio={:.3} at=({},{}) fails=[{}{}{}]",
+        "{} bad={} bad_frac={:.5} win8_max={} at=({},{}) t_flat={} t_edge={} ink_max={:.1} at=({},{}) ink_ratio={:.3} at=({},{}) line_ink={:.1} at=({},{}) fails=[{}]",
         if pass { "PASS" } else { "FAIL" },
         range.count,
         range.fraction,
@@ -404,9 +468,10 @@ fn run() -> Result<bool, String> {
         ratio.0,
         ratio.1,
         ratio.2,
-        if pass_fraction { "" } else { "fraction " },
-        if pass_window { "" } else { "window " },
-        if pass_ink { "" } else { "ink" },
+        line.0,
+        line.1,
+        line.2,
+        fails.join(" "),
     );
     Ok(pass)
 }
