@@ -296,12 +296,14 @@ impl Painter<'_> {
                     self.paint(DisplayItem::Image {
                         image: decoded,
                         rect,
-                        smooth: !matches!(
-                            image.rendering_mode(),
+                        smooth: match image.rendering_mode() {
+                            usvg::ImageRendering::OptimizeQuality
+                            | usvg::ImageRendering::Smooth
+                            | usvg::ImageRendering::HighQuality => true,
                             usvg::ImageRendering::OptimizeSpeed
-                                | usvg::ImageRendering::CrispEdges
-                                | usvg::ImageRendering::Pixelated
-                        ),
+                            | usvg::ImageRendering::CrispEdges
+                            | usvg::ImageRendering::Pixelated => false,
+                        },
                         orientation,
                         alpha: 255,
                     });
@@ -347,8 +349,9 @@ impl Painter<'_> {
         // Where the chunk before ended, and how many characters came before this one.
         let (mut last_x, mut last_y, mut before) = (0.0, 0.0, 0);
         for chunk in text.chunks() {
-            if !matches!(chunk.text_flow(), usvg::TextFlow::Linear) {
-                return None;
+            match chunk.text_flow() {
+                usvg::TextFlow::Linear => {}
+                usvg::TextFlow::Path(_) => return None,
             }
             let count = chunk.text().chars().count();
             // `dx` and `dy` may move the chunk, but no character inside it.
@@ -397,10 +400,12 @@ impl Painter<'_> {
         let decorated = span.decoration().underline().is_some()
             || span.decoration().overline().is_some()
             || span.decoration().line_through().is_some();
-        let shifted = span
-            .baseline_shift()
-            .iter()
-            .any(|shift| !matches!(shift, usvg::BaselineShift::Baseline));
+        let shifted = span.baseline_shift().iter().any(|shift| match shift {
+            usvg::BaselineShift::Baseline => false,
+            usvg::BaselineShift::Subscript
+            | usvg::BaselineShift::Superscript
+            | usvg::BaselineShift::Number(_) => true,
+        });
         if span.stroke().is_some()
             || decorated
             || shifted
@@ -493,10 +498,27 @@ fn baseline(span: &usvg::TextSpan, font: &Font, size: f32) -> f32 {
 
 /// Whether `c` is set from right to left, which a run of one direction does not do.
 fn right_to_left(c: char) -> bool {
-    matches!(
-        bidi_class(c),
-        BidiClass::R | BidiClass::AL | BidiClass::AN | BidiClass::RLE | BidiClass::RLO
-    )
+    match bidi_class(c) {
+        BidiClass::R | BidiClass::AL | BidiClass::AN | BidiClass::RLE | BidiClass::RLO => true,
+        BidiClass::B
+        | BidiClass::BN
+        | BidiClass::CS
+        | BidiClass::EN
+        | BidiClass::ES
+        | BidiClass::ET
+        | BidiClass::FSI
+        | BidiClass::L
+        | BidiClass::LRE
+        | BidiClass::LRI
+        | BidiClass::LRO
+        | BidiClass::NSM
+        | BidiClass::ON
+        | BidiClass::PDF
+        | BidiClass::PDI
+        | BidiClass::RLI
+        | BidiClass::S
+        | BidiClass::WS => false,
+    }
 }
 
 /// The shapes a clip path clips to, each to be applied in turn, in the coordinates of the

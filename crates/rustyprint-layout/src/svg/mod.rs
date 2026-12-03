@@ -474,14 +474,14 @@ impl SvgPicture {
     /// pixels for each CSS pixel of the box, or fewer within the limit on an image. `None`
     /// with a warning if the document has too few pixels left for it.
     fn pixels(&self, rect: Rect, placed: Rect) -> Option<Arc<Image>> {
-        let Content::Pixels {
-            tree,
-            max_pixels,
-            budget,
-            drawn,
-        } = &self.content
-        else {
-            return None;
+        let (tree, max_pixels, budget, drawn) = match &self.content {
+            Content::Pixels {
+                tree,
+                max_pixels,
+                budget,
+                drawn,
+            } => (tree, max_pixels, budget, drawn),
+            Content::Items(_) => return None,
         };
         let scale = SCALE.min(MAX_LONG_SIDE / rect.width.max(rect.height));
         let size = pixel_size(rect.width, rect.height, scale, *max_pixels);

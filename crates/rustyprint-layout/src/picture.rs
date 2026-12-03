@@ -177,6 +177,20 @@ impl Picture {
         })
     }
 
+    /// Whether it is the picture of an `<svg>` element, where a hidden element may hold
+    /// what its own style makes visible.
+    pub(crate) fn is_svg_element(&self) -> bool {
+        match self {
+            Picture::Svg(svg) => svg.is_element(),
+            Picture::Raster { .. }
+            | Picture::Gradient(_)
+            | Picture::Color(_)
+            | Picture::Fade(_)
+            | Picture::Element(_)
+            | Picture::Frame(_) => false,
+        }
+    }
+
     /// Whether the picture has a shape and no size of its own.
     pub(crate) fn shape_only(&self) -> bool {
         match self {

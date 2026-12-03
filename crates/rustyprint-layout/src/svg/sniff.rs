@@ -115,10 +115,10 @@ pub(crate) fn is_svg_candidate(bytes: &[u8]) -> bool {
     if prefix == Some(b"xml" as &[u8]) {
         return false;
     }
-    matches!(
-        scanner.inspect_root_opening_tag(prefix, has_doctype_subset),
-        OpeningTagNs::Candidate
-    )
+    match scanner.inspect_root_opening_tag(prefix, has_doctype_subset) {
+        OpeningTagNs::Candidate => true,
+        OpeningTagNs::DefinitelyForeign => false,
+    }
 }
 
 enum OpeningTagNs {
