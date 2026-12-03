@@ -10,7 +10,7 @@ use rustyprint_dom::{Document, NodeId};
 use rustyprint_layout::fragment::{BoxFragment, ElementBox};
 use rustyprint_layout::picture::Picture;
 use rustyprint_layout::{
-    DisplayItem, Images, PageOptions, Rect, Sides, Size, layout_tree, paint_fragment,
+    DisplayItem, Images, PageOptions, Rect, Sides, Size, layout_pages, layout_tree, paint_fragment,
 };
 
 const PAGE: (f32, f32) = (210.0 * 96.0 / 25.4, 297.0 * 96.0 / 25.4);
@@ -46,6 +46,51 @@ fn svg_drawing_rect(block: &BoxFragment, painted: &[DisplayItem]) -> Option<Rect
         _ => None,
     });
     raster.or(drawing)
+}
+
+/// Formats a painted SVG rectangle relative to its element box using the original
+/// `fixtures.rs` comparison representation, explicitly rejecting non-finite values so a
+/// `NaN` or infinite coordinate can never coerce to zero.
+fn format_layout_image_rect(rect: Rect, block_rect: Rect) -> Result<String, String> {
+    let values = [
+        rect.x - block_rect.x,
+        rect.y - block_rect.y,
+        rect.width,
+        rect.height,
+    ];
+    if values.iter().any(|v| !v.is_finite()) {
+        return Err(format!("non-finite SVG image coordinates: {values:?}"));
+    }
+    Ok(format!(
+        "{} {} {} {}",
+        values[0].round(),
+        values[1].round(),
+        values[2].round(),
+        values[3].round()
+    ))
+}
+
+fn collect_warnings(styles: &rustyprint_css::Styles, images: &Images<'_>) -> Vec<String> {
+    styles
+        .warnings
+        .iter()
+        .map(|w| format!("{}:{}: {}", w.source, w.warning.line, w.warning.message))
+        .chain(images.warnings())
+        .collect()
+}
+
+#[test]
+fn format_layout_image_rect_rejects_non_finite_coordinates() {
+    let origin = Rect::new(0.0, 0.0, 100.0, 100.0);
+    assert!(format_layout_image_rect(Rect::new(f32::NAN, 0.0, 100.0, 25.0), origin).is_err());
+    assert!(format_layout_image_rect(Rect::new(0.0, f32::INFINITY, 100.0, 25.0), origin).is_err());
+    assert!(
+        format_layout_image_rect(Rect::new(0.0, 0.0, f32::NEG_INFINITY, 25.0), origin).is_err()
+    );
+    assert_eq!(
+        format_layout_image_rect(Rect::new(0.0, 25.0, 100.0, 25.0), origin).unwrap(),
+        "0 25 100 25"
+    );
 }
 
 #[test]
@@ -88,35 +133,38 @@ fn svg_img_and_object_sizing_and_placement() {
         &images,
     );
     let tree = layout_tree(&doc, &styles, &page, &images).expect("layout tree");
+    let pages = layout_pages(&doc, &styles, &page, &images);
+    assert!(!pages.is_empty(), "document must paginate");
+    rustyprint_layout::picture::register_elements(&doc, &pages, &images);
+    let _ = paint_fragment(&tree, &images);
     let boxes = tree.element_boxes();
-    assert!(images.warnings().is_empty(), "{:?}", images.warnings());
 
     struct PlacementCase {
         id: &'static str,
         size: Option<(f32, f32)>,
-        image: Option<[i32; 4]>,
+        image: Option<&'static str>,
     }
 
     let cases = [
         PlacementCase {
             id: "n",
             size: Some((400.0, 100.0)),
-            image: Some([0, 0, 400, 100]),
+            image: Some("0 0 400 100"),
         },
         PlacementCase {
             id: "o",
             size: Some((100.0, 75.0)),
-            image: Some([0, 25, 100, 25]),
+            image: Some("0 25 100 25"),
         },
         PlacementCase {
             id: "p",
             size: Some((100.0, 100.0)),
-            image: Some([0, 0, 100, 100]),
+            image: Some("0 0 100 100"),
         },
         PlacementCase {
             id: "q",
             size: Some((200.0, 50.0)),
-            image: Some([0, 0, 200, 50]),
+            image: Some("0 0 200 50"),
         },
         PlacementCase {
             id: "r",
@@ -141,17 +189,17 @@ fn svg_img_and_object_sizing_and_placement() {
         PlacementCase {
             id: "v",
             size: Some((100.0, 100.0)),
-            image: Some([-150, 0, 400, 100]),
+            image: Some("-150 0 400 100"),
         },
         PlacementCase {
             id: "w",
             size: None,
-            image: Some([0, 0, 100, 25]),
+            image: Some("0 0 100 25"),
         },
         PlacementCase {
             id: "x",
             size: Some((100.0, 100.0)),
-            image: Some([-150, 0, 400, 100]),
+            image: Some("-150 0 400 100"),
         },
     ];
 
@@ -171,29 +219,31 @@ fn svg_img_and_object_sizing_and_placement() {
         };
         if let Some((w, h)) = expected_size {
             assert!(
-                (block.rect.width - w).abs() <= 0.01,
+                block.rect.width.is_finite() && (block.rect.width - w).abs() <= 0.01,
                 "#{id} width: expected {w}, got {}",
                 block.rect.width
             );
             assert!(
-                (block.rect.height - h).abs() <= 0.01,
+                block.rect.height.is_finite() && (block.rect.height - h).abs() <= 0.01,
                 "#{id} height: expected {h}, got {}",
                 block.rect.height
             );
         }
-        if let Some([ex, ey, ew, eh]) = expected_image {
+        if let Some(wanted) = expected_image {
             let painted = paint_fragment(block, &images);
             let rect = svg_drawing_rect(block, &painted)
                 .unwrap_or_else(|| panic!("#{id}: expected drawn SVG rect"));
-            let actual = [
-                (rect.x - block.rect.x).round() as i32,
-                (rect.y - block.rect.y).round() as i32,
-                rect.width.round() as i32,
-                rect.height.round() as i32,
-            ];
-            assert_eq!(actual, [ex, ey, ew, eh], "#{id} layout-image mismatch");
+            let actual = format_layout_image_rect(rect, block.rect)
+                .unwrap_or_else(|err| panic!("#{id}: {err}"));
+            assert_eq!(actual, wanted, "#{id} layout-image mismatch");
         }
     }
+
+    let warnings = collect_warnings(&styles, &images);
+    assert!(
+        warnings.is_empty(),
+        "expected no stylesheet or image warnings after layout, pagination, and paint: {warnings:?}"
+    );
 }
 
 #[test]
@@ -229,8 +279,11 @@ div { width: 60px; height: 60px; border: 10px solid transparent; }
         &images,
     );
     let tree = layout_tree(&doc, &styles, &page, &images).expect("layout tree");
+    let pages = layout_pages(&doc, &styles, &page, &images);
+    assert!(!pages.is_empty(), "document must paginate");
+    rustyprint_layout::picture::register_elements(&doc, &pages, &images);
+    let _ = paint_fragment(&tree, &images);
     let boxes = tree.element_boxes();
-    assert!(images.warnings().is_empty(), "{:?}", images.warnings());
 
     let node = find_by_id(&doc, "svg");
     let (_, _, ElementBox::Block(block)) = boxes
@@ -261,5 +314,11 @@ div { width: 60px; height: 60px; border: 10px solid transparent; }
     assert_eq!(
         images_count, 0,
         "border-image-slice SVG should emit no raster image items"
+    );
+
+    let warnings = collect_warnings(&styles, &images);
+    assert!(
+        warnings.is_empty(),
+        "expected no stylesheet or image warnings after layout, pagination, and paint: {warnings:?}"
     );
 }
