@@ -545,6 +545,18 @@ fn a_quadratic_entity_bomb_in_attributes_is_refused() {
 }
 
 #[test]
+fn many_entity_declarations_are_refused() {
+    // Unused, but each one is a step in every lookup the parser makes.
+    let declarations: String = (0..5_000).map(|i| format!("<!ENTITY e{i} 'x'>")).collect();
+    let file = format!("<!DOCTYPE svg [{declarations}]>{}", svg(""));
+    assert_refused(
+        &render_asset("declared.svg", file.as_bytes()),
+        "could not decode image `declared.svg`: the SVG's entity declarations take more than \
+         the limit of 4096 bytes of names",
+    );
+}
+
+#[test]
 fn an_entity_that_refers_to_itself_is_refused() {
     let file = format!(
         "<!DOCTYPE svg [<!ENTITY a \"&b;\"><!ENTITY b \"&a;\">]>{}",

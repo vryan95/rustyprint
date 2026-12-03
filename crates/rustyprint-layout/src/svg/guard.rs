@@ -13,13 +13,14 @@
 //!
 //! An SVG that fails a check is not drawn; the error names the limit or the cause.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use resvg::usvg::roxmltree;
 
 use super::error::{Encoding, SvgError, SvgWarning};
 use super::limits::{
-    MAX_ENTITY_BYTES, MAX_ENTITY_REFERENCES, MAX_STYLE_CHECKS, SvgLimit, SvgLimits, SvgUsage,
+    MAX_ENTITY_BYTES, MAX_ENTITY_NAMES, MAX_ENTITY_REFERENCES, MAX_STYLE_CHECKS, SvgLimit,
+    SvgLimits, SvgUsage,
 };
 use super::segments;
 
@@ -153,6 +154,11 @@ struct Entity<'a> {
 struct Prolog<'a> {
     external_dtd: Option<ExternalId<'a>>,
     entities: Vec<Entity<'a>>,
+    /// The names in `entities`.
+    declared: HashSet<&'a str>,
+    /// The bytes of names declared, one more for each declaration, a name declared again
+    /// included: the list the parser looks each reference up in.
+    names: u64,
     /// Where the prolog ends: entity references can only be expanded after it.
     end: usize,
 }
@@ -257,6 +263,13 @@ impl<'a> Prolog<'a> {
             cursor.skip_spaces();
         }
         let name = cursor.name().ok_or(SvgError::Doctype)?;
+        self.names = self
+            .names
+            .saturating_add(u64::try_from(name.len()).unwrap_or(u64::MAX))
+            .saturating_add(1);
+        if self.names > MAX_ENTITY_NAMES {
+            return Err(over(SvgLimit::EntityNames, MAX_ENTITY_NAMES));
+        }
         if parameter {
             return Err(SvgError::ParameterEntity {
                 name: name.to_owned(),
@@ -276,7 +289,7 @@ impl<'a> Prolog<'a> {
             return Err(SvgError::Doctype);
         }
         // The parser uses the first declaration of a name, as XML says.
-        if !self.entities.iter().any(|entity| entity.name == name) {
+        if self.declared.insert(name) {
             self.entities.push(Entity { name, value });
         }
         Ok(())
@@ -389,18 +402,39 @@ impl<'a> Costs<'a> {
 }
 
 /// The named entity references in `text` (`&name;`, not character references), with where
-/// each starts.
+/// each starts. One pass forward: a candidate ends at the first character that cannot be in
+/// a name, and the scan goes on from there. It checks the render deadline as it goes,
+/// whether or not it finds anything.
 fn references(text: &str) -> impl Iterator<Item = (usize, &str)> {
-    text.match_indices('&').filter_map(move |(at, _)| {
-        let rest = text.get(at + 1..)?;
-        let end = rest.find(';')?;
-        let name = rest.get(..end)?;
-        let valid = name
-            .chars()
-            .next()
-            .is_some_and(|c| c != '#' && is_name_start(c))
-            && name.chars().all(is_name_char);
-        valid.then_some((at, name))
+    /// How far the scan goes between checks of the deadline.
+    const STRIDE: usize = 64 * 1024;
+    let mut at = 0usize;
+    let mut checked = 0usize;
+    std::iter::from_fn(move || {
+        loop {
+            if at >= checked {
+                rustyprint_dom::budget::check_deadline();
+                checked = at.saturating_add(STRIDE);
+            }
+            let start = at + text.get(at..)?.find('&')?;
+            let rest = text.get(start + 1..)?;
+            let name_end = rest
+                .char_indices()
+                .find(|&(i, c)| {
+                    if i == 0 {
+                        !is_name_start(c)
+                    } else {
+                        !is_name_char(c)
+                    }
+                })
+                .map_or(rest.len(), |(i, _)| i);
+            // Past the name, or past the `&` if there is none: no reference starts inside a
+            // name, as `&` is not a name character.
+            at = start + 1 + name_end;
+            if name_end > 0 && rest.get(name_end..).is_some_and(|r| r.starts_with(';')) {
+                return Some((start, rest.get(..name_end)?));
+            }
+        }
     })
 }
 
@@ -811,6 +845,66 @@ mod tests {
     }
 
     #[test]
+    fn references_are_found_in_one_pass() {
+        let found = |text| references(text).map(|(_, name)| name).collect::<Vec<_>>();
+        assert_eq!(found("&a;x&b;&#38;&#x26;&c"), ["a", "b"]);
+        // A candidate stops at the first character that cannot be in a name.
+        assert_eq!(found("&a&b;& c;&d e;&-f;&g:h;"), ["b", "g:h"]);
+        assert_eq!(found("&;&&&"), Vec::<&str>::new());
+        assert_eq!(found("&é;"), ["é"]);
+    }
+
+    #[test]
+    fn a_scan_that_finds_no_reference_still_stops_at_the_deadline() {
+        use rustyprint_dom::budget::{Budget, Exceeded, run};
+        // Ampersands with no semicolon after them: no reference anywhere, and once a scan
+        // of the rest of the text for each of them.
+        let text = format!(
+            "<!DOCTYPE svg [<!ENTITY a 'x'>]><svg>{}</svg>",
+            "&a".repeat(200_000)
+        );
+        let prolog = Prolog::read(&text).unwrap();
+        let passed = Budget {
+            deadline: Some(std::time::Instant::now()),
+            max_nodes: usize::MAX,
+            max_depth: usize::MAX,
+            max_pages: usize::MAX,
+        };
+        assert_eq!(
+            run(passed, || prolog.check_expansion(&text).is_ok()),
+            Err(Exceeded::Deadline)
+        );
+    }
+
+    #[test]
+    fn entity_declarations_are_bounded_before_they_are_looked_up() {
+        // The parser looks up each reference in the list of every declaration, first to
+        // last: the names it holds are bounded.
+        let declarations = |count: usize| {
+            (0..count)
+                .map(|i| format!("<!ENTITY e{i} 'x'>"))
+                .collect::<String>()
+        };
+        assert!(expansion(&declarations(10), "&e9;").is_ok());
+        assert!(matches!(
+            expansion(&declarations(10_000), ""),
+            Err(SvgError::LimitExceeded {
+                limit: SvgLimit::EntityNames,
+                ..
+            })
+        ));
+        // A name declared again is in the list again.
+        let again = "<!ENTITY e 'x'>".repeat(5_000);
+        assert!(matches!(
+            expansion(&again, ""),
+            Err(SvgError::LimitExceeded {
+                limit: SvgLimit::EntityNames,
+                ..
+            })
+        ));
+    }
+
+    #[test]
     fn entities_that_refer_to_themselves_are_refused() {
         for subset in [
             "<!ENTITY a '&a;'>",
@@ -1034,6 +1128,11 @@ mod tests {
                 SvgLimit::EntityBytes,
                 7,
                 "the SVG's entities expand to more text than the limit of 7 bytes",
+            ),
+            (
+                SvgLimit::EntityNames,
+                8,
+                "the SVG's entity declarations take more than the limit of 8 bytes of names",
             ),
             (
                 SvgLimit::StyleChecks,

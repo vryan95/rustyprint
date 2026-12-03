@@ -47,7 +47,10 @@ impl SvgLimits {
             SvgLimit::Elements => self.elements,
             SvgLimit::Nodes => self.nodes(),
             SvgLimit::PathSegments => return Some(self.path_segments),
-            SvgLimit::EntityReferences | SvgLimit::EntityBytes | SvgLimit::StyleChecks => {
+            SvgLimit::EntityReferences
+            | SvgLimit::EntityBytes
+            | SvgLimit::EntityNames
+            | SvgLimit::StyleChecks => {
                 return None;
             }
         };
@@ -101,6 +104,13 @@ pub(crate) const MAX_ENTITY_REFERENCES: u64 = 10_000;
 /// The most text, in bytes, the internal entities of one SVG may expand to.
 pub(crate) const MAX_ENTITY_BYTES: u64 = 1024 * 1024;
 
+/// The most bytes of names the entity declarations of one SVG may take, counting one more
+/// for each declaration, a name declared again included. The XML parser looks up each
+/// entity reference it expands by going through every declaration in order, so this and
+/// [`MAX_ENTITY_REFERENCES`] bound that work to some 41 million byte comparisons. Drawing
+/// programs that declare entities declare a few short names.
+pub(crate) const MAX_ENTITY_NAMES: u64 = 4096;
+
 /// The most times the rules of an SVG's style sheets may be checked against its elements:
 /// rules times elements. Matching a rule against every element is what makes style sheets
 /// slow, and it is done before anything else is drawn.
@@ -117,6 +127,7 @@ pub(crate) enum SvgLimit {
     PathSegments,
     EntityReferences,
     EntityBytes,
+    EntityNames,
     StyleChecks,
 }
 
