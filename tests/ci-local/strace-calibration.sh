@@ -6,8 +6,9 @@
 #    local port and resolves a hostname. The trace must show the openat, the connect and the
 #    DNS query being sent; the script fails otherwise.
 # 2. Baseline: the CLI, built for linux/arm64 from this checkout, renders a trivial HTML file
-#    under strace. The script prints every distinct file and network syscall, and fails if the
-#    render creates an AF_INET/AF_INET6 socket or sends anything over the network.
+#    under strace -yy. The script prints every distinct file and network syscall, naming the
+#    target of each fd argument, and fails if the render creates an AF_INET/AF_INET6 socket or
+#    sends anything over the network.
 #
 # Usage: tests/ci-local/strace-calibration.sh   (needs rustyprint-ci-rust:arm64; see run-ci.sh)
 set -euo pipefail
@@ -26,7 +27,7 @@ TRACE_FLAGS=(--platform linux/arm64 ${extra[@]+"${extra[@]}"})
 TRACE_SET='trace=network,file,chdir,fchdir'
 
 echo "docker run flags: ${TRACE_FLAGS[*]}"
-echo "strace filter: -f -e ${TRACE_SET}"
+echo "strace options: -f -yy -s 256 -e ${TRACE_SET}"
 
 echo "=== positive control"
 docker run --rm "${TRACE_FLAGS[@]}" -e TRACE_SET="${TRACE_SET}" "${IMAGE}" bash -euo pipefail -c '
@@ -71,7 +72,7 @@ int main(void) {
 EOF
 printf "sentinel\n" > /tmp/trace-sentinel.txt
 cc -O2 -Wall -Wextra /tmp/probe.c -o /tmp/probe
-strace -f -s 256 -e "$TRACE_SET" -o /tmp/trace.log /tmp/probe
+strace -f -yy -s 256 -e "$TRACE_SET" -o /tmp/trace.log /tmp/probe
 echo "--- openat of the known file"
 grep -E "openat\(.*\"/tmp/trace-sentinel\.txt\"" /tmp/trace.log
 echo "--- connect to the closed port"
@@ -95,16 +96,21 @@ cargo build --release --locked -p rustyprint-cli 2>&1 | tail -n 1
 cp /cargo-target/release/rustyprint /usr/local/bin/rustyprint
 mkdir -p /render && cd /render
 printf "<!doctype html><title>t</title><h1>Hello</h1><p>Plain text.</p>\n" > in.html
-strace -f -s 256 -e "$TRACE_SET" -o /tmp/trace.log rustyprint in.html -o out.pdf
+strace -f -yy -s 256 -e "$TRACE_SET" -o /tmp/trace.log rustyprint in.html -o out.pdf
 head -c 5 out.pdf | grep -q "%PDF-"
 echo "rendered $(wc -c < out.pdf) bytes; $(wc -l < /tmp/trace.log) trace lines"
 body() { sed -E "s/^[0-9]+ +//" /tmp/trace.log; }
 echo "--- syscall counts"
 body | grep -oE "^[a-z_0-9]+\(" | tr -d "(" | sort | uniq -c
-echo "--- distinct file syscalls (syscall, first path argument, result)"
+echo "--- distinct file syscalls (syscall, at=<directory fd target>, first path argument, result)"
+# -yy prints each fd argument as fd<path>. For a relative or empty path the target of the
+# directory fd argument is shown as at=<path>; with an empty path (AT_EMPTY_PATH) that target is
+# the object the call acts on. Process IDs in /proc paths are replaced by <pid>.
 body | grep -E "^(open|openat|openat2|stat|lstat|fstatat|newfstatat|statx|access|faccessat|faccessat2|readlink|readlinkat|execve|chdir|fchdir|unlink|unlinkat|rename|renameat|renameat2|mkdir|mkdirat)\(" \
-  | sed -E "s/^([a-z_0-9]+)\([^\"]*(\"[^\"]*\")?.*= (-?[0-9]+|0x[0-9a-f]+)( ([A-Z]+))?.*/\1 \2 \3 \5/" \
-  | sed -E "s/ [0-9]+ $/ ok/; s/ 0x[0-9a-f]+ $/ ok/; s/ -1 ([A-Z]+)$/ \1/" | sort -u
+  | sed -E "s/^([a-z_0-9]+)\(((AT_FDCWD|[0-9]+)<([^>]*)>, )?(\"[^\"]*\")?.*= (-?[0-9]+|0x[0-9a-f]+)(<[^>]*>)?( ([A-Z]+))?.*/\1 at=\4 \5 \6 \9/" \
+  | sed -E "s/ at=[^ ]* (\"\/)/ \1/; s/ at= / /" \
+  | sed -E "s/ [0-9]+ $/ ok/; s/ 0x[0-9a-f]+ $/ ok/; s/ -1 ([A-Z]+)$/ \1/" \
+  | sed -E "s#/proc/[0-9]+/#/proc/<pid>/#g" | sort -u
 echo "--- network syscalls"
 body | grep -E "^(socket|socketpair|connect|bind|listen|accept|accept4|sendto|sendmsg|sendmmsg|recvfrom|recvmsg|getsockname|getpeername|setsockopt|getsockopt|shutdown)\(" || echo "(none)"
 if body | grep -qE "^socket\(AF_INET6?," || body | grep -qE "^(connect|sendto|sendmsg|sendmmsg)\("; then
