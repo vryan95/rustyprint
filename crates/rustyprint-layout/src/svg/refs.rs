@@ -1,13 +1,11 @@
 //! Reference, script, event-handler, `<foreignObject>`, cycle, and `<use>` / `<marker>` /
 //! `<pattern>` expansion checks on a parsed SVG document, run before `usvg` converts it.
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 
 use resvg::usvg::roxmltree;
-use rustyprint_css::svg_urls::{
-    AttrOp, CompoundSelector, CssRefKind, CssStyleRule, SelectorCombinator, SvgSelector,
-    scan_declarations, scan_stylesheet_with_rules, scan_value,
-};
+use rustyprint_css::svg_urls::{CssRefKind, scan_declarations, scan_stylesheet, scan_value};
 
 use super::element::is_event_handler;
 use super::error::{CyclicRefKind, ExternalRefKind, SvgError, SvgWarning};
@@ -30,7 +28,7 @@ struct Pass1Data<'a, 'input> {
     strip_event_handlers: bool,
     id_map: HashMap<&'a str, roxmltree::Node<'a, 'input>>,
     node_refs: HashMap<roxmltree::NodeId, ElementRefs>,
-    style_rules: Vec<StyleRule>,
+    has_resources: bool,
 }
 
 fn scan_pass1<'a, 'input>(
@@ -41,7 +39,7 @@ fn scan_pass1<'a, 'input>(
     let mut strip_event_handlers = false;
     let mut id_map: HashMap<&'a str, roxmltree::Node<'a, 'input>> = HashMap::new();
     let mut node_refs: HashMap<roxmltree::NodeId, ElementRefs> = HashMap::new();
-    let mut style_rules: Vec<StyleRule> = Vec::new();
+    let mut has_resources = false;
 
     // Pass 1: inspect PIs, elements, attributes, inline styles, and `<style>` blocks.
     let mut skip_above_depth: Option<usize> = None;
@@ -183,6 +181,9 @@ fn scan_pass1<'a, 'input>(
         {
             id_map.entry(id).or_insert(node);
         }
+        if resource_kind(tag).is_some() {
+            has_resources = true;
+        }
 
         if tag == "style" {
             let css: String = node
@@ -190,8 +191,7 @@ fn scan_pass1<'a, 'input>(
                 .filter(roxmltree::Node::is_text)
                 .filter_map(|c| c.text())
                 .collect();
-            let (css_refs, parsed_rules) = scan_stylesheet_with_rules(&css);
-            for css_ref in css_refs {
+            for css_ref in scan_stylesheet(&css) {
                 match css_ref.kind {
                     CssRefKind::Import => {
                         warnings.push(SvgWarning::ExternalReference {
@@ -220,11 +220,6 @@ fn scan_pass1<'a, 'input>(
                     }
                 }
             }
-            for rule in parsed_rules {
-                if let Some(converted) = StyleRule::from_css_rule(rule) {
-                    style_rules.push(converted);
-                }
-            }
         }
 
         if !refs.is_empty() {
@@ -237,7 +232,7 @@ fn scan_pass1<'a, 'input>(
         strip_event_handlers,
         id_map,
         node_refs,
-        style_rules,
+        has_resources,
     }
 }
 
@@ -305,7 +300,7 @@ pub(crate) fn check(
                         &clean_bounds,
                         &clean_pass1.id_map,
                         &clean_pass1.node_refs,
-                        &clean_pass1.style_rules,
+                        clean_pass1.has_resources,
                         &clean_pass1.stripped_nodes,
                         &broken_resource_edges,
                         limits,
@@ -343,7 +338,7 @@ pub(crate) fn check(
         bounds,
         &pass1.id_map,
         &pass1.node_refs,
-        &pass1.style_rules,
+        pass1.has_resources,
         &pass1.stripped_nodes,
         &broken_resource_edges,
         limits,
@@ -591,154 +586,197 @@ impl ElementRefs {
     }
 }
 
-/// Same-document `#id` paint/marker references declared inside a `<style>` rule, paired with
-/// the rule's conservatively parsed selectors.
-struct StyleRule {
-    selectors: Vec<SvgSelector>,
-    fill: Vec<String>,
-    stroke: Vec<String>,
-    marker: Vec<String>,
-    marker_start: Vec<String>,
-    marker_mid: Vec<String>,
-    marker_end: Vec<String>,
+/// Per-match step cap on combinator / sibling traversals inside `simplecss::Selector::matches`.
+const SELECTOR_MATCH_STEP_CAP: usize = 256;
+
+/// Mirrors `usvg`'s `style_texts` (`src/parser/svgtree/parse.rs`): collects the child text
+/// content of every `<style>` element with no `type`, empty `type`, or `text/css`.
+fn style_texts(xml: &roxmltree::Document) -> Vec<String> {
+    xml.descendants()
+        .filter(|n| n.has_tag_name("style"))
+        .filter(|n| {
+            n.attribute("type")
+                .is_none_or(|t| t.is_empty() || t.eq_ignore_ascii_case("text/css"))
+        })
+        .map(|n| {
+            n.children()
+                .filter(roxmltree::Node::is_text)
+                .filter_map(|c| c.text())
+                .collect()
+        })
+        .collect()
 }
 
-impl StyleRule {
-    fn from_css_rule(rule: CssStyleRule) -> Option<Self> {
-        let mut out = Self {
-            selectors: rule.selectors,
-            fill: Vec::new(),
-            stroke: Vec::new(),
-            marker: Vec::new(),
-            marker_start: Vec::new(),
-            marker_mid: Vec::new(),
-            marker_end: Vec::new(),
-        };
-        for r in rule.refs {
-            let Some(fragment) = r.url.strip_prefix('#') else {
-                continue;
-            };
-            if fragment.is_empty() {
-                continue;
-            }
-            match r.property.as_deref() {
-                Some("fill") => out.fill.push(fragment.to_owned()),
-                Some("stroke") => out.stroke.push(fragment.to_owned()),
-                Some("marker") => out.marker.push(fragment.to_owned()),
-                Some("marker-start") => out.marker_start.push(fragment.to_owned()),
-                Some("marker-mid") => out.marker_mid.push(fragment.to_owned()),
-                Some("marker-end") => out.marker_end.push(fragment.to_owned()),
-                None => {
-                    out.fill.push(fragment.to_owned());
-                    out.marker.push(fragment.to_owned());
+/// Mirrors `usvg`'s `resolve_css` (`src/parser/svgtree/parse.rs`).
+fn resolve_css<'a>(texts: &'a [String]) -> simplecss::StyleSheet<'a> {
+    let mut sheet = simplecss::StyleSheet::new();
+    for text in texts {
+        sheet.parse_more(text);
+    }
+    sheet
+}
+
+/// Wrapper around `roxmltree::Node` implementing `simplecss::Element` identically to `usvg`'s
+/// `XmlNode` (`src/parser/svgtree/parse.rs`), bounded by a per-match traversal step cap.
+struct BudgetedXmlNode<'a, 'input: 'a, 'b> {
+    node: roxmltree::Node<'a, 'input>,
+    budget: &'b Cell<usize>,
+    exhausted: &'b Cell<bool>,
+}
+
+impl<'a, 'input: 'a, 'b> BudgetedXmlNode<'a, 'input, 'b> {
+    fn consume_step(&self) -> bool {
+        let left = self.budget.get();
+        if left == 0 {
+            self.exhausted.set(true);
+            return false;
+        }
+        self.budget.set(left - 1);
+        true
+    }
+
+    fn wrap(&self, node: roxmltree::Node<'a, 'input>) -> Self {
+        Self {
+            node,
+            budget: self.budget,
+            exhausted: self.exhausted,
+        }
+    }
+}
+
+impl simplecss::Element for BudgetedXmlNode<'_, '_, '_> {
+    fn parent_element(&self) -> Option<Self> {
+        if !self.consume_step() {
+            return None;
+        }
+        self.node.parent_element().map(|n| self.wrap(n))
+    }
+
+    fn prev_sibling_element(&self) -> Option<Self> {
+        if !self.consume_step() {
+            return None;
+        }
+        self.node.prev_sibling_element().map(|n| self.wrap(n))
+    }
+
+    fn has_local_name(&self, local_name: &str) -> bool {
+        self.node.tag_name().name() == local_name
+    }
+
+    fn attribute_matches(&self, local_name: &str, operator: simplecss::AttributeOperator) -> bool {
+        match self.node.attribute(local_name) {
+            Some(value) => operator.matches(value),
+            None => false,
+        }
+    }
+
+    fn pseudo_class_matches(&self, class: simplecss::PseudoClass) -> bool {
+        match class {
+            simplecss::PseudoClass::FirstChild => {
+                if !self.consume_step() {
+                    return false;
                 }
-                Some(_) => {}
+                self.node.prev_sibling_element().is_none()
             }
-        }
-        let has_any = !out.fill.is_empty()
-            || !out.stroke.is_empty()
-            || !out.marker.is_empty()
-            || !out.marker_start.is_empty()
-            || !out.marker_mid.is_empty()
-            || !out.marker_end.is_empty();
-        has_any.then_some(out)
-    }
-}
-
-fn selector_matches(node: roxmltree::Node, selector: &SvgSelector) -> bool {
-    match selector {
-        SvgSelector::Any => true,
-        SvgSelector::Chain { subject, rest } => {
-            if !compound_matches(node, subject) {
-                return false;
-            }
-            let mut budget = 256usize;
-            chain_matches(node, rest, &mut budget)
+            // Mirrors `usvg`: static SVG ignores interactive and `:lang` pseudo-classes.
+            simplecss::PseudoClass::Link
+            | simplecss::PseudoClass::Visited
+            | simplecss::PseudoClass::Hover
+            | simplecss::PseudoClass::Active
+            | simplecss::PseudoClass::Focus
+            | simplecss::PseudoClass::Lang(_) => false,
         }
     }
 }
 
-fn chain_matches(
-    node: roxmltree::Node,
-    rest: &[(SelectorCombinator, CompoundSelector)],
-    budget: &mut usize,
-) -> bool {
-    let Some(((comb, compound), tail)) = rest.split_first() else {
-        return true;
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MatchResult {
+    Matched,
+    NotMatched,
+    Exhausted,
+}
+
+fn selector_matches(
+    node: roxmltree::Node<'_, '_>,
+    selector: &simplecss::Selector<'_>,
+) -> MatchResult {
+    let budget = Cell::new(SELECTOR_MATCH_STEP_CAP);
+    let exhausted = Cell::new(false);
+    let elem = BudgetedXmlNode {
+        node,
+        budget: &budget,
+        exhausted: &exhausted,
     };
-    if *budget == 0 {
-        // Sound fallback if a combinator search exceeds its step budget.
-        return true;
-    }
-    *budget -= 1;
-    match comb {
-        SelectorCombinator::Child => node
-            .parent_element()
-            .is_some_and(|p| compound_matches(p, compound) && chain_matches(p, tail, budget)),
-        SelectorCombinator::Descendant => {
-            let mut cur = node.parent_element();
-            while let Some(anc) = cur {
-                if *budget == 0 {
-                    return true;
-                }
-                *budget -= 1;
-                if compound_matches(anc, compound) && chain_matches(anc, tail, budget) {
-                    return true;
-                }
-                cur = anc.parent_element();
-            }
-            false
-        }
-        SelectorCombinator::NextSibling => node
-            .prev_sibling_element()
-            .is_some_and(|s| compound_matches(s, compound) && chain_matches(s, tail, budget)),
+    let matched = selector.matches(&elem);
+    if exhausted.get() {
+        MatchResult::Exhausted
+    } else if matched {
+        MatchResult::Matched
+    } else {
+        MatchResult::NotMatched
     }
 }
 
-fn compound_matches(node: roxmltree::Node, compound: &CompoundSelector) -> bool {
-    if let Some(tag) = compound.tag.as_deref()
-        && node.tag_name().name() != tag
-    {
-        return false;
-    }
-    if compound.first_child && node.prev_sibling_element().is_some() {
-        return false;
-    }
-    for id in &compound.ids {
-        if node.attribute("id") != Some(id.as_str()) {
-            return false;
+fn is_relevant_css_prop(name: &str) -> bool {
+    matches!(
+        name,
+        "fill"
+            | "stroke"
+            | "marker"
+            | "marker-start"
+            | "marker-mid"
+            | "marker-end"
+            | "clip-path"
+            | "mask"
+            | "filter"
+    )
+}
+
+fn is_svg_space(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\n' | '\r')
+}
+
+/// Extracts a same-document `#id` from `url(#id)` / `url('#id')` / `url("#id")`, mirroring
+/// `svgtypes::Stream::parse_func_iri` (with `allow_trailing = true` for `fill`/`stroke` fallback
+/// paints, matching `svgtypes::Paint::from_str`, and `false` for `FuncIRI::from_str`).
+fn extract_func_iri(text: &str, allow_trailing: bool) -> Option<&str> {
+    let rest = text
+        .trim_start_matches(is_svg_space)
+        .strip_prefix("url(")?
+        .trim_start_matches(is_svg_space);
+    let quote = match rest.chars().next() {
+        Some(q @ ('\'' | '"')) => Some(q),
+        _ => None,
+    };
+    let (id, after_paren) = if let Some(q) = quote {
+        let rest = rest
+            .strip_prefix(q)?
+            .trim_start_matches(is_svg_space)
+            .strip_prefix('#')?;
+        let (raw_id, after_q) = rest.split_once(q)?;
+        let id = raw_id.trim_end();
+        if id.is_empty() || id.contains('\'') || id.contains('"') {
+            return None;
         }
-    }
-    if !compound.classes.is_empty() {
-        let Some(class_attr) = node.attribute("class") else {
-            return false;
-        };
-        for cls in &compound.classes {
-            if !class_attr.split(' ').any(|w| w == cls) {
-                return false;
-            }
+        let after_paren = after_q.trim_start_matches(is_svg_space).strip_prefix(')')?;
+        (id, after_paren)
+    } else {
+        let rest = rest.strip_prefix('#')?;
+        let end = rest.find([' ', ')'])?;
+        let id = rest.get(..end)?;
+        if id.is_empty() || id.contains('\'') || id.contains('"') {
+            return None;
         }
+        let after_id = rest.get(end..)?;
+        let after_paren = after_id
+            .trim_start_matches(is_svg_space)
+            .strip_prefix(')')?;
+        (id, after_paren)
+    };
+    if !allow_trailing && !after_paren.trim_start_matches(is_svg_space).is_empty() {
+        return None;
     }
-    for attr in &compound.attrs {
-        let Some(val) = node.attribute(attr.name.as_str()) else {
-            return false;
-        };
-        let ok = match &attr.op {
-            AttrOp::Exists => true,
-            AttrOp::Exact(expected) => val == expected,
-            AttrOp::Includes(expected) => val.split(' ').any(|w| w == expected),
-            AttrOp::DashMatch(expected) => {
-                val == expected
-                    || val
-                        .strip_prefix(expected.as_str())
-                        .is_some_and(|r| r.starts_with('-'))
-            }
-        };
-        if !ok {
-            return false;
-        }
-    }
-    true
+    Some(id)
 }
 
 const SVG_NS: &str = "http://www.w3.org/2000/svg";
@@ -1192,13 +1230,45 @@ fn collect_resource_edges<'a, 'input>(
 // Pass 4: Path segments after `<use>`, `<marker>`, and `<pattern>` repetition
 // ---------------------------------------------------------------------------
 
+/// A resolved property value on an element (or inherited from an ancestor), mirroring `usvg`'s
+/// stored attribute + `important` flag so `inherit` and `!important` precedence agree exactly.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct PropSlot {
+    cost: u64,
+    important: bool,
+}
+
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 struct InheritedCosts {
-    fill_pattern: u64,
-    stroke_pattern: u64,
-    marker_start: u64,
-    marker_mid: u64,
-    marker_end: u64,
+    fill: Option<PropSlot>,
+    stroke: Option<PropSlot>,
+    marker_start: Option<PropSlot>,
+    marker_mid: Option<PropSlot>,
+    marker_end: Option<PropSlot>,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct ParentEffects {
+    clip_path: Option<PropSlot>,
+    mask: Option<PropSlot>,
+    filter: Option<PropSlot>,
+}
+
+fn merge_slot(
+    own: Option<PropSlot>,
+    inherited: Option<PropSlot>,
+    uncertain: u64,
+) -> Option<PropSlot> {
+    let base = own.or(inherited);
+    if uncertain == 0 {
+        base
+    } else {
+        let (cost, important) = match base {
+            Some(s) => (s.cost.max(uncertain), s.important),
+            None => (uncertain, false),
+        };
+        Some(PropSlot { cost, important })
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -1215,16 +1285,33 @@ fn check_expanded_segments<'a, 'input>(
     bounds: &segments::Bounds,
     id_map: &HashMap<&'a str, roxmltree::Node<'a, 'input>>,
     node_refs: &'a HashMap<roxmltree::NodeId, ElementRefs>,
-    style_rules: &'a [StyleRule],
+    has_resources: bool,
     stripped_nodes: &HashSet<roxmltree::NodeId>,
     broken_edges: &HashSet<(roxmltree::NodeId, roxmltree::NodeId)>,
     limits: &SvgLimits,
 ) -> Result<u64, SvgError> {
-    struct SegCounter<'a, 'input, 'm> {
+    let texts = if has_resources {
+        style_texts(xml)
+    } else {
+        Vec::new()
+    };
+    let sheet = resolve_css(&texts);
+    let relevant_rules: Vec<&simplecss::Rule<'_>> = sheet
+        .rules
+        .iter()
+        .filter(|rule| {
+            rule.declarations
+                .iter()
+                .any(|d| is_relevant_css_prop(d.name))
+        })
+        .collect();
+
+    struct SegCounter<'a, 'input, 'm, 'css> {
         bounds: &'m segments::Bounds,
         id_map: &'m HashMap<&'a str, roxmltree::Node<'a, 'input>>,
         node_refs: &'a HashMap<roxmltree::NodeId, ElementRefs>,
-        style_rules: &'a [StyleRule],
+        has_resources: bool,
+        relevant_rules: &'m [&'css simplecss::Rule<'css>],
         stripped_nodes: &'m HashSet<roxmltree::NodeId>,
         broken_edges: &'m HashSet<(roxmltree::NodeId, roxmltree::NodeId)>,
         limits: &'m SvgLimits,
@@ -1233,7 +1320,7 @@ fn check_expanded_segments<'a, 'input>(
         steps: usize,
     }
 
-    impl<'a, 'input> SegCounter<'a, 'input, '_> {
+    impl<'a, 'input> SegCounter<'a, 'input, '_, '_> {
         fn resource_segs(
             &mut self,
             from: roxmltree::NodeId,
@@ -1250,83 +1337,373 @@ fn check_expanded_segments<'a, 'input>(
             {
                 return Ok(0);
             }
-            let metrics = self.visit(target, InheritedCosts::default())?;
+            let metrics =
+                self.visit(target, InheritedCosts::default(), ParentEffects::default())?;
             Ok(metrics.segments)
         }
 
-        fn apply_own_and_style_costs(
+        #[allow(clippy::too_many_arguments)]
+        fn apply_slot(
+            &mut self,
+            from: roxmltree::NodeId,
+            slot: &mut Option<PropSlot>,
+            raw_val: &str,
+            important: bool,
+            expected_tag: &str,
+            allow_trailing: bool,
+            inherited_slot: Option<PropSlot>,
+            is_pres_attr: bool,
+        ) -> Result<(), SvgError> {
+            if is_pres_attr {
+                // `usvg` appends presentation attributes in source order; the first wins.
+                if slot.is_some() {
+                    return Ok(());
+                }
+            } else if slot.is_some_and(|existing| existing.important) {
+                // Mirrors `usvg` `insert_attribute` (`src/parser/svgtree/parse.rs`): once an
+                // attribute is marked `!important`, later declarations (even `!important`) do not
+                // replace it.
+                return Ok(());
+            }
+
+            if raw_val == "inherit" {
+                *slot = Some(inherited_slot.unwrap_or(PropSlot {
+                    cost: 0,
+                    important: false,
+                }));
+                return Ok(());
+            }
+
+            let cost = match extract_func_iri(raw_val, allow_trailing) {
+                Some(target_id) => self.resource_segs(from, target_id, expected_tag)?,
+                None => 0,
+            };
+            *slot = Some(PropSlot { cost, important });
+            Ok(())
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn apply_prop(
+            &mut self,
+            from: roxmltree::NodeId,
+            name: &str,
+            value: &str,
+            important: bool,
+            is_pres_attr: bool,
+            inherited: &InheritedCosts,
+            parent_effects: &ParentEffects,
+            own_paint: &mut InheritedCosts,
+            own_effects: &mut ParentEffects,
+        ) -> Result<(), SvgError> {
+            match name {
+                "fill" => self.apply_slot(
+                    from,
+                    &mut own_paint.fill,
+                    value,
+                    important,
+                    "pattern",
+                    true,
+                    inherited.fill,
+                    is_pres_attr,
+                ),
+                "stroke" => self.apply_slot(
+                    from,
+                    &mut own_paint.stroke,
+                    value,
+                    important,
+                    "pattern",
+                    true,
+                    inherited.stroke,
+                    is_pres_attr,
+                ),
+                // `usvg` expands the `marker` shorthand only in CSS rules and inline `style`,
+                // not as a presentation attribute.
+                "marker" if !is_pres_attr => {
+                    self.apply_slot(
+                        from,
+                        &mut own_paint.marker_start,
+                        value,
+                        important,
+                        "marker",
+                        false,
+                        inherited.marker_start,
+                        false,
+                    )?;
+                    self.apply_slot(
+                        from,
+                        &mut own_paint.marker_mid,
+                        value,
+                        important,
+                        "marker",
+                        false,
+                        inherited.marker_mid,
+                        false,
+                    )?;
+                    self.apply_slot(
+                        from,
+                        &mut own_paint.marker_end,
+                        value,
+                        important,
+                        "marker",
+                        false,
+                        inherited.marker_end,
+                        false,
+                    )
+                }
+                "marker-start" => self.apply_slot(
+                    from,
+                    &mut own_paint.marker_start,
+                    value,
+                    important,
+                    "marker",
+                    false,
+                    inherited.marker_start,
+                    is_pres_attr,
+                ),
+                "marker-mid" => self.apply_slot(
+                    from,
+                    &mut own_paint.marker_mid,
+                    value,
+                    important,
+                    "marker",
+                    false,
+                    inherited.marker_mid,
+                    is_pres_attr,
+                ),
+                "marker-end" => self.apply_slot(
+                    from,
+                    &mut own_paint.marker_end,
+                    value,
+                    important,
+                    "marker",
+                    false,
+                    inherited.marker_end,
+                    is_pres_attr,
+                ),
+                "clip-path" => self.apply_slot(
+                    from,
+                    &mut own_effects.clip_path,
+                    value,
+                    important,
+                    "clipPath",
+                    false,
+                    parent_effects.clip_path,
+                    is_pres_attr,
+                ),
+                "mask" => self.apply_slot(
+                    from,
+                    &mut own_effects.mask,
+                    value,
+                    important,
+                    "mask",
+                    false,
+                    parent_effects.mask,
+                    is_pres_attr,
+                ),
+                "filter" => self.apply_slot(
+                    from,
+                    &mut own_effects.filter,
+                    value,
+                    important,
+                    "filter",
+                    false,
+                    parent_effects.filter,
+                    is_pres_attr,
+                ),
+                _ => Ok(()),
+            }
+        }
+
+        fn apply_uncertain_decl(
+            &mut self,
+            from: roxmltree::NodeId,
+            name: &str,
+            value: &str,
+            uncertain_paint: &mut [u64; 5],
+            uncertain_effects: &mut [u64; 3],
+        ) -> Result<(), SvgError> {
+            match name {
+                "fill" => {
+                    if let Some(target_id) = extract_func_iri(value, true) {
+                        let c = self.resource_segs(from, target_id, "pattern")?;
+                        uncertain_paint[0] = uncertain_paint[0].max(c);
+                    }
+                }
+                "stroke" => {
+                    if let Some(target_id) = extract_func_iri(value, true) {
+                        let c = self.resource_segs(from, target_id, "pattern")?;
+                        uncertain_paint[1] = uncertain_paint[1].max(c);
+                    }
+                }
+                "marker" => {
+                    if let Some(target_id) = extract_func_iri(value, false) {
+                        let c = self.resource_segs(from, target_id, "marker")?;
+                        uncertain_paint[2] = uncertain_paint[2].max(c);
+                        uncertain_paint[3] = uncertain_paint[3].max(c);
+                        uncertain_paint[4] = uncertain_paint[4].max(c);
+                    }
+                }
+                "marker-start" => {
+                    if let Some(target_id) = extract_func_iri(value, false) {
+                        let c = self.resource_segs(from, target_id, "marker")?;
+                        uncertain_paint[2] = uncertain_paint[2].max(c);
+                    }
+                }
+                "marker-mid" => {
+                    if let Some(target_id) = extract_func_iri(value, false) {
+                        let c = self.resource_segs(from, target_id, "marker")?;
+                        uncertain_paint[3] = uncertain_paint[3].max(c);
+                    }
+                }
+                "marker-end" => {
+                    if let Some(target_id) = extract_func_iri(value, false) {
+                        let c = self.resource_segs(from, target_id, "marker")?;
+                        uncertain_paint[4] = uncertain_paint[4].max(c);
+                    }
+                }
+                "clip-path" => {
+                    if let Some(target_id) = extract_func_iri(value, false) {
+                        let c = self.resource_segs(from, target_id, "clipPath")?;
+                        uncertain_effects[0] = uncertain_effects[0].max(c);
+                    }
+                }
+                "mask" => {
+                    if let Some(target_id) = extract_func_iri(value, false) {
+                        let c = self.resource_segs(from, target_id, "mask")?;
+                        uncertain_effects[1] = uncertain_effects[1].max(c);
+                    }
+                }
+                "filter" => {
+                    if let Some(target_id) = extract_func_iri(value, false) {
+                        let c = self.resource_segs(from, target_id, "filter")?;
+                        uncertain_effects[2] = uncertain_effects[2].max(c);
+                    }
+                }
+                _ => {}
+            }
+            Ok(())
+        }
+
+        /// Resolves effective inheritable paint/marker costs and non-inheritable effect costs for
+        /// `node`, mirroring `usvg`'s `parse_svg_element` order: presentation attributes, then
+        /// specificity-sorted `simplecss` stylesheet rules, then inline `style="..."`.
+        fn resolve_element_props(
             &mut self,
             node: roxmltree::Node<'a, 'input>,
-            refs: Option<&'a ElementRefs>,
-            mut costs: InheritedCosts,
-        ) -> Result<InheritedCosts, SvgError> {
-            let id = node.id();
-            if let Some(refs) = refs {
-                if let Some(p) = refs.fill.as_deref() {
-                    costs.fill_pattern = costs
-                        .fill_pattern
-                        .max(self.resource_segs(id, p, "pattern")?);
-                }
-                if let Some(p) = refs.stroke.as_deref() {
-                    costs.stroke_pattern = costs
-                        .stroke_pattern
-                        .max(self.resource_segs(id, p, "pattern")?);
-                }
-                if let Some(m) = refs.marker.as_deref() {
-                    let ms = self.resource_segs(id, m, "marker")?;
-                    costs.marker_start = costs.marker_start.max(ms);
-                    costs.marker_mid = costs.marker_mid.max(ms);
-                    costs.marker_end = costs.marker_end.max(ms);
-                }
-                if let Some(m) = refs.marker_start.as_deref() {
-                    costs.marker_start =
-                        costs.marker_start.max(self.resource_segs(id, m, "marker")?);
-                }
-                if let Some(m) = refs.marker_mid.as_deref() {
-                    costs.marker_mid = costs.marker_mid.max(self.resource_segs(id, m, "marker")?);
-                }
-                if let Some(m) = refs.marker_end.as_deref() {
-                    costs.marker_end = costs.marker_end.max(self.resource_segs(id, m, "marker")?);
-                }
+            inherited: InheritedCosts,
+            parent_effects: ParentEffects,
+        ) -> Result<(InheritedCosts, ParentEffects), SvgError> {
+            if !self.has_resources {
+                return Ok((InheritedCosts::default(), ParentEffects::default()));
             }
-            for rule in self.style_rules {
-                if !rule.selectors.iter().any(|sel| selector_matches(node, sel)) {
+            let id = node.id();
+            let mut own_paint = InheritedCosts::default();
+            let mut own_effects = ParentEffects::default();
+            let mut uncertain_paint = [0u64; 5];
+            let mut uncertain_effects = [0u64; 3];
+
+            // 1. Presentation attributes in namespaces `usvg` reads.
+            for attr in node.attributes() {
+                if !is_usvg_attr_ns(attr.namespace()) {
                     continue;
                 }
-                for p in &rule.fill {
-                    costs.fill_pattern = costs
-                        .fill_pattern
-                        .max(self.resource_segs(id, p, "pattern")?);
-                }
-                for p in &rule.stroke {
-                    costs.stroke_pattern = costs
-                        .stroke_pattern
-                        .max(self.resource_segs(id, p, "pattern")?);
-                }
-                for m in &rule.marker {
-                    let ms = self.resource_segs(id, m, "marker")?;
-                    costs.marker_start = costs.marker_start.max(ms);
-                    costs.marker_mid = costs.marker_mid.max(ms);
-                    costs.marker_end = costs.marker_end.max(ms);
-                }
-                for m in &rule.marker_start {
-                    costs.marker_start =
-                        costs.marker_start.max(self.resource_segs(id, m, "marker")?);
-                }
-                for m in &rule.marker_mid {
-                    costs.marker_mid = costs.marker_mid.max(self.resource_segs(id, m, "marker")?);
-                }
-                for m in &rule.marker_end {
-                    costs.marker_end = costs.marker_end.max(self.resource_segs(id, m, "marker")?);
+                self.apply_prop(
+                    id,
+                    attr.name(),
+                    attr.value(),
+                    false,
+                    true,
+                    &inherited,
+                    &parent_effects,
+                    &mut own_paint,
+                    &mut own_effects,
+                )?;
+            }
+
+            // 2. `<style>` rules in `simplecss`'s specificity/source order.
+            for rule in self.relevant_rules {
+                match selector_matches(node, &rule.selector) {
+                    MatchResult::NotMatched => {}
+                    MatchResult::Matched => {
+                        for decl in &rule.declarations {
+                            self.apply_prop(
+                                id,
+                                decl.name,
+                                decl.value,
+                                decl.important,
+                                false,
+                                &inherited,
+                                &parent_effects,
+                                &mut own_paint,
+                                &mut own_effects,
+                            )?;
+                        }
+                    }
+                    MatchResult::Exhausted => {
+                        // Step cap reached: keep any referenced resource cost conservatively
+                        // without letting an uncertain declaration clear an earlier resource.
+                        for decl in &rule.declarations {
+                            self.apply_uncertain_decl(
+                                id,
+                                decl.name,
+                                decl.value,
+                                &mut uncertain_paint,
+                                &mut uncertain_effects,
+                            )?;
+                        }
+                    }
                 }
             }
-            Ok(costs)
+
+            // 3. Inline `style="..."` declarations parsed by `simplecss::DeclarationTokenizer`.
+            if let Some(style_val) = node.attribute("style") {
+                for decl in simplecss::DeclarationTokenizer::from(style_val) {
+                    self.apply_prop(
+                        id,
+                        decl.name,
+                        decl.value,
+                        decl.important,
+                        false,
+                        &inherited,
+                        &parent_effects,
+                        &mut own_paint,
+                        &mut own_effects,
+                    )?;
+                }
+            }
+
+            let effective_paint = InheritedCosts {
+                fill: merge_slot(own_paint.fill, inherited.fill, uncertain_paint[0]),
+                stroke: merge_slot(own_paint.stroke, inherited.stroke, uncertain_paint[1]),
+                marker_start: merge_slot(
+                    own_paint.marker_start,
+                    inherited.marker_start,
+                    uncertain_paint[2],
+                ),
+                marker_mid: merge_slot(
+                    own_paint.marker_mid,
+                    inherited.marker_mid,
+                    uncertain_paint[3],
+                ),
+                marker_end: merge_slot(
+                    own_paint.marker_end,
+                    inherited.marker_end,
+                    uncertain_paint[4],
+                ),
+            };
+            let effective_effects = ParentEffects {
+                clip_path: merge_slot(own_effects.clip_path, None, uncertain_effects[0]),
+                mask: merge_slot(own_effects.mask, None, uncertain_effects[1]),
+                filter: merge_slot(own_effects.filter, None, uncertain_effects[2]),
+            };
+            Ok((effective_paint, effective_effects))
         }
 
         fn visit(
             &mut self,
             node: roxmltree::Node<'a, 'input>,
             inherited: InheritedCosts,
+            parent_effects: ParentEffects,
         ) -> Result<SegMetrics, SvgError> {
             self.steps = self.steps.saturating_add(1);
             if self.steps.is_multiple_of(4096) {
@@ -1335,15 +1712,29 @@ fn check_expanded_segments<'a, 'input>(
             if self.stripped_nodes.contains(&node.id()) || self.open.contains(&node.id()) {
                 return Ok(SegMetrics::default());
             }
-            let default_paint = inherited == InheritedCosts::default();
-            if default_paint && let Some(&cached) = self.memo.get(&node.id()) {
+            let tag = node.tag_name().name();
+            // Resource definitions and `<symbol>` do not inherit paint from their lexical parent,
+            // though their own attributes and matching CSS rules do apply to their children.
+            let (inherited, parent_effects) = if resource_kind(tag).is_some() || tag == "symbol" {
+                (InheritedCosts::default(), ParentEffects::default())
+            } else {
+                (inherited, parent_effects)
+            };
+            let default_ctx = inherited == InheritedCosts::default()
+                && parent_effects == ParentEffects::default();
+            if default_ctx && let Some(&cached) = self.memo.get(&node.id()) {
                 return Ok(cached);
             }
 
             self.open.insert(node.id());
-            let tag = node.tag_name().name();
             let refs = self.node_refs.get(&node.id());
-            let costs = self.apply_own_and_style_costs(node, refs, inherited)?;
+            let (costs, effects) = self.resolve_element_props(node, inherited, parent_effects)?;
+
+            let fill_cost = costs.fill.map_or(0, |s| s.cost);
+            let stroke_cost = costs.stroke.map_or(0, |s| s.cost);
+            let marker_start_cost = costs.marker_start.map_or(0, |s| s.cost);
+            let marker_mid_cost = costs.marker_mid.map_or(0, |s| s.cost);
+            let marker_end_cost = costs.marker_end.map_or(0, |s| s.cost);
 
             let own = segments::of_element(node, self.bounds);
             let mut total = own;
@@ -1368,33 +1759,28 @@ fn check_expanded_segments<'a, 'input>(
             if is_markable && own > 0 {
                 let v = own.max(2);
                 total = total
-                    .saturating_add(subpaths.saturating_mul(costs.marker_start))
-                    .saturating_add(subpaths.saturating_mul(costs.marker_end))
-                    .saturating_add(v.saturating_mul(costs.marker_mid));
+                    .saturating_add(subpaths.saturating_mul(marker_start_cost))
+                    .saturating_add(subpaths.saturating_mul(marker_end_cost))
+                    .saturating_add(v.saturating_mul(marker_mid_cost));
             }
 
             if is_shape {
-                total = total
-                    .saturating_add(costs.fill_pattern)
-                    .saturating_add(costs.stroke_pattern);
+                total = total.saturating_add(fill_cost).saturating_add(stroke_cost);
             }
 
+            total = total
+                .saturating_add(effects.mask.map_or(0, |s| s.cost))
+                .saturating_add(effects.clip_path.map_or(0, |s| s.cost))
+                .saturating_add(effects.filter.map_or(0, |s| s.cost));
+
             if let Some(refs) = refs {
-                if let Some(m) = refs.mask.as_deref() {
-                    total = total.saturating_add(self.resource_segs(node.id(), m, "mask")?);
-                }
-                if let Some(c) = refs.clip_path.as_deref() {
-                    total = total.saturating_add(self.resource_segs(node.id(), c, "clipPath")?);
-                }
-                if let Some(f) = refs.filter.as_deref() {
-                    total = total.saturating_add(self.resource_segs(node.id(), f, "filter")?);
-                }
                 if tag == "feImage"
                     && let Some(href_id) = refs.href.as_deref()
                     && let Some(&target) = self.id_map.get(href_id)
                     && !self.broken_edges.contains(&(node.id(), target.id()))
                 {
-                    let tm = self.visit(target, InheritedCosts::default())?;
+                    let tm =
+                        self.visit(target, InheritedCosts::default(), ParentEffects::default())?;
                     total = total.saturating_add(tm.segments);
                 }
                 if matches!(tag, "pattern" | "filter")
@@ -1407,7 +1793,8 @@ fn check_expanded_segments<'a, 'input>(
                     && let Some(href_id) = refs.href.as_deref()
                     && let Some(&target) = self.id_map.get(href_id)
                 {
-                    let tm = self.visit(target, InheritedCosts::default())?;
+                    let tm =
+                        self.visit(target, InheritedCosts::default(), ParentEffects::default())?;
                     total = total.saturating_add(tm.segments);
                     shapes = shapes.saturating_add(tm.shapes);
                     markable_subpaths = markable_subpaths.saturating_add(tm.markable_subpaths);
@@ -1415,14 +1802,14 @@ fn check_expanded_segments<'a, 'input>(
                     // Account for pattern/marker inherited from `<use>` onto referenced shapes.
                     if tm.shapes > 0 {
                         total = total
-                            .saturating_add(tm.shapes.saturating_mul(costs.fill_pattern))
-                            .saturating_add(tm.shapes.saturating_mul(costs.stroke_pattern));
+                            .saturating_add(tm.shapes.saturating_mul(fill_cost))
+                            .saturating_add(tm.shapes.saturating_mul(stroke_cost));
                     }
                     if tm.markable_subpaths > 0 || tm.vertices > 0 {
                         total = total
-                            .saturating_add(tm.markable_subpaths.saturating_mul(costs.marker_start))
-                            .saturating_add(tm.markable_subpaths.saturating_mul(costs.marker_end))
-                            .saturating_add(tm.vertices.saturating_mul(costs.marker_mid));
+                            .saturating_add(tm.markable_subpaths.saturating_mul(marker_start_cost))
+                            .saturating_add(tm.markable_subpaths.saturating_mul(marker_end_cost))
+                            .saturating_add(tm.vertices.saturating_mul(marker_mid_cost));
                     }
                 }
             }
@@ -1432,14 +1819,14 @@ fn check_expanded_segments<'a, 'input>(
                 return Err(over(SvgLimit::PathSegments, self.limits.path_segments));
             }
 
-            // Descend into children (resetting inherited paint when entering a resource def).
-            let child_costs = if resource_kind(tag).is_some() || tag == "defs" || tag == "symbol" {
-                InheritedCosts::default()
+            // Descend into children (`<defs>` never passes inherited paint to referenced targets).
+            let (child_costs, child_effects) = if tag == "defs" {
+                (InheritedCosts::default(), ParentEffects::default())
             } else {
-                costs
+                (costs, effects)
             };
             for child in node.children().filter(roxmltree::Node::is_element) {
-                let cm = self.visit(child, child_costs)?;
+                let cm = self.visit(child, child_costs, child_effects)?;
                 total = total.saturating_add(cm.segments);
                 if resource_kind(child.tag_name().name()).is_none()
                     && !matches!(child.tag_name().name(), "defs" | "symbol")
@@ -1461,7 +1848,7 @@ fn check_expanded_segments<'a, 'input>(
                 markable_subpaths,
                 vertices,
             };
-            if default_paint {
+            if default_ctx {
                 self.memo.insert(node.id(), metrics);
             }
             Ok(metrics)
@@ -1472,7 +1859,8 @@ fn check_expanded_segments<'a, 'input>(
         bounds,
         id_map,
         node_refs,
-        style_rules,
+        has_resources,
+        relevant_rules: &relevant_rules,
         stripped_nodes,
         broken_edges,
         limits,
@@ -1481,7 +1869,11 @@ fn check_expanded_segments<'a, 'input>(
         steps: 0,
     };
 
-    let root = counter.visit(xml.root_element(), InheritedCosts::default())?;
+    let root = counter.visit(
+        xml.root_element(),
+        InheritedCosts::default(),
+        ParentEffects::default(),
+    )?;
     Ok(root.segments)
 }
 
@@ -1914,6 +2306,232 @@ mod tests {
                 after_path.attribute(attr),
                 before_path.attribute(attr),
                 "attribute `{attr}` changed meaning across rewrite:\nrewritten={rewritten}"
+            );
+        }
+    }
+
+    #[test]
+    fn stylesheet_comparison_table_matches_usvg_on_original_and_rewritten_svgs() {
+        let defs = "<defs>\
+            <marker id='arrow' markerWidth='4' markerHeight='4' refX='3' refY='2' orient='auto'>\
+              <path d='M0 0 L4 2 L0 4 Z' fill='#2468a0'/>\
+            </marker>\
+            <pattern id='pat' width='10' height='10' patternUnits='userSpaceOnUse'>\
+              <path d='M0 0 L5 5 L10 0 L5 10 Z' fill='none' stroke='#aa3344'/>\
+            </pattern>\
+          </defs>";
+
+        let wrap = |style_block: &str, body: &str| {
+            format!(
+                "<svg xmlns='http://www.w3.org/2000/svg' width='120' height='80' viewBox='0 0 120 80'>\
+                   {style_block}\
+                   {defs}\
+                   {body}\
+                 </svg>"
+            )
+        };
+
+        // Every selector form `simplecss` accepts, several it rejects, rule order, specificity,
+        // `!important`, inheritance, and shapes reached through `<use>` (including `<symbol>`).
+        let table: &[(&str, &str, &str)] = &[
+            (
+                "type selector",
+                "<style>path { marker-end: url(#arrow) }</style>",
+                "<path d='M0 10 H80' stroke='#2468a0' fill='none'/>\
+                 <path d='M0 20 H80' stroke='#2468a0' fill='none'/>",
+            ),
+            (
+                "universal selector",
+                "<style>* { marker-end: url(#arrow) }</style>",
+                "<path d='M0 10 H80' stroke='#2468a0' fill='none'/>",
+            ),
+            (
+                "id and class selectors",
+                "<style>#g1 .hit { marker-end: url(#arrow) }</style>",
+                "<g id='g1'><path class='a hit b' d='M0 10 H80' stroke='#2468a0' fill='none'/>\
+                 <path class='hit&#9;b' d='M0 20 H80' stroke='#2468a0' fill='none'/></g>",
+            ),
+            (
+                "attribute exists, exact, includes, dash-match",
+                "<style>\
+                   path[data-e] { marker-start: url(#arrow) }\
+                   path[data-eq=\"East\\West\"] { marker-end: url(#arrow) }\
+                   path[data-inc~=\"\"] { marker-end: url(#arrow) }\
+                   path[data-lang|=en] { marker-start: url(#arrow) }\
+                 </style>",
+                "<path data-e='' data-eq='East\\West' d='M0 10 H80' stroke='#2468a0' fill='none'/>\
+                 <path data-inc='a  b' data-lang='en-US' d='M0 20 H80' stroke='#2468a0' fill='none'/>",
+            ),
+            (
+                "first-child, child, descendant, adjacent sibling",
+                "<style>\
+                   g.outer > path:first-child { marker-end: url(#arrow) }\
+                   rect + path { marker-start: url(#arrow) }\
+                   g.outer path.deep { marker-mid: url(#arrow) }\
+                 </style>",
+                "<g class='outer'><path d='M0 10 H80' stroke='#2468a0' fill='none'/>\
+                 <rect width='4' height='4'/><path class='deep' d='M0 20 L40 20 L80 20' stroke='#2468a0' fill='none'/></g>",
+            ),
+            (
+                "simplecss-parsed inactive pseudo-classes",
+                "<style>path:hover, path:link, path:visited, path:active, path:focus, path:lang(en) { marker-end: url(#arrow) }</style>",
+                "<path lang='en' d='M0 10 H80' stroke='#2468a0' fill='none'/>",
+            ),
+            (
+                "simplecss-rejected selectors",
+                "<style>\
+                   path[data-k^=\"a\"] { marker-end: url(#arrow) }\
+                   path[data-k$=\"z\"] { marker-end: url(#arrow) }\
+                   path[data-k*=\"m\"] { marker-end: url(#arrow) }\
+                   path[data-k=\"a\" i] { marker-end: url(#arrow) }\
+                   rect ~ path { marker-end: url(#arrow) }\
+                   path:not(.x) { marker-end: url(#arrow) }\
+                   path:is(.y) { marker-end: url(#arrow) }\
+                   path:FIRST-CHILD { marker-end: url(#arrow) }\
+                 </style>",
+                "<rect width='4' height='4'/><g/><path class='y' data-k='amz' d='M0 10 H80' stroke='#2468a0' fill='none'/>",
+            ),
+            (
+                "rule order and specificity override",
+                "<style>\
+                   .plain { marker-end: none }\
+                   path { marker-end: url(#arrow) }\
+                   path.on { marker-end: url(#arrow) }\
+                 </style>",
+                "<path class='plain' d='M0 10 H80' stroke='#2468a0' fill='none'/>\
+                 <path class='plain on' d='M0 20 H80' stroke='#2468a0' fill='none'/>",
+            ),
+            (
+                "important beats later normal and later important (usvg precedence)",
+                "<style>\
+                   path { marker-end: url(#arrow) !important }\
+                   .plain { marker-end: none }\
+                   #p2 { marker-end: none !important }\
+                 </style>",
+                "<path class='plain' d='M0 10 H80' stroke='#2468a0' fill='none'/>\
+                 <path id='p2' style='marker-end: none' d='M0 20 H80' stroke='#2468a0' fill='none'/>",
+            ),
+            (
+                "marker shorthand with override and important",
+                "<style>\
+                   path.a { marker: url(#arrow); marker-end: none }\
+                   path.b { marker-end: url(#arrow) !important }\
+                   path.b { marker: none }\
+                 </style>",
+                "<path class='a' d='M0 10 L40 10 L80 10' stroke='#2468a0' fill='none'/>\
+                 <path class='b' d='M0 20 L40 20 L80 20' stroke='#2468a0' fill='none'/>",
+            ),
+            (
+                "multiple style elements and non-css style type ignored",
+                "<style>path { marker-end: none }</style>\
+                 <style type='text/css'>path { marker-end: url(#arrow) }</style>\
+                 <style type='text/plain'>path { marker-end: none !important }</style>",
+                "<path d='M0 10 H80' stroke='#2468a0' fill='none'/>",
+            ),
+            (
+                "inherited values and explicit inherit keyword",
+                "<style>\
+                   .grp { marker-end: url(#arrow) !important }\
+                   .child { marker-end: inherit; marker-end: none }\
+                 </style>",
+                "<g class='grp'>\
+                   <path d='M0 10 H80' stroke='#2468a0' fill='none'/>\
+                   <path class='child' d='M0 20 H80' stroke='#2468a0' fill='none'/>\
+                 </g>",
+            ),
+            (
+                "standalone symbol styled via stylesheet and reached through use",
+                "<style>symbol.marked { marker-end: url(#arrow) }</style>",
+                "<symbol id='sym' class='marked'><path d='M10 0 H75' stroke='#2468a0' fill='none'/></symbol>\
+                 <use href='#sym' y='10'/><use href='#sym' y='20'/><use href='#sym' y='30'/>",
+            ),
+            (
+                "shapes reached through use with group, use, and target id rules",
+                "<style>\
+                   g.outer { marker-start: url(#arrow) }\
+                   use.marked { marker-end: url(#arrow) }\
+                   #seg2 { marker-end: url(#arrow) }\
+                 </style>",
+                "<defs>\
+                   <path id='seg1' d='M10 0 H75' stroke='#2468a0' fill='none'/>\
+                   <path id='seg2' d='M10 0 H75' stroke='#2468a0' fill='none'/>\
+                 </defs>\
+                 <g class='outer'><use class='marked' href='#seg1' y='10'/></g>\
+                 <use href='#seg2' y='20'/><use href='#seg2' y='30'/>",
+            ),
+        ];
+
+        let mut failures = Vec::new();
+        for (label, style_block, body) in table {
+            let unrewritten = wrap(style_block, body);
+            let (est, actual, stripped) = checked_and_actual_segments(&unrewritten);
+            assert!(
+                stripped.is_none(),
+                "{label} (unrewritten): unexpected strip"
+            );
+            if est < actual {
+                failures.push(format!(
+                    "{label} (unrewritten): estimate {est} < usvg actual {actual}"
+                ));
+            }
+
+            let rewritten = wrap(style_block, &format!("<script/>{body}"));
+            let (est_r, actual_r, stripped_r) = checked_and_actual_segments(&rewritten);
+            assert!(stripped_r.is_some(), "{label} (rewritten): expected strip");
+            if est_r < actual_r {
+                failures.push(format!(
+                    "{label} (rewritten): estimate {est_r} < usvg actual {actual_r}"
+                ));
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "comparison table undercounted usvg:\n{}",
+            failures.join("\n")
+        );
+
+        // Ordinary charts using selectors `simplecss` rejects or overrides must NOT be over-charged
+        // to the point of refusal.
+        let tile = "L1 1".repeat(1_100);
+        let cells: String = (0..1_950)
+            .map(|i| {
+                format!(
+                    "<rect class='reading' data-series='observed' x='{}' y='{}' width='4' height='4'/>",
+                    (i % 65) * 5,
+                    (i / 65) * 5
+                )
+            })
+            .collect();
+        for (label, css) in [
+            (
+                "prefix selector rejected by simplecss",
+                ".reading { fill: #2680ad } [data-series^=\"legend\"] { fill: url(#hatch) } .legend { fill: url(#hatch) }",
+            ),
+            (
+                "general sibling and :not rejected by simplecss",
+                ".reading { fill: #2680ad } rect ~ rect { fill: url(#hatch) } rect:not(.legend) { fill: url(#hatch) } .legend { fill: url(#hatch) }",
+            ),
+            (
+                "overridden base pattern rule",
+                "rect { fill: url(#hatch) } .reading { fill: #2680ad } .legend { fill: url(#hatch) }",
+            ),
+        ] {
+            let chart = format!(
+                "<svg xmlns='http://www.w3.org/2000/svg' width='330' height='185'>\
+                   <style>{css}</style>\
+                   <defs><pattern id='hatch' width='18' height='18' patternUnits='userSpaceOnUse'>\
+                     <path d='M0 0{tile}' fill='none' stroke='#92394e'/>\
+                   </pattern></defs>\
+                   <g>{cells}<rect class='legend' data-series='legend-modelled' x='5' y='159' width='64' height='16'/></g>\
+                 </svg>"
+            );
+            let xml = roxmltree::Document::parse(&chart).unwrap();
+            let report = super::super::guard::check_tree_full(&xml, &SvgLimits::default())
+                .unwrap_or_else(|e| panic!("{label}: ordinary chart must not be refused: {e}"));
+            assert!(
+                report.usage.path_segments < 100_000,
+                "{label}: ordinary chart over-charged at {} segments",
+                report.usage.path_segments
             );
         }
     }

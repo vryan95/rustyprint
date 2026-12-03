@@ -1950,3 +1950,70 @@ fn stylesheet_pattern_charges_only_matching_shapes_and_still_blocks_bombs() {
         assert!(fill_colors(&out.pdf).contains(&MARK_COLOR));
     }
 }
+
+#[test]
+fn heatmap_with_unsupported_prefix_selector_and_detailed_legend_renders() {
+    let cell_color: [u8; 3] = [0x26, 0x80, 0xAD];
+    let legend_color: [u8; 3] = [0x92, 0x39, 0x4E];
+    // Detailed contour-style pattern tile (~1,101 segments) so multiplying across 1,950 cells
+    // exceeds `max_svg_path_segments` (2,000,000), while charging only the legend stays tiny.
+    let mut contour = String::from("M0 1");
+    for row in 0..11 {
+        let y = (row as f32) * 1.6 + 1.0;
+        contour.push_str(&format!(" M0 {y:.2}"));
+        for step in 1..=100 {
+            let x = (step as f32) * 0.18;
+            contour.push_str(&format!(" L{x:.2} {y:.2}"));
+        }
+    }
+    let cells: String = (0..1_950)
+        .map(|i| {
+            format!(
+                "<rect class='reading' data-series='observed' x='{}' y='{}' width='4' height='4'/>",
+                (i % 65) * 5,
+                (i / 65) * 5
+            )
+        })
+        .collect();
+    let svg = format!(
+        "<svg xmlns='http://www.w3.org/2000/svg' width='330' height='185'>\
+           <style>\
+             .reading {{fill:#2680ad}} \
+             [data-series^=\"legend\"] {{fill:url(#hatch)}} \
+             .legend {{fill:url(#hatch)}}\
+           </style>\
+           <defs>\
+             <pattern id='hatch' width='18' height='18' patternUnits='userSpaceOnUse'>\
+               <path d='{contour}' stroke='#92394e' stroke-width='0.8' fill='none'/>\
+             </pattern>\
+           </defs>\
+           <g>{cells}<rect class='legend' data-series='legend-modelled' x='5' y='159' width='64' height='16'/></g>\
+         </svg>"
+    );
+
+    let mut opts = RenderOptions::default();
+    opts.assets
+        .files
+        .insert("heatmap-detailed-prefix.svg".into(), svg.into_bytes());
+    let out = render(
+        &format!("<img src='heatmap-detailed-prefix.svg'>{MARK}"),
+        &opts,
+    )
+    .unwrap();
+    assert!(
+        out.warnings.is_empty(),
+        "ordinary heatmap with unsupported prefix selector must render without warnings, got {:?}",
+        out.warnings
+    );
+    let cell_px = pdf_rgb_image_pixel_count(&out.pdf, cell_color, 4);
+    let legend_px = pdf_rgb_image_pixel_count(&out.pdf, legend_color, 36);
+    assert!(
+        cell_px >= 1_000,
+        "expected >= 1,000 heatmap cell pixels ({cell_color:?}), got {cell_px}"
+    );
+    assert!(
+        legend_px >= 10,
+        "expected >= 10 legend hatch pixels ({legend_color:?}), got {legend_px}"
+    );
+    assert!(fill_colors(&out.pdf).contains(&MARK_COLOR));
+}

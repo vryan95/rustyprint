@@ -1834,6 +1834,7 @@ dependencies = [
  "resvg",
  "rustyprint-css",
  "rustyprint-dom",
+ "simplecss",
  "skrifa 0.48.0",
  "thiserror",
  "tiny-skia",

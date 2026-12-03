@@ -18,6 +18,7 @@ harfrust.workspace = true
 hyphenation.workspace = true
 image.workspace = true
 resvg.workspace = true
+simplecss.workspace = true
 skrifa.workspace = true
 tiny-skia.workspace = true
 rustyprint-css.workspace = true
