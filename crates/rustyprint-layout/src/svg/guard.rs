@@ -22,7 +22,7 @@ use super::limits::{
     MAX_ENTITY_BYTES, MAX_ENTITY_NAMES, MAX_ENTITY_REFERENCES, MAX_STYLE_CHECKS,
     MAX_STYLE_OPERATIONS, SvgLimit, SvgLimits, SvgUsage,
 };
-use super::{segments, style};
+use super::{segments, style, tags};
 
 /// An SVG that has passed the checks before parsing, parsed.
 pub(crate) struct Checked<'a> {
@@ -45,6 +45,13 @@ pub(crate) fn read<'a>(bytes: &'a [u8], limits: &SvgLimits) -> Result<Checked<'a
     check_declared_encoding(text)?;
     let prolog = Prolog::read(text)?;
     prolog.check_expansion(text)?;
+    // Start tags in the document and in what its entities expand to, before the parser
+    // checks each of their attributes against every other.
+    let body = text.get(prolog.end..).unwrap_or_default();
+    tags::check(std::iter::once(body).chain(prolog.entities.iter().map(|entity| entity.value)))
+        .map_err(|crowded| match crowded {
+            tags::Crowded::Attributes => over(SvgLimit::Attributes, tags::MAX_ELEMENT_ATTRIBUTES),
+        })?;
     let options = roxmltree::ParsingOptions {
         allow_dtd: true,
         nodes_limit: u32::try_from(limits.nodes()).unwrap_or(u32::MAX),
@@ -1325,11 +1332,11 @@ mod tests {
 
     #[test]
     fn attribute_look_ups_through_a_crowded_element_are_refused_before_matching() {
-        // 20,000 class rules, a few tens of thousands of tests, but each one looks `class`
-        // up through the 10,000 attributes of one element. (Many more attributes on one
-        // element make the XML parser itself slow; see the record.)
-        let rules = ".x{fill:red}".repeat(20_000);
-        let attributes: String = (0..10_000).map(|i| format!(" a{i:05}=''")).collect();
+        // 5,000 class rules, some 15,000 tests, but each one looks `class` up through the
+        // 1,000 attributes, with names of 100 bytes, of one element: within the limit on
+        // attributes, past the one on operations.
+        let rules = ".x{fill:red}".repeat(5_000);
+        let attributes: String = (0..1_000).map(|i| format!(" a{i:099}=''")).collect();
         let text = format!(
             "<svg xmlns='http://www.w3.org/2000/svg'><style>{rules}</style>\
              <g{attributes}/></svg>"
@@ -1409,6 +1416,11 @@ mod tests {
                 SvgLimit::EntityNames,
                 8,
                 "the SVG's entity declarations take more than the limit of 8 bytes of names",
+            ),
+            (
+                SvgLimit::Attributes,
+                12,
+                "the SVG has an element with more attributes than the limit of 12",
             ),
             (
                 SvgLimit::StyleOperations,

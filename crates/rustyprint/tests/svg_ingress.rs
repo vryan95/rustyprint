@@ -747,9 +747,10 @@ fn a_small_style_sheet_with_descendant_selectors_is_drawn() {
 
 #[test]
 fn class_rules_looked_up_through_a_crowded_element_are_refused() {
-    // Few tests by number, but each looks `class` up through 10,000 attributes.
-    let rules = ".x{fill:red}".repeat(20_000);
-    let attributes: String = (0..10_000).map(|i| format!(" a{i:05}=''")).collect();
+    // Few tests by number, but each looks `class` up through 1,000 attributes with names
+    // of 100 bytes, under the limit on attributes.
+    let rules = ".x{fill:red}".repeat(5_000);
+    let attributes: String = (0..1_000).map(|i| format!(" a{i:099}=''")).collect();
     let file = svg(&format!("<style>{rules}</style><g{attributes}/>"));
     assert_refused(
         &render_asset("crowded.svg", file.as_bytes()),
@@ -772,6 +773,69 @@ fn a_selector_chaining_comments_is_refused_before_the_style_sheet_is_parsed() {
         "could not decode image `chain.svg`: a selector in the SVG's style sheets chains more \
          comments than the limit of 64",
     );
+}
+
+/// The default limit on the attributes of one element of an SVG.
+const MAX_ELEMENT_ATTRIBUTES: usize = 1024;
+
+/// A group with `count` attributes, each with a distinct name.
+fn crowded_group(count: usize) -> String {
+    let attributes: String = (0..count).map(|i| format!(" a{i:05}=''")).collect();
+    format!("<g{attributes}/>")
+}
+
+fn attributes_warning(name: &str) -> String {
+    format!(
+        "could not decode image `{name}`: the SVG has an element with more attributes than \
+         the limit of {MAX_ELEMENT_ATTRIBUTES}"
+    )
+}
+
+#[test]
+fn an_element_with_as_many_attributes_as_the_limit_is_drawn() {
+    let file = svg(&crowded_group(MAX_ELEMENT_ATTRIBUTES));
+    assert_drawn(&render_asset("crowded.svg", file.as_bytes()));
+}
+
+#[test]
+fn an_element_with_more_attributes_than_the_limit_is_refused_before_it_is_parsed() {
+    let file = svg(&crowded_group(MAX_ELEMENT_ATTRIBUTES + 1));
+    assert_refused(
+        &render_asset("crowded.svg", file.as_bytes()),
+        &attributes_warning("crowded.svg"),
+    );
+    // With a duplicate attribute after them, the parser would refuse it for that: the
+    // warning shows the count came first.
+    let duplicated = svg(&crowded_group(MAX_ELEMENT_ATTRIBUTES + 1).replace("/>", " a00000=''/>"));
+    assert_refused(
+        &render_asset("crowded.svg", duplicated.as_bytes()),
+        &attributes_warning("crowded.svg"),
+    );
+}
+
+#[test]
+fn an_element_with_too_many_attributes_in_an_entity_is_refused() {
+    let file = format!(
+        "<!DOCTYPE svg [<!ENTITY crowd \"{}\">]>{}",
+        crowded_group(MAX_ELEMENT_ATTRIBUTES + 1),
+        svg("&crowd;")
+    );
+    assert_refused(
+        &render_asset("entity.svg", file.as_bytes()),
+        &attributes_warning("entity.svg"),
+    );
+}
+
+#[test]
+fn attribute_like_text_in_comments_cdata_and_values_is_not_counted() {
+    let many = " a=''".repeat(5_000);
+    let file = svg(&format!(
+        "<!--<g{many}>--><style><![CDATA[/*<g{many}>*/]]></style>\
+         <desc>&lt;g{}</desc><g data-x=\"{}\"/><?pi <g{many}>?>",
+        many.replace('\'', "\""),
+        many.replace('\'', "")
+    ));
+    assert_drawn(&render_asset("text.svg", file.as_bytes()));
 }
 
 // Malformed, truncated, binary and wrongly encoded input.

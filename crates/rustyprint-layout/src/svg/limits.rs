@@ -52,7 +52,8 @@ impl SvgLimits {
             | SvgLimit::EntityNames
             | SvgLimit::StyleChecks
             | SvgLimit::StyleOperations
-            | SvgLimit::StyleComments => {
+            | SvgLimit::StyleComments
+            | SvgLimit::Attributes => {
                 return None;
             }
         };
@@ -142,6 +143,8 @@ pub(crate) enum SvgLimit {
     StyleOperations,
     /// Comments chained in a selector, which the style sheet parser recurses for.
     StyleComments,
+    /// The attributes of one element, which the XML parser checks against each other.
+    Attributes,
 }
 
 /// The most path segments and glyphs the SVGs of one document are drawn with as shapes,
