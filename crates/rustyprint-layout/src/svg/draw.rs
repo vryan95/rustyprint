@@ -34,7 +34,21 @@ pub(crate) struct Context<'a> {
 }
 
 /// What an SVG has that display items cannot express.
-type Unsupported = &'static str;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Unsupported {
+    /// A filter on a group.
+    Filter,
+    /// A mask on a group.
+    Mask,
+    /// A clip path of several shapes, which one path cannot say where they overlap.
+    ClipPathOfSeveralShapes,
+    /// A clip path whose own shapes are clipped, masked or filtered.
+    ClippedClipPath,
+    /// A linear or radial gradient paint.
+    Gradient,
+    /// A pattern paint.
+    Pattern,
+}
 
 /// Why an SVG is not drawn as display items.
 pub(crate) enum Refused {
@@ -115,10 +129,10 @@ impl Painter<'_> {
             return Ok(());
         }
         if !group.filters().is_empty() {
-            return Err("a filter".into());
+            return Err(Unsupported::Filter.into());
         }
         if group.mask().is_some() {
-            return Err("a mask".into());
+            return Err(Unsupported::Mask.into());
         }
         let start = self.items.len();
         let mut pushed = 0;
@@ -481,7 +495,7 @@ fn clip_paths(clip: &usvg::ClipPath, out: &mut Vec<(Path, FillRule)>) -> Result<
     // Several shapes clip to all of them together, which one path cannot say where they
     // overlap.
     if shapes.len() > 1 {
-        return Err("a clip path of several shapes");
+        return Err(Unsupported::ClipPathOfSeveralShapes);
     }
     let found = !shapes.is_empty();
     out.extend(shapes);
@@ -495,7 +509,7 @@ fn clip_shapes(
     out: &mut Vec<(Path, FillRule)>,
 ) -> Result<(), Unsupported> {
     if group.clip_path().is_some() || group.mask().is_some() || !group.filters().is_empty() {
-        return Err("a clip path whose shapes are clipped");
+        return Err(Unsupported::ClippedClipPath);
     }
     let transform = multiply(transform, matrix(group.transform()));
     for child in group.children() {
@@ -518,8 +532,10 @@ fn clip_shapes(
 fn color(paint: &usvg::Paint, opacity: f32) -> Result<Color, Unsupported> {
     match paint {
         usvg::Paint::Color(c) => Ok(Color::rgba(c.red, c.green, c.blue, alpha(opacity))),
-        usvg::Paint::LinearGradient(_) | usvg::Paint::RadialGradient(_) => Err("a gradient"),
-        usvg::Paint::Pattern(_) => Err("a pattern"),
+        usvg::Paint::LinearGradient(_) | usvg::Paint::RadialGradient(_) => {
+            Err(Unsupported::Gradient)
+        }
+        usvg::Paint::Pattern(_) => Err(Unsupported::Pattern),
     }
 }
 
