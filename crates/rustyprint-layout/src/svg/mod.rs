@@ -104,7 +104,48 @@ struct Nest {
     limits: SvgLimits,
     used: limits::SvgUsage,
     max_pixels: u64,
-    known: HashMap<Vec<u8>, Option<usvg::ImageKind>>,
+    known: HashMap<Vec<u8>, Held>,
+    /// How deep the deepest SVG read so far reaches, counting the depth of the SVGs holding
+    /// it, while an SVG that holds it is being read.
+    reached: usize,
+    /// How many held SVGs have been refused for their depth so far.
+    too_deep: u64,
+}
+
+/// What an image held in an SVG came to, kept by its bytes. Whether a held SVG fits the
+/// limit on depth depends on how deep the SVG holding it is, so that is checked each time
+/// it is met; nothing else about it does.
+enum Held {
+    /// A raster image, or an SVG refused for a reason that does not depend on where it is.
+    Fixed(Option<usvg::ImageKind>),
+    /// An SVG that passed its checks but for depth, `depth` deep by itself, and what it was
+    /// read into the last time it fitted, if it has.
+    Svg { depth: usize, read: Option<HeldSvg> },
+}
+
+/// A held SVG read into shapes.
+struct HeldSvg {
+    kind: usvg::ImageKind,
+    /// How deep it reaches, the SVGs it holds included, from its outermost element.
+    reach: usize,
+    /// How deep the SVG holding it was when it was read.
+    at: usize,
+    /// Whether an SVG it holds was refused for its depth, which a holder of another depth
+    /// might not refuse.
+    cut: bool,
+}
+
+impl HeldSvg {
+    /// Whether reading it again under a holder `at` deep would come to the same, within
+    /// `max_depth`: nothing in it was refused for depth and all of it fits, or it was read
+    /// under a holder of the same depth.
+    fn fits(&self, at: usize, max_depth: usize) -> bool {
+        if self.cut {
+            self.at == at
+        } else {
+            at.saturating_add(self.reach) <= max_depth
+        }
+    }
 }
 
 /// What an image held in an SVG is read into, if anything, with what was left out of it
@@ -122,39 +163,77 @@ fn held_image(
             refused.push(warning);
         }
     };
-    if let Some(known) = nest.lock().ok()?.known.get(bytes.as_slice()) {
-        return known.clone();
+    {
+        let mut nest = nest.lock().ok()?;
+        let (at, max_depth) = (nest.used.depth, nest.limits.depth);
+        match nest.known.get(bytes.as_slice()) {
+            Some(Held::Fixed(kind)) => return kind.clone(),
+            Some(Held::Svg { depth, .. }) if at.saturating_add(*depth) > max_depth => {
+                nest.too_deep += 1;
+                drop(nest);
+                warn(too_deep(max_depth));
+                return None;
+            }
+            Some(Held::Svg {
+                read: Some(read), ..
+            }) if read.fits(at, max_depth) => {
+                let (kind, reached) = (read.kind.clone(), at.saturating_add(read.reach));
+                nest.reached = nest.reached.max(reached);
+                return Some(kind);
+            }
+            // Met where it was not read: read again, below.
+            Some(Held::Svg { .. }) | None => {}
+        }
     }
-    let kind = if mime == "image/svg+xml" || is_svg_candidate(&bytes) {
+    if mime == "image/svg+xml" || is_svg_candidate(&bytes) {
         held_svg(nest, &bytes, options, &warn).unwrap_or_else(|error| {
             warn(SvgWarning::NestedSvgNotDrawn {
                 reason: error.to_string(),
             });
+            // Refused for a reason that does not depend on where it is. One read before
+            // and refused now for what the SVGs read since have used keeps what it was.
+            if let Ok(mut nest) = nest.lock() {
+                nest.known
+                    .entry(bytes.as_ref().clone())
+                    .or_insert(Held::Fixed(None));
+            }
             None
         })
     } else {
-        held_raster(nest.lock().ok()?.max_pixels, bytes.clone(), &warn)
-    };
-    nest.lock()
-        .ok()?
-        .known
-        .insert(bytes.as_ref().clone(), kind.clone());
-    kind
+        let kind = held_raster(nest.lock().ok()?.max_pixels, bytes.clone(), &warn);
+        nest.lock()
+            .ok()?
+            .known
+            .insert(bytes.as_ref().clone(), Held::Fixed(kind.clone()));
+        kind
+    }
+}
+
+/// The warning for a held SVG too deep for where it is held.
+fn too_deep(max_depth: usize) -> SvgWarning {
+    SvgWarning::NestedSvgNotDrawn {
+        reason: SvgError::LimitExceeded {
+            limit: SvgLimit::Depth,
+            max: u64::try_from(max_depth).unwrap_or(u64::MAX),
+        }
+        .to_string(),
+    }
 }
 
 /// An SVG held in an SVG, checked against what is left of the limits of the SVG holding
 /// it. Its bytes, elements and path segments count towards those limits, and its depth is
-/// added to that of the SVG holding it while it is read.
+/// added to that of the SVG holding it while it is read. What it comes to is kept by its
+/// bytes, with its own depth, for the next time it is met.
 fn held_svg(
     nest: &Mutex<Nest>,
     bytes: &[u8],
     options: &usvg::Options,
     warn: &dyn Fn(SvgWarning),
 ) -> Result<Option<usvg::ImageKind>, SvgError> {
-    let Some((left, used)) = nest
+    let Some((limits, left, used)) = nest
         .lock()
         .ok()
-        .map(|nest| (nest.limits.after(&nest.used), nest.used))
+        .map(|nest| (nest.limits, nest.limits.after(&nest.used), nest.used))
     else {
         return Ok(None);
     };
@@ -162,11 +241,7 @@ fn held_svg(
     let full = |error: SvgError| match error {
         SvgError::LimitExceeded { limit, max } => SvgError::LimitExceeded {
             limit,
-            max: nest
-                .lock()
-                .ok()
-                .and_then(|nest| nest.limits.max_of(limit))
-                .unwrap_or(max),
+            max: limits.max_of(limit).unwrap_or(max),
         },
         // Every other error names no limit, and passes on as it is.
         error @ (SvgError::Utf8(_)
@@ -182,23 +257,68 @@ fn held_svg(
         | SvgError::EntityLoop { .. }
         | SvgError::Doctype) => error,
     };
-    let checked = guard::read(bytes, &left).map_err(full)?;
-    let mut usage = guard::check_tree(&checked.xml, &left).map_err(full)?;
+    // Checked for everything but depth, which depends on where it is held, and is checked
+    // against its own depth next.
+    let anywhere = SvgLimits {
+        depth: usize::MAX,
+        ..left
+    };
+    let checked = guard::read(bytes, &anywhere).map_err(full)?;
+    let mut usage = guard::check_tree(&checked.xml, &anywhere).map_err(full)?;
     usage.bytes = bytes.len();
+    let at = used.depth;
+    let depth = usage.depth;
+    if at.saturating_add(depth) > limits.depth {
+        if let Ok(mut nest) = nest.lock() {
+            nest.too_deep += 1;
+            // Keep what it was read into where it fitted.
+            match nest.known.get_mut(bytes) {
+                Some(Held::Svg { .. }) => {}
+                Some(Held::Fixed(_)) | None => {
+                    nest.known
+                        .insert(bytes.to_vec(), Held::Svg { depth, read: None });
+                }
+            }
+        }
+        warn(too_deep(limits.depth));
+        return Ok(None);
+    }
     // What its checks left out, such as an external document type definition.
     checked.warnings.into_iter().for_each(warn);
-    if let Ok(mut nest) = nest.lock() {
+    let Some((reached, too_deep_before)) = nest.lock().ok().map(|mut nest| {
         nest.used = used.and(&usage);
-    }
+        let reached = std::mem::replace(&mut nest.reached, at.saturating_add(depth));
+        (reached, nest.too_deep)
+    }) else {
+        return Ok(None);
+    };
     // Read again by the SVG library, which is bounded now that the text has passed the
     // same checks; the images it holds come back through the same resolver.
     let tree = usvg::Tree::from_data_nested(bytes, options);
-    if let Ok(mut nest) = nest.lock() {
-        // What the SVG held used stays used, except its depth: an SVG held beside it is
-        // not inside it.
-        nest.used.depth = used.depth;
-    }
-    Ok(Some(usvg::ImageKind::SVG(tree?)))
+    let Ok(mut nest) = nest.lock() else {
+        return Ok(None);
+    };
+    let reach = nest.reached.saturating_sub(at);
+    let cut = nest.too_deep != too_deep_before;
+    nest.reached = nest.reached.max(reached);
+    // What the SVG held used stays used, except its depth: an SVG held beside it is not
+    // inside it.
+    nest.used.depth = used.depth;
+    let read = HeldSvg {
+        kind: usvg::ImageKind::SVG(tree?),
+        reach,
+        at,
+        cut,
+    };
+    let kind = read.kind.clone();
+    nest.known.insert(
+        bytes.to_vec(),
+        Held::Svg {
+            depth,
+            read: Some(read),
+        },
+    );
+    Ok(Some(kind))
 }
 
 /// A raster image held in an SVG: refused if its header says it has more than
@@ -253,6 +373,8 @@ pub(crate) fn parse_document(
         used: usage,
         max_pixels,
         known: HashMap::new(),
+        reached: usage.depth,
+        too_deep: 0,
     }));
     let resolve = {
         let warnings = warnings.clone();

@@ -1053,6 +1053,107 @@ fn an_svg_held_in_an_svg_adds_to_its_depth() {
     assert!(rendered.rest_drawn);
 }
 
+/// The color the held SVG of the cache tests fills with.
+const HELD_COLOR: [u8; 3] = [0x2A, 0x8C, 0x3B];
+
+/// An SVG `depth` deep, the deepest element being `deepest` inside `depth - 2` groups.
+fn deep_svg(depth: usize, deepest: &str) -> String {
+    format!(
+        "<svg xmlns='http://www.w3.org/2000/svg' width='10' height='10'>{}{deepest}{}</svg>",
+        "<g>".repeat(depth - 2),
+        "</g>".repeat(depth - 2)
+    )
+}
+
+fn image_of_svg(svg: &str) -> String {
+    format!(
+        "<image href='data:image/svg+xml;base64,{}' width='10' height='10'/>",
+        base64(svg.as_bytes())
+    )
+}
+
+/// Renders an SVG holding the SVG `a`, 128 deep, and the SVG `b`, 128 deep, which holds `a`
+/// in its deepest element: `a` fits beside `b` but not inside it. With `a_first`, `a` comes
+/// first. Says how many times `a` was drawn, and the warnings.
+fn held_twice(a_first: bool) -> (usize, Vec<String>) {
+    let a = deep_svg(128, "<rect width='10' height='10' fill='#2A8C3B'/>");
+    let b = deep_svg(128, &image_of_svg(&a));
+    let (first, second) = if a_first { (&a, &b) } else { (&b, &a) };
+    let outer = format!(
+        "<svg xmlns='http://www.w3.org/2000/svg' width='20' height='20'>\
+         <rect width='20' height='20' fill='#1F4E9C'/>{}{}</svg>",
+        image_of_svg(first),
+        image_of_svg(second)
+    );
+    let mut options = RenderOptions::default();
+    options
+        .assets
+        .files
+        .insert("outer.svg".into(), outer.into_bytes());
+    let output = render(&format!("<img src='outer.svg'>{MARK}"), &options).expect("renders");
+    let colors = fill_colors(&output.pdf);
+    assert!(colors.contains(&SVG_COLOR) && colors.contains(&MARK_COLOR));
+    let drawn = colors.iter().filter(|&&color| color == HELD_COLOR).count();
+    (drawn, output.warnings)
+}
+
+#[test]
+fn a_held_svg_met_again_deeper_is_not_drawn_past_the_depth_limit() {
+    // Met beside first, then inside: the second time it would be 258 deep.
+    let (drawn, warnings) = held_twice(true);
+    assert_eq!(
+        warnings,
+        [format!(
+            "an SVG in an SVG was not drawn: the SVG nests elements deeper than the limit \
+             `max_svg_depth` of {MAX_SVG_DEPTH}"
+        )]
+    );
+    assert_eq!(drawn, 1, "drawn beside, not inside");
+}
+
+#[test]
+fn a_held_svg_refused_deep_is_still_drawn_where_it_fits() {
+    // Met inside first, where it is too deep, then beside, where it fits: the outcome is the
+    // same as in the other order.
+    assert_eq!(held_twice(false), held_twice(true));
+}
+
+#[test]
+fn an_svg_holding_one_cut_for_depth_is_read_again_where_it_fits() {
+    // `x`, 100 deep, holds `a`, 128 deep. Beside `y`, `x` and `a` fit; inside `y`, also 100
+    // deep, `x` fits but `a` in it does not. Either way round, `a` is drawn once.
+    let a = deep_svg(128, "<rect width='10' height='10' fill='#2A8C3B'/>");
+    let x = deep_svg(100, &image_of_svg(&a));
+    let y = deep_svg(100, &image_of_svg(&x));
+    let render_in = |first: &str, second: &str| {
+        let outer = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='20' height='20'>\
+             <rect width='20' height='20' fill='#1F4E9C'/>{}{}</svg>",
+            image_of_svg(first),
+            image_of_svg(second)
+        );
+        let mut options = RenderOptions::default();
+        options
+            .assets
+            .files
+            .insert("outer.svg".into(), outer.into_bytes());
+        let output = render(&format!("<img src='outer.svg'>{MARK}"), &options).expect("renders");
+        let colors = fill_colors(&output.pdf);
+        let drawn = colors.iter().filter(|&&color| color == HELD_COLOR).count();
+        (drawn, output.warnings)
+    };
+    let (drawn, warnings) = render_in(&x, &y);
+    assert_eq!(drawn, 1);
+    assert_eq!(
+        warnings,
+        [format!(
+            "an SVG in an SVG was not drawn: the SVG nests elements deeper than the limit \
+             `max_svg_depth` of {MAX_SVG_DEPTH}"
+        )]
+    );
+    assert_eq!(render_in(&y, &x), (drawn, warnings));
+}
+
 /// An SVG whose blue fill is drawn through a filter holding the image `bytes` of type
 /// `mime` in `<feImage>`, beside a plain blue rectangle.
 fn svg_filtering(mime: &str, bytes: &[u8]) -> String {
