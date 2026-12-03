@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="200" height="150" viewBox="0 0 200 150">
-  <!-- Mutation of strokes-light.svg: the isolated light-gray 1-device-px stroke removed. -->
+  <!-- Mutation of strokes-light.svg: the isolated light-gray 1-device-px stroke removed. Contrast 30 is below the comparison's detection limit for an isolated stroke (32). -->
   <!-- Thin strokes: 0.5 CSS px = 1 device px at 2 device px per CSS px. As strokes.svg, but iso is light gray (contrast 30 against white). -->
   <line id="adj1" x1="10" y1="24.25" x2="90" y2="24.25" stroke="#000" stroke-width="0.5"/>
   <line id="adj2" x1="10" y1="24.75" x2="90" y2="24.75" stroke="#000" stroke-width="0.5"/>
