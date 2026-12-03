@@ -131,7 +131,7 @@ fn scan_tokens(
                 });
                 pending_import = false;
             }
-            Token::UnquotedUrl(u) => {
+            Token::UnquotedUrl(u) | Token::BadUrl(u) => {
                 let url = u.trim().to_owned();
                 if pending_import {
                     out.push(CssRef {

@@ -87,6 +87,8 @@ pub(crate) fn check(
         }
 
         let mut refs = ElementRefs::default();
+        let mut href_unprefixed = false;
+        let mut style_attr_refs: Vec<(String, String)> = Vec::new();
         let mut strip_this = false;
         for attr in node.attributes() {
             let name = attr.name();
@@ -99,10 +101,18 @@ pub(crate) fn check(
             }
             if name == "href" {
                 let val = attr.value().trim();
+                let is_unprefixed = attr.namespace().is_none();
+                let is_xlink = attr.namespace() == Some(XLINK_NS);
                 if !val.is_empty() {
                     if let Some(fragment) = val.strip_prefix('#') {
-                        if !fragment.is_empty() && refs.href.is_none() {
+                        // Mirror `usvg`: only unprefixed `href` and `xlink:href` resolve, and
+                        // unprefixed `href` takes precedence regardless of attribute order.
+                        if !fragment.is_empty() && (is_unprefixed || (is_xlink && !href_unprefixed))
+                        {
                             refs.href = Some(fragment.to_owned());
+                            if is_unprefixed {
+                                href_unprefixed = true;
+                            }
                         }
                     } else if matches!(tag, "image" | "feImage") && is_data_uri(val) {
                         // Allowed `data:` image URI; bounded by `held_image`.
@@ -124,16 +134,15 @@ pub(crate) fn check(
                     }
                 }
             } else if name == "style" {
+                let svg_ns = is_usvg_attr_ns(attr.namespace());
                 for css_ref in scan_declarations(attr.value()) {
                     if css_ref.url.is_empty() {
                         continue;
                     }
                     if let Some(fragment) = css_ref.url.strip_prefix('#') {
-                        if !fragment.is_empty() {
-                            refs.record_property(
-                                css_ref.property.as_deref().unwrap_or(""),
-                                fragment,
-                            );
+                        if svg_ns && !fragment.is_empty() {
+                            style_attr_refs
+                                .push((css_ref.property.unwrap_or_default(), fragment.to_owned()));
                         }
                     } else {
                         warnings.push(SvgWarning::ExternalReference {
@@ -143,12 +152,13 @@ pub(crate) fn check(
                     }
                 }
             } else if is_url_presentation_attr(name) {
+                let svg_ns = is_usvg_attr_ns(attr.namespace());
                 for url in scan_value(attr.value()) {
                     if url.is_empty() {
                         continue;
                     }
                     if let Some(fragment) = url.strip_prefix('#') {
-                        if !fragment.is_empty() {
+                        if svg_ns && !fragment.is_empty() {
                             refs.record_property(name, fragment);
                         }
                     } else {
@@ -159,6 +169,10 @@ pub(crate) fn check(
                     }
                 }
             }
+        }
+        // Inline `style="..."` overrides presentation attributes in `usvg` regardless of order.
+        for (prop, fragment) in style_attr_refs {
+            refs.record_property(&prop, &fragment);
         }
 
         if strip_this {
@@ -294,22 +308,28 @@ pub(crate) fn strip_xml(xml: &roxmltree::Document, report: &RefReport) -> String
                 out.push('<');
                 out.push_str(&qname);
 
-                // Emit namespace declarations newly introduced on this element.
-                let parent_ns: Vec<_> = node
-                    .parent_element()
-                    .map(|p| p.namespaces().collect())
-                    .unwrap_or_default();
+                // Emit active namespace bindings newly introduced or shadowed on this element.
+                let mut active_ns: Vec<(Option<&str>, &str)> = Vec::new();
                 for ns in node.namespaces() {
                     if ns.name() == Some("xml") {
                         continue;
                     }
-                    let inherited = parent_ns
-                        .iter()
-                        .any(|p| p.name() == ns.name() && p.uri() == ns.uri());
+                    if let Some(existing) = active_ns.iter_mut().find(|(p, _)| *p == ns.name()) {
+                        existing.1 = ns.uri();
+                    } else {
+                        active_ns.push((ns.name(), ns.uri()));
+                    }
+                }
+                let parent = node.parent_element();
+                for (prefix, uri) in active_ns {
+                    let inherited = parent
+                        .as_ref()
+                        .and_then(|p| p.lookup_namespace_uri(prefix))
+                        .is_some_and(|parent_uri| parent_uri == uri);
                     if inherited {
                         continue;
                     }
-                    match ns.name() {
+                    match prefix {
                         Some(prefix) => {
                             out.push_str(" xmlns:");
                             out.push_str(prefix);
@@ -317,7 +337,7 @@ pub(crate) fn strip_xml(xml: &roxmltree::Document, report: &RefReport) -> String
                         None => out.push_str(" xmlns"),
                     }
                     out.push_str("=\"");
-                    escape_xml(&mut out, ns.uri());
+                    escape_xml(&mut out, uri);
                     out.push('"');
                 }
 
@@ -483,6 +503,15 @@ impl StyleRefs {
             _ => {}
         }
     }
+}
+
+const SVG_NS: &str = "http://www.w3.org/2000/svg";
+const XLINK_NS: &str = "http://www.w3.org/1999/xlink";
+const XML_NS: &str = "http://www.w3.org/XML/1998/namespace";
+
+/// Whether `usvg` reads attributes in namespace `ns` (`svgtree/parse.rs`).
+fn is_usvg_attr_ns(ns: Option<&str>) -> bool {
+    matches!(ns, None | Some(SVG_NS) | Some(XLINK_NS) | Some(XML_NS))
 }
 
 fn is_data_uri(val: &str) -> bool {

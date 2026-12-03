@@ -1499,3 +1499,132 @@ fn ordinary_same_document_references_and_data_png_still_work() {
         assert!(fill_colors(&out.pdf).contains(&MARK_COLOR));
     }
 }
+
+// ---------------------------------------------------------------------------
+// 9. Second-pass adversarial regressions (namespace shadowing, integration points, bad URLs)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn foreign_namespace_or_xlink_href_cannot_shadow_use_bomb() {
+    // 2,000 segments × 1,100 uses = 2.2M > 2M, hidden behind a foreign-namespace or xlink:href
+    // attribute that `usvg` ignores in favour of unprefixed `href`.
+    let path = "l1 1".repeat(2_000);
+    for (label, use_tag) in [
+        (
+            "foreign-first",
+            "<use xmlns:f='urn:foreign' f:href='#safe' href='#bomb'/>",
+        ),
+        ("xlink-first", "<use xlink:href='#safe' href='#bomb'/>"),
+    ] {
+        let uses = use_tag.repeat(1_100);
+        let svg = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' xmlns:xlink='http://www.w3.org/1999/xlink' \
+                  width='20' height='20'>\
+               <defs>\
+                 <rect id='safe' width='1' height='1'/>\
+                 <path id='bomb' d='M0 0{path}' fill='none' stroke='#1F4E9C'/>\
+               </defs>\
+               {uses}<rect width='20' height='20' fill='#1F4E9C'/></svg>"
+        );
+        let mut opts = RenderOptions::default();
+        opts.assets
+            .files
+            .insert("shadow.svg".into(), svg.into_bytes());
+        let out = render(&format!("<img src='shadow.svg'>{MARK}"), &opts).unwrap();
+        assert!(
+            out.warnings
+                .iter()
+                .any(|w| w.contains("max_svg_path_segments")),
+            "{label}: expected max_svg_path_segments warning, got {:?}",
+            out.warnings
+        );
+        let colors = fill_colors(&out.pdf);
+        assert!(
+            !colors.contains(&SAFE_COLOR),
+            "{label}: bomb must be refused"
+        );
+        assert!(colors.contains(&MARK_COLOR));
+    }
+}
+
+#[test]
+fn foreign_namespace_presentation_attr_cannot_shadow_pattern_bomb() {
+    let pat_path = "l1 0".repeat(2_000);
+    let rects =
+        "<rect width='5' height='5' fill='url(#pat)' xmlns:f='urn:foreign' f:fill='url(#safe)'/>"
+            .repeat(1_100);
+    let svg = format!(
+        "<svg xmlns='http://www.w3.org/2000/svg' width='20' height='20'>\
+           <defs>\
+             <pattern id='safe' width='2' height='2'><rect width='2' height='2'/></pattern>\
+             <pattern id='pat' width='10' height='10' patternUnits='userSpaceOnUse'>\
+               <path d='M0 0{pat_path}' stroke='black'/></pattern>\
+           </defs>\
+           {rects}<rect width='20' height='20' fill='#1F4E9C'/></svg>"
+    );
+    let mut opts = RenderOptions::default();
+    opts.assets
+        .files
+        .insert("pat-shadow.svg".into(), svg.into_bytes());
+    let out = render(&format!("<img src='pat-shadow.svg'>{MARK}"), &opts).unwrap();
+    assert!(
+        out.warnings
+            .iter()
+            .any(|w| w.contains("max_svg_path_segments")),
+        "expected max_svg_path_segments warning, got {:?}",
+        out.warnings
+    );
+    let colors = fill_colors(&out.pdf);
+    assert!(!colors.contains(&SAFE_COLOR));
+    assert!(colors.contains(&MARK_COLOR));
+}
+
+#[test]
+fn svg_desc_mathml_integration_point_cannot_leak_to_host() {
+    let server = ProbeServer::start();
+    let opts = server.allow_options();
+    let leak_css = format!("http://127.0.0.1:{}/math-leak.css", server.port);
+    let html = format!(
+        "<!doctype html><html><head><style>\
+           body:has(.math-marker) #probe {{ background: #DD2211; }}\
+           #probe {{ width: 10px; height: 10px; }}\
+         </style></head><body>\
+           <svg width='20' height='20'>\
+             <desc><math><mtext>\
+               <link rel='stylesheet' href='{leak_css}'>\
+               <style>body {{ background: #DD2211 !important; }}</style>\
+               <span class='math-marker'>x</span>\
+             </mtext></math></desc>\
+             <rect width='20' height='20' fill='#1F4E9C'/>\
+           </svg>\
+           <div id='probe'></div>\
+           {MARK}\
+         </body></html>"
+    );
+    let out = render(&html, &opts).unwrap();
+    assert_eq!(server.hits(), 0, "mathml inside svg <desc> must not fetch");
+    let colors = fill_colors(&out.pdf);
+    assert!(
+        !colors.contains(&UNSAFE_COLOR),
+        "mathml inside svg <desc> must not style host or match :has()"
+    );
+    assert!(colors.contains(&SAFE_COLOR));
+    assert!(colors.contains(&MARK_COLOR));
+}
+
+#[test]
+fn malformed_unquoted_external_url_in_style_still_warns() {
+    let svg = "<svg xmlns='http://www.w3.org/2000/svg' width='20' height='20'>\
+                 <rect width='20' height='20' fill='url(http://example.invalid/a b.svg#p)'/>\
+               </svg>";
+    let mut opts = RenderOptions::default();
+    opts.assets
+        .files
+        .insert("badurl.svg".into(), svg.as_bytes().to_vec());
+    let out = render(&format!("<img src='badurl.svg'>{MARK}"), &opts).unwrap();
+    assert!(
+        !out.warnings.is_empty(),
+        "expected external reference warning for unquoted URL with space"
+    );
+    assert!(fill_colors(&out.pdf).contains(&MARK_COLOR));
+}

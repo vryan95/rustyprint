@@ -220,7 +220,13 @@ for scheme_spec in \
 
   run_svg_file_case "ext-pi-${sname}" \
     "<?xml version=\"1.0\"?><?xml-stylesheet type=\"text/css\" href=\"${base}.css\"?><svg xmlns=\"http://www.w3.org/2000/svg\" width=\"20\" height=\"20\"><rect width=\"20\" height=\"20\" fill=\"#1F4E9C\"/></svg>"
+
+  run_svg_file_case "ext-pres-url-${sname}" \
+    "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"40\" height=\"20\"><rect width=\"20\" height=\"20\" fill=\"url(${base}.svg#p)\" filter=\"url(${base}.svg#f)\"/><rect x=\"20\" width=\"20\" height=\"20\" fill=\"#1F4E9C\"/></svg>"
 done
+
+run_svg_file_case "file-foreign-object" \
+  "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"40\" height=\"20\"><foreignObject width=\"20\" height=\"20\"><div xmlns=\"http://www.w3.org/1999/xhtml\"><link rel=\"stylesheet\" href=\"http://127.0.0.1:${PORT}/fo-file.css\"/><img src=\"/tmp/svg-io-sentinel.png\"/></div></foreignObject><rect x=\"20\" width=\"20\" height=\"20\" fill=\"#1F4E9C\"/></svg>"
 
 echo "=== negative SVG cases (file references to sentinel)"
 for file_spec in \
@@ -252,5 +258,5 @@ if [ -s /tmp/listener.hits ]; then
   exit 1
 fi
 
-echo "ALL 33 STRACE SVG I/O CASES PASSED (0 network syscalls, 0 sentinel opens, 0 non-baseline file accesses, 0 listener hits)"
+echo "ALL 37 STRACE SVG I/O CASES PASSED (0 network syscalls, 0 sentinel opens, 0 non-baseline file accesses, 0 listener hits)"
 '

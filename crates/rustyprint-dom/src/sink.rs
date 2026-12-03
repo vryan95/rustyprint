@@ -163,19 +163,20 @@ impl TreeSink for Sink {
                 doc.detach(fo);
             }
         }
-        // HTML5 also treats SVG `<desc>` and `<title>` as HTML integration points. Detach any
-        // HTML-namespace element directly inside an SVG element so it cannot affect host walks.
+        // HTML5 treats SVG `<desc>` and `<title>` as HTML integration points (which can also enter
+        // MathML integration points). Detach any non-SVG element directly inside an SVG element so
+        // foreign subtrees cannot affect host walks.
         if self.has_svg.into_inner() {
             let mut to_detach = Vec::new();
             for index in 0..doc.nodes.len() {
                 let id = NodeId(index as u32);
-                let is_html_in_svg = doc.element(id).is_some_and(|e| e.name.ns == ns!(html))
+                let is_foreign_in_svg = doc.element(id).is_some_and(|e| e.name.ns != ns!(svg))
                     && doc
                         .node(id)
                         .parent
                         .and_then(|p| doc.element(p))
                         .is_some_and(|p| p.name.ns == ns!(svg));
-                if is_html_in_svg {
+                if is_foreign_in_svg {
                     to_detach.push(id);
                 }
             }
