@@ -664,57 +664,70 @@ fn references_and_mixed_case_names_are_kept() {
 }
 
 #[test]
-fn an_image_in_an_svg_element_loads_through_the_documents_loader() {
+fn an_image_in_an_svg_element_refuses_file_links_and_draws_data_urls() {
     // A 1 × 1 blue PNG.
     let data = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYPgPAAEDAQAIicLsAAAAAElFTkSuQmCC";
-    let items = paint(&format!(
-        "<svg width='150' height='50'>\
-         <image href='red.png' width='50' height='50' preserveAspectRatio='none'/>\
-         <image xlink:href='{data}' x='50' width='50' height='50' preserveAspectRatio='none'/>\
-         <image xlink:href='red.png' x='100' width='50' height='50'/>\
-         </svg>"
-    ));
-    // The drawing is shapes, and its images are the images themselves.
-    let held = images(&items);
-    assert_eq!(held.len(), 3);
-    assert_eq!((held[0].0.width, held[0].0.height), (10, 10));
-    assert_eq!((held[1].0.width, held[1].0.height), (1, 1));
-    assert!(Arc::ptr_eq(&held[0].0, &held[2].0), "decoded once");
-    let (image, _) = &pictures(&items)[0];
-    assert_eq!(rgba(image, 25.0, 25.0), RED);
-    assert_eq!(rgba(image, 75.0, 25.0), BLUE);
-    assert_eq!(rgba(image, 125.0, 25.0), RED);
-
-    // A file the loader does not have is not drawn, and is warned about.
-    let painted = paint_within(
-        "<svg width='100' height='50'><image href='/etc/hosts' width='50' height='50'/>\
-         <image href='missing.png' x='50' width='50' height='50'/></svg>",
+    let items = paint_within(
+        &format!(
+            "<svg width='150' height='50'>\
+             <image href='red.png' width='50' height='50' preserveAspectRatio='none'/>\
+             <image xlink:href='{data}' x='50' width='50' height='50' preserveAspectRatio='none'/>\
+             <image xlink:href='/etc/hosts' x='100' width='50' height='50'/>\
+             </svg>"
+        ),
         UNLIMITED,
     );
-    let (image, _) = &pictures(&painted.items)[0];
-    assert_eq!(rgba(image, 25.0, 25.0), CLEAR);
+    // File links never touch the document loader; only the embedded `data:` image draws.
+    assert_eq!(LOADS.get(), 0);
     assert_eq!(
-        painted.warnings,
+        items.warnings,
         [
-            "could not load image `/etc/hosts`",
-            "could not load image `missing.png`"
+            "an external or file reference in `<image>` (`red.png`) was not followed",
+            "an external or file reference in `<image>` (`/etc/hosts`) was not followed",
         ]
     );
+    let held = images(&items.items);
+    assert_eq!(held.len(), 1);
+    assert_eq!((held[0].0.width, held[0].0.height), (1, 1));
+    let (image, _) = &pictures(&items.items)[0];
+    assert_eq!(rgba(image, 25.0, 25.0), CLEAR);
+    assert_eq!(rgba(image, 75.0, 25.0), BLUE);
+    assert_eq!(rgba(image, 125.0, 25.0), CLEAR);
 }
 
 #[test]
-fn a_linked_file_is_loaded_once_for_a_document() {
-    let chart = |color: &str| {
+fn a_data_image_in_svg_elements_is_decoded_once_and_file_links_never_call_loader() {
+    let data = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYPgPAAEDAQAIicLsAAAAAElFTkSuQmCC";
+    let chart = |color: &str, href: &str| {
         format!(
             "<svg width='50' height='50'><rect width='5' height='5' fill='{color}'/>\
-             <image href='red.png' width='50' height='50'/></svg>"
+             <image href='{href}' width='50' height='50'/></svg>"
         )
     };
-    let items = paint(&[chart("#000001"), chart("#000002"), chart("#000003")].concat());
-    assert_eq!(LOADS.get(), 1);
+    let items = paint(
+        &[
+            chart("#000001", data),
+            chart("#000002", data),
+            chart("#000003", data),
+        ]
+        .concat(),
+    );
+    assert_eq!(LOADS.get(), 0);
     let held = images(&items);
     assert_eq!(held.len(), 3);
     assert!(Arc::ptr_eq(&held[0].0, &held[2].0), "decoded once");
+
+    let file_items = paint_within(
+        &[
+            chart("#000001", "red.png"),
+            chart("#000002", "red.png"),
+            chart("#000003", "red.png"),
+        ]
+        .concat(),
+        UNLIMITED,
+    );
+    assert_eq!(LOADS.get(), 0, "file hrefs inside SVG must not call loader");
+    assert!(images(&file_items.items).is_empty());
 }
 
 #[test]
@@ -738,15 +751,14 @@ fn names_and_text_that_xml_cannot_hold_are_left_out_and_the_rest_is_drawn() {
 
 #[test]
 fn escaped_characters_keep_their_meaning() {
-    // In an attribute: the name of the file is asked of the loader as it was written.
-    let items = paint(
+    // In an attribute: XML special characters round-trip through serialization.
+    let (image, _) = picture(
         "<svg width='50' height='50'>\
-         <image href='a&amp;b&lt;c&quot;]]&gt;.png' width='50' height='50'\
-          data-note='&amp;amp; &lt;tag&gt; &quot; ]]&gt;'/></svg>",
+          <defs><rect id='a&amp;b&lt;c&quot;]]&gt;' width='50' height='50' fill='#ff0000'/></defs>\
+          <use href='#a&amp;b&lt;c&quot;]]&gt;' data-note='&amp;amp; &lt;tag&gt; &quot; ]]&gt;'/>\
+         </svg>",
     );
-    assert_eq!(images(&items).len(), 1);
-    let (image, _) = &pictures(&items)[0];
-    assert_eq!(rgba(image, 25.0, 25.0), RED);
+    assert_eq!(rgba(&image, 25.0, 25.0), RED);
     // In text: see `text_of_a_drawing_is_text`.
 }
 
@@ -1121,10 +1133,11 @@ fn a_curve_is_filled_though_it_is_one_segment() {
 
 #[test]
 fn a_photo_in_an_svg_element_is_turned_as_its_file_says() {
-    let items = paint(
+    let turned_data = data_url("image/jpeg", TURNED);
+    let items = paint(&format!(
         "<svg width='100' height='100'>\
-         <image href='turned.jpg' x='10' y='20' width='40' height='20'/></svg>",
-    );
+         <image href='{turned_data}' x='10' y='20' width='40' height='20'/></svg>"
+    ));
     let turned: Vec<(u8, Rect)> = items
         .iter()
         .filter_map(|item| match item {

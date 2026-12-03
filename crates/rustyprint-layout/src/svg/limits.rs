@@ -19,6 +19,8 @@ pub(crate) struct SvgLimits {
     pub depth: usize,
     /// How many elements it has (`max_svg_elements`).
     pub elements: usize,
+    /// How many elements `<use>` expansion may instantiate (`max_svg_use_elements`).
+    pub use_elements: u64,
     /// How many path segments its shapes are made of (`max_svg_path_segments`).
     pub path_segments: u64,
 }
@@ -29,6 +31,7 @@ impl SvgLimits {
         bytes: 8 * 1024 * 1024,
         depth: 256,
         elements: 100_000,
+        use_elements: 100_000,
         path_segments: 2_000_000,
     };
 
@@ -46,8 +49,10 @@ impl SvgLimits {
             SvgLimit::Depth => self.depth,
             SvgLimit::Elements => self.elements,
             SvgLimit::Nodes => self.nodes(),
+            SvgLimit::UseElements => return Some(self.use_elements),
             SvgLimit::PathSegments => return Some(self.path_segments),
-            SvgLimit::EntityReferences
+            SvgLimit::EffectDepth
+            | SvgLimit::EntityReferences
             | SvgLimit::EntityBytes
             | SvgLimit::EntityNames
             | SvgLimit::StyleChecks
@@ -68,6 +73,7 @@ impl SvgLimits {
             bytes: self.bytes.saturating_sub(used.bytes),
             depth: self.depth.saturating_sub(used.depth),
             elements: self.elements.saturating_sub(used.elements),
+            use_elements: self.use_elements.saturating_sub(used.use_elements),
             path_segments: self.path_segments.saturating_sub(used.path_segments),
         }
     }
@@ -85,6 +91,7 @@ pub(crate) struct SvgUsage {
     pub bytes: usize,
     pub depth: usize,
     pub elements: usize,
+    pub use_elements: u64,
     pub path_segments: u64,
 }
 
@@ -95,10 +102,15 @@ impl SvgUsage {
             bytes: self.bytes.saturating_add(other.bytes),
             depth: self.depth.saturating_add(other.depth),
             elements: self.elements.saturating_add(other.elements),
+            use_elements: self.use_elements.saturating_add(other.use_elements),
             path_segments: self.path_segments.saturating_add(other.path_segments),
         }
     }
 }
+
+/// How deeply linked resource definitions (`<mask>`, `<clipPath>`, `<pattern>`, `<filter>`,
+/// `<marker>`) may chain into one another.
+pub(crate) const MAX_EFFECT_CHAIN_DEPTH: usize = 8;
 
 /// The most references to internal entities one SVG may expand, counting the references
 /// inside entities each time they are expanded. Not an option: entities are rare in SVG
@@ -136,7 +148,11 @@ pub(crate) enum SvgLimit {
     Elements,
     /// The nodes the parser keeps, which [`SvgLimits::nodes`] sets from the elements.
     Nodes,
+    /// Elements instantiated by `<use>` expansion (`max_svg_use_elements`).
+    UseElements,
     PathSegments,
+    /// Linked `<mask>`, `<clipPath>`, `<pattern>`, `<filter>`, or `<marker>` chain depth.
+    EffectDepth,
     EntityReferences,
     EntityBytes,
     EntityNames,

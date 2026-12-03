@@ -102,8 +102,15 @@ impl SvgLimit {
                 "the SVG has more nodes (elements, text and comments) than the limit of {max}, \
                  set by `max_svg_elements`"
             ),
+            Self::UseElements => format!(
+                "the SVG expands `<use>` elements past the limit `max_svg_use_elements` of {max}"
+            ),
             Self::PathSegments => format!(
                 "the SVG has more path segments than the limit `max_svg_path_segments` of {max}"
+            ),
+            Self::EffectDepth => format!(
+                "the SVG chains linked masks, clip paths, patterns, filters or markers deeper \
+                 than the limit of {max}"
             ),
             Self::EntityReferences => {
                 format!("the SVG's entities expand to more references than the limit of {max}")
@@ -136,8 +143,68 @@ impl SvgLimit {
     }
 }
 
+/// Where an external or file reference appeared inside an SVG.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum ExternalRefKind {
+    StylesheetPi,
+    ImageHref,
+    FeImageHref,
+    UseHref,
+    LinkHref,
+    ElementHref,
+    StyleUrl,
+    StyleImport,
+    FontFaceSource,
+    PresentationUrl,
+}
+
+impl ExternalRefKind {
+    fn describe(self) -> &'static str {
+        match self {
+            Self::StylesheetPi => "an `<?xml-stylesheet?>` processing instruction",
+            Self::ImageHref => "`<image>`",
+            Self::FeImageHref => "`<feImage>`",
+            Self::UseHref => "`<use>`",
+            Self::LinkHref => "`<a>`",
+            Self::ElementHref => "an SVG `href` attribute",
+            Self::StyleUrl => "an SVG style `url()`",
+            Self::StyleImport => "an SVG `@import` rule",
+            Self::FontFaceSource => "an SVG `@font-face` font source",
+            Self::PresentationUrl => "an SVG presentation attribute `url()`",
+        }
+    }
+}
+
+/// Which SVG resource or element formed a reference cycle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum CyclicRefKind {
+    Use,
+    Pattern,
+    Mask,
+    ClipPath,
+    Filter,
+    LinearGradient,
+    RadialGradient,
+    Marker,
+}
+
+impl CyclicRefKind {
+    fn tag(self) -> &'static str {
+        match self {
+            Self::Use => "use",
+            Self::Pattern => "pattern",
+            Self::Mask => "mask",
+            Self::ClipPath => "clipPath",
+            Self::Filter => "filter",
+            Self::LinearGradient => "linearGradient",
+            Self::RadialGradient => "radialGradient",
+            Self::Marker => "marker",
+        }
+    }
+}
+
 /// What was left out of an SVG that is drawn, or why one was left blank.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) enum SvgWarning {
     /// The SVGs of the document draw more path segments and glyphs than [`MAX_SHAPES`], and
     /// this one was left blank.
@@ -162,6 +229,19 @@ pub(crate) enum SvgWarning {
     /// The SVG names an external document type definition other than SVG's own, which is
     /// never read; the SVG is drawn without it.
     ExternalDtdNotRead { system_id: String },
+    /// An external or file reference inside an SVG was refused and not followed.
+    ExternalReference {
+        kind: ExternalRefKind,
+        target: String,
+    },
+    /// A same-document reference formed a cycle and was ignored.
+    CyclicReference { kind: CyclicRefKind, id: String },
+    /// A `<script>` element inside an SVG was ignored.
+    ScriptIgnored,
+    /// An `on*` event handler attribute inside an SVG was ignored.
+    EventHandlerIgnored { attribute: String },
+    /// A `<foreignObject>` element inside an SVG was not drawn.
+    ForeignObjectIgnored,
 }
 
 impl fmt::Display for SvgWarning {
@@ -201,6 +281,24 @@ impl fmt::Display for SvgWarning {
                 "an SVG names the external document type definition `{system_id}`, which was \
                  not read"
             ),
+            Self::ExternalReference { kind, target } => write!(
+                f,
+                "an external or file reference in {} (`{target}`) was not followed",
+                kind.describe()
+            ),
+            Self::CyclicReference { kind, id } => write!(
+                f,
+                "a `<{}>` reference to `#{id}` forms a cycle and was ignored",
+                kind.tag()
+            ),
+            Self::ScriptIgnored => f.write_str("a `<script>` element in an SVG was ignored"),
+            Self::EventHandlerIgnored { attribute } => write!(
+                f,
+                "an event handler attribute `{attribute}` in an SVG was ignored"
+            ),
+            Self::ForeignObjectIgnored => {
+                f.write_str("a `<foreignObject>` element in an SVG was not drawn")
+            }
         }
     }
 }

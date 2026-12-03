@@ -1105,6 +1105,32 @@ fn self_and_mutual_marker_references_terminate_with_warning() {
     assert!(fill_colors(&out.pdf).contains(&MARK_COLOR));
 }
 
+#[test]
+fn deep_linked_effect_chain_is_refused_before_conversion() {
+    let mut defs = String::from("<mask id='m0'><rect width='20' height='20' fill='white'/></mask>");
+    for i in 1..=10 {
+        defs.push_str(&format!(
+            "<mask id='m{i}' mask='url(#m{})'><rect width='20' height='20' fill='white'/></mask>",
+            i - 1
+        ));
+    }
+    let svg = format!(
+        "<svg xmlns='http://www.w3.org/2000/svg' width='20' height='20'>\
+           <defs>{defs}</defs><rect width='20' height='20' fill='#1F4E9C' mask='url(#m10)'/></svg>"
+    );
+    let mut o = RenderOptions::default();
+    o.assets.files.insert("chain.svg".into(), svg.into_bytes());
+    let out = render(&format!("<img src='chain.svg'>{MARK}"), &o).unwrap();
+    assert!(
+        out.warnings.iter().any(|w| w.contains("chains linked")),
+        "expected effect chain depth warning, got {:?}",
+        out.warnings
+    );
+    let colors = fill_colors(&out.pdf);
+    assert!(!colors.contains(&SAFE_COLOR));
+    assert!(colors.contains(&MARK_COLOR));
+}
+
 // ---------------------------------------------------------------------------
 // 5. Path-segment limit after <use>, <marker>, and <pattern> repetition
 // ---------------------------------------------------------------------------

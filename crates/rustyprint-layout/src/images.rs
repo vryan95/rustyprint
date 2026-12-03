@@ -497,8 +497,6 @@ pub struct Images<'a> {
     svg_file_pictures: RefCell<HashMap<FileKey, Option<Arc<SvgPicture>>>>,
     /// The pictures of `<svg>` elements, by their markup.
     svgs: RefCell<HashMap<String, Option<Arc<SvgPicture>>>>,
-    /// The files that images inside `<svg>` elements link to, by URL, each loaded once.
-    svg_files: RefCell<HashMap<String, Option<Arc<Vec<u8>>>>>,
     /// The images inside `<svg>` elements, decoded once for each file.
     svg_images: RefCell<HashMap<FileKey, Option<Arc<Image>>>>,
     /// The fonts given to SVGs so far.
@@ -534,7 +532,6 @@ impl<'a> Images<'a> {
             svg_file_urls: RefCell::new(HashMap::new()),
             svg_file_pictures: RefCell::new(HashMap::new()),
             svgs: RefCell::new(HashMap::new()),
-            svg_files: RefCell::new(HashMap::new()),
             svg_images: RefCell::new(HashMap::new()),
             svg_fonts: crate::svg::Fonts::default(),
             svg_pixels: Arc::new(PixelBudget::new(u64::MAX)),
@@ -811,13 +808,12 @@ impl<'a> Images<'a> {
     }
 
     /// The picture of an `<svg>` element with `style`, written out as the SVG file
-    /// `markup`, whose images link to `files`. Elements with the same markup share one
-    /// picture. `None` with a warning if it cannot be drawn.
+    /// `markup`. Elements with the same markup share one picture. `None` with a warning if
+    /// it cannot be drawn.
     pub(crate) fn svg_element(
         &self,
         markup: &str,
         style: &Arc<ComputedValues>,
-        files: HashMap<String, Arc<Vec<u8>>>,
     ) -> Option<Arc<SvgPicture>> {
         if let Some(drawn) = self.svgs.borrow().get(markup) {
             return drawn.clone();
@@ -825,7 +821,6 @@ impl<'a> Images<'a> {
         rustyprint_dom::budget::check_deadline();
         let resources = crate::svg::Resources {
             style: Some(style.clone()),
-            files,
             fonts: self.svg_fonts.clone(),
         };
         let parsed = crate::svg::parse_within(
@@ -883,32 +878,6 @@ impl<'a> Images<'a> {
         };
         self.svg_images.borrow_mut().insert(key, image.clone());
         image
-    }
-
-    /// The bytes of the image file at `url`, for an image inside an `<svg>` element, loaded
-    /// once however many elements link to it. `None` with a warning if it cannot be loaded
-    /// or has more pixels than allowed.
-    pub(crate) fn file(&self, url: &str) -> Option<Arc<Vec<u8>>> {
-        if let Some(known) = self.svg_files.borrow().get(url) {
-            return known.clone();
-        }
-        let file = match self.load_image_file(url) {
-            None => {
-                self.warn(format!("could not load image `{url}`"));
-                None
-            }
-            Some(ImageFile::SvgOverLimit) => {
-                self.warn_svg_over_limit(url);
-                None
-            }
-            Some(ImageFile::Bytes(bytes)) => {
-                (!self.too_large(url, &bytes)).then(|| Arc::new(bytes))
-            }
-        };
-        self.svg_files
-            .borrow_mut()
-            .insert(url.to_owned(), file.clone());
-        file
     }
 
     /// Whether the image in `bytes` has more pixels than allowed, which is warned about.

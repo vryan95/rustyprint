@@ -12,6 +12,7 @@ mod error;
 mod fonts;
 mod guard;
 mod limits;
+mod refs;
 mod segments;
 mod sniff;
 mod style;
@@ -57,8 +58,6 @@ pub(crate) struct Resources {
     /// The style whose fonts the text is drawn in: its `@font-face` rules and its
     /// fallbacks. Without one, as for an SVG file, text uses the bundled fonts.
     pub style: Option<Arc<ComputedValues>>,
-    /// The files that `<image>` elements link to, already loaded, by the URL as written.
-    pub files: HashMap<String, Arc<Vec<u8>>>,
     /// The fonts given to the document's SVGs so far.
     pub fonts: Fonts,
 }
@@ -266,7 +265,8 @@ fn held_svg(
         ..left
     };
     let checked = guard::read(bytes, &anywhere).map_err(full)?;
-    let mut usage = guard::check_tree(&checked.xml, &anywhere).map_err(full)?;
+    let report = guard::check_tree_full(&checked.xml, &anywhere).map_err(full)?;
+    let mut usage = report.usage;
     usage.bytes = bytes.len();
     let at = used.depth;
     let depth = usage.depth;
@@ -285,8 +285,9 @@ fn held_svg(
         warn(too_deep(limits.depth));
         return Ok(None);
     }
-    // What its checks left out, such as an external document type definition.
+    // What its checks left out, such as an external document type definition or reference.
     checked.warnings.into_iter().for_each(warn);
+    report.warnings.into_iter().for_each(warn);
     let Some((reached, too_deep_before)) = nest.lock().ok().map(|mut nest| {
         nest.used = used.and(&usage);
         let reached = std::mem::replace(&mut nest.reached, at.saturating_add(depth));
@@ -294,9 +295,12 @@ fn held_svg(
     }) else {
         return Ok(None);
     };
-    // Read again by the SVG library, which is bounded now that the text has passed the
-    // same checks; the images it holds come back through the same resolver.
-    let tree = usvg::Tree::from_data_nested(bytes, options);
+    let tree = convert_xml(
+        &checked.xml,
+        report.stripped_xml.as_deref(),
+        &limits,
+        options,
+    );
     let Ok(mut nest) = nest.lock() else {
         return Ok(None);
     };
@@ -378,15 +382,13 @@ pub(crate) fn parse_document(
     let Checked {
         text,
         xml,
-        warnings: checked_warnings,
+        warnings: mut checked_warnings,
     } = checked;
-    let mut usage = guard::check_tree(&xml, limits)?;
+    let report = guard::check_tree_full(&xml, limits)?;
+    let mut usage = report.usage;
     usage.bytes = text.len();
-    let Resources {
-        style,
-        files,
-        fonts,
-    } = resources;
+    checked_warnings.extend(report.warnings);
+    let Resources { style, fonts } = resources;
     let warnings: Arc<Mutex<Vec<SvgWarning>>> = Arc::new(Mutex::new(checked_warnings));
     let nest = Arc::new(Mutex::new(Nest {
         limits: *limits,
@@ -396,24 +398,19 @@ pub(crate) fn parse_document(
         reached: usage.depth,
         too_deep: 0,
     }));
-    let resolve = {
+    let data = {
         let warnings = warnings.clone();
-        Arc::new(
-            move |mime: &str, bytes: Arc<Vec<u8>>, options: &usvg::Options| {
-                held_image(&nest, &warnings, mime, bytes, options)
-            },
-        )
+        move |mime: &str, bytes: Arc<Vec<u8>>, options: &usvg::Options| {
+            held_image(&nest, &warnings, mime, bytes, options)
+        }
     };
-    let data = resolve.clone();
     let options = usvg::Options {
         image_href_resolver: usvg::ImageHrefResolver {
             // An image held in the SVG, or in an SVG it holds, is under the limit on any
             // image, and an SVG it holds under the same limits as the SVG itself.
-            resolve_data: Box::new(move |mime, bytes, options| data(mime, bytes, options)),
-            // The kind of file is read from its bytes.
-            resolve_string: Box::new(move |href, options| {
-                resolve("text/plain", files.get(href)?.clone(), options)
-            }),
+            resolve_data: Box::new(data),
+            // References inside SVG resolve only to same-document fragments and `data:` URIs.
+            resolve_string: Box::new(|_, _| None),
         },
         fontdb: fonts.database(),
         font_resolver: font_resolver(
@@ -423,6 +420,8 @@ pub(crate) fn parse_document(
         // The font of text that names none, as for page text.
         font_family: "serif".into(),
         font_size: MEDIUM_FONT_SIZE,
+        max_depth: u32::try_from(limits.depth.saturating_mul(2).saturating_add(4))
+            .unwrap_or(u32::MAX),
         ..usvg::Options::default()
     };
     // One that would be read into more shapes than a document may draw is not read at
@@ -439,7 +438,7 @@ pub(crate) fn parse_document(
             fit(blank_xml.root_element()),
         )
     } else {
-        let tree = usvg::Tree::from_xmltree(&xml, &options)?;
+        let tree = convert_xml(&xml, report.stripped_xml.as_deref(), limits, &options)?;
         (
             tree,
             shape_only(xml.root_element()),
@@ -460,6 +459,27 @@ pub(crate) fn parse_document(
         fit,
         warnings,
     })
+}
+
+/// Converts `xml` (or its sanitized replacement `stripped`, when present) with `usvg`.
+fn convert_xml(
+    xml: &usvg::roxmltree::Document,
+    stripped: Option<&str>,
+    limits: &SvgLimits,
+    options: &usvg::Options,
+) -> Result<usvg::Tree, SvgError> {
+    match stripped {
+        Some(clean) => {
+            let parse_opts = usvg::roxmltree::ParsingOptions {
+                allow_dtd: false,
+                nodes_limit: u32::try_from(limits.nodes()).unwrap_or(u32::MAX),
+                entity_resolver: None,
+            };
+            let clean_xml = usvg::roxmltree::Document::parse_with_options(clean, parse_opts)?;
+            Ok(usvg::Tree::from_xmltree(&clean_xml, options)?)
+        }
+        None => Ok(usvg::Tree::from_xmltree(xml, options)?),
+    }
 }
 
 /// The outermost element of the SVG `text` without its content.
@@ -1444,21 +1464,15 @@ mod root_alone_tests {
     use super::*;
     use crate::images::Images;
 
-    /// An SVG of 40 by 30 whose `<use>` elements repeat a path far more than [`MAX_SHAPES`]
-    /// times, after `prolog` and with `first` as its first child.
+    /// An SVG of 40 by 30 whose `<use>` elements repeat text far more than [`MAX_SHAPES`]
+    /// characters while staying within `max_svg_use_elements` and `max_svg_path_segments`,
+    /// after `prolog` and with `first` as its first child.
     fn too_many(prolog: &str, first: &str) -> String {
-        let path = format!("<path id='p' d='{}'/>", "M0 0 ".repeat(100));
-        let mut defs = format!("<g id='g0'>{path}</g>");
-        for level in 1..=6 {
-            defs.push_str(&format!("<g id='g{level}'>"));
-            for _ in 0..10 {
-                defs.push_str(&format!("<use href='#g{}'/>", level - 1));
-            }
-            defs.push_str("</g>");
-        }
+        let text = "a".repeat(1_000);
+        let uses = "<use href='#t'/>".repeat(5_000);
         format!(
             "{prolog}<svg xmlns='http://www.w3.org/2000/svg' width='40' height='30'>\
-             {first}<defs>{defs}</defs><use href='#g6'/></svg>"
+             {first}<defs><text id='t'>{text}</text></defs>{uses}</svg>"
         )
     }
 

@@ -6,7 +6,6 @@
 //! `style` attributes and presentation attributes, so each element is written with that
 //! style in place of its own presentation attributes.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use rustyprint_css::cascade::Styles;
@@ -17,7 +16,7 @@ use rustyprint_css::properties::{ComputedValues, LonghandId, Property};
 use rustyprint_dom::{Document, Element, NodeData, NodeId, local_name, ns};
 
 use crate::images::Images;
-use crate::svg::{SvgError, SvgLimit, SvgPicture};
+use crate::svg::{SvgError, SvgLimit, SvgPicture, SvgWarning};
 
 /// The properties an SVG element is written with, which are also the presentation
 /// attributes and `style` declarations it is written without, each with the way its
@@ -71,15 +70,20 @@ pub(crate) fn picture(
     let mut writer = Writer {
         document,
         styles,
-        images,
         out: String::new(),
-        files: HashMap::new(),
         empty: false,
         initial: ComputedValues::initial(),
         max_bytes: images.svg_limits().bytes,
         over: false,
+        warnings: Vec::new(),
     };
+    if document.has_svg_foreign_object(node) {
+        writer.warn(SvgWarning::ForeignObjectIgnored);
+    }
     writer.element(node, None);
+    for warning in writer.warnings {
+        images.warn(warning.to_string());
+    }
     if writer.over {
         let error = SvgError::LimitExceeded {
             limit: SvgLimit::Bytes,
@@ -92,17 +96,14 @@ pub(crate) fn picture(
     if writer.empty {
         return None;
     }
-    images.svg_element(&writer.out, style, writer.files)
+    images.svg_element(&writer.out, style)
 }
 
 /// Writes an `<svg>` element and its descendants as an SVG file.
 struct Writer<'a> {
     document: &'a Document,
     styles: &'a Styles,
-    images: &'a Images<'a>,
     out: String,
-    /// The files that `<image>` elements link to.
-    files: HashMap<String, Arc<Vec<u8>>>,
     /// Whether the outermost element has no width or no height.
     empty: bool,
     /// The values of properties that do not inherit, where an element does not set them.
@@ -111,9 +112,17 @@ struct Writer<'a> {
     max_bytes: usize,
     /// Whether the file has grown past `max_bytes`, which stops the writing.
     over: bool,
+    /// Warnings for stripped elements or attributes such as `<script>`, `on*`, or `<foreignObject>`.
+    warnings: Vec<SvgWarning>,
 }
 
 impl Writer<'_> {
+    fn warn(&mut self, warning: SvgWarning) {
+        if !self.warnings.contains(&warning) {
+            self.warnings.push(warning);
+        }
+    }
+
     /// Writes an element inside the element whose style is `parent`, or the outermost
     /// `<svg>` without one.
     fn element(&mut self, node: NodeId, parent: Option<&ComputedValues>) {
@@ -124,7 +133,15 @@ impl Writer<'_> {
             return;
         };
         // Content of other namespaces, such as HTML in a `<foreignObject>`, is not drawn.
-        if element.name.ns != ns!(svg) || element.name.local == local_name!("script") {
+        if element.name.ns != ns!(svg) {
+            return;
+        }
+        if element.name.local == local_name!("script") {
+            self.warn(SvgWarning::ScriptIgnored);
+            return;
+        }
+        if element.name.local == local_name!("foreignObject") {
+            self.warn(SvgWarning::ForeignObjectIgnored);
             return;
         }
         let name = &*element.name.local;
@@ -161,6 +178,13 @@ impl Writer<'_> {
             if !is_xml_name(local) {
                 continue;
             }
+            // Event handler attributes (`on*`) are inert and never copied into SVG markup.
+            if prefix.is_empty() && is_event_handler(local) {
+                self.warn(SvgWarning::EventHandlerIgnored {
+                    attribute: local.to_owned(),
+                });
+                continue;
+            }
             if prefix.is_empty() && style.is_some() {
                 if is_written(local) {
                     continue;
@@ -172,9 +196,6 @@ impl Writer<'_> {
                     }
                     continue;
                 }
-            }
-            if local == "href" && matches!(name, "image" | "feImage") {
-                self.link(&attribute.value);
             }
             self.attribute(&format!("{prefix}{local}"), &attribute.value);
         }
@@ -271,21 +292,6 @@ impl Writer<'_> {
         self.attribute("height", &height.to_string());
     }
 
-    /// Loads the file an `<image>` links to through the document's loader. A data URL
-    /// holds its own file.
-    fn link(&mut self, url: &str) {
-        let url = url.trim();
-        let data = url
-            .get(..5)
-            .is_some_and(|scheme| scheme.eq_ignore_ascii_case("data:"));
-        if !data
-            && !self.files.contains_key(url)
-            && let Some(bytes) = self.images.file(url)
-        {
-            self.files.insert(url.to_owned(), bytes);
-        }
-    }
-
     fn attribute(&mut self, name: &str, value: &str) {
         if !self.room(name.len() + value.len()) {
             return;
@@ -296,6 +302,17 @@ impl Writer<'_> {
         escape(&mut self.out, value);
         self.out.push('"');
     }
+}
+
+/// Whether `name` is an `on*` event handler attribute.
+pub(super) fn is_event_handler(name: &str) -> bool {
+    name.len() > 2
+        && name
+            .get(..2)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("on"))
+        && name
+            .get(2..)
+            .is_some_and(|rest| rest.bytes().all(|b| b.is_ascii_alphabetic()))
 }
 
 /// The computed value of `width` and `height`.

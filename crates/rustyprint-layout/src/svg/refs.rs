@@ -1,0 +1,1222 @@
+//! Reference, script, event-handler, `<foreignObject>`, cycle, and `<use>` / `<marker>` /
+//! `<pattern>` expansion checks on a parsed SVG document, run before `usvg` converts it.
+
+use std::collections::{HashMap, HashSet};
+
+use resvg::usvg::roxmltree;
+use rustyprint_css::svg_urls::{CssRefKind, scan_declarations, scan_stylesheet, scan_value};
+
+use super::element::is_event_handler;
+use super::error::{CyclicRefKind, ExternalRefKind, SvgError, SvgWarning};
+use super::limits::{MAX_EFFECT_CHAIN_DEPTH, SvgLimit, SvgLimits};
+use super::segments;
+
+/// Result of checking references, scripts, `<foreignObject>`, cycles, and expansion bounds.
+pub(crate) struct RefReport {
+    pub warnings: Vec<SvgWarning>,
+    pub use_elements: u64,
+    pub expanded_segments: u64,
+    pub effective_depth: usize,
+    /// Element subtrees that must be omitted before `usvg` conversion (`<foreignObject>`,
+    /// `<script>`, external `<a>`, and cycle-closing `<use>`).
+    pub stripped_nodes: HashSet<roxmltree::NodeId>,
+    /// Whether any `on*` event-handler attribute was seen and must be omitted.
+    pub strip_event_handlers: bool,
+}
+
+impl RefReport {
+    /// Whether the XML needs to be re-serialized without stripped subtrees/attributes before
+    /// handing it to `usvg`.
+    pub(crate) fn needs_strip(&self) -> bool {
+        !self.stripped_nodes.is_empty() || self.strip_event_handlers
+    }
+}
+
+/// Checks all references, scripts, event handlers, `<foreignObject>` elements, cycles,
+/// `<use>` expansion, linked effect chain depth, and multiplied path segments.
+pub(crate) fn check(
+    xml: &roxmltree::Document,
+    bounds: &segments::Bounds,
+    limits: &SvgLimits,
+) -> Result<RefReport, SvgError> {
+    let mut warnings = WarningSet::default();
+    let mut stripped_nodes = HashSet::new();
+    let mut strip_event_handlers = false;
+    let mut id_map: HashMap<&str, roxmltree::Node> = HashMap::new();
+    let mut node_refs: HashMap<roxmltree::NodeId, ElementRefs> = HashMap::new();
+    let mut style_refs = StyleRefs::default();
+
+    // Pass 1: inspect PIs, elements, attributes, inline styles, and `<style>` blocks.
+    let mut skip_above_depth: Option<usize> = None;
+    for (visited, (node, depth)) in segments::walk(xml).enumerate() {
+        if visited % 4096 == 0 {
+            rustyprint_dom::budget::check_deadline();
+        }
+        if let Some(skip_depth) = skip_above_depth {
+            if depth > skip_depth {
+                continue;
+            }
+            skip_above_depth = None;
+        }
+        if node.is_pi() {
+            if let Some(pi) = node.pi()
+                && pi.target.eq_ignore_ascii_case("xml-stylesheet")
+            {
+                warnings.push(SvgWarning::ExternalReference {
+                    kind: ExternalRefKind::StylesheetPi,
+                    target: pi.value.unwrap_or("").trim().to_owned(),
+                });
+            }
+            continue;
+        }
+        if !node.is_element() {
+            continue;
+        }
+        let tag = node.tag_name().name();
+        if tag == "foreignObject" {
+            warnings.push(SvgWarning::ForeignObjectIgnored);
+            stripped_nodes.insert(node.id());
+            skip_above_depth = Some(depth);
+            continue;
+        }
+        if tag == "script" {
+            warnings.push(SvgWarning::ScriptIgnored);
+            stripped_nodes.insert(node.id());
+            skip_above_depth = Some(depth);
+            continue;
+        }
+
+        let mut refs = ElementRefs::default();
+        let mut strip_this = false;
+        for attr in node.attributes() {
+            let name = attr.name();
+            if is_event_handler(name) {
+                warnings.push(SvgWarning::EventHandlerIgnored {
+                    attribute: name.to_owned(),
+                });
+                strip_event_handlers = true;
+                continue;
+            }
+            if name == "href" {
+                let val = attr.value().trim();
+                if !val.is_empty() {
+                    if let Some(fragment) = val.strip_prefix('#') {
+                        if !fragment.is_empty() && refs.href.is_none() {
+                            refs.href = Some(fragment.to_owned());
+                        }
+                    } else if matches!(tag, "image" | "feImage") && is_data_uri(val) {
+                        // Allowed `data:` image URI; bounded by `held_image`.
+                    } else {
+                        let kind = match tag {
+                            "image" => ExternalRefKind::ImageHref,
+                            "feImage" => ExternalRefKind::FeImageHref,
+                            "use" => ExternalRefKind::UseHref,
+                            "a" => {
+                                strip_this = true;
+                                ExternalRefKind::LinkHref
+                            }
+                            _ => ExternalRefKind::ElementHref,
+                        };
+                        warnings.push(SvgWarning::ExternalReference {
+                            kind,
+                            target: val.to_owned(),
+                        });
+                    }
+                }
+            } else if name == "style" {
+                for css_ref in scan_declarations(attr.value()) {
+                    if css_ref.url.is_empty() {
+                        continue;
+                    }
+                    if let Some(fragment) = css_ref.url.strip_prefix('#') {
+                        if !fragment.is_empty() {
+                            refs.record_property(
+                                css_ref.property.as_deref().unwrap_or(""),
+                                fragment,
+                            );
+                        }
+                    } else {
+                        warnings.push(SvgWarning::ExternalReference {
+                            kind: ExternalRefKind::StyleUrl,
+                            target: css_ref.url,
+                        });
+                    }
+                }
+            } else if is_url_presentation_attr(name) {
+                for url in scan_value(attr.value()) {
+                    if url.is_empty() {
+                        continue;
+                    }
+                    if let Some(fragment) = url.strip_prefix('#') {
+                        if !fragment.is_empty() {
+                            refs.record_property(name, fragment);
+                        }
+                    } else {
+                        warnings.push(SvgWarning::ExternalReference {
+                            kind: ExternalRefKind::PresentationUrl,
+                            target: url,
+                        });
+                    }
+                }
+            }
+        }
+
+        if strip_this {
+            stripped_nodes.insert(node.id());
+            skip_above_depth = Some(depth);
+            continue;
+        }
+
+        if let Some(id) = node.attribute("id")
+            && !id.is_empty()
+        {
+            id_map.entry(id).or_insert(node);
+        }
+
+        if tag == "style" {
+            let css: String = node
+                .children()
+                .filter(roxmltree::Node::is_text)
+                .filter_map(|c| c.text())
+                .collect();
+            for css_ref in scan_stylesheet(&css) {
+                match css_ref.kind {
+                    CssRefKind::Import => {
+                        warnings.push(SvgWarning::ExternalReference {
+                            kind: ExternalRefKind::StyleImport,
+                            target: css_ref.url,
+                        });
+                    }
+                    CssRefKind::FontFace => {
+                        if !css_ref.url.is_empty() && !is_data_uri(&css_ref.url) {
+                            warnings.push(SvgWarning::ExternalReference {
+                                kind: ExternalRefKind::FontFaceSource,
+                                target: css_ref.url,
+                            });
+                        }
+                    }
+                    CssRefKind::Url => {
+                        if css_ref.url.is_empty() {
+                            continue;
+                        }
+                        if let Some(fragment) = css_ref.url.strip_prefix('#') {
+                            if !fragment.is_empty() {
+                                style_refs
+                                    .record(css_ref.property.as_deref().unwrap_or(""), fragment);
+                            }
+                        } else {
+                            warnings.push(SvgWarning::ExternalReference {
+                                kind: ExternalRefKind::StyleUrl,
+                                target: css_ref.url,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        if !refs.is_empty() {
+            node_refs.insert(node.id(), refs);
+        }
+    }
+
+    // Pass 2: `<use>` cycles, effective depth, and `max_svg_use_elements`.
+    let use_result = check_uses(
+        xml,
+        &id_map,
+        &node_refs,
+        &mut stripped_nodes,
+        limits,
+        &mut warnings,
+    )?;
+
+    // Pass 3: resource cycles (`pattern`, `mask`, `clipPath`, `filter`, gradients, `marker`)
+    // and linked effect chain depth.
+    let broken_resource_edges =
+        check_resource_cycles(xml, &id_map, &node_refs, &stripped_nodes, &mut warnings)?;
+
+    // Pass 4: expanded path-segment bound accounting for `<use>`, `<marker>`, and `<pattern>`.
+    let expanded_segments = check_expanded_segments(
+        xml,
+        bounds,
+        &id_map,
+        &node_refs,
+        &style_refs,
+        &stripped_nodes,
+        &broken_resource_edges,
+        limits,
+    )?;
+
+    Ok(RefReport {
+        warnings: warnings.into_vec(),
+        use_elements: use_result.use_created,
+        expanded_segments,
+        effective_depth: use_result.effective_depth,
+        stripped_nodes,
+        strip_event_handlers,
+    })
+}
+
+/// Serializes `xml` back into clean XML while omitting every element subtree in
+/// `report.stripped_nodes` and every `on*` event-handler attribute.
+pub(crate) fn strip_xml(xml: &roxmltree::Document, report: &RefReport) -> String {
+    enum Step<'a, 'input> {
+        Enter(roxmltree::Node<'a, 'input>),
+        Close(String),
+    }
+
+    let mut out = String::new();
+    let mut stack = vec![Step::Enter(xml.root_element())];
+    let mut steps = 0usize;
+
+    while let Some(step) = stack.pop() {
+        steps = steps.saturating_add(1);
+        if steps % 4096 == 0 {
+            rustyprint_dom::budget::check_deadline();
+        }
+        match step {
+            Step::Close(qname) => {
+                out.push_str("</");
+                out.push_str(&qname);
+                out.push('>');
+            }
+            Step::Enter(node) => {
+                if node.is_text() {
+                    if let Some(text) = node.text() {
+                        escape_xml(&mut out, text);
+                    }
+                    continue;
+                }
+                if !node.is_element() || report.stripped_nodes.contains(&node.id()) {
+                    continue;
+                }
+                let qname = element_qname(node);
+                out.push('<');
+                out.push_str(&qname);
+
+                // Emit namespace declarations newly introduced on this element.
+                let parent_ns: Vec<_> = node
+                    .parent_element()
+                    .map(|p| p.namespaces().collect())
+                    .unwrap_or_default();
+                for ns in node.namespaces() {
+                    if ns.name() == Some("xml") {
+                        continue;
+                    }
+                    let inherited = parent_ns
+                        .iter()
+                        .any(|p| p.name() == ns.name() && p.uri() == ns.uri());
+                    if inherited {
+                        continue;
+                    }
+                    match ns.name() {
+                        Some(prefix) => {
+                            out.push_str(" xmlns:");
+                            out.push_str(prefix);
+                        }
+                        None => out.push_str(" xmlns"),
+                    }
+                    out.push_str("=\"");
+                    escape_xml(&mut out, ns.uri());
+                    out.push('"');
+                }
+
+                // Emit attributes, dropping `on*` event handlers.
+                for attr in node.attributes() {
+                    if report.strip_event_handlers && is_event_handler(attr.name()) {
+                        continue;
+                    }
+                    out.push(' ');
+                    if let Some(ns_uri) = attr.namespace() {
+                        if ns_uri == "http://www.w3.org/XML/1998/namespace" {
+                            out.push_str("xml:");
+                        } else if let Some(prefix) = node
+                            .namespaces()
+                            .find(|ns| ns.uri() == ns_uri && ns.name().is_some())
+                            .and_then(|ns| ns.name())
+                        {
+                            out.push_str(prefix);
+                            out.push(':');
+                        }
+                    }
+                    out.push_str(attr.name());
+                    out.push_str("=\"");
+                    escape_xml(&mut out, attr.value());
+                    out.push('"');
+                }
+
+                if node.first_child().is_none() {
+                    out.push_str("/>");
+                } else {
+                    out.push('>');
+                    stack.push(Step::Close(qname));
+                    let children: Vec<_> = node.children().collect();
+                    for child in children.into_iter().rev() {
+                        stack.push(Step::Enter(child));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn element_qname(node: roxmltree::Node) -> String {
+    let local = node.tag_name().name();
+    if let Some(ns_uri) = node.tag_name().namespace() {
+        let namespaces: Vec<_> = node.namespaces().collect();
+        // If this namespace is the active default namespace on `node`, emit unprefixed.
+        let is_default = namespaces
+            .iter()
+            .rev()
+            .find(|ns| ns.name().is_none())
+            .is_some_and(|ns| ns.uri() == ns_uri);
+        if !is_default
+            && let Some(prefix) = namespaces
+                .iter()
+                .rev()
+                .find(|ns| ns.uri() == ns_uri && ns.name().is_some())
+                .and_then(|ns| ns.name())
+        {
+            return format!("{prefix}:{local}");
+        }
+    }
+    local.to_owned()
+}
+
+fn escape_xml(out: &mut String, text: &str) {
+    for c in text.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            c => out.push(c),
+        }
+    }
+}
+
+/// Deduplicated warning collector, preserving first-seen order.
+#[derive(Default)]
+struct WarningSet {
+    list: Vec<SvgWarning>,
+    seen: HashSet<SvgWarning>,
+}
+
+impl WarningSet {
+    fn push(&mut self, warning: SvgWarning) {
+        if self.seen.insert(warning.clone()) {
+            self.list.push(warning);
+        }
+    }
+
+    fn into_vec(self) -> Vec<SvgWarning> {
+        self.list
+    }
+}
+
+/// Same-document `#id` references on a single element.
+#[derive(Default)]
+struct ElementRefs {
+    href: Option<String>,
+    fill: Option<String>,
+    stroke: Option<String>,
+    clip_path: Option<String>,
+    mask: Option<String>,
+    filter: Option<String>,
+    marker: Option<String>,
+    marker_start: Option<String>,
+    marker_mid: Option<String>,
+    marker_end: Option<String>,
+}
+
+impl ElementRefs {
+    fn is_empty(&self) -> bool {
+        self.href.is_none()
+            && self.fill.is_none()
+            && self.stroke.is_none()
+            && self.clip_path.is_none()
+            && self.mask.is_none()
+            && self.filter.is_none()
+            && self.marker.is_none()
+            && self.marker_start.is_none()
+            && self.marker_mid.is_none()
+            && self.marker_end.is_none()
+    }
+
+    fn record_property(&mut self, property: &str, id: &str) {
+        match property {
+            "fill" => self.fill = Some(id.to_owned()),
+            "stroke" => self.stroke = Some(id.to_owned()),
+            "clip-path" => self.clip_path = Some(id.to_owned()),
+            "mask" => self.mask = Some(id.to_owned()),
+            "filter" => self.filter = Some(id.to_owned()),
+            "marker" => self.marker = Some(id.to_owned()),
+            "marker-start" => self.marker_start = Some(id.to_owned()),
+            "marker-mid" => self.marker_mid = Some(id.to_owned()),
+            "marker-end" => self.marker_end = Some(id.to_owned()),
+            _ => {}
+        }
+    }
+}
+
+/// Same-document `#id` references declared inside `<style>` stylesheets.
+#[derive(Default)]
+struct StyleRefs {
+    fill_or_stroke: HashSet<String>,
+    marker_single: HashSet<String>,
+    marker_mid: HashSet<String>,
+}
+
+impl StyleRefs {
+    fn record(&mut self, property: &str, id: &str) {
+        match property {
+            "fill" | "stroke" => {
+                self.fill_or_stroke.insert(id.to_owned());
+            }
+            "marker-start" | "marker-end" => {
+                self.marker_single.insert(id.to_owned());
+            }
+            "marker" | "marker-mid" => {
+                self.marker_mid.insert(id.to_owned());
+            }
+            _ => {}
+        }
+    }
+}
+
+fn is_data_uri(val: &str) -> bool {
+    val.get(..5)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("data:"))
+}
+
+fn is_url_presentation_attr(name: &str) -> bool {
+    matches!(
+        name,
+        "fill"
+            | "stroke"
+            | "clip-path"
+            | "mask"
+            | "filter"
+            | "marker"
+            | "marker-start"
+            | "marker-mid"
+            | "marker-end"
+            | "cursor"
+            | "color-profile"
+            | "background"
+            | "background-image"
+            | "list-style"
+            | "list-style-image"
+            | "border-image"
+            | "border-image-source"
+            | "content"
+            | "src"
+            | "mask-image"
+            | "offset-path"
+    )
+}
+
+fn over(limit: SvgLimit, max: impl TryInto<u64>) -> SvgError {
+    SvgError::LimitExceeded {
+        limit,
+        max: max.try_into().unwrap_or(u64::MAX),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pass 2: `<use>` cycles, effective depth, and `max_svg_use_elements`
+// ---------------------------------------------------------------------------
+
+struct UseCheckResult {
+    use_created: u64,
+    effective_depth: usize,
+}
+
+#[derive(Clone, Copy)]
+struct UseMetrics {
+    /// Total elements in this node's expanded subtree (including itself).
+    expanded_elements: u64,
+    /// Total elements instantiated by `<use>` inside this subtree.
+    use_created: u64,
+    /// Maximum height of this expanded subtree (1 for a leaf element).
+    height: usize,
+}
+
+fn check_uses<'a, 'input>(
+    xml: &'a roxmltree::Document<'input>,
+    id_map: &HashMap<&'a str, roxmltree::Node<'a, 'input>>,
+    node_refs: &HashMap<roxmltree::NodeId, ElementRefs>,
+    stripped_nodes: &mut HashSet<roxmltree::NodeId>,
+    limits: &SvgLimits,
+    warnings: &mut WarningSet,
+) -> Result<UseCheckResult, SvgError> {
+    struct Walker<'a, 'input, 'm> {
+        id_map: &'m HashMap<&'a str, roxmltree::Node<'a, 'input>>,
+        node_refs: &'m HashMap<roxmltree::NodeId, ElementRefs>,
+        stripped_nodes: &'m mut HashSet<roxmltree::NodeId>,
+        limits: &'m SvgLimits,
+        warnings: &'m mut WarningSet,
+        memo: HashMap<roxmltree::NodeId, UseMetrics>,
+        open: Vec<roxmltree::NodeId>,
+        steps: usize,
+    }
+
+    impl<'a, 'input> Walker<'a, 'input, '_> {
+        /// Returns `(metrics, hit_ancestor_cycle)`.
+        fn visit(
+            &mut self,
+            node: roxmltree::Node<'a, 'input>,
+            depth: usize,
+        ) -> Result<(UseMetrics, bool), SvgError> {
+            self.steps = self.steps.saturating_add(1);
+            if self.steps % 4096 == 0 {
+                rustyprint_dom::budget::check_deadline();
+            }
+            if depth > self.limits.depth {
+                return Err(over(SvgLimit::Depth, self.limits.depth));
+            }
+            if self.stripped_nodes.contains(&node.id()) {
+                return Ok((
+                    UseMetrics {
+                        expanded_elements: 0,
+                        use_created: 0,
+                        height: 0,
+                    },
+                    false,
+                ));
+            }
+            if let Some(&cached) = self.memo.get(&node.id()) {
+                if depth.saturating_sub(1).saturating_add(cached.height) > self.limits.depth {
+                    return Err(over(SvgLimit::Depth, self.limits.depth));
+                }
+                return Ok((cached, false));
+            }
+
+            self.open.push(node.id());
+            let mut expanded_elements = 1u64;
+            let mut use_created = 0u64;
+            let mut max_child_height = 0usize;
+            let mut hit_cycle = false;
+
+            if node.tag_name().name() == "use"
+                && let Some(href_id) = self
+                    .node_refs
+                    .get(&node.id())
+                    .and_then(|r| r.href.as_deref())
+                && let Some(&target) = self.id_map.get(href_id)
+                && !self.stripped_nodes.contains(&target.id())
+            {
+                if self.open.contains(&target.id()) {
+                    self.warnings.push(SvgWarning::CyclicReference {
+                        kind: CyclicRefKind::Use,
+                        id: href_id.to_owned(),
+                    });
+                    // Strip the cycle-closing `<use>` so 3+ node cycles never spin `usvg`.
+                    self.stripped_nodes.insert(node.id());
+                    hit_cycle = true;
+                } else {
+                    let (target_m, target_cycle) = self.visit(target, depth + 1)?;
+                    hit_cycle |= target_cycle;
+                    expanded_elements =
+                        expanded_elements.saturating_add(target_m.expanded_elements);
+                    use_created = use_created.saturating_add(target_m.expanded_elements);
+                    max_child_height = max_child_height.max(target_m.height);
+                    if use_created > self.limits.use_elements {
+                        self.open.pop();
+                        return Err(over(SvgLimit::UseElements, self.limits.use_elements));
+                    }
+                }
+            }
+
+            for child in node.children().filter(roxmltree::Node::is_element) {
+                let (child_m, child_cycle) = self.visit(child, depth + 1)?;
+                hit_cycle |= child_cycle;
+                expanded_elements = expanded_elements.saturating_add(child_m.expanded_elements);
+                use_created = use_created.saturating_add(child_m.use_created);
+                max_child_height = max_child_height.max(child_m.height);
+                if use_created > self.limits.use_elements {
+                    self.open.pop();
+                    return Err(over(SvgLimit::UseElements, self.limits.use_elements));
+                }
+            }
+
+            self.open.pop();
+            let height = 1usize.saturating_add(max_child_height);
+            if depth.saturating_sub(1).saturating_add(height) > self.limits.depth {
+                return Err(over(SvgLimit::Depth, self.limits.depth));
+            }
+            let metrics = UseMetrics {
+                expanded_elements,
+                use_created,
+                height,
+            };
+            if !hit_cycle {
+                self.memo.insert(node.id(), metrics);
+            }
+            Ok((metrics, hit_cycle))
+        }
+    }
+
+    let mut walker = Walker {
+        id_map,
+        node_refs,
+        stripped_nodes,
+        limits,
+        warnings,
+        memo: HashMap::new(),
+        open: Vec::new(),
+        steps: 0,
+    };
+    let (root_metrics, _) = walker.visit(xml.root_element(), 1)?;
+    Ok(UseCheckResult {
+        use_created: root_metrics.use_created,
+        effective_depth: root_metrics.height,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Pass 3: Resource cycles and linked effect chain depth
+// ---------------------------------------------------------------------------
+
+fn resource_kind(tag: &str) -> Option<CyclicRefKind> {
+    match tag {
+        "pattern" => Some(CyclicRefKind::Pattern),
+        "mask" => Some(CyclicRefKind::Mask),
+        "clipPath" => Some(CyclicRefKind::ClipPath),
+        "filter" => Some(CyclicRefKind::Filter),
+        "marker" => Some(CyclicRefKind::Marker),
+        _ => None,
+    }
+}
+
+fn gradient_kind(tag: &str) -> Option<CyclicRefKind> {
+    match tag {
+        "linearGradient" => Some(CyclicRefKind::LinearGradient),
+        "radialGradient" => Some(CyclicRefKind::RadialGradient),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VisitState {
+    InProgress,
+    /// Finished visiting; holds the longest resource-chain length starting at this node.
+    Done(usize),
+}
+
+/// Checks cycles across gradients and linked resources (`pattern`, `mask`, `clipPath`, `filter`,
+/// `marker`), and checks non-cyclic linked effect chain depth against [`MAX_EFFECT_CHAIN_DEPTH`].
+/// Returns the set of cyclic `(from, to)` resource edges so Pass 4 treats the graph as a DAG.
+fn check_resource_cycles<'a, 'input>(
+    xml: &'a roxmltree::Document<'input>,
+    id_map: &HashMap<&'a str, roxmltree::Node<'a, 'input>>,
+    node_refs: &HashMap<roxmltree::NodeId, ElementRefs>,
+    stripped_nodes: &HashSet<roxmltree::NodeId>,
+    warnings: &mut WarningSet,
+) -> Result<HashSet<(roxmltree::NodeId, roxmltree::NodeId)>, SvgError> {
+    // 1. Check gradient `href` inheritance chains.
+    for (node, _) in segments::walk(xml) {
+        if !node.is_element() || stripped_nodes.contains(&node.id()) {
+            continue;
+        }
+        let Some(kind) = gradient_kind(node.tag_name().name()) else {
+            continue;
+        };
+        let mut seen = HashSet::new();
+        seen.insert(node.id());
+        let mut current = node;
+        while let Some(href_id) = node_refs.get(&current.id()).and_then(|r| r.href.as_deref()) {
+            let Some(&next) = id_map.get(href_id) else {
+                break;
+            };
+            if gradient_kind(next.tag_name().name()).is_none() {
+                break;
+            }
+            if !seen.insert(next.id()) {
+                warnings.push(SvgWarning::CyclicReference {
+                    kind,
+                    id: href_id.to_owned(),
+                });
+                break;
+            }
+            current = next;
+        }
+    }
+
+    // 2. Collect outgoing resource edges for each resource/graphic target.
+    let mut resources = Vec::new();
+    for (node, _) in segments::walk(xml) {
+        if node.is_element()
+            && !stripped_nodes.contains(&node.id())
+            && resource_kind(node.tag_name().name()).is_some()
+        {
+            resources.push(node);
+        }
+    }
+
+    let mut state: HashMap<roxmltree::NodeId, VisitState> = HashMap::new();
+    let mut broken_edges: HashSet<(roxmltree::NodeId, roxmltree::NodeId)> = HashSet::new();
+
+    for res in resources {
+        if state.contains_key(&res.id()) {
+            continue;
+        }
+        dfs_resource(
+            res,
+            id_map,
+            node_refs,
+            stripped_nodes,
+            &mut state,
+            &mut broken_edges,
+            warnings,
+        )?;
+    }
+
+    Ok(broken_edges)
+}
+
+fn dfs_resource<'a, 'input>(
+    node: roxmltree::Node<'a, 'input>,
+    id_map: &HashMap<&'a str, roxmltree::Node<'a, 'input>>,
+    node_refs: &HashMap<roxmltree::NodeId, ElementRefs>,
+    stripped_nodes: &HashSet<roxmltree::NodeId>,
+    state: &mut HashMap<roxmltree::NodeId, VisitState>,
+    broken_edges: &mut HashSet<(roxmltree::NodeId, roxmltree::NodeId)>,
+    warnings: &mut WarningSet,
+) -> Result<usize, SvgError> {
+    rustyprint_dom::budget::check_deadline();
+    state.insert(node.id(), VisitState::InProgress);
+    let own = usize::from(resource_kind(node.tag_name().name()).is_some());
+    let mut max_below = 0usize;
+
+    let edges = collect_resource_edges(node, id_map, node_refs, stripped_nodes);
+    for (target_id, target_node) in edges {
+        match state.get(&target_node.id()).copied() {
+            Some(VisitState::InProgress) => {
+                if let Some(kind) = resource_kind(target_node.tag_name().name())
+                    .or_else(|| resource_kind(node.tag_name().name()))
+                {
+                    warnings.push(SvgWarning::CyclicReference {
+                        kind,
+                        id: target_id,
+                    });
+                }
+                broken_edges.insert((node.id(), target_node.id()));
+            }
+            Some(VisitState::Done(child_depth)) => {
+                max_below = max_below.max(child_depth);
+            }
+            None => {
+                let child_depth = dfs_resource(
+                    target_node,
+                    id_map,
+                    node_refs,
+                    stripped_nodes,
+                    state,
+                    broken_edges,
+                    warnings,
+                )?;
+                max_below = max_below.max(child_depth);
+            }
+        }
+        if own.saturating_add(max_below) > MAX_EFFECT_CHAIN_DEPTH {
+            return Err(over(SvgLimit::EffectDepth, MAX_EFFECT_CHAIN_DEPTH));
+        }
+    }
+
+    let total = own.saturating_add(max_below);
+    state.insert(node.id(), VisitState::Done(total));
+    Ok(total)
+}
+
+/// Collects direct outgoing resource/feImage targets of `root` (a resource definition or
+/// `<feImage>` target).
+fn collect_resource_edges<'a, 'input>(
+    root: roxmltree::Node<'a, 'input>,
+    id_map: &HashMap<&'a str, roxmltree::Node<'a, 'input>>,
+    node_refs: &HashMap<roxmltree::NodeId, ElementRefs>,
+    stripped_nodes: &HashSet<roxmltree::NodeId>,
+) -> Vec<(String, roxmltree::Node<'a, 'input>)> {
+    let mut out = Vec::new();
+    let tag = root.tag_name().name();
+
+    let mut push_if = |id: Option<&str>, allowed: fn(&str) -> bool| {
+        if let Some(id) = id
+            && let Some(&target) = id_map.get(id)
+            && !stripped_nodes.contains(&target.id())
+            && allowed(target.tag_name().name())
+        {
+            out.push((id.to_owned(), target));
+        }
+    };
+
+    if let Some(refs) = node_refs.get(&root.id()) {
+        match tag {
+            "pattern" => push_if(refs.href.as_deref(), |t| t == "pattern"),
+            "filter" => push_if(refs.href.as_deref(), |t| t == "filter"),
+            "mask" => push_if(refs.mask.as_deref(), |t| t == "mask"),
+            "clipPath" => push_if(refs.clip_path.as_deref(), |t| t == "clipPath"),
+            _ => {
+                push_if(refs.fill.as_deref(), |t| t == "pattern");
+                push_if(refs.stroke.as_deref(), |t| t == "pattern");
+                push_if(refs.mask.as_deref(), |t| t == "mask");
+                push_if(refs.clip_path.as_deref(), |t| t == "clipPath");
+                push_if(refs.filter.as_deref(), |t| t == "filter");
+                push_if(refs.marker.as_deref(), |t| t == "marker");
+                push_if(refs.marker_start.as_deref(), |t| t == "marker");
+                push_if(refs.marker_mid.as_deref(), |t| t == "marker");
+                push_if(refs.marker_end.as_deref(), |t| t == "marker");
+            }
+        }
+    }
+
+    // Walk content descendants (skipping nested resource definitions and `<defs>`), following
+    // `<use>` references inside the resource.
+    let mut stack: Vec<roxmltree::Node<'a, 'input>> = root
+        .children()
+        .filter(roxmltree::Node::is_element)
+        .collect();
+    let mut visited_sub = HashSet::new();
+    while let Some(desc) = stack.pop() {
+        if stripped_nodes.contains(&desc.id()) || !visited_sub.insert(desc.id()) {
+            continue;
+        }
+        let dtag = desc.tag_name().name();
+        if dtag == "defs" || resource_kind(dtag).is_some() {
+            continue;
+        }
+        if let Some(refs) = node_refs.get(&desc.id()) {
+            match tag {
+                "clipPath" => {
+                    push_if(refs.clip_path.as_deref(), |t| t == "clipPath");
+                }
+                "filter" => {
+                    if dtag == "feImage" {
+                        push_if(refs.href.as_deref(), |_| true);
+                    }
+                }
+                _ => {
+                    push_if(refs.fill.as_deref(), |t| t == "pattern");
+                    push_if(refs.stroke.as_deref(), |t| t == "pattern");
+                    push_if(refs.mask.as_deref(), |t| t == "mask");
+                    push_if(refs.clip_path.as_deref(), |t| t == "clipPath");
+                    push_if(refs.filter.as_deref(), |t| t == "filter");
+                    push_if(refs.marker.as_deref(), |t| t == "marker");
+                    push_if(refs.marker_start.as_deref(), |t| t == "marker");
+                    push_if(refs.marker_mid.as_deref(), |t| t == "marker");
+                    push_if(refs.marker_end.as_deref(), |t| t == "marker");
+                }
+            }
+            if dtag == "use"
+                && let Some(href_id) = refs.href.as_deref()
+                && let Some(&target) = id_map.get(href_id)
+            {
+                stack.push(target);
+            }
+        }
+        for child in desc.children().filter(roxmltree::Node::is_element) {
+            stack.push(child);
+        }
+    }
+
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Pass 4: Path segments after `<use>`, `<marker>`, and `<pattern>` repetition
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Default)]
+struct InheritedPaint<'a> {
+    fill: Option<&'a str>,
+    stroke: Option<&'a str>,
+    marker: Option<&'a str>,
+    marker_start: Option<&'a str>,
+    marker_mid: Option<&'a str>,
+    marker_end: Option<&'a str>,
+}
+
+impl<'a> InheritedPaint<'a> {
+    fn merged(&self, refs: Option<&'a ElementRefs>) -> Self {
+        let Some(refs) = refs else {
+            return *self;
+        };
+        Self {
+            fill: refs.fill.as_deref().or(self.fill),
+            stroke: refs.stroke.as_deref().or(self.stroke),
+            marker: refs.marker.as_deref().or(self.marker),
+            marker_start: refs.marker_start.as_deref().or(self.marker_start),
+            marker_mid: refs.marker_mid.as_deref().or(self.marker_mid),
+            marker_end: refs.marker_end.as_deref().or(self.marker_end),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct SegMetrics {
+    segments: u64,
+    shapes: u64,
+    vertices: u64,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_expanded_segments<'a, 'input>(
+    xml: &'a roxmltree::Document<'input>,
+    bounds: &segments::Bounds,
+    id_map: &HashMap<&'a str, roxmltree::Node<'a, 'input>>,
+    node_refs: &'a HashMap<roxmltree::NodeId, ElementRefs>,
+    style_refs: &StyleRefs,
+    stripped_nodes: &HashSet<roxmltree::NodeId>,
+    broken_edges: &HashSet<(roxmltree::NodeId, roxmltree::NodeId)>,
+    limits: &SvgLimits,
+) -> Result<u64, SvgError> {
+    struct SegCounter<'a, 'input, 'm> {
+        bounds: &'m segments::Bounds,
+        id_map: &'m HashMap<&'a str, roxmltree::Node<'a, 'input>>,
+        node_refs: &'a HashMap<roxmltree::NodeId, ElementRefs>,
+        stripped_nodes: &'m HashSet<roxmltree::NodeId>,
+        broken_edges: &'m HashSet<(roxmltree::NodeId, roxmltree::NodeId)>,
+        limits: &'m SvgLimits,
+        /// Worst-case segment cost of any pattern/marker referenced via `<style>`.
+        style_pattern_segs: u64,
+        style_marker_single_segs: u64,
+        style_marker_mid_segs: u64,
+        memo: HashMap<roxmltree::NodeId, SegMetrics>,
+        open: HashSet<roxmltree::NodeId>,
+        steps: usize,
+    }
+
+    impl<'a, 'input> SegCounter<'a, 'input, '_> {
+        fn resource_segs(
+            &mut self,
+            from: roxmltree::NodeId,
+            id: &str,
+            expected_tag: &str,
+        ) -> Result<u64, SvgError> {
+            let Some(&target) = self.id_map.get(id) else {
+                return Ok(0);
+            };
+            if target.tag_name().name() != expected_tag
+                || self.stripped_nodes.contains(&target.id())
+                || self.broken_edges.contains(&(from, target.id()))
+                || self.open.contains(&target.id())
+            {
+                return Ok(0);
+            }
+            let metrics = self.visit(target, InheritedPaint::default())?;
+            Ok(metrics.segments)
+        }
+
+        fn visit(
+            &mut self,
+            node: roxmltree::Node<'a, 'input>,
+            inherited: InheritedPaint<'a>,
+        ) -> Result<SegMetrics, SvgError> {
+            self.steps = self.steps.saturating_add(1);
+            if self.steps % 4096 == 0 {
+                rustyprint_dom::budget::check_deadline();
+            }
+            if self.stripped_nodes.contains(&node.id()) || self.open.contains(&node.id()) {
+                return Ok(SegMetrics::default());
+            }
+            let default_paint = inherited.fill.is_none()
+                && inherited.stroke.is_none()
+                && inherited.marker.is_none()
+                && inherited.marker_start.is_none()
+                && inherited.marker_mid.is_none()
+                && inherited.marker_end.is_none();
+            if default_paint && let Some(&cached) = self.memo.get(&node.id()) {
+                return Ok(cached);
+            }
+
+            self.open.insert(node.id());
+            let tag = node.tag_name().name();
+            let refs = self.node_refs.get(&node.id());
+            let paint = inherited.merged(refs);
+
+            let own = segments::of_element(node, self.bounds);
+            let mut total = own;
+            let is_markable = matches!(tag, "path" | "polyline" | "polygon" | "line");
+            let is_shape = is_markable || matches!(tag, "rect" | "circle" | "ellipse" | "text");
+            let mut shapes = u64::from(is_shape);
+            let mut vertices = if is_markable { own.max(2) } else { 0 };
+
+            if is_markable {
+                let v = own.max(2);
+                if let Some(m) = paint.marker {
+                    let ms = self.resource_segs(node.id(), m, "marker")?;
+                    total = total.saturating_add(v.saturating_add(2).saturating_mul(ms));
+                }
+                if let Some(m) = paint.marker_start {
+                    let ms = self.resource_segs(node.id(), m, "marker")?;
+                    total = total.saturating_add(ms);
+                }
+                if let Some(m) = paint.marker_end {
+                    let ms = self.resource_segs(node.id(), m, "marker")?;
+                    total = total.saturating_add(ms);
+                }
+                if let Some(m) = paint.marker_mid {
+                    let ms = self.resource_segs(node.id(), m, "marker")?;
+                    total = total.saturating_add(v.saturating_mul(ms));
+                }
+                if self.style_marker_mid_segs > 0 {
+                    total = total.saturating_add(
+                        v.saturating_add(2)
+                            .saturating_mul(self.style_marker_mid_segs),
+                    );
+                }
+                if self.style_marker_single_segs > 0 {
+                    total = total.saturating_add(self.style_marker_single_segs.saturating_mul(2));
+                }
+            }
+
+            if is_shape {
+                if let Some(p) = paint.fill {
+                    let ps = self.resource_segs(node.id(), p, "pattern")?;
+                    total = total.saturating_add(ps);
+                }
+                if let Some(p) = paint.stroke {
+                    let ps = self.resource_segs(node.id(), p, "pattern")?;
+                    total = total.saturating_add(ps);
+                }
+                if self.style_pattern_segs > 0 {
+                    total = total.saturating_add(self.style_pattern_segs);
+                }
+            }
+
+            if let Some(refs) = refs {
+                if let Some(m) = refs.mask.as_deref() {
+                    total = total.saturating_add(self.resource_segs(node.id(), m, "mask")?);
+                }
+                if let Some(c) = refs.clip_path.as_deref() {
+                    total = total.saturating_add(self.resource_segs(node.id(), c, "clipPath")?);
+                }
+                if let Some(f) = refs.filter.as_deref() {
+                    total = total.saturating_add(self.resource_segs(node.id(), f, "filter")?);
+                }
+                if tag == "feImage"
+                    && let Some(href_id) = refs.href.as_deref()
+                    && let Some(&target) = self.id_map.get(href_id)
+                    && !self.broken_edges.contains(&(node.id(), target.id()))
+                {
+                    let tm = self.visit(target, InheritedPaint::default())?;
+                    total = total.saturating_add(tm.segments);
+                }
+                if matches!(tag, "pattern" | "filter")
+                    && node.first_element_child().is_none()
+                    && let Some(href_id) = refs.href.as_deref()
+                {
+                    total = total.saturating_add(self.resource_segs(node.id(), href_id, tag)?);
+                }
+                if tag == "use"
+                    && let Some(href_id) = refs.href.as_deref()
+                    && let Some(&target) = self.id_map.get(href_id)
+                {
+                    let tm = self.visit(target, InheritedPaint::default())?;
+                    total = total.saturating_add(tm.segments);
+                    shapes = shapes.saturating_add(tm.shapes);
+                    vertices = vertices.saturating_add(tm.vertices);
+                    // Account for pattern/marker inherited from `<use>` onto referenced shapes.
+                    if tm.shapes > 0 {
+                        if let Some(p) = paint.fill {
+                            let ps = self.resource_segs(node.id(), p, "pattern")?;
+                            total = total.saturating_add(tm.shapes.saturating_mul(ps));
+                        }
+                        if let Some(p) = paint.stroke {
+                            let ps = self.resource_segs(node.id(), p, "pattern")?;
+                            total = total.saturating_add(tm.shapes.saturating_mul(ps));
+                        }
+                    }
+                    if tm.vertices > 0 {
+                        if let Some(m) = paint.marker.or(paint.marker_mid) {
+                            let ms = self.resource_segs(node.id(), m, "marker")?;
+                            total = total.saturating_add(tm.vertices.saturating_mul(ms));
+                        }
+                    }
+                }
+            }
+
+            if total > self.limits.path_segments {
+                self.open.remove(&node.id());
+                return Err(over(SvgLimit::PathSegments, self.limits.path_segments));
+            }
+
+            // Descend into children (resetting inherited paint when entering a resource def).
+            let child_paint = if resource_kind(tag).is_some() || tag == "defs" || tag == "symbol" {
+                InheritedPaint::default()
+            } else {
+                paint
+            };
+            for child in node.children().filter(roxmltree::Node::is_element) {
+                let cm = self.visit(child, child_paint)?;
+                total = total.saturating_add(cm.segments);
+                if resource_kind(child.tag_name().name()).is_none()
+                    && !matches!(child.tag_name().name(), "defs" | "symbol")
+                {
+                    shapes = shapes.saturating_add(cm.shapes);
+                    vertices = vertices.saturating_add(cm.vertices);
+                }
+                if total > self.limits.path_segments {
+                    self.open.remove(&node.id());
+                    return Err(over(SvgLimit::PathSegments, self.limits.path_segments));
+                }
+            }
+
+            self.open.remove(&node.id());
+            let metrics = SegMetrics {
+                segments: total,
+                shapes,
+                vertices,
+            };
+            if default_paint {
+                self.memo.insert(node.id(), metrics);
+            }
+            Ok(metrics)
+        }
+    }
+
+    let mut counter = SegCounter {
+        bounds,
+        id_map,
+        node_refs,
+        stripped_nodes,
+        broken_edges,
+        limits,
+        style_pattern_segs: 0,
+        style_marker_single_segs: 0,
+        style_marker_mid_segs: 0,
+        memo: HashMap::new(),
+        open: HashSet::new(),
+        steps: 0,
+    };
+
+    // Pre-compute max stylesheet-referenced pattern/marker segment counts (0 for ordinary SVGs).
+    for id in &style_refs.fill_or_stroke {
+        if let Some(&target) = id_map.get(id.as_str())
+            && target.tag_name().name() == "pattern"
+        {
+            let m = counter.visit(target, InheritedPaint::default())?;
+            counter.style_pattern_segs = counter.style_pattern_segs.max(m.segments);
+        }
+    }
+    for id in &style_refs.marker_single {
+        if let Some(&target) = id_map.get(id.as_str())
+            && target.tag_name().name() == "marker"
+        {
+            let m = counter.visit(target, InheritedPaint::default())?;
+            counter.style_marker_single_segs = counter.style_marker_single_segs.max(m.segments);
+        }
+    }
+    for id in &style_refs.marker_mid {
+        if let Some(&target) = id_map.get(id.as_str())
+            && target.tag_name().name() == "marker"
+        {
+            let m = counter.visit(target, InheritedPaint::default())?;
+            counter.style_marker_mid_segs = counter.style_marker_mid_segs.max(m.segments);
+        }
+    }
+
+    let root = counter.visit(xml.root_element(), InheritedPaint::default())?;
+    Ok(root.segments)
+}

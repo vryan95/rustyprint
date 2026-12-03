@@ -292,7 +292,7 @@ fn a_path_that_use_repeats_past_the_limit_on_shapes_is_left_blank_with_a_warning
     let output = rendered(&html, &RenderOptions::default());
     assert_eq!(output.warnings.len(), 1, "{:?}", output.warnings);
     assert!(
-        output.warnings[0].contains("an SVG was left blank"),
+        output.warnings[0].contains("max_svg_path_segments"),
         "{:?}",
         output.warnings
     );

@@ -22,7 +22,7 @@ use super::limits::{
     MAX_ENTITY_BYTES, MAX_ENTITY_NAMES, MAX_ENTITY_REFERENCES, MAX_STYLE_CHECKS,
     MAX_STYLE_OPERATIONS, SvgLimit, SvgLimits, SvgUsage,
 };
-use super::{segments, style, tags};
+use super::{refs, segments, style, tags};
 
 /// An SVG that has passed the checks before parsing, parsed.
 pub(crate) struct Checked<'a> {
@@ -571,12 +571,31 @@ impl<'a> Cursor<'a> {
     }
 }
 
-/// Checks the parsed SVG against the limits on depth, elements, path segments and style
-/// sheet work, before it is read into shapes, and says how much of them it uses.
+/// Result of checking a parsed SVG document before `usvg` conversion.
+pub(crate) struct TreeReport {
+    pub usage: SvgUsage,
+    pub warnings: Vec<SvgWarning>,
+    /// Sanitized XML with `<foreignObject>`, `<script>`, external `<a>`, cycle-closing `<use>`,
+    /// and `on*` event handlers removed, when any were present.
+    pub stripped_xml: Option<String>,
+}
+
+/// Checks the parsed SVG against the limits on depth, elements, path segments, `<use>`
+/// expansion, reference cycles, and style sheet work, before it is read into shapes.
+#[cfg(test)]
 pub(crate) fn check_tree(
     xml: &roxmltree::Document,
     limits: &SvgLimits,
 ) -> Result<SvgUsage, SvgError> {
+    check_tree_full(xml, limits).map(|report| report.usage)
+}
+
+/// Checks the parsed SVG against all tree-level limits and reference/script guards before
+/// `usvg` conversion.
+pub(crate) fn check_tree_full(
+    xml: &roxmltree::Document,
+    limits: &SvgLimits,
+) -> Result<TreeReport, SvgError> {
     let bounds = segments::Bounds::of(xml);
     let mut usage = SvgUsage::default();
     let mut style_sheets = Vec::new();
@@ -613,7 +632,18 @@ pub(crate) fn check_tree(
     if cost.operations > MAX_STYLE_OPERATIONS {
         return Err(over(SvgLimit::StyleOperations, MAX_STYLE_OPERATIONS));
     }
-    Ok(usage)
+    let ref_report = refs::check(xml, &bounds, limits)?;
+    usage.depth = usage.depth.max(ref_report.effective_depth);
+    usage.use_elements = ref_report.use_elements;
+    usage.path_segments = usage.path_segments.max(ref_report.expanded_segments);
+    let stripped_xml = ref_report
+        .needs_strip()
+        .then(|| refs::strip_xml(xml, &ref_report));
+    Ok(TreeReport {
+        usage,
+        warnings: ref_report.warnings,
+        stripped_xml,
+    })
 }
 
 /// The most attribute names the SVG library knows, more than it has: the attributes it
