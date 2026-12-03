@@ -649,8 +649,11 @@ struct StyleCost {
 /// an element, up to four for each name the library knows, and one for each property the
 /// style sheets write, up to one for each name).
 ///
+/// A declaration whose value is `inherit` also searches each ancestor's attributes for the
+/// value, `a · K` more.
+///
 /// `operations = elements · Σ entries (tests · (Σ attributes (M + 2·V + 1) + siblings ·
-/// (R + 1)) + inserts · K)`.
+/// (R + 1)) + inserts · K + inherits · a · K)`.
 fn style_cost(
     xml: &roxmltree::Document,
     sheets: &[roxmltree::Node],
@@ -719,9 +722,15 @@ fn style_cost(
                     .siblings
                     .saturating_mul(shape.longest_run.saturating_add(1)),
             );
+        // A value of `inherit` is looked for in each ancestor's attributes in turn.
+        let inheriting = entry
+            .inherits
+            .saturating_mul(u64::try_from(ancestors).unwrap_or(u64::MAX))
+            .saturating_mul(kept);
         operations = operations
             .saturating_add(tests.saturating_mul(per_test))
-            .saturating_add(entry.inserts.saturating_mul(kept));
+            .saturating_add(entry.inserts.saturating_mul(kept))
+            .saturating_add(inheriting);
     }
     Ok(StyleCost {
         checks: checks.saturating_mul(elements),
@@ -1301,6 +1310,24 @@ mod tests {
         style_cost(&checked.xml, &sheets, usage.depth, usage.elements as u64).unwrap()
     }
 
+    /// The style cost of `text`, whatever its limits say.
+    fn style_cost_of_unchecked(text: &str) -> StyleCost {
+        let checked = read_default(text).unwrap();
+        let mut usage = SvgUsage::default();
+        for (node, depth) in segments::walk(&checked.xml) {
+            if node.is_element() {
+                usage.depth = usage.depth.max(depth);
+                usage.elements += 1;
+            }
+        }
+        let sheets: Vec<_> = checked
+            .xml
+            .descendants()
+            .filter(|node| node.has_tag_name("style"))
+            .collect();
+        style_cost(&checked.xml, &sheets, usage.depth, usage.elements as u64).unwrap()
+    }
+
     fn refused_for(text: &str, limit: SvgLimit) -> bool {
         matches!(
             tree(text, &SvgLimits::DEFAULT),
@@ -1360,6 +1387,130 @@ mod tests {
             "<svg xmlns='http://www.w3.org/2000/svg'><style>{rules}</style><!----><g/></svg>"
         );
         assert!(tree(&few, &SvgLimits::DEFAULT).is_ok());
+    }
+
+    #[test]
+    fn inherited_values_searched_through_deep_ancestors_are_refused_before_matching() {
+        // Every rect takes `inherit` for 40 properties that none of its 250 ancestors has:
+        // each is looked for in every ancestor, through the 147 attributes each keeps.
+        // Measured, the SVG library takes 9 seconds over this 632 kB with 20,000 rects.
+        const INHERITED: [&str; 40] = [
+            "fill",
+            "stroke",
+            "fill-opacity",
+            "stroke-opacity",
+            "stroke-width",
+            "stroke-linecap",
+            "stroke-linejoin",
+            "stroke-miterlimit",
+            "stroke-dasharray",
+            "stroke-dashoffset",
+            "fill-rule",
+            "clip-rule",
+            "color",
+            "color-interpolation",
+            "color-interpolation-filters",
+            "color-rendering",
+            "direction",
+            "font-family",
+            "font-size",
+            "font-size-adjust",
+            "font-stretch",
+            "font-style",
+            "font-variant",
+            "font-weight",
+            "image-rendering",
+            "letter-spacing",
+            "marker-start",
+            "marker-mid",
+            "marker-end",
+            "paint-order",
+            "shape-rendering",
+            "text-anchor",
+            "text-rendering",
+            "visibility",
+            "word-spacing",
+            "writing-mode",
+            "dominant-baseline",
+            "kerning",
+            "text-decoration",
+            "baseline-shift",
+        ];
+        const KEPT: [&str; 49] = [
+            "x",
+            "y",
+            "width",
+            "height",
+            "rx",
+            "ry",
+            "cx",
+            "cy",
+            "r",
+            "x1",
+            "x2",
+            "y1",
+            "y2",
+            "opacity",
+            "transform",
+            "viewBox",
+            "preserveAspectRatio",
+            "dx",
+            "dy",
+            "rotate",
+            "offset",
+            "points",
+            "d",
+            "pathLength",
+            "filter",
+            "mask",
+            "clip-path",
+            "stop-color",
+            "stop-opacity",
+            "flood-color",
+            "flood-opacity",
+            "lighting-color",
+            "overflow",
+            "display",
+            "fx",
+            "fy",
+            "fr",
+            "gradientUnits",
+            "gradientTransform",
+            "spreadMethod",
+            "patternUnits",
+            "patternContentUnits",
+            "patternTransform",
+            "markerUnits",
+            "markerWidth",
+            "markerHeight",
+            "refX",
+            "refY",
+            "orient",
+        ];
+        let ancestor: String = KEPT
+            .iter()
+            .flat_map(|name| ["", "s:", "l:"].map(|prefix| format!(" {prefix}{name}='1'")))
+            .collect();
+        let declarations: String = INHERITED
+            .iter()
+            .map(|name| format!("{name}:inherit;"))
+            .collect();
+        let text = |rects: usize| {
+            format!(
+                "<svg xmlns='http://www.w3.org/2000/svg' xmlns:s='http://www.w3.org/2000/svg' \
+                 xmlns:l='http://www.w3.org/1999/xlink'><style>rect{{{declarations}}}</style>\
+                 {}{}{}</svg>",
+                format!("<g{ancestor}>").repeat(250),
+                "<rect/>".repeat(rects),
+                "</g>".repeat(250)
+            )
+        };
+        let crowded = text(20_000);
+        let cost = style_cost_of_unchecked(&crowded);
+        assert!(cost.checks <= MAX_STYLE_CHECKS, "{cost:?}");
+        assert!(refused_for(&crowded, SvgLimit::StyleOperations));
+        // A few such rects are fine.
+        assert!(tree(&text(10), &SvgLimits::DEFAULT).is_ok());
     }
 
     #[test]

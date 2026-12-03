@@ -45,6 +45,9 @@ pub(crate) struct Entry<'a> {
     /// The attributes applying those declarations writes: eighteen at most for `font`,
     /// three for `marker`, one for any other.
     pub inserts: u64,
+    /// Those of them whose value is `inherit`, which the library resolves by searching the
+    /// ancestors for the attribute.
+    pub inherits: u64,
 }
 
 impl Entry<'_> {
@@ -95,6 +98,7 @@ pub(crate) fn sheet(text: &str) -> Result<Sheet<'_>, CommentChain> {
                 siblings: selector.siblings,
                 declarations: set.declarations,
                 inserts: set.inserts,
+                inherits: set.inherits,
             });
         }
     }
@@ -135,6 +139,7 @@ struct RuleSet<'a> {
     selectors: Vec<Selector<'a>>,
     declarations: u64,
     inserts: u64,
+    inherits: u64,
     properties: Vec<&'a str>,
 }
 
@@ -217,26 +222,30 @@ fn rule_set<'a>(s: &mut Stream<'a>, sets: &mut Vec<RuleSet<'a>>, chain: &mut usi
         }
     }
     s.try_byte(b'{');
-    let properties = declarations(s);
+    let read = declarations(s);
     s.try_byte(b'}');
+    let inserts = |inheriting: bool| {
+        read.iter()
+            .filter(|&&(_, inherits)| inherits || !inheriting)
+            .fold(0u64, |sum, &(name, _)| sum.saturating_add(written(name)))
+    };
     sets.push(RuleSet {
         selectors,
-        declarations: properties.len() as u64,
-        inserts: properties
-            .iter()
-            .fold(0u64, |sum, name| sum.saturating_add(written(name))),
-        properties,
+        declarations: read.len() as u64,
+        inserts: inserts(false),
+        inherits: inserts(true),
+        properties: read.iter().map(|&(name, _)| name).collect(),
     });
     Ok(())
 }
 
-/// The property names of the declarations of a block, up to its `}`, or to the end of the
-/// block after one that cannot be read.
-fn declarations<'a>(s: &mut Stream<'a>) -> Vec<&'a str> {
+/// The declarations of a block, up to its `}`, or to the end of the block after one that
+/// cannot be read: their property names, and whether their values are `inherit`.
+fn declarations<'a>(s: &mut Stream<'a>) -> Vec<(&'a str, bool)> {
     let mut names = Vec::new();
     while !s.at_end() && s.curr() != Some(b'}') {
-        if let Ok(name) = declaration(s) {
-            names.push(name);
+        if let Ok(read) = declaration(s) {
+            names.push(read);
         } else {
             until_block_end(s);
             break;
@@ -245,8 +254,9 @@ fn declarations<'a>(s: &mut Stream<'a>) -> Vec<&'a str> {
     names
 }
 
-/// A declaration; its property name.
-fn declaration<'a>(s: &mut Stream<'a>) -> Step<&'a str> {
+/// A declaration; its property name, and whether its value is `inherit`, as the library
+/// compares it.
+fn declaration<'a>(s: &mut Stream<'a>) -> Step<(&'a str, bool)> {
     s.skip_spaces_and_comments()?;
     if s.curr() == Some(b'*') {
         s.advance(1);
@@ -261,10 +271,8 @@ fn declaration<'a>(s: &mut Stream<'a>) -> Step<&'a str> {
         end = s.pos;
         s.skip_spaces_and_comments()?;
     }
-    let empty = s
-        .text
-        .get(start..end)
-        .is_none_or(|value| value.trim().is_empty());
+    let value = s.text.get(start..end).unwrap_or_default().trim();
+    let (empty, inherits) = (value.is_empty(), value == "inherit");
     s.skip_spaces_and_comments()?;
     if s.curr() == Some(b'!') {
         s.advance(1);
@@ -279,7 +287,11 @@ fn declaration<'a>(s: &mut Stream<'a>) -> Step<&'a str> {
         s.skip_spaces_and_comments()?;
     }
     s.skip_spaces_and_comments()?;
-    if empty { Err(Failed) } else { Ok(name) }
+    if empty {
+        Err(Failed)
+    } else {
+        Ok((name, inherits))
+    }
 }
 
 fn term(s: &mut Stream) -> Step {
@@ -821,6 +833,11 @@ mod tests {
         // Two descendant steps under at most 10 ancestors: 3 · C(12, 2).
         assert_eq!(all[2].tests(10), 3 * 66);
         assert_eq!(all[2].inserts, 3);
+        assert_eq!((all[0].inherits, all[2].inherits), (0, 0));
+        let inheriting = sheet("rect{fill:inherit; stroke : inherit !important; color:red}")
+            .unwrap()
+            .entries;
+        assert_eq!((inheriting[0].inserts, inheriting[0].inherits), (3, 2));
         assert_eq!(all[0].tests(10), 1);
     }
 
