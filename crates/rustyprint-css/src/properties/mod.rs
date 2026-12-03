@@ -153,6 +153,8 @@ macro_rules! longhands {
         }
 
         impl LonghandId {
+            /// Every longhand in the full property table, including SVG-only longhands
+            /// (see [`LonghandId::is_svg_only`]).
             pub const ALL: &'static [LonghandId] = &[$(LonghandId::$id,)+ $(LonghandId::$lid,)+];
 
             pub fn name(self) -> &'static str {
@@ -162,6 +164,9 @@ macro_rules! longhands {
                 }
             }
 
+            /// Looks up a longhand by CSS name in the full, context-free property table
+            /// (including SVG-only longhands). Document-scoped style lookup uses
+            /// [`ComputedValues::get_property`].
             pub fn from_name(name: &str) -> Option<Self> {
                 match name {
                     $($name => Some(LonghandId::$id),)+
@@ -265,6 +270,9 @@ macro_rules! longhands {
             /// For a style turned into the line-relative axes of a vertical writing mode
             /// (see [`ComputedValues::in_line_axes`]), the style as computed.
             pub unrotated: Option<Arc<ComputedValues>>,
+            /// Whether SVG-only longhands are recognized for named lookup and inheritance on
+            /// this computed style (scoped to whether the styled document has inline `<svg>`).
+            pub(crate) property_scope: PropertyScope,
         }
 
         impl ComputedValues {
@@ -282,6 +290,7 @@ macro_rules! longhands {
                     font_rules: crate::font_rules::FontRulesRef::default(),
                     effective_zoom: 1.0,
                     unrotated: None,
+                    property_scope: PropertyScope::HtmlOnly,
                 }
             }
 
@@ -953,18 +962,25 @@ pub fn resolve_alias(name: &str) -> &str {
     }
 }
 
-/// Which property registry scope declaration parsing uses.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Which property registry scope declaration parsing and computed-style lookup use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum PropertyScope {
     /// HTML-only documents: SVG-only longhands are unrecognized, preserving `v1.2.0`
-    /// warnings, `@supports` results, and exit codes.
+    /// warnings, `@supports` results, computed-style lookup, and exit codes.
+    #[default]
     HtmlOnly,
     /// Documents containing inline `<svg>`: SVG-only painting/text longhands are enabled.
     WithSvg,
 }
 
-/// Parses a declaration into longhand (and custom property) declarations. Returns an error
-/// message if the property is unknown or the value invalid.
+/// Parses a declaration into longhand (and custom property) declarations in a context-free
+/// manner against the full property table. Returns an error message if the property is
+/// unknown or the value invalid.
+///
+/// Unlike document-scoped cascading ([`crate::compute_styles`] / [`crate::compute_styles_in`])
+/// and [`ComputedValues::get_property`], which recognize the nine SVG-only longhands only in
+/// documents containing inline `<svg>`, this context-free parser always accepts SVG-only
+/// longhands and includes them when expanding `all`.
 pub fn parse_declaration(name: &str, value: &str) -> Result<Vec<PropertyDeclaration>, String> {
     parse_declaration_with(name, value, PropertyScope::WithSvg)
 }
@@ -1064,8 +1080,12 @@ impl ComputedValues {
     /// the rest.
     pub fn inherit_from(parent: &ComputedValues) -> Self {
         let mut style = Self::initial();
+        style.property_scope = parent.property_scope;
         for &id in LonghandId::ALL {
-            if !id.is_logical() && id.inherited() {
+            if !id.is_logical()
+                && id.inherited()
+                && (parent.property_scope == PropertyScope::WithSvg || !id.is_svg_only())
+            {
                 style.copy(id, parent);
             }
         }
@@ -1213,6 +1233,7 @@ impl ComputedValues {
         for &id in LonghandId::ALL {
             if !id.is_logical()
                 && id.inherited()
+                && (self.property_scope == PropertyScope::WithSvg || !id.is_svg_only())
                 && !origin.same(id, first_line)
                 && self.same(id, origin)
             {
@@ -1224,11 +1245,17 @@ impl ComputedValues {
 
     /// A property's computed value as CSS text, by name. Custom properties return their
     /// substituted value; unknown properties return `None`.
+    ///
+    /// Lookup is document-scoped: SVG-only longhands (`LonghandId::is_svg_only`) return
+    /// `None` on styles computed for documents without inline `<svg>` (and on standalone
+    /// [`ComputedValues::initial`]), matching `v1.2.0` behavior on HTML-only documents.
     pub fn get_property(&self, name: &str) -> Option<String> {
         if name.starts_with("--") {
             return self.custom.get(name).map(|value| value.replace("/**/", ""));
         }
-        LonghandId::from_name(resolve_alias(name)).map(|id| self.serialize(id))
+        LonghandId::from_name(resolve_alias(name))
+            .filter(|id| self.property_scope == PropertyScope::WithSvg || !id.is_svg_only())
+            .map(|id| self.serialize(id))
     }
 }
 

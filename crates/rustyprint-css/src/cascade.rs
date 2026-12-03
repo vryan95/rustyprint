@@ -94,6 +94,8 @@ pub struct Styles {
     pub size_containers: bool,
     /// The document's color profiles; native colors refer to them by index.
     pub color_profiles: Arc<[ColorProfile]>,
+    /// Whether this document's computed styles expose SVG-only longhands.
+    property_scope: PropertyScope,
 }
 
 /// A warning with the stylesheet it came from.
@@ -116,7 +118,7 @@ impl Styles {
                 })
             })
             .cloned()
-            .unwrap_or_else(|| Arc::new(default_page_style()))
+            .unwrap_or_else(|| Arc::new(default_page_style(self.property_scope)))
     }
 
     /// The computed style of an element.
@@ -158,6 +160,7 @@ impl Styles {
             font_rules: self.font_rules.clone(),
             size_containers: self.size_containers,
             color_profiles: self.color_profiles.clone(),
+            property_scope: self.property_scope,
             position_try: self
                 .position_try
                 .iter()
@@ -205,10 +208,12 @@ pub fn compute_styles_in(
         warnings: rules.warnings.clone(),
         counter_styles: rules.counter_styles.clone(),
         font_rules: rules.font_rules.clone(),
+        property_scope,
         ..Default::default()
     };
     let mut root_parent = ComputedValues::initial();
     root_parent.font_rules = rules.font_rules.clone();
+    root_parent.property_scope = property_scope;
     // Registered custom properties start at their initial values.
     if !rules.registered.is_empty() {
         let mut custom = (*root_parent.custom).clone();
@@ -246,9 +251,11 @@ pub fn compute_styles_in(
 }
 
 /// The style of a page without `@page` rules.
-fn default_page_style() -> PageStyle {
+fn default_page_style(property_scope: PropertyScope) -> PageStyle {
+    let mut style = ComputedValues::initial();
+    style.property_scope = property_scope;
     PageStyle {
-        style: Arc::new(ComputedValues::initial()),
+        style: Arc::new(style),
         margins_set: [false; 4],
         size: PageSize::Auto,
         orientation: PageOrientation::Upright,
@@ -1693,10 +1700,11 @@ impl Engine<'_> {
             }
         }
         names.sort();
-        let root = self
-            .root
-            .clone()
-            .unwrap_or_else(|| Arc::new(ComputedValues::initial()));
+        let root = self.root.clone().unwrap_or_else(|| {
+            let mut initial = ComputedValues::initial();
+            initial.property_scope = self.property_scope;
+            Arc::new(initial)
+        });
         for name in names {
             for first in [true, false] {
                 for side in [PageSide::Left, PageSide::Right] {
@@ -1771,7 +1779,7 @@ impl Engine<'_> {
         let style = Arc::new(self.compute(element, root, applicable, (1, 1)));
 
         descriptors.sort_by_key(|(key, _)| *key);
-        let mut out = default_page_style();
+        let mut out = default_page_style(self.property_scope);
         out.margins_set = margins_set;
         for (_, descriptor) in descriptors {
             match descriptor {
@@ -2487,6 +2495,7 @@ impl Engine<'_> {
         let initial = initial_values();
         let mut style = initial.clone();
         style.font_rules = parent.font_rules.clone();
+        style.property_scope = self.property_scope;
 
         // Custom properties first: other values substitute them.
         let mut custom = Vec::new();

@@ -360,6 +360,28 @@ fn html_only_svg_css_declarations_keep_v1_2_0_warnings_and_bytes() {
 }
 
 #[test]
+fn html_only_svg_css_surfaces_keep_v1_2_0_warnings_and_bytes() {
+    let output = render_probe("svg-css-html-only-surfaces.html");
+    let expected_warnings = [
+        "<style>:3: unsupported property `fill`",
+        "<style>:6: unsupported property `fill`",
+        "<style>:10: unsupported property `fill`",
+        "<style>:11: unsupported property `fill`",
+        "<style>:15: unsupported property `fill`",
+        "<style>:18: unsupported property `fill`",
+        "<style>:23: unsupported property `fill`",
+    ];
+    assert_eq!(output.warnings, expected_warnings);
+    if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        let actual = sha256_hex(&output.pdf);
+        assert_eq!(
+            actual, "1a7ccf22fd8477dc4a4ec374ac6f041c0e4473723aa7e66d1c1bf19e976c181b",
+            "svg-css-html-only-surfaces.html PDF bytes diverged from v1.2.0"
+        );
+    }
+}
+
+#[test]
 fn html_only_svg_css_supports_and_conditionals_keep_v1_2_0_bytes() {
     let output = render_probe("svg-css-supports-html-only.html");
     assert!(
