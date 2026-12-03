@@ -853,6 +853,30 @@ fn fit(root: usvg::roxmltree::Node) -> Option<Fit> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_gif_s_first_frame_is_found_past_its_color_table_and_extensions() {
+        let mut gif = b"GIF89a".to_vec();
+        // A screen of 1 by 1 with a global color table of two colors.
+        gif.extend_from_slice(&[1, 0, 1, 0, 0x80, 0, 0]);
+        gif.extend_from_slice(&[0; 6]);
+        // A graphic control extension, then a comment in two blocks.
+        gif.extend_from_slice(&[0x21, 0xF9, 4, 0, 0, 0, 0, 0]);
+        gif.extend_from_slice(&[0x21, 0xFE, 2, b'h', b'i', 1, b'!', 0]);
+        // The image descriptor of a frame of 300 by 2.
+        gif.extend_from_slice(&[0x2C, 0, 0, 0, 0, 0x2C, 0x01, 2, 0, 0]);
+        assert_eq!(crate::images::gif_first_frame(&gif), Some((300, 2)));
+        // Cut short anywhere before the frame's size, or not a GIF: none.
+        for cut in 0..gif.len() - 1 {
+            assert_eq!(crate::images::gif_first_frame(&gif[..cut]), None, "{cut}");
+        }
+        assert_eq!(crate::images::gif_first_frame(b"\x89PNG\r\n\x1a\n"), None);
+        // A trailer before any frame: none.
+        assert_eq!(
+            crate::images::gif_first_frame(b"GIF87a\x01\x00\x01\x00\x00\x00\x00\x3B"),
+            None
+        );
+    }
     use crate::images::{ImageData, Images, natural_size};
 
     const SHAPE: &str = r#"<?xml version="1.0" encoding="utf-8"?>
