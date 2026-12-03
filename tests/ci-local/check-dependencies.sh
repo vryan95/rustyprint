@@ -27,6 +27,21 @@ lockfile_path = sys.argv[3]
 
 def parse_lock_packages(text):
     """Parse [[package]] tables into (name, version, source, checksum) tuples."""
+    try:
+        import tomllib
+    except ImportError:
+        tomllib = None
+    if tomllib is not None:
+        data = tomllib.loads(text)
+        return {
+            (
+                p["name"],
+                p["version"],
+                p.get("source", ""),
+                p.get("checksum", ""),
+            )
+            for p in data.get("package", [])
+        }
     pkgs = set()
     current = None
     in_pkg = False
@@ -129,7 +144,7 @@ for name, ver, source, checksum in missing_or_mismatched:
 # Check workspace unsafe_code = "forbid" lint.
 with open("Cargo.toml", "r", encoding="utf-8") as fh:
     root_toml = fh.read()
-if 'unsafe_code = "forbid"' not in root_toml:
+if not re.search(r'(?m)^\s*unsafe_code\s*=\s*"forbid"\s*$', root_toml):
     errors.append('root Cargo.toml missing `unsafe_code = "forbid"`')
 
 # Check no `unsafe` added in crates/ (excluding rustyprint-ffi which already had C ABI at v1.2.0).
