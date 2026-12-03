@@ -5,6 +5,9 @@
 //! drawn to pixels once, with more of them than its size in CSS pixels. Text is in the
 //! fonts the engine draws page text in.
 
+pub(crate) mod draw;
+pub(crate) mod element;
+
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -1272,14 +1275,14 @@ impl SvgPicture {
         shapes: &Cell<u64>,
         warn: &dyn Fn(String),
     ) -> Self {
-        use crate::svg_shapes::Refused;
+        use draw::Refused;
         let size = (parsed.tree.size().width(), parsed.tree.size().height());
-        let context = crate::svg_shapes::Context {
+        let context = draw::Context {
             style,
             decode,
             shapes,
         };
-        let content = match crate::svg_shapes::items(&parsed.tree, &context) {
+        let content = match draw::items(&parsed.tree, &context) {
             Ok(drawing) => {
                 drawing.warnings.into_iter().for_each(warn);
                 Content::Items(drawing.items.into())

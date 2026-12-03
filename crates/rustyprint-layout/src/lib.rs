@@ -34,8 +34,6 @@ mod ruby;
 mod shadow;
 mod shapes;
 mod svg;
-mod svg_element;
-mod svg_shapes;
 pub mod table;
 mod text;
 mod transform;

@@ -1445,7 +1445,7 @@ impl Builder<'_> {
     /// box.
     fn svg(&self, node: NodeId, style: &Arc<ComputedValues>) -> Embedding {
         let picture =
-            crate::svg_element::picture(self.document, self.styles, self.images, node, style);
+            crate::svg::element::picture(self.document, self.styles, self.images, node, style);
         Embedding::Replaced(Replaced {
             size: match &picture {
                 Some(picture) if picture.shape_only() => None,
