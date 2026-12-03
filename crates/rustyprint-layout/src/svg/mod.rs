@@ -136,7 +136,7 @@ pub(crate) fn parse_document<'a>(
     // large path ten thousand times. It keeps its size, and is blank.
     let too_many = expanded_shapes(&xml) > MAX_SHAPES;
     let (tree, shape_only, fit) = if too_many {
-        let blank = root_alone(text, &xml);
+        let blank = root_alone(text, &xml)?;
         let blank_xml = parse_xml(&blank)?;
         let tree = usvg::Tree::from_xmltree(&blank_xml, &options)?;
         (
@@ -169,22 +169,27 @@ pub(crate) fn parse_document<'a>(
 }
 
 /// The outermost element of the SVG `text` without its content.
-fn root_alone(text: &str, xml: &usvg::roxmltree::Document) -> String {
+///
+/// The positions come from the XML parser, which gives a node that an entity expands to the
+/// position of the entity's text in its declaration, so they are checked before use.
+fn root_alone(text: &str, xml: &usvg::roxmltree::Document) -> Result<String, SvgError> {
     let root = xml.root_element();
     let all = root.range();
     let content = root
         .first_child()
         .map_or(all.end, |child| child.range().start);
-    let open = &text[all.start..content];
+    let open = text.get(all.start..content).ok_or(SvgError::SourceSpan)?;
     // The name as it is written, with its prefix if it has one.
-    let name = open[1..]
+    let name = open
+        .strip_prefix('<')
+        .ok_or(SvgError::SourceSpan)?
         .split(|c: char| c.is_whitespace() || matches!(c, '>' | '/'))
         .next()
         .unwrap_or("svg");
-    match open.trim_end().strip_suffix("/>") {
+    Ok(match open.trim_end().strip_suffix("/>") {
         Some(_) => open.to_owned(),
         None => format!("{open}</{name}>"),
-    }
+    })
 }
 
 /// How deep the elements that `<use>` elements refer to are followed.
@@ -1111,5 +1116,69 @@ mod tests {
                 "{label} must check the shared deadline across a stride"
             );
         }
+    }
+}
+
+/// An SVG with more shapes than may be drawn is read as its outermost element alone, cut
+/// from its text at the positions the XML parser gives.
+#[cfg(test)]
+mod root_alone_tests {
+    use super::*;
+    use crate::images::Images;
+
+    /// An SVG of 40 by 30 whose `<use>` elements repeat a path far more than [`MAX_SHAPES`]
+    /// times, after `prolog` and with `first` as its first child.
+    fn too_many(prolog: &str, first: &str) -> String {
+        let path = format!("<path id='p' d='{}'/>", "M0 0 ".repeat(100));
+        let mut defs = format!("<g id='g0'>{path}</g>");
+        for level in 1..=6 {
+            defs.push_str(&format!("<g id='g{level}'>"));
+            for _ in 0..10 {
+                defs.push_str(&format!("<use href='#g{}'/>", level - 1));
+            }
+            defs.push_str("</g>");
+        }
+        format!(
+            "{prolog}<svg xmlns='http://www.w3.org/2000/svg' width='40' height='30'>\
+             {first}<defs>{defs}</defs><use href='#g6'/></svg>"
+        )
+    }
+
+    #[test]
+    fn an_svg_over_the_limit_keeps_its_size_and_is_blank() {
+        let text = too_many("", "<g/>");
+        let parsed = parse(text.as_bytes(), u64::MAX, Resources::default()).unwrap();
+        assert_eq!(parsed.warnings, [SvgWarning::TooManyShapes]);
+        assert_eq!(parsed.tree.size(), usvg::Size::from_wh(40.0, 30.0).unwrap());
+        assert!(!parsed.tree.root().has_children());
+    }
+
+    #[test]
+    fn a_first_child_from_an_entity_is_an_error_and_not_a_panic() {
+        // The parser gives the child the position of its text in the declaration, which
+        // is before the outermost element.
+        let text = too_many("<!DOCTYPE svg [<!ENTITY e '<g/>'>]>", "&e;");
+        let xml = parse_xml(&text).unwrap();
+        let root = xml.root_element();
+        let child = root.first_child().unwrap();
+        assert!(child.range().start < root.range().start);
+        let error = parse(text.as_bytes(), u64::MAX, Resources::default()).err();
+        assert!(matches!(error, Some(SvgError::SourceSpan)), "{error:?}");
+    }
+
+    #[test]
+    fn the_image_loader_warns_of_it() {
+        let text = too_many("<!DOCTYPE svg [<!ENTITY e '<g/>'>]>", "&e;");
+        let bytes = text.into_bytes();
+        let load = move |_: &str| Some(bytes.clone());
+        let images = Images::new(&load);
+        assert!(images.get("f.svg").is_none());
+        assert_eq!(
+            images.warnings(),
+            [
+                "could not decode image `f.svg`: an SVG image whose outermost element cannot be \
+                 found in its text"
+            ]
+        );
     }
 }

@@ -33,6 +33,11 @@ pub(crate) enum SvgError {
     /// The pixels it may be drawn to were all taken.
     #[error("an SVG image without pixels to draw it to")]
     NoPixels,
+    /// The positions the XML parser gives for the outermost element and its first child do
+    /// not mark out that element's start tag in the text, as for a child that an entity
+    /// declared before it expands to.
+    #[error("an SVG image whose outermost element cannot be found in its text")]
+    SourceSpan,
 }
 
 /// What was left out of an SVG that is drawn, or why one was left blank.
@@ -124,6 +129,14 @@ mod tests {
         assert_eq!(
             SvgError::NoPixels.to_string(),
             "an SVG image without pixels to draw it to"
+        );
+    }
+
+    #[test]
+    fn a_source_span_error_reads_as_a_warning() {
+        assert_eq!(
+            SvgError::SourceSpan.to_string(),
+            "an SVG image whose outermost element cannot be found in its text"
         );
     }
 
