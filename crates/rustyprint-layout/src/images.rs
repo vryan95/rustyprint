@@ -558,9 +558,9 @@ pub struct Images<'a> {
     /// The most pixels an image may have; larger ones are not decoded.
     max_pixels: u64,
     warnings: RefCell<Vec<Warning>>,
-    /// The preparation charges of the SVGs drawn to pixels, with what to say of each before
-    /// the reason if, given back, they do not fit when it is to be drawn after all.
-    fallback_charges: RefCell<Vec<(String, Arc<FallbackCharge>)>>,
+    /// The preparation charges of the SVGs drawn to pixels, which warn of each URL a
+    /// placement was refused at if, given back, they do not fit when it is to be drawn.
+    fallback_charges: RefCell<Vec<Arc<FallbackCharge>>>,
 }
 
 /// A problem to report, unless it is about an SVG drawn to pixels that is never drawn.
@@ -784,7 +784,8 @@ impl<'a> Images<'a> {
             Some(ImageFile::Bytes(bytes)) => {
                 if crate::svg::is_svg_candidate(&bytes) {
                     if let Some(svg) = self.svg_file_pictures.borrow().get(bytes.as_slice()) {
-                        let svg = svg.clone();
+                        // The same picture, which warns of this URL where it is refused.
+                        let svg = Arc::new(svg.at_url(url));
                         self.svg_file_urls
                             .borrow_mut()
                             .insert(url.to_owned(), svg.clone());
@@ -877,15 +878,14 @@ impl<'a> Images<'a> {
                 return None;
             }
         };
-        let context = format!("could not decode image `{url}`");
-        if let Err(error) = self.charge_prepared(&prepared.picture, &prepared.usage, &context) {
-            self.warn(format!("{context}: {error}"));
+        if let Err(error) = self.charge_prepared(&prepared.picture, &prepared.usage) {
+            self.warn(format!("could not decode image `{url}`: {error}"));
             return None;
         }
         for warning in prepared.warnings {
             self.warn_for(warning.to_string(), &prepared.picture);
         }
-        Some(Arc::new(prepared.picture.of_file()))
+        Some(Arc::new(prepared.picture.of_file(url)))
     }
 
     /// The image of the file `bytes` loaded from `url`, or of none that could be loaded.
@@ -1087,11 +1087,7 @@ impl<'a> Images<'a> {
                 &self.svg_shapes,
                 self.svg_vector_only,
             ) {
-                Ok(prepared) => match self.charge_prepared(
-                    &prepared.picture,
-                    &prepared.usage,
-                    "could not draw an `<svg>` element",
-                ) {
+                Ok(prepared) => match self.charge_prepared(&prepared.picture, &prepared.usage) {
                     Ok(()) => {
                         for warning in writer_warnings {
                             self.warn_for(warning.to_string(), &prepared.picture);
@@ -1217,23 +1213,17 @@ impl<'a> Images<'a> {
     }
 
     /// Commits what preparing `picture` used. A picture drawn to pixels may give it back if
-    /// it is left blank for want of pixels, and is charged again, reporting `context` and the
-    /// reason if that does not fit, if it is drawn after all. One prepared when no pixels are
-    /// left can never be drawn, so it is left blank at once and charged nothing.
-    fn charge_prepared(
-        &self,
-        picture: &SvgPicture,
-        usage: &SvgUsage,
-        context: &str,
-    ) -> Result<(), SvgError> {
+    /// it is left blank for want of pixels, and is charged again if it is drawn after all;
+    /// each URL a placement is refused at, if that does not fit, is warned of. One prepared
+    /// when no pixels are left can never be drawn, so it is left blank at once and charged
+    /// nothing.
+    fn charge_prepared(&self, picture: &SvgPicture, usage: &SvgUsage) -> Result<(), SvgError> {
         match picture.fallback_charge() {
             Some(charge) => {
                 if !self.svg_pixels.used_up() {
                     charge.prepare()?;
                 }
-                self.fallback_charges
-                    .borrow_mut()
-                    .push((context.to_owned(), charge.clone()));
+                self.fallback_charges.borrow_mut().push(charge.clone());
                 Ok(())
             }
             None => self.svg_budget.commit(usage),
@@ -1280,10 +1270,15 @@ impl<'a> Images<'a> {
         let mut warnings: Vec<String> = Vec::new();
         let reported = self.warnings.borrow();
         let fallbacks = self.fallback_charges.borrow();
-        let refusals = fallbacks.iter().filter_map(|(context, charge)| {
-            charge
-                .refused()
-                .map(|reason| format!("{context}: {reason}"))
+        let refusals = fallbacks.iter().flat_map(|charge| {
+            let reason = charge.refused();
+            charge.refused_urls().into_iter().filter_map(move |url| {
+                let reason = reason.as_ref()?;
+                Some(match url {
+                    Some(url) => format!("could not decode image `{url}`: {reason}"),
+                    None => format!("could not draw an `<svg>` element: {reason}"),
+                })
+            })
         });
         for text in reported
             .iter()

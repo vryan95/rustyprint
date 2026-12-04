@@ -795,9 +795,12 @@ pub struct SvgPicture {
     size: (f32, f32),
     shape_only: bool,
     fit: Option<Fit>,
-    content: Content,
+    /// What it draws, shared by the pictures of one SVG file at several URLs.
+    content: Arc<Content>,
     /// Whether it is the picture of an element, whose descendants the document styles.
     element: bool,
+    /// The URL of the SVG file it is the picture of, for warnings about drawing it.
+    url: Option<Arc<str>>,
 }
 
 #[derive(Debug)]
@@ -937,8 +940,9 @@ impl SvgPicture {
                 size,
                 shape_only: parsed.shape_only,
                 fit: parsed.fit,
-                content,
+                content: Arc::new(content),
                 element: true,
+                url: None,
             },
             usage,
             warnings,
@@ -948,17 +952,31 @@ impl SvgPicture {
     /// The preparation charges of a picture drawn to pixels; `None` for a picture drawn as
     /// shapes, whose charges its preparer commits.
     pub(crate) fn fallback_charge(&self) -> Option<&Arc<FallbackCharge>> {
-        match &self.content {
+        match &*self.content {
             Content::Pixels { charge, .. } => Some(charge),
             Content::Items { .. } => None,
         }
     }
 
     /// The picture as that of an SVG file, which the document's styles do not reach.
-    pub(crate) fn of_file(self) -> Self {
+    pub(crate) fn of_file(self, url: &str) -> Self {
         Self {
             element: false,
+            url: Some(Arc::from(url)),
             ..self
+        }
+    }
+
+    /// The same picture, of the same SVG file at another URL: drawn from the same content,
+    /// with its own URL to warn of.
+    pub(crate) fn at_url(&self, url: &str) -> Self {
+        Self {
+            size: self.size,
+            shape_only: self.shape_only,
+            fit: self.fit,
+            content: self.content.clone(),
+            element: self.element,
+            url: Some(Arc::from(url)),
         }
     }
 
@@ -989,7 +1007,7 @@ impl SvgPicture {
             Some(fit) => fit.place(self.size, rect),
             None => rect,
         };
-        match &self.content {
+        match &*self.content {
             Content::Items {
                 items: drawing,
                 path_segments,
@@ -1044,7 +1062,7 @@ impl SvgPicture {
     /// pixels for each CSS pixel of the box, or fewer within the limit on an image. `None`
     /// with a warning if the document has too few pixels left for it.
     fn pixels(&self, rect: Rect, placed: Rect) -> Option<Arc<Image>> {
-        let (tree, max_pixels, budget, drawn, charge) = match &self.content {
+        let (tree, max_pixels, budget, drawn, charge) = match &*self.content {
             Content::Pixels {
                 tree,
                 max_pixels,
@@ -1057,11 +1075,17 @@ impl SvgPicture {
         let scale = SCALE.min(MAX_LONG_SIDE / rect.width.max(rect.height));
         let size = pixel_size(rect.width, rect.height, scale, *max_pixels);
         let mut drawn = drawn.lock().ok()?;
-        if let Some((_, image)) = drawn.iter().find(|(known, _)| *known == size) {
-            return image.clone();
+        let known = drawn.iter().find(|(known, _)| *known == size);
+        if let Some((_, Some(image))) = known {
+            return Some(image.clone());
         }
-        // Its charges, given back, did not fit when it was to be drawn after all.
+        // Its charges, given back, did not fit when it was to be drawn after all: this
+        // placement is refused for that, under its own URL.
         if charge.refused().is_some() {
+            charge.refuse_at(self.url.clone());
+            return None;
+        }
+        if known.is_some() {
             return None;
         }
         let pixels = u64::from(size.0) * u64::from(size.1);
@@ -1085,6 +1109,7 @@ impl SvgPicture {
                 }
                 Some(_) => {
                     budget.release(pixels);
+                    charge.refuse_at(self.url.clone());
                     None
                 }
                 None => {

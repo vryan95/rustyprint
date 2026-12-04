@@ -331,6 +331,8 @@ pub(crate) struct FallbackCharge {
     usage: SvgUsage,
     budget: Arc<SvgBudget>,
     state: Mutex<Charge>,
+    /// The URLs it was refused at for that, each once; `None` for an `<svg>` element.
+    refused_at: Mutex<Vec<Option<Arc<str>>>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -352,6 +354,7 @@ impl FallbackCharge {
             usage,
             budget,
             state: Mutex::new(Charge::Uncharged),
+            refused_at: Mutex::new(Vec::new()),
         }
     }
 
@@ -422,6 +425,27 @@ impl FallbackCharge {
             Charge::Refused(reason) => Some(reason.clone()),
             Charge::Uncharged | Charge::Charged | Charge::Drawn => None,
         }
+    }
+
+    /// Notes that a placement of the SVG at `url` was refused because its charges did not
+    /// fit, to warn of once for each URL.
+    pub fn refuse_at(&self, url: Option<Arc<str>>) {
+        // Only ever pushed to, so a holder that panicked left it valid.
+        let mut refused = self
+            .refused_at
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !refused.contains(&url) {
+            refused.push(url);
+        }
+    }
+
+    /// The URLs placements of the SVG were refused at, in the order they were.
+    pub fn refused_urls(&self) -> Vec<Option<Arc<str>>> {
+        self.refused_at
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 }
 

@@ -1658,6 +1658,104 @@ fn a_fallback_refused_for_pixels_at_one_size_is_charged_when_drawn_at_another() 
     assert_eq!(image_count(&out.pdf), 1);
 }
 
+#[test]
+fn a_fallback_refused_when_drawn_is_reported_for_each_url_it_was_refused_at() {
+    // One fallback at two URLs, prepared once. Its large drawing is left blank for want of
+    // pixels, which gives its charges back; the second placement of the vector SVG takes
+    // part of them, so the fallback no longer fits when it is to be drawn at its own size.
+    let mut opts = RenderOptions::default();
+    opts.limits.max_svg_path_segments = 12;
+    opts.limits.max_svg_pixels = 6400;
+    for url in ["a.svg", "b.svg"] {
+        opts.assets
+            .files
+            .insert(url.into(), fallback_svg("").into_bytes());
+    }
+    opts.assets
+        .files
+        .insert("green.svg".into(), rect_svg("#20A030", ""));
+    let refused = |warnings: &[String], url: &str| {
+        warnings
+            .iter()
+            .filter(|w| w.contains(&format!("`{url}`")) && w.contains("max_svg_path_segments"))
+            .count()
+    };
+    let greens = "<img src='green.svg'><img src='green.svg'>";
+
+    // Both URLs drawn after the refusal: one warning for each.
+    let out = render(
+        &format!(
+            "<img src='a.svg' width='400' height='100'>{greens}\
+             <img src='a.svg'><img src='b.svg'><img src='b.svg'>{MARK}"
+        ),
+        &opts,
+    )
+    .unwrap();
+    assert_eq!(out.warnings.len(), 3, "{:?}", out.warnings);
+    assert_eq!(refused(&out.warnings, "a.svg"), 1, "{:?}", out.warnings);
+    assert_eq!(refused(&out.warnings, "b.svg"), 1, "{:?}", out.warnings);
+    assert!(
+        out.warnings.iter().any(|w| w.contains("max_svg_pixels")),
+        "{:?}",
+        out.warnings
+    );
+    assert_eq!(image_count(&out.pdf), 0);
+    assert_eq!(count_color(&out.pdf, COLOR_B), 2);
+    assert_eq!(count_color(&out.pdf, MARK_COLOR), 1);
+
+    // Prepared under a hidden URL, refused under the other: the warning names the URL
+    // that was refused, and only that one.
+    let out = render(
+        &format!(
+            "<img src='a.svg' style='visibility:hidden'>\
+             <img src='b.svg' width='400' height='100'>{greens}<img src='b.svg'>{MARK}"
+        ),
+        &opts,
+    )
+    .unwrap();
+    assert_eq!(out.warnings.len(), 2, "{:?}", out.warnings);
+    assert_eq!(refused(&out.warnings, "b.svg"), 1, "{:?}", out.warnings);
+    assert_eq!(refused(&out.warnings, "a.svg"), 0, "{:?}", out.warnings);
+    assert_eq!(image_count(&out.pdf), 0);
+    assert_eq!(count_color(&out.pdf, COLOR_B), 2);
+}
+
+#[test]
+fn a_fallback_refused_when_prepared_is_reported_for_each_url() {
+    // The vector SVG is prepared first, so the fallback (seven elements) no longer fits in
+    // eight at either of its URLs; each URL is refused with its own warning, a hidden use
+    // as well, since it is prepared all the same.
+    let mut opts = RenderOptions::default();
+    opts.limits.max_svg_elements = 8;
+    for url in ["a.svg", "b.svg"] {
+        opts.assets
+            .files
+            .insert(url.into(), fallback_svg(FOREIGN).into_bytes());
+    }
+    opts.assets
+        .files
+        .insert("green.svg".into(), rect_svg("#20A030", ""));
+    for first in ["", " style='visibility:hidden'"] {
+        let out = render(
+            &format!("<img src='green.svg'><img src='a.svg'{first}><img src='b.svg'>{MARK}"),
+            &opts,
+        )
+        .unwrap();
+        assert_eq!(out.warnings.len(), 2, "{:?}", out.warnings);
+        for url in ["a.svg", "b.svg"] {
+            assert!(
+                out.warnings
+                    .iter()
+                    .any(|w| w.contains(&format!("`{url}`")) && w.contains("max_svg_elements")),
+                "{url}: {:?}",
+                out.warnings
+            );
+        }
+        assert_eq!(image_count(&out.pdf), 0);
+        assert_eq!(count_color(&out.pdf, COLOR_B), 1);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 14. CSS `element()` copies of SVG content are charged as placements
 // ---------------------------------------------------------------------------
