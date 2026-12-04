@@ -336,13 +336,10 @@ impl Writer<'_> {
         };
         let css_w = css_length(style.map(|s| &s.width));
         let css_h = css_length(style.map(|s| &s.height));
-        for (attr, css_px) in [("width", css_w), ("height", css_h)] {
-            if css_px.is_some_and(|px| px <= 0.0) {
-                self.empty = true;
-            }
+        for attr in ["width", "height"] {
             match read_root_length(element.attr(attr), font_size) {
-                // CSS `width`/`height` overrides a `0` presentation attribute in SVG 2.
-                LengthReading::Zero if css_px.is_none_or(|px| px <= 0.0) => self.empty = true,
+                // Zero dimensions do not disable rendering here: CSS percentages or `min-*`
+                // may still give the element a positive used box, so layout decides.
                 LengthReading::Huge => {
                     self.warn(SvgWarning::CoordinateLeftOut);
                     self.empty = true;
@@ -361,26 +358,21 @@ impl Writer<'_> {
             return;
         }
         let length = |css_px: Option<f32>, attribute: &str| -> Option<f32> {
-            css_px.or_else(
-                || match read_root_length(element.attr(attribute), font_size) {
+            css_px.filter(|px| *px > 0.0).or_else(|| {
+                match read_root_length(element.attr(attribute), font_size) {
                     LengthReading::Definite(px) => Some(px),
-                    LengthReading::Zero => Some(0.0),
                     LengthReading::Absent
                     | LengthReading::Percent(_)
+                    | LengthReading::Zero
                     | LengthReading::Huge
                     | LengthReading::Invalid => None,
-                },
-            )
+                }
+            })
         };
-        let width = length(css_w, "width");
-        let height = length(css_h, "height");
-        if width.is_some_and(|w| w <= 0.0) || height.is_some_and(|h| h <= 0.0) {
-            self.empty = true;
-        }
-        if let Some(w) = width {
+        if let Some(w) = length(css_w, "width") {
             self.attribute("width", &w.to_string());
         }
-        if let Some(h) = height {
+        if let Some(h) = length(css_h, "height") {
             self.attribute("height", &h.to_string());
         }
     }
