@@ -1280,3 +1280,152 @@ impl TreeInspector {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn inspect_svg_at(
+        svg: &str,
+        out_w: u32,
+        out_h: u32,
+        scale: f32,
+    ) -> Result<Inspection, SvgWarning> {
+        let tree = usvg::Tree::from_str(svg, &usvg::Options::default()).unwrap();
+        let transform = tiny_skia::Transform::from_scale(scale, scale);
+        inspect_tree(&tree, (out_w, out_h), transform, 100_000_000, false)
+    }
+
+    #[test]
+    fn representative_filters_pass_inspection_at_page_and_max_fallback_sizes() {
+        let filters: &[(&str, &str)] = &[
+            (
+                "drop-shadow-4",
+                "<feDropShadow dx='4' dy='4' stdDeviation='4' flood-opacity='.4'/>",
+            ),
+            ("blur-small-2", "<feGaussianBlur stdDeviation='2'/>"),
+            ("blur-mod-16", "<feGaussianBlur stdDeviation='16'/>"),
+            (
+                "color-matrix",
+                "<feColorMatrix type='saturate' values='0.3'/>",
+            ),
+            (
+                "composite-5prim",
+                "<feGaussianBlur in='SourceAlpha' stdDeviation='3' result='b'/>\
+                 <feOffset in='b' dx='3' dy='3' result='o'/>\
+                 <feFlood flood-color='#112233' flood-opacity='0.5' result='c'/>\
+                 <feComposite in='c' in2='o' operator='in' result='s'/>\
+                 <feMerge><feMergeNode in='s'/><feMergeNode in='SourceGraphic'/></feMerge>",
+            ),
+            (
+                "morphology-r1",
+                "<feMorphology operator='dilate' radius='1'/>",
+            ),
+            (
+                "morphology-r2",
+                "<feMorphology operator='dilate' radius='2'/>",
+            ),
+            (
+                "displacement-map",
+                "<feTurbulence type='fractalNoise' baseFrequency='0.02' numOctaves='2' result='n'/>\
+                 <feDisplacementMap in='SourceGraphic' in2='n' scale='12'/>",
+            ),
+            (
+                "diffuse-lighting",
+                "<feDiffuseLighting lighting-color='white' surfaceScale='3'>\
+                 <feDistantLight azimuth='45' elevation='55'/></feDiffuseLighting>",
+            ),
+            (
+                "specular-lighting",
+                "<feSpecularLighting lighting-color='white' surfaceScale='3' \
+                 specularConstant='0.8' specularExponent='20'>\
+                 <feDistantLight azimuth='45' elevation='55'/></feSpecularLighting>",
+            ),
+            (
+                "convolve-3x3",
+                "<feConvolveMatrix order='3 3' kernelMatrix='0 -1 0 -1 5 -1 0 -1 0'/>",
+            ),
+            (
+                "turbulence-4oct",
+                "<feTurbulence type='fractalNoise' baseFrequency='0.03' numOctaves='4'/>",
+            ),
+        ];
+
+        struct CaseSize {
+            name: &'static str,
+            w: u32,
+            h: u32,
+            rx: u32,
+            ry: u32,
+            rw: u32,
+            rh: u32,
+            pw: u32,
+            ph: u32,
+        }
+
+        let sizes = [
+            CaseSize {
+                name: "page-690x660",
+                w: 690,
+                h: 660,
+                rx: 20,
+                ry: 25,
+                rw: 650,
+                rh: 600,
+                pw: 2760,
+                ph: 2640,
+            },
+            CaseSize {
+                name: "max-1024x1024",
+                w: 1024,
+                h: 1024,
+                rx: 42,
+                ry: 42,
+                rw: 940,
+                rh: 940,
+                pw: 4096,
+                ph: 4096,
+            },
+            CaseSize {
+                name: "max-fullbleed-1024",
+                w: 1024,
+                h: 1024,
+                rx: 0,
+                ry: 0,
+                rw: 1024,
+                rh: 1024,
+                pw: 4096,
+                ph: 4096,
+            },
+        ];
+
+        for s in &sizes {
+            for &(fname, body) in filters {
+                if s.name == "max-fullbleed-1024"
+                    && !matches!(fname, "drop-shadow-4" | "composite-5prim")
+                {
+                    continue;
+                }
+                let svg = format!(
+                    "<svg xmlns='http://www.w3.org/2000/svg' width='{}' height='{}' \
+                     viewBox='0 0 {} {}'><defs><filter id='f'>{body}</filter></defs>\
+                     <rect x='{}' y='{}' width='{}' height='{}' rx='12' \
+                     fill='#dd1122' filter='url(#f)'/></svg>",
+                    s.w, s.h, s.w, s.h, s.rx, s.ry, s.rw, s.rh
+                );
+                let result = inspect_svg_at(&svg, s.pw, s.ph, 4.0);
+                assert!(
+                    result.is_ok(),
+                    "{}/{fname} should pass pre-render inspection: {:?}",
+                    s.name,
+                    result.err()
+                );
+                assert!(
+                    result.unwrap().warnings.is_empty(),
+                    "{}/{fname} should emit no warnings",
+                    s.name
+                );
+            }
+        }
+    }
+}

@@ -1168,3 +1168,33 @@ fn crop_excludes_offscreen_filter_pattern_warning_names_actual_limit_and_aliases
     assert_eq!(image_count(&layer_out.pdf), 0);
     assert_eq!(count_color(&layer_out.pdf, MARK_COLOR), 1);
 }
+
+#[test]
+fn ordinary_page_size_drop_shadow_draws_without_warning() {
+    let svg = b"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"690\" height=\"660\" \
+        viewBox=\"0 0 690 660\">\
+        <defs><filter id=\"shadow\"><feDropShadow dx=\"4\" dy=\"4\" stdDeviation=\"4\" \
+        flood-opacity=\".4\"/></filter></defs>\
+        <rect x=\"20\" y=\"25\" width=\"650\" height=\"600\" rx=\"12\" fill=\"#dd1122\" \
+        filter=\"url(#shadow)\"/>\
+        </svg>"
+        .to_vec();
+    let mut opts = RenderOptions::default();
+    opts.assets
+        .files
+        .insert("large-ordinary-shadow.svg".into(), svg);
+    let html = format!(
+        "<!doctype html><style>@page{{size:790px 900px;margin:20px}}body{{margin:0}}</style>\
+         <p>Unrelated content</p><img src=\"large-ordinary-shadow.svg\">{MARK}"
+    );
+    let out = render(&html, &opts).unwrap();
+    assert!(
+        out.warnings.is_empty(),
+        "ordinary page-size drop shadow must draw without warning: {:?}",
+        out.warnings
+    );
+    assert_eq!(primary_image_dimensions(&out.pdf), vec![(2760, 2640)]);
+    assert_eq!(out.svg_fallbacks.count, 1);
+    assert_eq!(out.svg_fallbacks.pixels, 2760 * 2640);
+    assert_eq!(count_color(&out.pdf, MARK_COLOR), 1);
+}
