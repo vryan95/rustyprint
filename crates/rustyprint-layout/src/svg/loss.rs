@@ -213,6 +213,7 @@ pub(crate) fn scan(xml: &roxmltree::Document) -> Vec<SvgWarning> {
         pending: Vec::new(),
         reached: HashSet::new(),
         in_place: HashSet::new(),
+        walked: HashSet::new(),
         warnings: Vec::new(),
         steps: 0,
     };
@@ -352,6 +353,10 @@ struct Scan<'s, 'a, 'input> {
     reached: HashSet<(NodeId, Rc<Context>)>,
     /// Every definition reached where it is written.
     in_place: HashSet<NodeId>,
+    /// Every element inside a definition walked so far, with what it inherits and whether it
+    /// is inside text: a definition can hold another, or the same content be reached from two
+    /// definitions, and what is walked alike is walked once.
+    walked: HashSet<(NodeId, Rc<Context>, bool)>,
     warnings: Vec<SvgWarning>,
     steps: usize,
 }
@@ -649,6 +654,12 @@ impl<'s, 'a, 'input> Scan<'s, 'a, 'input> {
             let definition = node == start && !document;
             let live = live && (definition || !TEMPLATES.contains(&tag));
             if !live && !document {
+                continue;
+            }
+            if !document
+                && !definition
+                && !self.walked.insert((node.id(), inherited.clone(), in_text))
+            {
                 continue;
             }
             let context = if live {
