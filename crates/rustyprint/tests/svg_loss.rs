@@ -1096,6 +1096,50 @@ fn print_media_queries_on_a_value_the_engine_cannot_read_are_named() {
 }
 
 #[test]
+fn print_media_queries_on_an_unevaluable_feature_are_named() {
+    const BLUE: [u8; 3] = [0x00, 0x00, 0xFF];
+    const RED: [u8; 3] = [0xAA, 0x22, 0x22];
+    let status = "<rect class='s' x='20' width='5' height='5' fill='#AA2222'/>";
+    // A parsed media feature the evaluator cannot decide: whether the query holds cannot be
+    // told, as for any query on a size.
+    let query = "print and (-webkit-min-device-pixel-ratio: 1)";
+    one_warning(
+        &svg(&format!(
+            "<style>@media {query} {{ .s {{ fill: #0000FF }} }}</style>{status}"
+        )),
+        STYLE_RULE,
+        ALL,
+    );
+    // As a `media` attribute, the sheet stays applied in file and `data:` routes, with a
+    // warning.
+    let sheet = svg(&format!(
+        "<style media='{query}'>.s {{ fill: #0000FF }}</style>{status}"
+    ));
+    one_warning(&sheet, STYLE_RULE, ALL);
+    for (how, _, out) in three_ways(&sheet) {
+        if how != "inline" {
+            assert!(near(&colors(&out.pdf), BLUE), "{how}");
+        }
+    }
+    // A media type print output excludes still decides the query and stays silent.
+    let screen = "screen and (-webkit-min-device-pixel-ratio: 1)";
+    no_warning(&svg(&format!(
+        "<style>@media {screen} {{ .s {{ fill: #0000FF }} }}</style>{status}"
+    )));
+    let screen_sheet = svg(&format!(
+        "<style media='{screen}'>.s {{ fill: #0000FF }}</style>{status}"
+    ));
+    no_warning(&screen_sheet);
+    for (how, _, out) in three_ways(&screen_sheet) {
+        if how != "inline" {
+            let drawn = colors(&out.pdf);
+            assert!(!near(&drawn, BLUE), "{how}");
+            assert!(near(&drawn, RED), "{how}");
+        }
+    }
+}
+
+#[test]
 fn a_style_sheet_whose_media_excludes_print_gives_no_reference_warning() {
     const RED: [u8; 3] = [0xAA, 0x22, 0x22];
     let status = "<rect class='s' x='20' width='5' height='5' fill='#AA2222'/>";

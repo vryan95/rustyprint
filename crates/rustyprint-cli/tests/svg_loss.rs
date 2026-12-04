@@ -202,3 +202,51 @@ fn a_style_rule_whose_selector_is_not_read_fails_a_strict_render() {
         );
     }
 }
+
+#[test]
+fn a_style_rule_in_an_unevaluable_print_media_query_fails_a_strict_render() {
+    let d = dir("unevaluable-media");
+    let rule = svg(
+        "<style>@media print and (-webkit-min-device-pixel-ratio: 1) { .s { fill: blue } }</style>\
+         <rect class='s' x='20' width='5' height='5' fill='red'/>",
+    );
+    let sheet = svg(
+        "<style media='print and (-webkit-min-device-pixel-ratio: 1)'>.s { fill: blue }</style>\
+         <rect class='s' x='20' width='5' height='5' fill='red'/>",
+    );
+    for (name, doc) in [("vendor-rule", &rule), ("vendor-sheet", &sheet)] {
+        let names = [format!("`{name}.svg`"), "an `<svg>` element".to_owned()];
+        for (expected_name, (code, stderr)) in names.iter().zip(strict(&d, name, doc)) {
+            assert_eq!(code, WARNINGS, "{name}: {stderr}");
+            assert_eq!(
+                stderr
+                    .matches("a style rule in an SVG was not applied")
+                    .count(),
+                1,
+                "{name}: {stderr}"
+            );
+            assert!(
+                stderr.contains(expected_name),
+                "{name}: {stderr} does not name {expected_name}"
+            );
+        }
+    }
+    let screen_rule = svg(
+        "<style>@media screen and (-webkit-min-device-pixel-ratio: 1) { .s { fill: blue } }</style>\
+         <rect class='s' x='20' width='5' height='5' fill='red'/>",
+    );
+    let screen_sheet = svg(
+        "<style media='screen and (-webkit-min-device-pixel-ratio: 1)'>.s { fill: blue }</style>\
+         <rect class='s' x='20' width='5' height='5' fill='red'/>",
+    );
+    for (name, doc) in [
+        ("screen-vendor-rule", &screen_rule),
+        ("screen-vendor-sheet", &screen_sheet),
+    ] {
+        for (code, stderr) in strict(&d, name, doc) {
+            assert_eq!(code, OK, "{name}: {stderr}");
+            assert!(stderr.is_empty(), "{name}: {stderr}");
+        }
+    }
+    let _ = fs::remove_dir_all(&d);
+}

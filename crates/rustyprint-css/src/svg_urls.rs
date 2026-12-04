@@ -1064,6 +1064,38 @@ mod tests {
     }
 
     #[test]
+    fn print_media_takes_an_unevaluable_feature_as_unknown() {
+        for (media, expected) in [
+            (
+                "print and (-webkit-min-device-pixel-ratio: 1)",
+                PrintMedia::CannotTell,
+            ),
+            (
+                "(-webkit-min-device-pixel-ratio: 1)",
+                PrintMedia::CannotTell,
+            ),
+            (
+                "not print and (-webkit-min-device-pixel-ratio: 1)",
+                PrintMedia::CannotTell,
+            ),
+            (
+                "screen and (-webkit-min-device-pixel-ratio: 1)",
+                PrintMedia::Excluded,
+            ),
+            (
+                "(prefers-color-scheme: dark) and (-webkit-min-device-pixel-ratio: 1)",
+                PrintMedia::Excluded,
+            ),
+            (
+                "print and (-webkit-min-device-pixel-ratio: 1), print",
+                PrintMedia::Matches,
+            ),
+        ] {
+            assert_eq!(print_media_of(media), expected, "{media}");
+        }
+    }
+
+    #[test]
     fn top_level_rules_list_selectors_as_written() {
         assert_eq!(
             top_level_rules(".a, rect:not(.b) { fill: red }").len(),
