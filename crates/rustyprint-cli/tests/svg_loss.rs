@@ -102,6 +102,11 @@ fn each_class_of_loss_fails_a_strict_render() {
             "<foreignObject width='5' height='5'><p xmlns='http://www.w3.org/1999/xhtml'>x</p></foreignObject>",
             "`<foreignObject>`",
         ),
+        (
+            "bmp",
+            "<image width='5' height='5' href='data:image/bmp;base64,Qk06AAAAAAAAADYAAAAoAAAAAQAAAAEAAAABABgAAAAAAAQAAAATCwAAEwsAAAAAAAAAAAAALT7eAA=='/>",
+            "an image in an SVG is in a format that is not drawn",
+        ),
     ];
     for (name, body, class) in cases {
         for (how, (code, stderr)) in ["file", "inline"].iter().zip(strict(&d, name, &svg(body))) {
