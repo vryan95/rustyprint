@@ -717,3 +717,50 @@ fn a_group_of_zero_percent_opacity_is_not_drawn() {
         "<g opacity='0%'><rect x='20' width='5' height='5' fill='url(#missing)'/></g>",
     ));
 }
+
+/// The names of the fonts a PDF embeds, sorted.
+fn font_names(pdf: &[u8]) -> Vec<String> {
+    let doc = lopdf::Document::load_mem(pdf).expect("valid PDF");
+    let mut names: Vec<String> = doc
+        .objects
+        .values()
+        .filter_map(|object| object.as_dict().ok())
+        .filter_map(|dict| dict.get(b"FontName").ok()?.as_name().ok())
+        .map(|name| String::from_utf8_lossy(name).into_owned())
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
+#[test]
+fn rebeccapurple_is_rewritten_only_where_it_is_a_colour() {
+    // As a font family name, it is a family like any other the engine does not have.
+    for (written, unknown) in [
+        (
+            "<style>.t { font-family: rebeccapurple, monospace }</style>\
+             <text class='t' x='12' y='14' font-size='12'>SVG</text>",
+            "<style>.t { font-family: nosuchfamily, monospace }</style>\
+             <text class='t' x='12' y='14' font-size='12'>SVG</text>",
+        ),
+        (
+            "<text style='font-family: rebeccapurple, monospace; fill: rebeccapurple' x='12' y='14' font-size='12'>SVG</text>",
+            "<text style='font-family: nosuchfamily, monospace; fill: #663399' x='12' y='14' font-size='12'>SVG</text>",
+        ),
+    ] {
+        let mut options = RenderOptions::default();
+        options
+            .assets
+            .files
+            .insert("a.svg".into(), svg(written).into_bytes());
+        options
+            .assets
+            .files
+            .insert("b.svg".into(), svg(unknown).into_bytes());
+        let a = render("<img src='a.svg'>", &options).expect("renders");
+        let b = render("<img src='b.svg'>", &options).expect("renders");
+        assert!(a.warnings.is_empty(), "{:?}", a.warnings);
+        assert_eq!(font_names(&a.pdf), font_names(&b.pdf), "{written}");
+        assert_eq!(colors(&a.pdf), colors(&b.pdf), "{written}");
+    }
+}

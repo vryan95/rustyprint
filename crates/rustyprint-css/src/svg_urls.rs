@@ -514,6 +514,25 @@ mod tests {
     }
 
     #[test]
+    fn rebeccapurple_is_found_only_in_colour_values() {
+        let css = ".a { font-family: rebeccapurple, monospace; fill: rebeccapurple } \
+                   .b { stroke: url(#p) rebeccapurple; content: rebeccapurple }";
+        let found = features(css, CssText::Sheet);
+        let written: Vec<&str> = found
+            .rebeccapurple
+            .iter()
+            .map(|r| &css[r.clone()])
+            .collect();
+        assert_eq!(written, ["rebeccapurple", "rebeccapurple"]);
+        assert!(found.rebeccapurple.iter().all(|r| r.start > 40));
+        let style = "font-family:rebeccapurple;color:rebeccapurple";
+        assert_eq!(
+            features(style, CssText::Declarations).rebeccapurple,
+            [38..51]
+        );
+    }
+
+    #[test]
     fn css_reads_paints_colors_and_lengths_as_page_content_does() {
         for paint in [
             "red",
