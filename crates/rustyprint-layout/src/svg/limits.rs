@@ -259,6 +259,18 @@ impl SvgBudget {
         Ok(())
     }
 
+    /// Gives back `usage`, which [`SvgBudget::commit`] charged earlier.
+    pub fn give_back(&self, usage: &SvgUsage) {
+        self.used_bytes.fetch_sub(usage.bytes, Ordering::Release);
+        self.used_elements
+            .fetch_sub(usage.elements, Ordering::Release);
+        self.used_use_elements
+            .fetch_sub(usage.use_elements, Ordering::Release);
+        self.used_path_segments
+            .fetch_sub(usage.path_segments, Ordering::Release);
+        self.used_glyphs.fetch_sub(usage.glyphs, Ordering::Release);
+    }
+
     /// Charges an additional vector placement's emitted path segments and glyphs. On failure,
     /// leaves counters unchanged, records the refusal, and returns `false`.
     pub fn take_placement(&self, path_segments: u64, glyphs: u64) -> bool {
@@ -310,11 +322,12 @@ impl SvgBudget {
     }
 }
 
-/// The preparation charges of an SVG drawn to pixels, which are held back until it is first
-/// drawn: one that is never drawn, as one left blank for want of pixels, takes nothing from
-/// the SVGs after it.
+/// The preparation charges of an SVG drawn to pixels. They are taken when it is prepared,
+/// so the SVGs prepared after it see them, and given back if it is left blank for want of
+/// pixels before it is ever drawn, so that a refused SVG takes nothing from the SVGs after
+/// it. One given back is charged again if it is drawn after all.
 #[derive(Debug)]
-pub(crate) struct HeldCharge {
+pub(crate) struct FallbackCharge {
     usage: SvgUsage,
     budget: Arc<SvgBudget>,
     state: Mutex<Charge>,
@@ -322,20 +335,23 @@ pub(crate) struct HeldCharge {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Charge {
-    /// Not drawn yet.
-    Held,
-    /// Drawn, and charged.
+    /// Not charged: not prepared yet, or given back.
+    Uncharged,
+    /// Charged, and not drawn yet.
     Charged,
-    /// Drawn, but its charges did not fit in what was left: why, to warn of.
+    /// Charged, and drawn.
+    Drawn,
+    /// Given back, and its charges did not fit when it was to be drawn after all: why, to
+    /// warn of.
     Refused(String),
 }
 
-impl HeldCharge {
+impl FallbackCharge {
     pub fn new(usage: SvgUsage, budget: Arc<SvgBudget>) -> Self {
         Self {
             usage,
             budget,
-            state: Mutex::new(Charge::Held),
+            state: Mutex::new(Charge::Uncharged),
         }
     }
 
@@ -346,16 +362,44 @@ impl HeldCharge {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Charges the usage once, when the SVG is first drawn. `Err` with the reason, the same
-    /// each time, if it did not fit.
-    pub fn charge(&self) -> Result<(), String> {
+    /// Charges what preparing the SVG used, as it is prepared. `Err` naming the limit, with
+    /// nothing charged, if it does not fit.
+    pub fn prepare(&self) -> Result<(), SvgError> {
         let mut state = self.state();
         match &*state {
-            Charge::Charged => Ok(()),
+            Charge::Uncharged => {
+                self.budget.commit(&self.usage)?;
+                *state = Charge::Charged;
+                Ok(())
+            }
+            Charge::Charged | Charge::Drawn | Charge::Refused(_) => Ok(()),
+        }
+    }
+
+    /// Gives the charges back, when the SVG is left blank for want of pixels and has not
+    /// been drawn at any size.
+    pub fn give_back(&self) {
+        let mut state = self.state();
+        if *state == Charge::Charged {
+            self.budget.give_back(&self.usage);
+            *state = Charge::Uncharged;
+        }
+    }
+
+    /// Notes that the SVG is to be drawn, charging it again if its charges were given back.
+    /// `Err` with the reason, the same each time, if they no longer fit.
+    pub fn draw(&self) -> Result<(), String> {
+        let mut state = self.state();
+        match &*state {
+            Charge::Drawn => Ok(()),
+            Charge::Charged => {
+                *state = Charge::Drawn;
+                Ok(())
+            }
             Charge::Refused(reason) => Err(reason.clone()),
-            Charge::Held => match self.budget.commit(&self.usage) {
+            Charge::Uncharged => match self.budget.commit(&self.usage) {
                 Ok(()) => {
-                    *state = Charge::Charged;
+                    *state = Charge::Drawn;
                     Ok(())
                 }
                 Err(error) => {
@@ -367,16 +411,16 @@ impl HeldCharge {
         }
     }
 
-    /// Whether the SVG was drawn and charged.
-    pub fn charged(&self) -> bool {
-        *self.state() == Charge::Charged
+    /// Whether the SVG was drawn.
+    pub fn drawn(&self) -> bool {
+        *self.state() == Charge::Drawn
     }
 
     /// Why the SVG was not drawn, if its charges did not fit when it was to be.
     pub fn refused(&self) -> Option<String> {
         match &*self.state() {
             Charge::Refused(reason) => Some(reason.clone()),
-            Charge::Held | Charge::Charged => None,
+            Charge::Uncharged | Charge::Charged | Charge::Drawn => None,
         }
     }
 }
@@ -524,6 +568,11 @@ impl PixelBudget {
     /// How many pixels have been drawn.
     pub fn used(&self) -> u64 {
         self.used.load(Ordering::Acquire)
+    }
+
+    /// Whether no pixels are left, so that any drawing, of one pixel at least, is refused.
+    pub(crate) fn used_up(&self) -> bool {
+        self.used() >= self.max
     }
 
     /// How many drawings were left blank so far.
@@ -693,5 +742,59 @@ mod tests {
         assert!(budget.take_placement(15, 4));
         assert_eq!(budget.remaining().path_segments, 5);
         assert_eq!(budget.remaining().glyphs, 0);
+    }
+
+    #[test]
+    fn a_fallback_charge_is_taken_when_prepared_and_given_back_until_drawn() {
+        let budget = Arc::new(SvgBudget::new(SvgLimits {
+            elements: 10,
+            ..SvgLimits::DEFAULT
+        }));
+        let usage = SvgUsage {
+            elements: 7,
+            ..SvgUsage::default()
+        };
+        let charge = FallbackCharge::new(usage, budget.clone());
+        charge.prepare().unwrap();
+        assert_eq!(budget.remaining().elements, 3);
+        // Left blank for want of pixels: given back.
+        charge.give_back();
+        assert_eq!(budget.remaining().elements, 10);
+        // Drawn after all: charged again, once.
+        assert!(charge.draw().is_ok());
+        assert!(charge.draw().is_ok());
+        assert!(charge.drawn());
+        assert_eq!(budget.remaining().elements, 3);
+        // Once drawn, a drawing left blank at another size gives nothing back.
+        charge.give_back();
+        assert_eq!(budget.remaining().elements, 3);
+
+        // Given back, and no longer fitting when it is to be drawn: refused, the same each time.
+        let other = FallbackCharge::new(usage, budget.clone());
+        assert!(other.prepare().is_err());
+        assert_eq!(budget.remaining().elements, 3);
+        let given_back = FallbackCharge::new(
+            SvgUsage {
+                elements: 3,
+                ..SvgUsage::default()
+            },
+            budget.clone(),
+        );
+        given_back.prepare().unwrap();
+        given_back.give_back();
+        assert!(
+            budget
+                .commit(&SvgUsage {
+                    elements: 1,
+                    ..SvgUsage::default()
+                })
+                .is_ok()
+        );
+        let reason = given_back.draw().unwrap_err();
+        assert!(reason.contains("max_svg_elements"), "{reason}");
+        assert_eq!(given_back.draw().unwrap_err(), reason);
+        assert_eq!(given_back.refused(), Some(reason));
+        assert!(!given_back.drawn());
+        assert_eq!(budget.remaining().elements, 2);
     }
 }

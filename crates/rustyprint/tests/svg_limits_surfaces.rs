@@ -1424,7 +1424,8 @@ fn svg_vector_only_raster_refusal_does_not_block_the_ordinary_use_of_the_file() 
 }
 
 // ---------------------------------------------------------------------------
-// 13. An SVG drawn to pixels holds its preparation charges and warnings only once drawn
+// 13. An SVG drawn to pixels: charged when prepared, given back when refused for pixels,
+// and its warnings reported only once drawn
 // ---------------------------------------------------------------------------
 
 /// A gradient SVG of six elements, drawn to pixels, with `extra` markup inside.
@@ -1519,9 +1520,9 @@ fn a_fallback_refused_for_pixels_gives_only_the_warning_naming_the_limit() {
 }
 
 #[test]
-fn a_fallback_whose_charges_no_longer_fit_when_drawn_is_skipped_with_one_warning() {
-    // The fallback (seven elements) is prepared first, but the vector SVG after it (two
-    // elements) is charged first; when the fallback is drawn its seven no longer fit in nine.
+fn a_fallback_is_charged_when_prepared_so_the_svgs_prepared_after_it_see_its_charges() {
+    // The fallback (seven elements) is prepared first and charged then: the vector SVG after
+    // it (two elements) no longer fits in eight. In the other order the fallback is refused.
     let mut opts = RenderOptions::default();
     opts.limits.max_svg_elements = 8;
     opts.assets
@@ -1535,40 +1536,100 @@ fn a_fallback_whose_charges_no_longer_fit_when_drawn_is_skipped_with_one_warning
         &opts,
     )
     .unwrap();
+    assert_eq!(out.warnings.len(), 2, "{:?}", out.warnings);
+    assert!(
+        out.warnings[0].contains("foreignObject"),
+        "{:?}",
+        out.warnings
+    );
+    assert!(
+        out.warnings[1].contains("`green.svg`") && out.warnings[1].contains("max_svg_elements"),
+        "{:?}",
+        out.warnings
+    );
+    assert_eq!(image_count(&out.pdf), 1);
+    assert_eq!(count_color(&out.pdf, COLOR_B), 0);
+    assert_eq!(count_color(&out.pdf, MARK_COLOR), 1);
+
+    let out = render(
+        &format!("<img src='green.svg'><img src='warned.svg'>{MARK}"),
+        &opts,
+    )
+    .unwrap();
     assert_eq!(out.warnings.len(), 1, "{:?}", out.warnings);
     assert!(
-        out.warnings[0].contains("max_svg_elements"),
+        out.warnings[0].contains("`warned.svg`") && out.warnings[0].contains("max_svg_elements"),
         "{:?}",
         out.warnings
     );
     assert_eq!(image_count(&out.pdf), 0);
     assert_eq!(count_color(&out.pdf, COLOR_B), 1);
     assert_eq!(count_color(&out.pdf, MARK_COLOR), 1);
+}
 
-    // Its pixels were given back. With room for one drawing of this size, the fallback
-    // takes it, finds its elements do not fit, and gives it back to the next one, whose
-    // elements do fit (2 + 6 of 8).
-    opts.limits.max_svg_pixels = 6400;
+#[test]
+fn fallbacks_that_are_never_drawn_are_charged_for_their_preparation() {
+    // Two hidden SVGs drawn to pixels, of six and seven elements. Preparing both would take
+    // thirteen of seven, so the second is refused, as it would be if both were shown.
+    let mut opts = RenderOptions::default();
+    opts.limits.max_svg_elements = 7;
     opts.assets
         .files
-        .insert("other.svg".into(), gradient_svg("#2040D0", "o"));
+        .insert("grad.svg".into(), fallback_svg("").into_bytes());
+    opts.assets
+        .files
+        .insert("tall.svg".into(), fallback_svg(FOREIGN).into_bytes());
+    let hidden = |url: &str| format!("<img src='{url}' style='visibility:hidden'>");
     let out = render(
-        &format!("<img src='warned.svg'><img src='green.svg'><img src='other.svg'>{MARK}"),
+        &format!("{}{}{MARK}", hidden("grad.svg"), hidden("tall.svg")),
         &opts,
     )
     .unwrap();
     assert_eq!(out.warnings.len(), 1, "{:?}", out.warnings);
     assert!(
-        out.warnings[0].contains("max_svg_elements"),
+        out.warnings[0].contains("`tall.svg`") && out.warnings[0].contains("max_svg_elements"),
         "{:?}",
         out.warnings
     );
-    assert_eq!(
-        image_count(&out.pdf),
-        1,
-        "other.svg drawn with the pixels given back"
+    assert_eq!(image_count(&out.pdf), 0);
+    assert_eq!(count_color(&out.pdf, MARK_COLOR), 1);
+
+    // Each fits alone, and one never drawn reports nothing of its own.
+    for url in ["grad.svg", "tall.svg"] {
+        let out = render(&format!("{}{MARK}", hidden(url)), &opts).unwrap();
+        assert!(out.warnings.is_empty(), "{url}: {:?}", out.warnings);
+    }
+}
+
+#[test]
+fn a_fallback_refused_for_pixels_when_drawn_gives_its_charges_back() {
+    // There are pixels left when the fallback is prepared, so it is charged, but too few
+    // when it is drawn. Twelve path segments admit the preparations of both SVGs, and the
+    // second placement of the vector SVG, charged as it is painted, only once the fallback
+    // has given its charges back.
+    let mut opts = RenderOptions::default();
+    opts.limits.max_svg_path_segments = 12;
+    opts.limits.max_svg_pixels = 6399;
+    opts.assets
+        .files
+        .insert("grad.svg".into(), fallback_svg("").into_bytes());
+    opts.assets
+        .files
+        .insert("green.svg".into(), rect_svg("#20A030", ""));
+    let out = render(
+        &format!("<img src='grad.svg'><img src='green.svg'><img src='green.svg'>{MARK}"),
+        &opts,
+    )
+    .unwrap();
+    assert_eq!(out.warnings.len(), 1, "{:?}", out.warnings);
+    assert!(
+        out.warnings[0].contains("max_svg_pixels"),
+        "{:?}",
+        out.warnings
     );
-    assert_eq!(count_color(&out.pdf, COLOR_B), 1);
+    assert_eq!(image_count(&out.pdf), 0);
+    assert_eq!(count_color(&out.pdf, COLOR_B), 2);
+    assert_eq!(count_color(&out.pdf, MARK_COLOR), 1);
 }
 
 #[test]

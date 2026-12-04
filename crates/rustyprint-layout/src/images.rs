@@ -9,10 +9,10 @@ use rustyprint_css::ComputedValues;
 use rustyprint_css::properties::types::ImageOrientation;
 
 use crate::display::Rect;
-pub use crate::svg::{HARD_MAX_SVG_DEPTH, SvgLimits};
 use crate::svg::{
-    HeldCharge, PixelBudget, SvgBudget, SvgError, SvgLimit, SvgPicture, SvgUsage, SvgWarning,
+    FallbackCharge, PixelBudget, SvgBudget, SvgError, SvgLimit, SvgPicture, SvgUsage, SvgWarning,
 };
+pub use crate::svg::{HARD_MAX_SVG_DEPTH, SvgLimits};
 
 /// A decoded raster image, as stored in the file: one image pixel is one CSS pixel unless
 /// `image-resolution` says otherwise.
@@ -558,21 +558,21 @@ pub struct Images<'a> {
     /// The most pixels an image may have; larger ones are not decoded.
     max_pixels: u64,
     warnings: RefCell<Vec<Warning>>,
-    /// The SVGs drawn to pixels whose charges are held until they are drawn, with what to
-    /// say of each before the reason if they do not fit then.
-    held_charges: RefCell<Vec<(String, Arc<HeldCharge>)>>,
+    /// The preparation charges of the SVGs drawn to pixels, with what to say of each before
+    /// the reason if, given back, they do not fit when it is to be drawn after all.
+    fallback_charges: RefCell<Vec<(String, Arc<FallbackCharge>)>>,
 }
 
 /// A problem to report, unless it is about an SVG drawn to pixels that is never drawn.
 struct Warning {
     text: String,
-    /// The charges of that SVG: the warning is reported once they are charged.
-    until: Option<Arc<HeldCharge>>,
+    /// The charges of that SVG: the warning is reported once it is drawn.
+    until: Option<Arc<FallbackCharge>>,
 }
 
 impl Warning {
     fn reported(&self) -> bool {
-        self.until.as_ref().is_none_or(|charge| charge.charged())
+        self.until.as_ref().is_none_or(|charge| charge.drawn())
     }
 }
 
@@ -631,7 +631,7 @@ impl<'a> Images<'a> {
             frames: Cell::new(0),
             max_pixels: u64::MAX,
             warnings: RefCell::new(Vec::new()),
-            held_charges: RefCell::new(Vec::new()),
+            fallback_charges: RefCell::new(Vec::new()),
         }
     }
 
@@ -990,10 +990,10 @@ impl<'a> Images<'a> {
             // Left blank, which the limit on pixels warns of.
             Ok(None) => SvgRaster::NotDrawn,
             Ok(Some(rasterized)) => {
-                // The same bytes prepared as a picture were charged then, or are charged now
-                // if that picture holds its charges until it is drawn.
-                let committed = match prepared.and_then(SvgPicture::held_charge) {
-                    Some(charge) => charge.charge(),
+                // The same bytes prepared as a picture were charged then, or are charged again
+                // now if that picture, drawn to pixels, gave its charges back.
+                let committed = match prepared.and_then(SvgPicture::fallback_charge) {
+                    Some(charge) => charge.draw(),
                     None if prepared.is_some() => Ok(()),
                     None => self
                         .svg_budget
@@ -1216,18 +1216,22 @@ impl<'a> Images<'a> {
         result
     }
 
-    /// Commits what preparing `picture` used, or, for a picture drawn to pixels, holds it
-    /// until the picture is first drawn, reporting `context` and the reason if it does not
-    /// fit then.
+    /// Commits what preparing `picture` used. A picture drawn to pixels may give it back if
+    /// it is left blank for want of pixels, and is charged again, reporting `context` and the
+    /// reason if that does not fit, if it is drawn after all. One prepared when no pixels are
+    /// left can never be drawn, so it is left blank at once and charged nothing.
     fn charge_prepared(
         &self,
         picture: &SvgPicture,
         usage: &SvgUsage,
         context: &str,
     ) -> Result<(), SvgError> {
-        match picture.held_charge() {
+        match picture.fallback_charge() {
             Some(charge) => {
-                self.held_charges
+                if !self.svg_pixels.used_up() {
+                    charge.prepare()?;
+                }
+                self.fallback_charges
                     .borrow_mut()
                     .push((context.to_owned(), charge.clone()));
                 Ok(())
@@ -1251,9 +1255,9 @@ impl<'a> Images<'a> {
     }
 
     /// Records a problem with what `picture` leaves out, reported only once it is drawn if
-    /// it holds its charges until then.
+    /// it is drawn to pixels.
     fn warn_for(&self, message: String, picture: &SvgPicture) {
-        let Some(charge) = picture.held_charge() else {
+        let Some(charge) = picture.fallback_charge() else {
             return self.warn(message);
         };
         let mut warnings = self.warnings.borrow_mut();
@@ -1275,8 +1279,8 @@ impl<'a> Images<'a> {
     pub fn warnings(&self) -> Vec<String> {
         let mut warnings: Vec<String> = Vec::new();
         let reported = self.warnings.borrow();
-        let held = self.held_charges.borrow();
-        let refusals = held.iter().filter_map(|(context, charge)| {
+        let fallbacks = self.fallback_charges.borrow();
+        let refusals = fallbacks.iter().filter_map(|(context, charge)| {
             charge
                 .refused()
                 .map(|reason| format!("{context}: {reason}"))

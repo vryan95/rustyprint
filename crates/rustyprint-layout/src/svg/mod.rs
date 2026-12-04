@@ -21,8 +21,8 @@ mod tags;
 pub(crate) use error::{SvgError, SvgWarning};
 pub(crate) use fonts::{Fonts, font_style};
 pub(crate) use guard::Checked;
+pub(crate) use limits::{FallbackCharge, MAX_SHAPES, PixelBudget, SvgBudget, SvgLimit, SvgUsage};
 pub use limits::{HARD_MAX_SVG_DEPTH, SvgLimits};
-pub(crate) use limits::{HeldCharge, MAX_SHAPES, PixelBudget, SvgBudget, SvgLimit, SvgUsage};
 pub(crate) use sniff::{
     Sniffed, classify, classify_candidate, classify_within, is_svg_candidate, prefix_is_svg,
 };
@@ -821,17 +821,18 @@ enum Content {
         max_pixels: u64,
         budget: Arc<PixelBudget>,
         drawn: Mutex<Vec<Drawn>>,
-        /// What preparing it used, charged when it is first drawn.
-        charge: Arc<HeldCharge>,
+        /// What preparing it used: charged when it is prepared, and given back if it is
+        /// left blank for want of pixels before it is drawn.
+        charge: Arc<FallbackCharge>,
     },
 }
 
 /// A drawing in pixels, or none if there were too few left, by its size in pixels.
 type Drawn = ((u32, u32), Option<Arc<Image>>);
 
-/// Prepared SVG picture together with its usage and warnings. The usage of a picture drawn
-/// to pixels is held in it, and charged when it is first drawn ([`SvgPicture::held_charge`]);
-/// that of any other is for the caller to commit.
+/// Prepared SVG picture together with its usage and warnings. The caller commits the usage,
+/// through [`SvgPicture::fallback_charge`] for a picture drawn to pixels, which can give it
+/// back.
 pub(crate) struct PreparedPicture {
     pub picture: SvgPicture,
     pub usage: SvgUsage,
@@ -927,7 +928,7 @@ impl SvgPicture {
                     max_pixels,
                     budget: pixel_budget.clone(),
                     drawn: Mutex::new(Vec::new()),
-                    charge: Arc::new(HeldCharge::new(usage, svg_budget.clone())),
+                    charge: Arc::new(FallbackCharge::new(usage, svg_budget.clone())),
                 }
             }
         };
@@ -944,9 +945,9 @@ impl SvgPicture {
         })
     }
 
-    /// The charges of a picture drawn to pixels, held until it is first drawn; `None` for a
-    /// picture whose charges were for its preparer to commit.
-    pub(crate) fn held_charge(&self) -> Option<&Arc<HeldCharge>> {
+    /// The preparation charges of a picture drawn to pixels; `None` for a picture drawn as
+    /// shapes, whose charges its preparer commits.
+    pub(crate) fn fallback_charge(&self) -> Option<&Arc<FallbackCharge>> {
         match &self.content {
             Content::Pixels { charge, .. } => Some(charge),
             Content::Items { .. } => None,
@@ -1059,7 +1060,7 @@ impl SvgPicture {
         if let Some((_, image)) = drawn.iter().find(|(known, _)| *known == size) {
             return image.clone();
         }
-        // Its charges did not fit when it was first to be drawn.
+        // Its charges, given back, did not fit when it was to be drawn after all.
         if charge.refused().is_some() {
             return None;
         }
@@ -1074,20 +1075,28 @@ impl SvgPicture {
                 sx * (placed.x - rect.x),
                 sy * (placed.y - rect.y),
             );
-            // The first drawing charges what preparing it used, once there is room to draw
-            // it in and before it is drawn; if that no longer fits, it is not drawn and gives
-            // its pixels back.
+            // Charges given back are taken again, once there is room to draw it in and
+            // before it is drawn; if they no longer fit, it is not drawn and gives its pixels
+            // back.
             match tiny_skia::Pixmap::new(size.0, size.1) {
-                Some(pixmap) if charge.charge().is_ok() => {
+                Some(pixmap) if charge.draw().is_ok() => {
                     rustyprint_dom::budget::check_deadline();
                     Some(Arc::new(draw_into(tree, pixmap, transform)))
                 }
-                Some(_) | None => {
+                Some(_) => {
                     budget.release(pixels);
+                    None
+                }
+                None => {
+                    budget.release(pixels);
+                    charge.give_back();
                     None
                 }
             }
         } else {
+            // Left blank for want of pixels: unless it is drawn at another size, what
+            // preparing it used is left to the SVGs after it.
+            charge.give_back();
             None
         };
         drawn.push((size, image.clone()));
