@@ -1307,19 +1307,63 @@ fn collect_resource_edges<'a, 'input>(
 
 /// A resolved property value on an element (or inherited from an ancestor), mirroring `usvg`'s
 /// stored attribute + `important` flag so `inherit` and `!important` precedence agree exactly.
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+///
+/// `outer` marks a value inherited from above the `<use>` target being costed: its resource cost
+/// is not known while costing the target (and is left out of `cost`), so the shapes it reaches
+/// are counted in [`OuterCounts`] and the `<use>` multiplies that count by its own cost.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
 struct PropSlot {
     cost: u64,
     important: bool,
+    outer: bool,
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+impl PropSlot {
+    /// The value a `<use>` target inherits, as seen while costing the target: a placeholder
+    /// that keeps `important` (which decides whether a later `inherit` sticks) and drops the cost.
+    /// A value with no cost that is not itself inherited from further out cannot add anything.
+    fn as_outer(slot: Option<Self>) -> Option<Self> {
+        slot.filter(|s| s.outer || s.cost > 0).map(|s| Self {
+            cost: 0,
+            important: s.important,
+            outer: true,
+        })
+    }
+
+    fn is_outer_placeholder(slot: Option<Self>) -> bool {
+        slot.is_none_or(|s| s.outer && s.cost == 0)
+    }
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
 struct InheritedCosts {
     fill: Option<PropSlot>,
     stroke: Option<PropSlot>,
     marker_start: Option<PropSlot>,
     marker_mid: Option<PropSlot>,
     marker_end: Option<PropSlot>,
+}
+
+impl InheritedCosts {
+    fn as_outer(&self) -> Self {
+        Self {
+            fill: PropSlot::as_outer(self.fill),
+            stroke: PropSlot::as_outer(self.stroke),
+            marker_start: PropSlot::as_outer(self.marker_start),
+            marker_mid: PropSlot::as_outer(self.marker_mid),
+            marker_end: PropSlot::as_outer(self.marker_end),
+        }
+    }
+
+    /// Whether every value is absent or an outer placeholder, so that the costs computed under
+    /// this context depend only on the context itself and can be cached by it.
+    fn is_outer_placeholder(&self) -> bool {
+        PropSlot::is_outer_placeholder(self.fill)
+            && PropSlot::is_outer_placeholder(self.stroke)
+            && PropSlot::is_outer_placeholder(self.marker_start)
+            && PropSlot::is_outer_placeholder(self.marker_mid)
+            && PropSlot::is_outer_placeholder(self.marker_end)
+    }
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -1338,20 +1382,77 @@ fn merge_slot(
     if uncertain == 0 {
         base
     } else {
-        let (cost, important) = match base {
-            Some(s) => (s.cost.max(uncertain), s.important),
-            None => (uncertain, false),
+        // An uncertain rule may or may not apply: keep the base (including an outer value, still
+        // counted) and charge the uncertain cost on top as a floor.
+        let (cost, important, outer) = match base {
+            Some(s) => (s.cost.max(uncertain), s.important, s.outer),
+            None => (uncertain, false, false),
         };
-        Some(PropSlot { cost, important })
+        Some(PropSlot {
+            cost,
+            important,
+            outer,
+        })
+    }
+}
+
+/// How many shapes (fill, stroke), subpaths (marker-start, marker-end) and vertices
+/// (marker-mid) of a `<use>` target take each value from above the target.
+#[derive(Clone, Copy, Default)]
+struct OuterCounts {
+    fill: u64,
+    stroke: u64,
+    marker_start: u64,
+    marker_mid: u64,
+    marker_end: u64,
+}
+
+impl OuterCounts {
+    fn add(&mut self, other: &Self) {
+        self.fill = self.fill.saturating_add(other.fill);
+        self.stroke = self.stroke.saturating_add(other.stroke);
+        self.marker_start = self.marker_start.saturating_add(other.marker_start);
+        self.marker_mid = self.marker_mid.saturating_add(other.marker_mid);
+        self.marker_end = self.marker_end.saturating_add(other.marker_end);
+    }
+
+    /// Adds `inner` (counts below a nested `<use>`) for each value that the nested `<use>`
+    /// itself takes from above the target being costed.
+    fn add_passed_through(&mut self, inner: &Self, costs: &InheritedCosts) {
+        let through = |slot: Option<PropSlot>, n: u64| {
+            if slot.is_some_and(|s| s.outer) { n } else { 0 }
+        };
+        self.fill = self.fill.saturating_add(through(costs.fill, inner.fill));
+        self.stroke = self
+            .stroke
+            .saturating_add(through(costs.stroke, inner.stroke));
+        self.marker_start = self
+            .marker_start
+            .saturating_add(through(costs.marker_start, inner.marker_start));
+        self.marker_mid = self
+            .marker_mid
+            .saturating_add(through(costs.marker_mid, inner.marker_mid));
+        self.marker_end = self
+            .marker_end
+            .saturating_add(through(costs.marker_end, inner.marker_end));
+    }
+
+    /// The cost of these counts under the given values.
+    fn cost_under(&self, costs: &InheritedCosts) -> u64 {
+        let cost = |slot: Option<PropSlot>| slot.map_or(0, |s| s.cost);
+        self.fill
+            .saturating_mul(cost(costs.fill))
+            .saturating_add(self.stroke.saturating_mul(cost(costs.stroke)))
+            .saturating_add(self.marker_start.saturating_mul(cost(costs.marker_start)))
+            .saturating_add(self.marker_mid.saturating_mul(cost(costs.marker_mid)))
+            .saturating_add(self.marker_end.saturating_mul(cost(costs.marker_end)))
     }
 }
 
 #[derive(Clone, Copy, Default)]
 struct SegMetrics {
     segments: u64,
-    shapes: u64,
-    markable_subpaths: u64,
-    vertices: u64,
+    outer: OuterCounts,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1394,7 +1495,7 @@ fn check_expanded_segments<'a, 'input>(
         stripped_nodes: &'m HashSet<roxmltree::NodeId>,
         broken_edges: &'m HashSet<(roxmltree::NodeId, roxmltree::NodeId)>,
         limits: &'m SvgLimits,
-        memo: HashMap<roxmltree::NodeId, SegMetrics>,
+        memo: HashMap<(roxmltree::NodeId, InheritedCosts), SegMetrics>,
         open: HashSet<roxmltree::NodeId>,
         steps: usize,
     }
@@ -1415,8 +1516,12 @@ fn check_expanded_segments<'a, 'input>(
             {
                 return Ok(0);
             }
-            let metrics =
-                self.visit(target, InheritedCosts::default(), ParentEffects::default())?;
+            let metrics = self.visit(
+                target,
+                InheritedCosts::default(),
+                ParentEffects::default(),
+                false,
+            )?;
             Ok(metrics.segments)
         }
 
@@ -1445,10 +1550,7 @@ fn check_expanded_segments<'a, 'input>(
             }
 
             if raw_val == "inherit" {
-                *slot = Some(inherited_slot.unwrap_or(PropSlot {
-                    cost: 0,
-                    important: false,
-                }));
+                *slot = Some(inherited_slot.unwrap_or_default());
                 return Ok(());
             }
 
@@ -1456,7 +1558,11 @@ fn check_expanded_segments<'a, 'input>(
                 Some(target_id) => self.resource_segs(from, target_id, expected_tag)?,
                 None => 0,
             };
-            *slot = Some(PropSlot { cost, important });
+            *slot = Some(PropSlot {
+                cost,
+                important,
+                outer: false,
+            });
             Ok(())
         }
 
@@ -1590,17 +1696,18 @@ fn check_expanded_segments<'a, 'input>(
                         return Ok(());
                     }
                     if value == "inherit" {
-                        own_effects.filter = Some(parent_effects.filter.unwrap_or(PropSlot {
-                            cost: 0,
-                            important: false,
-                        }));
+                        own_effects.filter = Some(parent_effects.filter.unwrap_or_default());
                         return Ok(());
                     }
                     let mut cost = 0u64;
                     for target_id in extract_filter_iris(value) {
                         cost = cost.saturating_add(self.resource_segs(from, target_id, "filter")?);
                     }
-                    own_effects.filter = Some(PropSlot { cost, important });
+                    own_effects.filter = Some(PropSlot {
+                        cost,
+                        important,
+                        outer: false,
+                    });
                     Ok(())
                 }
                 _ => Ok(()),
@@ -1793,11 +1900,18 @@ fn check_expanded_segments<'a, 'input>(
             Ok((effective_paint, effective_effects))
         }
 
+        /// Costs `node` and its subtree under the inherited values `inherited`.
+        ///
+        /// `via_use` is set when `node` is the target of a `<use>`: `usvg` places a copy of the
+        /// target under the `<use>`, so even a `<symbol>` target inherits from it. A `<use>`
+        /// costs its target under [`InheritedCosts::as_outer`] placeholders and charges each of
+        /// its own values only to the shapes counted as inheriting it (see [`OuterCounts`]).
         fn visit(
             &mut self,
             node: roxmltree::Node<'a, 'input>,
             inherited: InheritedCosts,
             parent_effects: ParentEffects,
+            via_use: bool,
         ) -> Result<SegMetrics, SvgError> {
             self.steps = self.steps.saturating_add(1);
             if self.steps.is_multiple_of(4096) {
@@ -1809,14 +1923,19 @@ fn check_expanded_segments<'a, 'input>(
             let tag = node.tag_name().name();
             // Resource definitions and `<symbol>` do not inherit paint from their lexical parent,
             // though their own attributes and matching CSS rules do apply to their children.
-            let (inherited, parent_effects) = if resource_kind(tag).is_some() || tag == "symbol" {
+            let resets = resource_kind(tag).is_some() || (tag == "symbol" && !via_use);
+            let (inherited, parent_effects) = if resets {
                 (InheritedCosts::default(), ParentEffects::default())
             } else {
                 (inherited, parent_effects)
             };
-            let default_ctx = inherited == InheritedCosts::default()
-                && parent_effects == ParentEffects::default();
-            if default_ctx && let Some(&cached) = self.memo.get(&node.id()) {
+            // Costs under placeholder contexts depend only on the node and the context, so they
+            // are cached by both: a target is costed once per distinct context however many
+            // `<use>` elements reference it.
+            let cacheable =
+                inherited.is_outer_placeholder() && parent_effects == ParentEffects::default();
+            let key = (node.id(), inherited);
+            if cacheable && let Some(&cached) = self.memo.get(&key) {
                 return Ok(cached);
             }
 
@@ -1824,48 +1943,48 @@ fn check_expanded_segments<'a, 'input>(
             let refs = self.node_refs.get(&node.id());
             let (costs, effects) = self.resolve_element_props(node, inherited, parent_effects)?;
 
-            let fill_cost = costs.fill.map_or(0, |s| s.cost);
-            let stroke_cost = costs.stroke.map_or(0, |s| s.cost);
-            let marker_start_cost = costs.marker_start.map_or(0, |s| s.cost);
-            let marker_mid_cost = costs.marker_mid.map_or(0, |s| s.cost);
-            let marker_end_cost = costs.marker_end.map_or(0, |s| s.cost);
+            let slot_cost = |slot: Option<PropSlot>| slot.map_or(0, |s| s.cost);
+            let is_outer = |slot: Option<PropSlot>| slot.is_some_and(|s| s.outer);
 
             let own = segments::of_element(node, self.bounds);
             let mut total = own;
+            let mut outer = OuterCounts::default();
             let is_markable = matches!(
                 tag,
                 "path" | "polyline" | "polygon" | "line" | "rect" | "circle" | "ellipse"
             );
             let is_shape = is_markable || matches!(tag, "text" | "tspan" | "textPath");
-            let mut shapes = u64::from(is_shape);
-            let subpaths = if is_markable && own > 0 {
-                segments::subpaths_of_element(node)
-            } else {
-                0
-            };
-            let mut markable_subpaths = subpaths;
-            let mut vertices = if is_markable && own > 0 {
-                own.max(2)
-            } else {
-                0
-            };
 
             if is_markable && own > 0 {
-                let v = own.max(2);
+                let subpaths = segments::subpaths_of_element(node);
+                let vertices = own.max(2);
                 total = total
-                    .saturating_add(subpaths.saturating_mul(marker_start_cost))
-                    .saturating_add(subpaths.saturating_mul(marker_end_cost))
-                    .saturating_add(v.saturating_mul(marker_mid_cost));
+                    .saturating_add(subpaths.saturating_mul(slot_cost(costs.marker_start)))
+                    .saturating_add(subpaths.saturating_mul(slot_cost(costs.marker_end)))
+                    .saturating_add(vertices.saturating_mul(slot_cost(costs.marker_mid)));
+                if is_outer(costs.marker_start) {
+                    outer.marker_start = subpaths;
+                }
+                if is_outer(costs.marker_end) {
+                    outer.marker_end = subpaths;
+                }
+                if is_outer(costs.marker_mid) {
+                    outer.marker_mid = vertices;
+                }
             }
 
             if is_shape {
-                total = total.saturating_add(fill_cost).saturating_add(stroke_cost);
+                total = total
+                    .saturating_add(slot_cost(costs.fill))
+                    .saturating_add(slot_cost(costs.stroke));
+                outer.fill = u64::from(is_outer(costs.fill));
+                outer.stroke = u64::from(is_outer(costs.stroke));
             }
 
             total = total
-                .saturating_add(effects.mask.map_or(0, |s| s.cost))
-                .saturating_add(effects.clip_path.map_or(0, |s| s.cost))
-                .saturating_add(effects.filter.map_or(0, |s| s.cost));
+                .saturating_add(slot_cost(effects.mask))
+                .saturating_add(slot_cost(effects.clip_path))
+                .saturating_add(slot_cost(effects.filter));
 
             if let Some(refs) = refs {
                 if tag == "feImage"
@@ -1876,8 +1995,12 @@ fn check_expanded_segments<'a, 'input>(
                         .or_else(|| self.id_map.get(href_id))
                     && !self.broken_edges.contains(&(node.id(), target.id()))
                 {
-                    let tm =
-                        self.visit(target, InheritedCosts::default(), ParentEffects::default())?;
+                    let tm = self.visit(
+                        target,
+                        InheritedCosts::default(),
+                        ParentEffects::default(),
+                        false,
+                    )?;
                     total = total.saturating_add(tm.segments);
                 }
                 if matches!(tag, "pattern" | "filter")
@@ -1891,23 +2014,13 @@ fn check_expanded_segments<'a, 'input>(
                     && let Some(&target) = self.id_map.get(href_id)
                 {
                     let tm =
-                        self.visit(target, InheritedCosts::default(), ParentEffects::default())?;
-                    total = total.saturating_add(tm.segments);
-                    shapes = shapes.saturating_add(tm.shapes);
-                    markable_subpaths = markable_subpaths.saturating_add(tm.markable_subpaths);
-                    vertices = vertices.saturating_add(tm.vertices);
-                    // Account for pattern/marker inherited from `<use>` onto referenced shapes.
-                    if tm.shapes > 0 {
-                        total = total
-                            .saturating_add(tm.shapes.saturating_mul(fill_cost))
-                            .saturating_add(tm.shapes.saturating_mul(stroke_cost));
-                    }
-                    if tm.markable_subpaths > 0 || tm.vertices > 0 {
-                        total = total
-                            .saturating_add(tm.markable_subpaths.saturating_mul(marker_start_cost))
-                            .saturating_add(tm.markable_subpaths.saturating_mul(marker_end_cost))
-                            .saturating_add(tm.vertices.saturating_mul(marker_mid_cost));
-                    }
+                        self.visit(target, costs.as_outer(), ParentEffects::default(), true)?;
+                    // Each value of this `<use>` reaches only the target shapes inheriting it.
+                    total = total
+                        .saturating_add(tm.segments)
+                        .saturating_add(tm.outer.cost_under(&costs));
+                    // Values this `<use>` itself inherits from above an enclosing target.
+                    outer.add_passed_through(&tm.outer, &costs);
                 }
             }
 
@@ -1923,14 +2036,12 @@ fn check_expanded_segments<'a, 'input>(
                 (costs, effects)
             };
             for child in node.children().filter(roxmltree::Node::is_element) {
-                let cm = self.visit(child, child_costs, child_effects)?;
+                let cm = self.visit(child, child_costs, child_effects, false)?;
                 total = total.saturating_add(cm.segments);
                 if resource_kind(child.tag_name().name()).is_none()
                     && !matches!(child.tag_name().name(), "defs" | "symbol")
                 {
-                    shapes = shapes.saturating_add(cm.shapes);
-                    markable_subpaths = markable_subpaths.saturating_add(cm.markable_subpaths);
-                    vertices = vertices.saturating_add(cm.vertices);
+                    outer.add(&cm.outer);
                 }
                 if total > self.limits.path_segments {
                     self.open.remove(&node.id());
@@ -1941,12 +2052,10 @@ fn check_expanded_segments<'a, 'input>(
             self.open.remove(&node.id());
             let metrics = SegMetrics {
                 segments: total,
-                shapes,
-                markable_subpaths,
-                vertices,
+                outer,
             };
-            if default_ctx {
-                self.memo.insert(node.id(), metrics);
+            if cacheable {
+                self.memo.insert(key, metrics);
             }
             Ok(metrics)
         }
@@ -1972,6 +2081,7 @@ fn check_expanded_segments<'a, 'input>(
         xml.root_element(),
         InheritedCosts::default(),
         ParentEffects::default(),
+        false,
     )?;
     Ok(root.segments)
 }
@@ -2807,6 +2917,215 @@ mod tests {
         assert!(
             est >= actual,
             "shadowed marker id: estimate {est} < usvg actual {actual}"
+        );
+    }
+
+    /// Paint and markers reaching a `<use>` target by inheritance are charged only to target
+    /// shapes that inherit them under `usvg`'s rules, and never lower than `usvg` converts.
+    #[test]
+    fn inherited_paint_and_markers_across_use_charge_only_inheriting_shapes() {
+        #[derive(Clone, Copy, Debug)]
+        enum How {
+            Attribute,
+            Rule,
+            Inline,
+        }
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Target {
+            Symbol,
+            Group,
+            Shape,
+            NestedUse,
+        }
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Override {
+            OnShape,
+            OnIntermediate,
+            Absent,
+            Inherit,
+        }
+
+        // Returns the attribute text for an element and appends any style-sheet rule it needs.
+        fn declare(how: How, class: &str, prop: &str, value: &str, css: &mut String) -> String {
+            match how {
+                How::Attribute => format!(" {prop}='{value}'"),
+                How::Rule => {
+                    css.push_str(&format!(".{class} {{ {prop}: {value} }} "));
+                    format!(" class='{class}'")
+                }
+                How::Inline => format!(" style='{prop}: {value}'"),
+            }
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn build(
+            prop: &str,
+            bind_value: Option<&str>,
+            override_value: &str,
+            bind_how: How,
+            on_ancestor: bool,
+            target: Target,
+            shape: Override,
+            override_how: How,
+        ) -> String {
+            let mut css = String::new();
+            let bind = bind_value.map_or_else(String::new, |v| {
+                declare(bind_how, "bind", prop, v, &mut css)
+            });
+            let (on_shape, on_inter) = match shape {
+                Override::OnShape => (
+                    declare(override_how, "ov", prop, override_value, &mut css),
+                    String::new(),
+                ),
+                Override::OnIntermediate => (
+                    String::new(),
+                    declare(override_how, "ov", prop, override_value, &mut css),
+                ),
+                Override::Absent => (String::new(), String::new()),
+                Override::Inherit => (
+                    declare(override_how, "ov", prop, "inherit", &mut css),
+                    String::new(),
+                ),
+            };
+            let leaf =
+                |id: &str| format!("<path{id} d='M0 5 L20 5 L40 5 L40 15 L0 15'{on_shape}/>");
+            let target_def = match target {
+                Target::Symbol => {
+                    format!("<symbol id='t'><g{on_inter}>{}</g></symbol>", leaf(""))
+                }
+                Target::Group => format!("<g id='t'><g{on_inter}>{}</g></g>", leaf("")),
+                Target::Shape => leaf(" id='t'"),
+                Target::NestedUse => format!(
+                    "{}<g id='t'><use href='#leaf'{on_inter}/></g>",
+                    leaf(" id='leaf'")
+                ),
+            };
+            let uses = if on_ancestor {
+                format!("<g{bind}><use href='#t'/><use href='#t' y='20'/></g>")
+            } else {
+                format!("<use href='#t'{bind}/><use href='#t' y='20'{bind}/>")
+            };
+            format!(
+                "<svg xmlns='http://www.w3.org/2000/svg' width='60' height='60'>\
+                   <style>{css}</style>\
+                   <defs>\
+                     <pattern id='pat' width='10' height='10' patternUnits='userSpaceOnUse'>\
+                       <path d='M0 0 L5 5 L10 0 L5 10 Z' fill='none' stroke='#aa3344'/>\
+                     </pattern>\
+                     <marker id='m' markerWidth='4' markerHeight='4' refX='2' refY='2'>\
+                       <path d='M0 0 L4 2 L0 4 Z'/>\
+                     </marker>\
+                     {target_def}\
+                   </defs>\
+                   {uses}\
+                 </svg>"
+            )
+        }
+
+        let props = [
+            ("fill", "url(#pat)", "#123456"),
+            ("stroke", "url(#pat)", "#123456"),
+            ("marker-start", "url(#m)", "none"),
+            ("marker-mid", "url(#m)", "none"),
+            ("marker-end", "url(#m)", "none"),
+        ];
+        let hows = [How::Attribute, How::Rule, How::Inline];
+        let targets = [
+            Target::Symbol,
+            Target::Group,
+            Target::Shape,
+            Target::NestedUse,
+        ];
+        let overrides = [
+            Override::OnShape,
+            Override::OnIntermediate,
+            Override::Absent,
+            Override::Inherit,
+        ];
+
+        let mut failures = Vec::new();
+        let mut cases = 0usize;
+        for (prop, bind_value, override_value) in props {
+            for bind_how in hows {
+                for on_ancestor in [false, true] {
+                    for target in targets {
+                        for shape in overrides {
+                            if target == Target::Shape && shape == Override::OnIntermediate {
+                                continue;
+                            }
+                            for override_how in hows {
+                                cases += 1;
+                                let label = format!(
+                                    "{prop} via {bind_how:?} on {}, target {target:?}, \
+                                     {shape:?} via {override_how:?}",
+                                    if on_ancestor {
+                                        "ancestor of use"
+                                    } else {
+                                        "use"
+                                    }
+                                );
+                                let svg = build(
+                                    prop,
+                                    Some(bind_value),
+                                    override_value,
+                                    bind_how,
+                                    on_ancestor,
+                                    target,
+                                    shape,
+                                    override_how,
+                                );
+                                let control = build(
+                                    prop,
+                                    None,
+                                    override_value,
+                                    bind_how,
+                                    on_ancestor,
+                                    target,
+                                    shape,
+                                    override_how,
+                                );
+                                let est = estimated_segments(&svg);
+                                let actual = usvg_segments(&svg);
+                                let control_est = estimated_segments(&control);
+                                let control_actual = usvg_segments(&control);
+                                if est < actual {
+                                    failures.push(format!(
+                                        "{label}: estimate {est} < usvg actual {actual}"
+                                    ));
+                                }
+                                let overridden =
+                                    matches!(shape, Override::OnShape | Override::OnIntermediate);
+                                if overridden {
+                                    if actual != control_actual {
+                                        failures.push(format!(
+                                            "{label}: usvg drew the inherited value \
+                                             ({actual} vs {control_actual})"
+                                        ));
+                                    }
+                                    if est != control_est {
+                                        failures.push(format!(
+                                            "{label}: overridden value charged \
+                                             ({est} vs {control_est} without it)"
+                                        ));
+                                    }
+                                } else if est <= control_est {
+                                    failures.push(format!(
+                                        "{label}: inherited value not charged \
+                                         ({est} vs {control_est} without it)"
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(cases, 5 * 3 * 2 * 15 * 3);
+        assert!(
+            failures.is_empty(),
+            "{} of {cases} inheritance cases failed:\n{}",
+            failures.len(),
+            failures.join("\n")
         );
     }
 }

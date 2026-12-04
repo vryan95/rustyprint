@@ -2017,3 +2017,95 @@ fn heatmap_with_unsupported_prefix_selector_and_detailed_legend_renders() {
     );
     assert!(fill_colors(&out.pdf).contains(&MARK_COLOR));
 }
+
+/// A status chart drawing 1,950 two-color symbols through `<use>`, where the `<use>` elements
+/// carry the legend's pattern class but both shapes inside the symbol set their own solid fill.
+/// The pattern never reaches those shapes, so it must not be charged to them.
+#[test]
+fn status_chart_symbols_overriding_use_pattern_class_render() {
+    let body_color: [u8; 3] = [0x27, 0x80, 0xAD];
+    let mark_color: [u8; 3] = [0xF8, 0xE8, 0x98];
+    let legend_color: [u8; 3] = [0x92, 0x39, 0x4E];
+    // A detailed pattern tile of 1,200 segments: charging it to all 3,900 symbol shapes would
+    // exceed `max_svg_path_segments` (2,000,000), while charging only the legend stays small.
+    let mut tile = String::new();
+    for row in 1..=10 {
+        tile.push_str(&format!("M0 {row} "));
+        for step in 1..=120 {
+            let y = if step % 2 == 1 { 0.4 } else { 0.2 };
+            tile.push_str(&format!(
+                "L{:.3} {:.2} ",
+                f64::from(step) / 6.0,
+                f64::from(row) + y
+            ));
+        }
+    }
+    let svg_for = |use_class: &str| {
+        let uses: String = (0..1_950)
+            .map(|i| {
+                format!(
+                    "<use{use_class} href='#status' x='{}' y='{}' width='4' height='4'/>",
+                    (i % 65) * 5,
+                    (i / 65) * 5
+                )
+            })
+            .collect();
+        format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='360' height='250'>\
+               <style>.badge{{fill:url(#hatch)}} .body{{fill:#2780ad}} .mark{{fill:#f8e898}}</style>\
+               <defs>\
+                 <pattern id='hatch' width='20' height='20' patternUnits='userSpaceOnUse'>\
+                   <path d='{tile}' fill='none' stroke='#92394e' stroke-width='0.8'/>\
+                 </pattern>\
+                 <symbol id='status' viewBox='0 0 4 4'>\
+                   <rect class='body' width='4' height='4'/><circle class='mark' cx='2' cy='2' r='1'/>\
+                 </symbol>\
+               </defs>\
+               <g>{uses}</g>\
+               <rect class='badge' x='10' y='167' width='33' height='15'/>\
+             </svg>"
+        )
+    };
+
+    let render_svg = |svg: String| {
+        let mut opts = RenderOptions::default();
+        opts.assets
+            .files
+            .insert("status-matrix.svg".into(), svg.into_bytes());
+        render(&format!("<img src='status-matrix.svg'>{MARK}"), &opts).unwrap()
+    };
+    let chart = render_svg(svg_for(" class='badge'"));
+    let control = render_svg(svg_for(""));
+
+    for (label, out) in [("chart", &chart), ("control", &control)] {
+        assert!(
+            out.warnings.is_empty(),
+            "{label}: status chart must render without warnings, got {:?}",
+            out.warnings
+        );
+        assert!(
+            image_count(&out.pdf) > 0,
+            "{label}: expected the chart image"
+        );
+        let body_px = pdf_rgb_image_pixel_count(&out.pdf, body_color, 4);
+        let mark_px = pdf_rgb_image_pixel_count(&out.pdf, mark_color, 4);
+        let legend_px = pdf_rgb_image_pixel_count(&out.pdf, legend_color, 36);
+        assert!(
+            body_px >= 100_000,
+            "{label}: expected symbol body pixels ({body_color:?}), got {body_px}"
+        );
+        assert!(
+            mark_px >= 10_000,
+            "{label}: expected symbol mark pixels ({mark_color:?}), got {mark_px}"
+        );
+        assert!(
+            legend_px >= 10,
+            "{label}: expected legend hatch pixels ({legend_color:?}), got {legend_px}"
+        );
+        assert!(fill_colors(&out.pdf).contains(&MARK_COLOR));
+    }
+    assert_eq!(
+        chart.pdf, control.pdf,
+        "the class on `<use>` never reaches the symbol shapes, so both must render the same"
+    );
+}
