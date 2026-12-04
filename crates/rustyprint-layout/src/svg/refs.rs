@@ -5,7 +5,9 @@ use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 
 use resvg::usvg::roxmltree;
-use rustyprint_css::svg_urls::{CssRefKind, scan_declarations, scan_stylesheet, scan_value};
+use rustyprint_css::svg_urls::{
+    CssRefKind, CssText, features, scan_declarations, scan_stylesheet, scan_value,
+};
 
 use super::element::is_event_handler;
 use super::error::{CyclicRefKind, ExternalRefKind, SvgError, SvgWarning};
@@ -26,6 +28,9 @@ pub(crate) struct RefReport {
 struct Pass1Data<'a, 'input> {
     stripped_nodes: HashSet<roxmltree::NodeId>,
     strip_event_handlers: bool,
+    /// Whether a colour is written as `rebeccapurple`, which the SVG library does not know, and
+    /// is rewritten ([`recolored`]).
+    recolor: bool,
     /// First-wins `id -> node` map (mirrors `usvg`'s `id_map` used by `<use href="#id">`).
     id_map: HashMap<&'a str, roxmltree::Node<'a, 'input>>,
     /// Last-wins `id -> node` map for SVG-namespace non-`<style>` elements (mirrors `usvg`'s
@@ -49,6 +54,7 @@ fn scan_pass1<'a, 'input>(
 ) -> Pass1Data<'a, 'input> {
     let mut stripped_nodes = HashSet::new();
     let mut strip_event_handlers = false;
+    let mut recolor = false;
     let mut id_map: HashMap<&'a str, roxmltree::Node<'a, 'input>> = HashMap::new();
     let mut link_id_map: HashMap<&'a str, roxmltree::Node<'a, 'input>> = HashMap::new();
     let mut resource_map: HashMap<(&'a str, &'a str), roxmltree::Node<'a, 'input>> = HashMap::new();
@@ -104,6 +110,9 @@ fn scan_pass1<'a, 'input>(
         let mut strip_this = false;
         for attr in node.attributes() {
             let name = attr.name();
+            if !recolor && is_usvg_attr_ns(attr.namespace()) {
+                recolor = recolored(name, attr.value()).is_some();
+            }
             if is_event_handler(name) {
                 warnings.push(SvgWarning::EventHandlerIgnored {
                     attribute: name.to_owned(),
@@ -245,6 +254,10 @@ fn scan_pass1<'a, 'input>(
                 .filter(roxmltree::Node::is_text)
                 .filter_map(|c| c.text())
                 .collect();
+            recolor |= node
+                .children()
+                .filter_map(|c| c.text())
+                .any(|text| recolored_sheet(text).is_some());
             for css_ref in scan_stylesheet(&css) {
                 match css_ref.kind {
                     CssRefKind::Import => {
@@ -286,6 +299,7 @@ fn scan_pass1<'a, 'input>(
     Pass1Data {
         stripped_nodes,
         strip_event_handlers,
+        recolor,
         id_map,
         link_id_map,
         resource_map,
@@ -319,9 +333,14 @@ pub(crate) fn check(
         &mut warnings,
     )?;
 
-    if !pass1.stripped_nodes.is_empty() || pass1.strip_event_handlers {
+    if !pass1.stripped_nodes.is_empty() || pass1.strip_event_handlers || pass1.recolor {
         let nodes_limit = u32::try_from(limits.nodes()).unwrap_or(u32::MAX);
-        let mut clean = strip_xml(xml, &pass1.stripped_nodes, pass1.strip_event_handlers);
+        let mut clean = strip_xml(
+            xml,
+            &pass1.stripped_nodes,
+            pass1.strip_event_handlers,
+            pass1.recolor,
+        );
         loop {
             rustyprint_dom::budget::check_deadline();
             let next_clean = {
@@ -340,11 +359,15 @@ pub(crate) fn check(
                     limits,
                     &mut warnings,
                 )?;
-                if !clean_pass1.stripped_nodes.is_empty() || clean_pass1.strip_event_handlers {
+                if !clean_pass1.stripped_nodes.is_empty()
+                    || clean_pass1.strip_event_handlers
+                    || clean_pass1.recolor
+                {
                     Some(strip_xml(
                         &clean_xml,
                         &clean_pass1.stripped_nodes,
                         clean_pass1.strip_event_handlers,
+                        clean_pass1.recolor,
                     ))
                 } else {
                     let clean_bounds = segments::Bounds::of(&clean_xml);
@@ -426,11 +449,14 @@ pub(crate) fn check(
 }
 
 /// Serializes `xml` back into clean XML while omitting every element subtree in
-/// `stripped_nodes` and every `on*` event-handler attribute when `strip_event_handlers` is set.
+/// `stripped_nodes` and every `on*` event-handler attribute when `strip_event_handlers` is set,
+/// and, when `recolor` is set, with each `rebeccapurple` colour written as the SVG library
+/// reads it ([`recolored`]).
 fn strip_xml(
     xml: &roxmltree::Document,
     stripped_nodes: &HashSet<roxmltree::NodeId>,
     strip_event_handlers: bool,
+    recolor: bool,
 ) -> String {
     enum Step<'a, 'input> {
         Enter(roxmltree::Node<'a, 'input>),
@@ -455,7 +481,13 @@ fn strip_xml(
             Step::Enter(node) => {
                 if node.is_text() {
                     if let Some(text) = node.text() {
-                        escape_xml_text(&mut out, text);
+                        let in_style = node
+                            .parent_element()
+                            .is_some_and(|parent| parent.tag_name().name() == "style");
+                        match recolor.then(|| recolored_sheet(text)).flatten() {
+                            Some(text) if in_style => escape_xml_text(&mut out, &text),
+                            Some(_) | None => escape_xml_text(&mut out, text),
+                        }
                     }
                     continue;
                 }
@@ -520,7 +552,11 @@ fn strip_xml(
                     }
                     out.push_str(attr.name());
                     out.push_str("=\"");
-                    escape_xml_attr(&mut out, attr.value());
+                    let value = recolor
+                        .then(|| is_usvg_attr_ns(attr.namespace()))
+                        .filter(|read| *read)
+                        .and_then(|_| recolored(attr.name(), attr.value()));
+                    escape_xml_attr(&mut out, value.as_deref().unwrap_or(attr.value()));
                     out.push('"');
                 }
 
@@ -592,6 +628,53 @@ fn escape_xml_attr(out: &mut String, text: &str) {
             c => out.push(c),
         }
     }
+}
+
+/// The colour the SVG library does not know by name: `rebeccapurple`, which CSS Color 4 and
+/// browsers know and SVG's own colour table (`svgtypes`) lacks. It is written as this, the
+/// same colour.
+const REBECCAPURPLE: &str = "#663399";
+
+/// The presentation attributes whose value is a colour or a paint.
+fn is_color_attr(name: &str) -> bool {
+    matches!(
+        name,
+        "fill" | "stroke" | "color" | "stop-color" | "flood-color" | "lighting-color"
+    )
+}
+
+/// The value of the attribute `name`, a colour presentation attribute or a `style`, with
+/// each `rebeccapurple` keyword in a value written as [`REBECCAPURPLE`], as the CSS tokenizer
+/// finds it; `None` where it has none.
+fn recolored(name: &str, value: &str) -> Option<String> {
+    let kind = match name {
+        "style" => CssText::Declarations,
+        _ if is_color_attr(name) => CssText::Value,
+        _ => return None,
+    };
+    respell(value, kind)
+}
+
+/// The style sheet `css` with each `rebeccapurple` keyword in a declaration written as
+/// [`REBECCAPURPLE`]; `None` where it has none.
+fn recolored_sheet(css: &str) -> Option<String> {
+    respell(css, CssText::Sheet)
+}
+
+fn respell(css: &str, kind: CssText) -> Option<String> {
+    let spans = features(css, kind).rebeccapurple;
+    if spans.is_empty() {
+        return None;
+    }
+    let mut out = String::with_capacity(css.len());
+    let mut at = 0;
+    for span in spans {
+        out.push_str(css.get(at..span.start)?);
+        out.push_str(REBECCAPURPLE);
+        at = span.end;
+    }
+    out.push_str(css.get(at..)?);
+    Some(out)
 }
 
 /// Deduplicated warning collector, preserving first-seen order.
