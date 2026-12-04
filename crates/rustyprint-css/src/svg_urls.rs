@@ -448,6 +448,162 @@ fn read_features(
     }
 }
 
+/// Whether the SVG style sheet `css` holds a style rule that the SVG library does not apply,
+/// as its CSS reader skips every at-rule, and that applies to a static print rendering or
+/// may: a rule inside `@media` whose query matches print at some page size, inside
+/// `@supports` whose condition holds or that the engine cannot evaluate, or inside `@layer`,
+/// `@scope` or `@container`. A rule whose every selector needs a state no static rendering
+/// has (`:hover`, `:visited` and the like), and one that sets only properties with no effect
+/// on a static drawing, is not one. The sheet is read as the engine reads page CSS; what it
+/// drops is dropped by browsers too.
+pub fn skips_rule_for_print(css: &str) -> bool {
+    let sheet = crate::stylesheet::Stylesheet::parse(css);
+    sheet
+        .rules
+        .iter()
+        .any(|rule| at_rule_applies(rule, &sheet.namespaces, 0))
+}
+
+/// Whether `rule`, a rule the SVG library skips as an at-rule, holds a style rule that
+/// applies in print. A style rule outside at-rules is not one: the library reads it, or
+/// skips it for its selector, which this does not judge.
+fn at_rule_applies(
+    rule: &crate::stylesheet::CssRule,
+    namespaces: &crate::selector::Namespaces,
+    depth: usize,
+) -> bool {
+    use crate::stylesheet::CssRule;
+    if depth > MAX_BLOCK_DEPTH {
+        return false;
+    }
+    let any = |rules: &[CssRule]| {
+        rules
+            .iter()
+            .any(|rule| rule_applies(rule, namespaces, depth + 1))
+    };
+    match rule {
+        CssRule::Media { queries, rules } => media_may_match(queries) && any(rules),
+        CssRule::Supports { condition, rules } => {
+            supports_may_hold(condition, namespaces) && any(rules)
+        }
+        CssRule::LayerBlock { rules, .. }
+        | CssRule::Scope { rules, .. }
+        | CssRule::Container { rules, .. } => any(rules),
+        CssRule::Style(_)
+        | CssRule::CustomMedia { .. }
+        | CssRule::LayerStatement(_)
+        | CssRule::Import(_)
+        | CssRule::Page(_)
+        | CssRule::CounterStyle(_)
+        | CssRule::PositionTry(_)
+        | CssRule::FontFace(_)
+        | CssRule::FontPaletteValues(_)
+        | CssRule::FontFeatureValues(_)
+        | CssRule::Keyframes(_)
+        | CssRule::Property(_)
+        | CssRule::ColorProfile(_)
+        | CssRule::Function { .. } => false,
+    }
+}
+
+/// Whether `rule`, inside an at-rule the SVG library skips, applies in print.
+fn rule_applies(
+    rule: &crate::stylesheet::CssRule,
+    namespaces: &crate::selector::Namespaces,
+    depth: usize,
+) -> bool {
+    let crate::stylesheet::CssRule::Style(style) = rule else {
+        return at_rule_applies(rule, namespaces, depth);
+    };
+    let static_selector = style.selectors.0.iter().any(|s| !needs_dynamic_state(s));
+    static_selector
+        && (style.declarations.iter().any(|d| has_effect(&d.name))
+            || style
+                .rules
+                .iter()
+                .any(|rule| rule_applies(rule, namespaces, depth + 1)))
+}
+
+/// Whether `selector` matches only in a state no static rendering has: it holds a
+/// pseudo-class or pseudo-element the engine never matches in a static document, such as
+/// `:hover` or `::selection`.
+fn needs_dynamic_state(selector: &crate::selector::Selector) -> bool {
+    use crate::selector::{PseudoClass, PseudoElement, Simple};
+    matches!(selector.pseudo_element, Some(PseudoElement::Never(_)))
+        || selector
+            .compounds
+            .iter()
+            .flat_map(|compound| &compound.0)
+            .any(|simple| matches!(simple, Simple::PseudoClass(PseudoClass::Never(_))))
+}
+
+/// Whether the property `name` can change a static drawing: not the pointer, selection,
+/// scrolling hints, nor an animation or transition, which is warned of apart.
+fn has_effect(name: &str) -> bool {
+    // A vendor prefix, as in `-webkit-user-select`, names the same property.
+    let unprefixed = match name.strip_prefix('-') {
+        Some(rest) => rest.split_once('-').map_or(rest, |(_, property)| property),
+        None => name,
+    };
+    !(matches!(
+        unprefixed,
+        "cursor" | "pointer-events" | "user-select" | "touch-action" | "will-change"
+    ) || unprefixed.starts_with("animation")
+        || unprefixed.starts_with("transition"))
+}
+
+/// Whether `queries` matches print output at some page size: the size an SVG image's
+/// media queries are evaluated at is not known here, so a query on it is tried at none, an
+/// A4 page and a very large one.
+fn media_may_match(queries: &crate::media::MediaQueryList) -> bool {
+    let custom_media = std::collections::HashMap::new();
+    [(0.0, 0.0), (794.0, 1123.0), (1.0e6, 1.0e6)]
+        .into_iter()
+        .any(|(width, height)| {
+            queries.matches(&crate::media::MediaEnvironment {
+                width,
+                height,
+                custom_media: &custom_media,
+            })
+        })
+}
+
+/// Whether `condition` holds as the engine evaluates `@supports` for page CSS, or holds a
+/// test the engine cannot evaluate.
+fn supports_may_hold(
+    condition: &crate::supports::SupportsCondition,
+    namespaces: &crate::selector::Namespaces,
+) -> bool {
+    let declaration = |name: &str, value: &str| {
+        crate::properties::parse_declaration_with(
+            name,
+            value,
+            crate::properties::PropertyScope::WithSvg,
+        )
+        .is_ok()
+    };
+    condition.evaluate(namespaces, &declaration) || cannot_evaluate(condition, 0)
+}
+
+/// Whether `condition` holds a test the engine does not recognise.
+fn cannot_evaluate(condition: &crate::supports::SupportsCondition, depth: usize) -> bool {
+    use crate::supports::SupportsCondition;
+    if depth > MAX_BLOCK_DEPTH {
+        return true;
+    }
+    match condition {
+        SupportsCondition::Unknown => true,
+        SupportsCondition::Not(inner) => cannot_evaluate(inner, depth + 1),
+        SupportsCondition::And(all) | SupportsCondition::Or(all) => {
+            all.iter().any(|c| cannot_evaluate(c, depth + 1))
+        }
+        SupportsCondition::Declaration { .. }
+        | SupportsCondition::Selector(_)
+        | SupportsCondition::FontTech(_)
+        | SupportsCondition::FontFormat(_) => false,
+    }
+}
+
 /// The kinds of SVG value whose reading by CSS is compared with an SVG renderer's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SvgValueKind {
