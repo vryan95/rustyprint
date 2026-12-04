@@ -1158,6 +1158,9 @@ impl<'s, 'a, 'input> Scan<'s, 'a, 'input> {
     /// `<use>` names is drawn in the `<use>`'s `context`; what an `<feImage>` names, and a
     /// template, where it is written.
     fn check_href(&mut self, node: Node<'a, 'input>, tag: &str, context: &Rc<Context>) {
+        if tag == "textPath" {
+            self.check_text_path_offset(node);
+        }
         let wanted: Option<&[&str]> = match tag {
             "use" | "tref" | "feImage" => Some(&[]),
             "textPath" if refs::usvg_attr(node, "path").is_none() => Some(SHAPES),
@@ -1212,6 +1215,45 @@ impl<'s, 'a, 'input> Scan<'s, 'a, 'input> {
             (Some(target), _) => self.reach(target),
         }
     }
+
+    /// Warns when a drawn `<textPath>` has a negative `startOffset` on a closed path (which
+    /// SVG 2 wraps around the closed path, whereas the SVG library omits glyphs at negative
+    /// offsets).
+    fn check_text_path_offset(&mut self, node: Node<'a, 'input>) {
+        let Some(offset_attr) = refs::usvg_attr(node, "startOffset") else {
+            return;
+        };
+        let Ok(length) = svgtypes::Length::from_str(offset_attr.value().trim()) else {
+            return;
+        };
+        if length.number.is_nan() || length.number >= 0.0 {
+            return;
+        }
+        let closed = if let Some(path_data) = refs::usvg_attr(node, "path") {
+            path_data_is_closed(path_data.value())
+        } else if let Some(target) = refs::usvg_attr(node, "href")
+            .and_then(|link| refs::href_id(link.value()))
+            .and_then(|id| self.links.get(id).copied())
+        {
+            match target.tag_name().name() {
+                "circle" | "ellipse" | "rect" | "polygon" => true,
+                "path" => {
+                    refs::usvg_attr(target, "d").is_some_and(|d| path_data_is_closed(d.value()))
+                }
+                _ => false,
+            }
+        } else {
+            false
+        };
+        if closed {
+            self.warn(SvgWarning::TextPathNegativeOffset);
+        }
+    }
+}
+
+fn path_data_is_closed(data: &str) -> bool {
+    svgtypes::PathParser::from(data)
+        .any(|seg| matches!(seg, Ok(svgtypes::PathSegment::ClosePath { .. })))
 }
 
 const XLINK_NS: &str = "http://www.w3.org/1999/xlink";

@@ -298,6 +298,9 @@ pub(crate) enum SvgWarning {
     /// selector the SVG library's CSS reader cannot read, both of which it skips, or whose
     /// selector holds `:lang()` or `:link`, which it reads but never matches.
     StyleRuleIgnored,
+    /// A `<textPath>` along a closed path has a negative `startOffset`, which SVG 2 wraps
+    /// around the closed path but the SVG library omits.
+    TextPathNegativeOffset,
 }
 
 /// Which SVG a warning is about, as it is named in the warning.
@@ -340,7 +343,8 @@ impl SvgWarning {
             | Self::FilterInputNotDrawn
             | Self::ImageFormatNotDrawn
             | Self::DataUriNotDecoded
-            | Self::StyleRuleIgnored => false,
+            | Self::StyleRuleIgnored
+            | Self::TextPathNegativeOffset => false,
         }
     }
 
@@ -358,7 +362,8 @@ impl SvgWarning {
             | Self::FilterInputNotDrawn
             | Self::ImageFormatNotDrawn
             | Self::DataUriNotDecoded
-            | Self::StyleRuleIgnored => true,
+            | Self::StyleRuleIgnored
+            | Self::TextPathNegativeOffset => true,
             Self::TooManyShapes
             | Self::PixelsUsedUp { .. }
             | Self::PathSegmentsUsedUp { .. }
@@ -511,6 +516,9 @@ impl fmt::Display for SvgWarning {
             Self::StyleRuleIgnored => f.write_str(
                 "a style rule in an SVG was not applied, so what it styles was not drawn as \
                  written",
+            ),
+            Self::TextPathNegativeOffset => f.write_str(
+                "text on a closed `<textPath>` with a negative `startOffset` was not drawn",
             ),
         }
     }
