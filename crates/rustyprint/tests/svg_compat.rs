@@ -315,21 +315,31 @@ fn unhinted_image_set_svg_still_renders() {
     let output = render(html, &options).expect("renders");
     assert!(output.warnings.is_empty(), "{:?}", output.warnings);
     let doc = lopdf::Document::load_mem(&output.pdf).expect("valid PDF");
-    let image_count = doc
-        .objects
-        .values()
-        .filter_map(|object| object.as_stream().ok())
-        .filter(|stream| {
-            stream
-                .dict
-                .get(b"Subtype")
-                .and_then(|s| s.as_name())
-                .is_ok_and(|name| name == b"Image")
-        })
-        .count();
-    assert_eq!(
-        image_count, 1,
-        "unhinted image-set(url('icon.svg')) must resolve and render"
+    // Under the unified route, a pure vector SVG in `image-set()` stays vector rather than
+    // being forced through pixel rasterisation.
+    let page_id = doc.page_iter().next().expect("at least one page");
+    let content = doc.get_page_content(page_id);
+    let text = String::from_utf8_lossy(&content);
+    let has_blue_fill = text.lines().any(|line| {
+        let mut parts = line.split_whitespace();
+        let (Some(r), Some(g), Some(b), Some(op)) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return false;
+        };
+        if op != "rg" {
+            return false;
+        }
+        let (Ok(r), Ok(g), Ok(b)) = (r.parse::<f32>(), g.parse::<f32>(), b.parse::<f32>()) else {
+            return false;
+        };
+        (r - 0x1F as f32 / 255.0).abs() < 0.01
+            && (g - 0x4E as f32 / 255.0).abs() < 0.01
+            && (b - 0x9C as f32 / 255.0).abs() < 0.01
+    });
+    assert!(
+        has_blue_fill,
+        "unhinted image-set(url('icon.svg')) must resolve and render as vector"
     );
 }
 

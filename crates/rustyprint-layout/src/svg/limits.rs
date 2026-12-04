@@ -291,6 +291,12 @@ impl SvgBudget {
         true
     }
 
+    /// Charges glyphs for an additional distinct rasterisation of an SVG. On failure, leaves
+    /// counters unchanged and returns `false` so the caller can warn with the image's URL.
+    pub fn take_raster_glyphs(&self, glyphs: u64) -> bool {
+        take_u64(&self.used_glyphs, self.limits.glyphs, glyphs)
+    }
+
     /// Counts a vector placement's path segments and glyphs as painted.
     pub fn note_painted(&self, path_segments: u64, glyphs: u64) {
         add_saturating(&self.painted_path_segments, path_segments);
@@ -579,6 +585,8 @@ pub(crate) struct PixelBudget {
     used: AtomicU64,
     /// How many drawings were left blank for want of pixels.
     refused: AtomicU64,
+    /// The URLs refused for want of pixels, each once in refusal order (`None` for `<svg>`).
+    refused_at: Mutex<Vec<Option<Arc<str>>>>,
 }
 
 impl PixelBudget {
@@ -587,6 +595,7 @@ impl PixelBudget {
             max,
             used: AtomicU64::new(0),
             refused: AtomicU64::new(0),
+            refused_at: Mutex::new(Vec::new()),
         }
     }
 
@@ -603,6 +612,27 @@ impl PixelBudget {
     /// How many drawings were left blank so far.
     pub(crate) fn refused(&self) -> u64 {
         self.refused.load(Ordering::Relaxed)
+    }
+
+    /// Records that a drawing at `url` (`None` for an inline `<svg>`) was refused for want of
+    /// pixels, once per URL in refusal order.
+    pub(crate) fn note_refused_at(&self, url: Option<Arc<str>>) {
+        // Only ever pushed to, so a holder that panicked left it valid.
+        let mut refused = self
+            .refused_at
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !refused.contains(&url) {
+            refused.push(url);
+        }
+    }
+
+    /// The URLs refused for want of pixels, each once in refusal order.
+    pub(crate) fn refused_urls(&self) -> Vec<Option<Arc<str>>> {
+        self.refused_at
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// What to warn of when a drawing was left blank.
@@ -624,6 +654,17 @@ impl PixelBudget {
             self.refused.fetch_add(1, Ordering::Relaxed);
         }
         taken
+    }
+
+    /// Atomically takes `pixels` for `url` (`None` for an inline `<svg>`), recording `url` if
+    /// the pixel budget cannot admit `pixels`.
+    pub(crate) fn take_for(&self, pixels: u64, url: Option<Arc<str>>) -> bool {
+        if self.take(pixels) {
+            true
+        } else {
+            self.note_refused_at(url);
+            false
+        }
     }
 
     /// Returns previously reserved `pixels` when a rasterisation is rolled back before commit.

@@ -1,7 +1,7 @@
 //! Images: decoding, and loading the images a document refers to.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
 
@@ -88,21 +88,14 @@ impl Image {
     }
 
     /// Decodes an image file. An SVG file, which has no pixels of its own, is drawn with at
-    /// most `max_pixels` pixels.
+    /// most `max_pixels` pixels through the single SVG fallback route.
     fn decode_within(bytes: &[u8], max_pixels: u64) -> Result<Image, String> {
         match crate::svg::classify(bytes) {
             crate::svg::Sniffed::NotSvg => Self::decode_raster(bytes),
             crate::svg::Sniffed::InvalidSvg(error) => Err(error.to_string()),
             crate::svg::Sniffed::Svg(checked) => {
-                let unlimited = PixelBudget::new(u64::MAX);
-                let resources = crate::svg::Resources::default();
-                let limits = SvgLimits::DEFAULT;
-                crate::svg::rasterize_document(
-                    checked, max_pixels, &limits, &limits, resources, &unlimited,
-                )
-                .and_then(|drawn| drawn.ok_or(crate::svg::SvgError::NoPixels))
-                .map(|rasterized| rasterized.image)
-                .map_err(|error| error.to_string())
+                crate::svg::decode_standalone_svg(checked, max_pixels)
+                    .map_err(|error| error.to_string())
             }
         }
     }
@@ -282,7 +275,15 @@ pub(crate) fn check_decodes(bytes: &[u8], max_pixels: u64) -> Result<image::Imag
             .saturating_add(64 * 1024 * 1024),
     );
     reader.limits(limits);
-    reader.decode().map_err(|error| error.to_string())?;
+    let decoded = reader.decode().map_err(|error| error.to_string())?;
+    let pixels = u64::from(decoded.width()).checked_mul(u64::from(decoded.height()));
+    if pixels.is_none_or(|p| p > max_pixels) {
+        return Err(format!(
+            "image is {}×{} pixels, more than the limit `max_image_pixels` of {max_pixels}",
+            decoded.width(),
+            decoded.height()
+        ));
+    }
     format.ok_or_else(|| "The image format could not be determined".to_owned())
 }
 
@@ -490,26 +491,6 @@ impl FileKey {
     }
 }
 
-/// What became of a request for an SVG file drawn to pixels, as a CSS media fragment asks.
-/// Kept apart from the entries for images of other URLs, so that a request refused only
-/// because `svg_vector_only` forbids drawing to pixels does not stand for the file itself.
-enum SvgRaster {
-    Drawn(Arc<Image>),
-    /// Not drawn, with a warning, for a reason that holds for any use of the file.
-    NotDrawn,
-    /// Not drawn because `svg_vector_only` is set: the file may still be drawn as shapes.
-    VectorOnly,
-}
-
-impl SvgRaster {
-    fn image(&self) -> Option<Arc<Image>> {
-        match self {
-            Self::Drawn(image) => Some(image.clone()),
-            Self::NotDrawn | Self::VectorOnly => None,
-        }
-    }
-}
-
 /// What the image file at a URL is drawn from.
 pub(crate) enum FilePicture {
     Image(Arc<Image>),
@@ -540,8 +521,6 @@ pub struct Images<'a> {
     /// Largest byte length of any cached inline `<svg>` markup.
     max_cached_inline_bytes: Cell<usize>,
     cache: RefCell<HashMap<String, Option<Arc<Image>>>>,
-    /// SVG files drawn to pixels by request, by URL.
-    svg_raster_urls: RefCell<HashMap<String, SvgRaster>>,
     /// The pictures of SVG files, by URL.
     svg_file_urls: RefCell<HashMap<String, Arc<SvgPicture>>>,
     /// The pictures of SVG files by their exact bytes: the same file at two URLs is one
@@ -558,16 +537,15 @@ pub struct Images<'a> {
     /// each concrete CSS viewport size is converted and charged once without storing extra
     /// copies of the source bytes for refused sizes.
     svg_file_viewports: RefCell<HashMap<SvgFileViewportKey, Option<Arc<SvgPicture>>>>,
-    /// Rasterised SVG images (e.g. CSS media fragments) by their exact bytes: identical SVG
-    /// bytes under different URLs reuse one decoded raster without re-charging budgets.
-    svg_raster_images: RefCell<HashMap<Vec<u8>, Arc<Image>>>,
     /// The pictures of `<svg>` elements, by their markup and optional resolved viewport bits.
     svgs: RefCell<HashMap<SvgElementKey, Option<Arc<SvgPicture>>>>,
     /// The images inside `<svg>` elements, decoded once for each file.
     svg_images: RefCell<HashMap<FileKey, Option<Arc<Image>>>>,
+    /// Embedded SVG rasters whose pixel area has already been committed against `svg_pixels`.
+    svg_image_pixels_charged: RefCell<HashSet<FileKey>>,
     /// The fonts given to SVGs so far.
     pub(crate) svg_fonts: crate::svg::Fonts,
-    /// The pixels left for `<svg>` elements that are drawn to pixels.
+    /// The pixels left for `<svg>` elements and SVG files drawn to pixels.
     svg_pixels: Arc<PixelBudget>,
     /// How many more path segments and glyphs the document's SVGs may draw as shapes.
     svg_shapes: Cell<u64>,
@@ -650,15 +628,14 @@ impl<'a> Images<'a> {
             max_cached_file_bytes: Cell::new(0),
             max_cached_inline_bytes: Cell::new(0),
             cache: RefCell::new(HashMap::new()),
-            svg_raster_urls: RefCell::new(HashMap::new()),
             svg_file_urls: RefCell::new(HashMap::new()),
             svg_file_pictures: RefCell::new(HashMap::new()),
             svg_deferred_files: RefCell::new(HashMap::new()),
             svg_deferred_charges: RefCell::new(HashMap::new()),
             svg_file_viewports: RefCell::new(HashMap::new()),
-            svg_raster_images: RefCell::new(HashMap::new()),
             svgs: RefCell::new(HashMap::new()),
             svg_images: RefCell::new(HashMap::new()),
+            svg_image_pixels_charged: RefCell::new(HashSet::new()),
             svg_fonts: crate::svg::Fonts::default(),
             svg_pixels: Arc::new(PixelBudget::new(u64::MAX)),
             svg_shapes: Cell::new(crate::svg::MAX_SHAPES),
@@ -782,23 +759,24 @@ impl<'a> Images<'a> {
         Images::new(&|_| None)
     }
 
-    /// The image at `url`, or `None` if it cannot be loaded or decoded.
+    /// The image at `url`, or `None` if it cannot be loaded or decoded. An SVG file shares
+    /// its preparation with [`Images::picture`] and draws pixels through the single fallback
+    /// route.
     pub fn get(&self, url: &str) -> Option<Arc<Image>> {
-        if let Some(cached) = self.cache.borrow().get(url) {
-            return cached.clone();
-        }
-        if let Some(raster) = self.svg_raster_urls.borrow().get(url) {
-            return raster.image();
-        }
-        let known_svg = self.svg_file_urls.borrow().contains_key(url);
-        match self.load_image_file(url) {
-            Some(ImageFile::SvgOverLimit) => {
-                self.warn_svg_over_limit(url);
-                self.cache.borrow_mut().insert(url.to_owned(), None);
-                None
+        match self.picture_with_pixel_need(url, true)? {
+            FilePicture::Image(image) => Some(image),
+            FilePicture::Svg(svg) => {
+                let resolved = match svg.deferred_file_parts() {
+                    Some((source_id, bytes, url)) => self.svg_file_in_viewport(
+                        url,
+                        source_id,
+                        bytes,
+                        svg.default_display_size(),
+                    )?,
+                    None => svg,
+                };
+                resolved.rasterize_default(Some(self))
             }
-            Some(ImageFile::Bytes(bytes)) => self.decoded(url, Some(bytes), known_svg),
-            None => self.decoded(url, None, known_svg),
         }
     }
 
@@ -806,17 +784,33 @@ impl<'a> Images<'a> {
     /// decoded. An SVG file is drawn as an `<svg>` element is: as shapes and text where
     /// it can be, which takes no pixels, and else to pixels at the size it is shown at.
     pub(crate) fn picture(&self, url: &str) -> Option<FilePicture> {
+        self.picture_with_pixel_need(url, false)
+    }
+
+    /// Like [`Images::picture`], with `needs_pixels` indicating that the caller requires
+    /// pixel output for this use (e.g. `#xywh=` crop, horizontal flip, or `Images::get`).
+    /// Under `svg_vector_only`, SVG files requested with `needs_pixels` are refused with a
+    /// warning without consuming SVG budgets or blocking non-pixel vector uses of the same
+    /// file; non-SVG rasters still load normally.
+    pub(crate) fn picture_with_pixel_need(
+        &self,
+        url: &str,
+        needs_pixels: bool,
+    ) -> Option<FilePicture> {
         if let Some(svg) = self.svg_file_urls.borrow().get(url) {
+            if needs_pixels && self.svg_vector_only {
+                self.warn(
+                    SvgWarning::VectorOnlyFallback {
+                        feature: "rasterised SVG image",
+                    }
+                    .to_string(),
+                );
+                return None;
+            }
             return Some(FilePicture::Svg(svg.clone()));
         }
         if let Some(cached) = self.cache.borrow().get(url) {
             return cached.clone().map(FilePicture::Image);
-        }
-        // A drawing in pixels made for the file is shared with this use, as any image is.
-        match self.svg_raster_urls.borrow().get(url) {
-            Some(SvgRaster::Drawn(image)) => return Some(FilePicture::Image(image.clone())),
-            Some(SvgRaster::NotDrawn) => return None,
-            Some(SvgRaster::VectorOnly) | None => {}
         }
         match self.load_image_file(url) {
             None => self.decoded_raster(url, None).map(FilePicture::Image),
@@ -827,6 +821,48 @@ impl<'a> Images<'a> {
             }
             Some(ImageFile::Bytes(bytes)) => {
                 if crate::svg::is_svg_candidate(&bytes) {
+                    if needs_pixels && self.svg_vector_only {
+                        let configured = self.svg_budget.configured();
+                        let is_cached_svg = self
+                            .svg_file_pictures
+                            .borrow()
+                            .contains_key(bytes.as_slice())
+                            || self
+                                .svg_deferred_files
+                                .borrow()
+                                .contains_key(bytes.as_slice());
+                        if is_cached_svg {
+                            self.warn(
+                                SvgWarning::VectorOnlyFallback {
+                                    feature: "rasterised SVG image",
+                                }
+                                .to_string(),
+                            );
+                            return None;
+                        }
+                        match crate::svg::classify_candidate(&bytes, &configured) {
+                            crate::svg::Sniffed::NotSvg => {
+                                return self
+                                    .decoded_raster(url, Some(bytes))
+                                    .map(FilePicture::Image);
+                            }
+                            crate::svg::Sniffed::InvalidSvg(error) => {
+                                let error = crate::svg::restate_limit(error, &configured);
+                                self.warn(format!("could not decode image `{url}`: {error}"));
+                                self.cache.borrow_mut().insert(url.to_owned(), None);
+                                return None;
+                            }
+                            crate::svg::Sniffed::Svg(_) => {
+                                self.warn(
+                                    SvgWarning::VectorOnlyFallback {
+                                        feature: "rasterised SVG image",
+                                    }
+                                    .to_string(),
+                                );
+                                return None;
+                            }
+                        }
+                    }
                     if let Some(svg) = self.svg_file_pictures.borrow().get(bytes.as_slice()) {
                         // The same picture, which warns of this URL where it is refused.
                         let svg = Arc::new(svg.at_url(url));
@@ -1007,9 +1043,10 @@ impl<'a> Images<'a> {
                 return None;
             }
         };
+        let staged = RefCell::new(Vec::new());
         let prepared = match SvgPicture::build(
             parsed,
-            &|bytes| self.svg_image(bytes),
+            &|bytes| self.svg_image_staged(bytes, &staged),
             self.max_pixels,
             &self.svg_pixels,
             &self.svg_budget,
@@ -1018,151 +1055,36 @@ impl<'a> Images<'a> {
         ) {
             Ok(prepared) => prepared,
             Err(crate::svg::BuildError::Limit(error)) => {
+                self.rollback_staged_svg_images(&staged);
                 self.warn(format!("could not decode image `{url}`: {error}"));
                 return None;
             }
             Err(crate::svg::BuildError::VectorOnly(feature)) => {
+                self.rollback_staged_svg_images(&staged);
                 self.warn(SvgWarning::VectorOnlyFallback { feature }.to_string());
+                return None;
+            }
+            Err(crate::svg::BuildError::PixelsUsedUp) => {
+                self.rollback_staged_svg_images(&staged);
+                self.svg_pixels.note_refused_at(Some(Arc::from(url)));
                 return None;
             }
         };
         if let Err(error) = self.charge_prepared(&prepared.picture, &prepared.usage) {
+            self.rollback_staged_svg_images(&staged);
             self.warn(format!("could not decode image `{url}`: {error}"));
             return None;
+        }
+        if prepared.picture.is_pixels() {
+            // Fallback pixel renders reserve output + embedded rasters together at render time.
+            self.rollback_staged_svg_images(&staged);
+        } else {
+            self.commit_staged_svg_images(&staged);
         }
         for warning in prepared.warnings {
             self.warn_for(&warning, Source::File(url), &prepared.picture);
         }
         Some(Arc::new(prepared.picture.of_file(url)))
-    }
-
-    /// The image of the file `bytes` loaded from `url`, or of none that could be loaded.
-    fn decoded(&self, url: &str, bytes: Option<Vec<u8>>, known_svg: bool) -> Option<Arc<Image>> {
-        let image = match bytes {
-            None => {
-                self.warn(format!("could not load image `{url}`"));
-                None
-            }
-            Some(bytes) => {
-                if let Some(cached) = self.svg_raster_images.borrow().get(bytes.as_slice()) {
-                    let cached = cached.clone();
-                    self.svg_raster_urls
-                        .borrow_mut()
-                        .insert(url.to_owned(), SvgRaster::Drawn(cached.clone()));
-                    return Some(cached);
-                }
-                let prepared = self
-                    .svg_file_pictures
-                    .borrow()
-                    .get(bytes.as_slice())
-                    .cloned();
-                let already_prepared = prepared.is_some();
-                let configured = self.svg_budget.configured();
-                let remaining = if already_prepared {
-                    configured
-                } else {
-                    self.svg_budget.remaining()
-                };
-                let sniffed = if known_svg || already_prepared {
-                    crate::svg::classify_candidate(&bytes, &remaining)
-                } else {
-                    crate::svg::classify_within(&bytes, &remaining)
-                };
-                match sniffed {
-                    crate::svg::Sniffed::NotSvg => self.decode_raster_checked(url, &bytes),
-                    crate::svg::Sniffed::InvalidSvg(error) => {
-                        let error = crate::svg::restate_limit(error, &configured);
-                        self.warn(format!("could not decode image `{url}`: {error}"));
-                        None
-                    }
-                    crate::svg::Sniffed::Svg(checked) => {
-                        let raster = self.svg_raster(
-                            url,
-                            checked,
-                            &remaining,
-                            &configured,
-                            prepared.as_deref(),
-                        );
-                        if let SvgRaster::Drawn(image) = &raster {
-                            self.max_cached_file_bytes
-                                .set(self.max_cached_file_bytes.get().max(bytes.len()));
-                            self.svg_raster_images
-                                .borrow_mut()
-                                .insert(bytes, image.clone());
-                        }
-                        let image = raster.image();
-                        self.svg_raster_urls
-                            .borrow_mut()
-                            .insert(url.to_owned(), raster);
-                        return image;
-                    }
-                }
-            }
-        };
-        self.cache
-            .borrow_mut()
-            .insert(url.to_owned(), image.clone());
-        image
-    }
-
-    /// The SVG file `checked` loaded from `url`, drawn to pixels, or why it is not.
-    fn svg_raster(
-        &self,
-        url: &str,
-        checked: crate::svg::Checked<'_>,
-        remaining: &SvgLimits,
-        configured: &SvgLimits,
-        prepared: Option<&SvgPicture>,
-    ) -> SvgRaster {
-        if self.svg_vector_only {
-            self.warn(
-                SvgWarning::VectorOnlyFallback {
-                    feature: "rasterised SVG image",
-                }
-                .to_string(),
-            );
-            return SvgRaster::VectorOnly;
-        }
-        let resources = crate::svg::Resources {
-            fonts: self.svg_fonts.clone(),
-            ..Default::default()
-        };
-        match crate::svg::rasterize_document(
-            checked,
-            self.max_pixels,
-            remaining,
-            configured,
-            resources,
-            &self.svg_pixels,
-        ) {
-            // Left blank, which the limit on pixels warns of.
-            Ok(None) => SvgRaster::NotDrawn,
-            Ok(Some(rasterized)) => {
-                // The same bytes prepared as a picture were charged then, or are charged again
-                // now if that picture, drawn to pixels, gave its charges back.
-                let committed = match prepared.and_then(SvgPicture::fallback_charge) {
-                    Some(charge) => charge.draw(),
-                    None if prepared.is_some() => Ok(()),
-                    None => self
-                        .svg_budget
-                        .commit(&rasterized.usage)
-                        .map_err(|error| error.to_string()),
-                };
-                if let Err(error) = committed {
-                    self.svg_pixels.release(rasterized.pixels);
-                    self.warn(format!("could not decode image `{url}`: {error}"));
-                    return SvgRaster::NotDrawn;
-                }
-                for warning in rasterized.warnings {
-                    self.warn(warning.text_in(Source::File(url)));
-                }
-                SvgRaster::Drawn(Arc::new(rasterized.image))
-            }
-            Err(error) => {
-                self.warn(format!("could not decode image `{url}`: {error}"));
-                SvgRaster::NotDrawn
-            }
-        }
     }
 
     /// Decodes and caches bytes already classified as non-SVG (or missing).
@@ -1246,6 +1168,7 @@ impl<'a> Images<'a> {
             inline: true,
             viewport,
         };
+        let staged = RefCell::new(Vec::new());
         let picture = match crate::svg::parse_within_budget(
             markup.as_bytes(),
             self.max_pixels,
@@ -1255,7 +1178,7 @@ impl<'a> Images<'a> {
         ) {
             Ok(parsed) => match SvgPicture::build(
                 parsed,
-                &|bytes| self.svg_image(bytes),
+                &|bytes| self.svg_image_staged(bytes, &staged),
                 self.max_pixels,
                 &self.svg_pixels,
                 &self.svg_budget,
@@ -1264,6 +1187,11 @@ impl<'a> Images<'a> {
             ) {
                 Ok(prepared) => match self.charge_prepared(&prepared.picture, &prepared.usage) {
                     Ok(()) => {
+                        if prepared.picture.is_pixels() {
+                            self.rollback_staged_svg_images(&staged);
+                        } else {
+                            self.commit_staged_svg_images(&staged);
+                        }
                         for warning in writer_warnings.iter().chain(&prepared.warnings) {
                             self.warn_for(warning, Source::Element, &prepared.picture);
                         }
@@ -1272,16 +1200,24 @@ impl<'a> Images<'a> {
                         Some(Arc::new(prepared.picture))
                     }
                     Err(error) => {
+                        self.rollback_staged_svg_images(&staged);
                         self.warn(format!("could not draw an `<svg>` element: {error}"));
                         None
                     }
                 },
                 Err(crate::svg::BuildError::Limit(error)) => {
+                    self.rollback_staged_svg_images(&staged);
                     self.warn(format!("could not draw an `<svg>` element: {error}"));
                     None
                 }
                 Err(crate::svg::BuildError::VectorOnly(feature)) => {
+                    self.rollback_staged_svg_images(&staged);
                     self.warn(SvgWarning::VectorOnlyFallback { feature }.to_string());
+                    None
+                }
+                Err(crate::svg::BuildError::PixelsUsedUp) => {
+                    self.rollback_staged_svg_images(&staged);
+                    self.svg_pixels.note_refused_at(None);
                     None
                 }
             },
@@ -1294,29 +1230,123 @@ impl<'a> Images<'a> {
         picture
     }
 
-    /// An image file held in an `<svg>` element, decoded once however many elements hold
-    /// it, or `None` with a warning if it cannot be decoded or has more pixels than allowed.
-    fn svg_image(&self, bytes: &[u8]) -> Option<Arc<Image>> {
+    /// Decodes an embedded raster image held in an SVG, checking `max_pixels` and staging its
+    /// pixels against cumulative `max_svg_pixels`. The caller commits or rolls back `staged`.
+    fn svg_image_staged(
+        &self,
+        bytes: &[u8],
+        staged: &RefCell<Vec<(FileKey, u64)>>,
+    ) -> crate::svg::draw::DecodedImage {
+        use crate::svg::draw::DecodedImage;
         let key = FileKey::of(bytes);
+        let already_charged = self.svg_image_pixels_charged.borrow().contains(&key)
+            || staged.borrow().iter().any(|(k, _)| *k == key);
         if let Some(known) = self.svg_images.borrow().get(&key) {
-            return known.clone();
+            return match known {
+                None => DecodedImage::Skipped,
+                Some(image) => {
+                    if already_charged {
+                        return DecodedImage::Ready(image.clone());
+                    }
+                    let pixels = u64::from(image.width).saturating_mul(u64::from(image.height));
+                    if self.svg_pixels.take(pixels) {
+                        staged.borrow_mut().push((key, pixels));
+                        DecodedImage::Ready(image.clone())
+                    } else {
+                        DecodedImage::PixelsUsedUp
+                    }
+                }
+            };
         }
         const WHAT: &str = "an image in an SVG";
-        let image = match over_limit(WHAT, bytes, self.max_pixels) {
-            Some(warning) => {
-                self.warn(warning);
-                None
-            }
-            None => match Image::decode_within(bytes, self.max_pixels) {
-                Ok(image) => Some(Arc::new(image)),
-                Err(error) => {
-                    self.warn(format!("could not decode {WHAT}: {error}"));
-                    None
-                }
-            },
+        if let Some(warning) = over_limit(WHAT, bytes, self.max_pixels) {
+            self.warn(warning);
+            self.svg_images.borrow_mut().insert(key, None);
+            return DecodedImage::Skipped;
+        }
+        let header_dims = if bytes.starts_with(b"GIF") {
+            gif_first_frame(bytes).or_else(|| dimensions(bytes))
+        } else {
+            dimensions(bytes)
         };
-        self.svg_images.borrow_mut().insert(key, image.clone());
-        image
+        let reserved = if let Some((w, h)) = header_dims {
+            let px = u64::from(w).checked_mul(u64::from(h));
+            if px.is_none_or(|p| p > self.max_pixels) {
+                self.warn(format!(
+                    "{WHAT} is {w}×{h} pixels, more than the limit of {}",
+                    self.max_pixels
+                ));
+                self.svg_images.borrow_mut().insert(key, None);
+                return DecodedImage::Skipped;
+            }
+            let px = px.unwrap_or(0);
+            if !already_charged {
+                if !self.svg_pixels.take(px) {
+                    return DecodedImage::PixelsUsedUp;
+                }
+                px
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+        match Image::decode_within(bytes, self.max_pixels) {
+            Ok(image) => {
+                let actual = u64::from(image.width).checked_mul(u64::from(image.height));
+                if actual.is_none_or(|p| p > self.max_pixels) {
+                    if reserved > 0 {
+                        self.svg_pixels.release(reserved);
+                    }
+                    self.warn(format!(
+                        "{WHAT} is {}×{} pixels, more than the limit of {}",
+                        image.width, image.height, self.max_pixels
+                    ));
+                    self.svg_images.borrow_mut().insert(key, None);
+                    return DecodedImage::Skipped;
+                }
+                let actual = actual.unwrap_or(0);
+                if !already_charged {
+                    if actual > reserved {
+                        if !self.svg_pixels.take(actual - reserved) {
+                            if reserved > 0 {
+                                self.svg_pixels.release(reserved);
+                            }
+                            return DecodedImage::PixelsUsedUp;
+                        }
+                    } else if reserved > actual {
+                        self.svg_pixels.release(reserved - actual);
+                    }
+                    staged.borrow_mut().push((key, actual));
+                }
+                let image = Arc::new(image);
+                self.svg_images
+                    .borrow_mut()
+                    .insert(key, Some(image.clone()));
+                DecodedImage::Ready(image)
+            }
+            Err(error) => {
+                if reserved > 0 {
+                    self.svg_pixels.release(reserved);
+                }
+                self.warn(format!("could not decode {WHAT}: {error}"));
+                self.svg_images.borrow_mut().insert(key, None);
+                DecodedImage::Skipped
+            }
+        }
+    }
+
+    fn commit_staged_svg_images(&self, staged: &RefCell<Vec<(FileKey, u64)>>) {
+        let mut charged = self.svg_image_pixels_charged.borrow_mut();
+        for (key, _) in staged.borrow_mut().drain(..) {
+            charged.insert(key);
+        }
+    }
+
+    fn rollback_staged_svg_images(&self, staged: &RefCell<Vec<(FileKey, u64)>>) {
+        for (_, pixels) in staged.borrow_mut().drain(..) {
+            self.svg_pixels.release(pixels);
+        }
     }
 
     /// Whether the image in `bytes` has more pixels than allowed, which is warned about.
@@ -1449,7 +1479,7 @@ impl<'a> Images<'a> {
             charge.refused_urls().into_iter().filter_map(move |url| {
                 let reason = reason.as_ref()?;
                 Some(match url {
-                    Some(url) => format!("could not decode image `{url}`: {reason}"),
+                    Some(url) => format!("could not draw image `{url}`: {reason}"),
                     None => format!("could not draw an `<svg>` element: {reason}"),
                 })
             })
@@ -1464,9 +1494,25 @@ impl<'a> Images<'a> {
                 warnings.push(text);
             }
         }
-        // Once for the document, however many of its drawings were left blank.
-        if self.svg_pixels.refused() > 0 {
-            warnings.push(self.svg_pixels.warning().to_string());
+        // Per refused URL (and once for inline `<svg>` elements), or once overall if no source
+        // was recorded.
+        let pixel_warning = self.svg_pixels.warning();
+        let refused_urls = self.svg_pixels.refused_urls();
+        if !refused_urls.is_empty() {
+            for url in refused_urls {
+                let text = match url.as_deref() {
+                    Some(url) => pixel_warning.text_in(Source::File(url)),
+                    None => pixel_warning.text_in(Source::Element),
+                };
+                if !warnings.contains(&text) {
+                    warnings.push(text);
+                }
+            }
+        } else if self.svg_pixels.refused() > 0 {
+            let text = pixel_warning.to_string();
+            if !warnings.contains(&text) {
+                warnings.push(text);
+            }
         }
         for warning in self.svg_budget.warnings() {
             let text = warning.to_string();

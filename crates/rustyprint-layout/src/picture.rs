@@ -76,42 +76,35 @@ impl Picture {
     /// The image `value` gives in an element with `style`, or `None` for `none` and for
     /// invalid images, which paint nothing.
     pub fn resolve(value: &ImageValue, images: &Images, style: &ComputedValues) -> Option<Self> {
-        Self::resolve_as(value, images, style, false)
-    }
-
-    /// The image `value` gives, as [`Picture::resolve`] does. With `pixels`, an SVG file
-    /// is the pixels it is drawn to once, which is what can be flipped and given a
-    /// resolution.
-    fn resolve_as(
-        value: &ImageValue,
-        images: &Images,
-        style: &ComputedValues,
-        pixels: bool,
-    ) -> Option<Self> {
         match value {
             ImageValue::None | ImageValue::SpecifiedGradient(_) => None,
-            ImageValue::Url(url) => url_picture(url, images, pixels),
+            ImageValue::Url(url) => url_picture(url, images, false),
             ImageValue::Gradient(gradient) => Some(Picture::Gradient(gradient.clone())),
             ImageValue::Image(function) => {
-                let pixels = pixels || function.rtl.is_some();
+                // A directional image flips in an element of the other direction.
+                let flip = function
+                    .rtl
+                    .is_some_and(|rtl| rtl != (style.direction == Direction::Rtl));
                 let loaded = function
                     .src
                     .as_ref()
-                    .and_then(|src| url_picture(src, images, pixels));
+                    .and_then(|src| url_picture(src, images, flip));
                 match loaded {
                     Some(Picture::Raster {
                         image, dppx, crop, ..
-                    }) => {
-                        // A directional image flips in an element of the other direction.
-                        let flip = function
-                            .rtl
-                            .is_some_and(|rtl| rtl != (style.direction == Direction::Rtl));
-                        Some(Picture::Raster {
-                            image,
-                            dppx,
-                            flip,
-                            crop,
-                        })
+                    }) => Some(Picture::Raster {
+                        image,
+                        dppx,
+                        flip,
+                        crop,
+                    }),
+                    Some(Picture::Svg(svg)) => {
+                        let svg = if flip {
+                            Arc::new(svg.with_flip(true))
+                        } else {
+                            svg
+                        };
+                        Some(Picture::Svg(svg))
                     }
                     Some(other) => Some(other),
                     None => function
@@ -134,7 +127,7 @@ impl Picture {
                     .collect();
                 options.sort_by(|a, b| b.resolution.total_cmp(&a.resolution));
                 options.into_iter().find_map(|option| {
-                    match Picture::resolve_as(&option.image, images, style, true)? {
+                    match Picture::resolve(&option.image, images, style)? {
                         Picture::Raster {
                             image, flip, crop, ..
                         } => Some(Picture::Raster {
@@ -143,6 +136,9 @@ impl Picture {
                             flip,
                             crop,
                         }),
+                        Picture::Svg(svg) => {
+                            Some(Picture::Svg(Arc::new(svg.with_dppx(option.resolution))))
+                        }
                         other => Some(other),
                     }
                 })
@@ -154,9 +150,7 @@ impl Picture {
                     .zip(fractions)
                     .filter_map(|((source, _), fraction)| {
                         let picture = match source {
-                            FadeSource::Image(image) => {
-                                Picture::resolve_as(image, images, style, pixels)?
-                            }
+                            FadeSource::Image(image) => Picture::resolve(image, images, style)?,
                             FadeSource::Color(c) => Picture::Color(color(c, style)),
                         };
                         Some((picture, fraction))
@@ -231,10 +225,7 @@ impl Picture {
     /// dimensions (for example, an SVG with `width="100"` and no `height` or `viewBox`).
     pub(crate) fn intrinsic_axes(&self) -> (Option<f32>, Option<f32>) {
         match self {
-            Picture::Svg(svg) => {
-                let intrinsic = svg.intrinsic();
-                (intrinsic.width, intrinsic.height)
-            }
+            Picture::Svg(svg) => svg.intrinsic_axes(),
             Picture::Raster { .. }
             | Picture::Gradient(_)
             | Picture::Color(_)
@@ -523,7 +514,7 @@ impl Picture {
                         else {
                             return;
                         };
-                        Some(pic)
+                        Some(Arc::new(pic.with_modifiers_from(svg)))
                     }
                     (Some(_), None) => return,
                     (None, _) => None,
@@ -575,25 +566,34 @@ impl Picture {
     }
 }
 
-/// The image at a URL, which may end in a `#xywh=` media fragment. A part of an image is
-/// cut from its pixels, so an SVG file with a fragment is drawn to pixels, as it is when
-/// `pixels` asks for them.
-fn url_picture(url: &str, images: &Images, pixels: bool) -> Option<Picture> {
-    let (file, crop) = match url.split_once('#') {
+/// The image at a URL, which may end in a `#xywh=` spatial media fragment. Both SVG and
+/// raster files share one loading path; an SVG with `#xywh=` or a horizontal flip renders
+/// through the single SVG pixel fallback route.
+fn url_picture(url: &str, images: &Images, flip: bool) -> Option<Picture> {
+    let (file, fragment) = match url.split_once('#') {
         Some((file, fragment)) => (file, Some(fragment)),
         None => (url, None),
     };
-    if crop.is_none() && !pixels {
-        return Picture::file(file, images);
+    let svg_crop = fragment.and_then(crate::svg::fallback::parse_crop);
+    let needs_pixels = svg_crop.is_some() || flip;
+    match images.picture_with_pixel_need(file, needs_pixels)? {
+        FilePicture::Image(image) => {
+            let crop = fragment.and_then(|frag| media_fragment(frag, &image));
+            Some(Picture::Raster {
+                image,
+                dppx: None,
+                flip: false,
+                crop,
+            })
+        }
+        FilePicture::Svg(svg) => {
+            let svg = match svg_crop {
+                Some(crop) => Arc::new(svg.with_crop(crop)),
+                None => svg,
+            };
+            Some(Picture::Svg(svg))
+        }
     }
-    let image = images.get(file)?;
-    let crop = crop.and_then(|fragment| media_fragment(fragment, &image));
-    Some(Picture::Raster {
-        image,
-        dppx: None,
-        flip: false,
-        crop,
-    })
 }
 
 /// The region of a spatial media fragment, `xywh=[pixel:|percent:]x,y,w,h`, in image pixels

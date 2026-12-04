@@ -992,7 +992,116 @@ impl<'s, 'a, 'input> Scan<'s, 'a, 'input> {
                 }
             }
         }
+        if tag == "filter" {
+            self.check_filter_element(node);
+        }
         self.check_href(node, tag, context);
+    }
+
+    /// Checks a reached `<filter>` element for renderer failures that `usvg` drops or
+    /// substitutes silently: no primitive children (across its `href` template chain), a zero or
+    /// negative region (`width`/`height <= 0`), a primitive with a zero or negative subregion,
+    /// or an `in`/`in2`/`<feMergeNode in>` naming a `result` not defined by an earlier primitive.
+    fn check_filter_element(&mut self, node: Node<'a, 'input>) {
+        const BUILTIN_INPUTS: &[&str] = &[
+            "SourceGraphic",
+            "SourceAlpha",
+            "BackgroundImage",
+            "BackgroundAlpha",
+            "FillPaint",
+            "StrokePaint",
+        ];
+        const FILTER_PRIMITIVES: &[&str] = &[
+            "feBlend",
+            "feColorMatrix",
+            "feComponentTransfer",
+            "feComposite",
+            "feConvolveMatrix",
+            "feDiffuseLighting",
+            "feDisplacementMap",
+            "feDropShadow",
+            "feFlood",
+            "feGaussianBlur",
+            "feImage",
+            "feMerge",
+            "feMorphology",
+            "feOffset",
+            "feSpecularLighting",
+            "feTile",
+            "feTurbulence",
+        ];
+        let is_non_positive = |el: Node<'_, '_>, attr: &str| {
+            refs::usvg_attr(el, attr)
+                .and_then(|a| svgtypes::Length::from_str(a.value().trim()).ok())
+                .is_some_and(|len| !len.number.is_finite() || len.number <= 0.0)
+        };
+        if is_non_positive(node, "width") || is_non_positive(node, "height") {
+            self.warn(SvgWarning::FilterNotDrawn {
+                reason: "has an empty region",
+            });
+        }
+        // Follow `href` template chain to locate the `<filter>` holding primitive children
+        // (matching `usvg/src/parser/filter.rs:267-285`).
+        let mut holder = node;
+        let mut seen = HashSet::new();
+        seen.insert(holder.id());
+        while !holder.children().any(|c| {
+            c.is_element() && in_svg(c) && FILTER_PRIMITIVES.contains(&c.tag_name().name())
+        }) {
+            let next = refs::usvg_attr(holder, "href")
+                .and_then(|a| refs::href_id(a.value()))
+                .and_then(|id| self.links.get(id).copied())
+                .filter(|link| link.tag_name().name() == "filter");
+            match next {
+                Some(target) if seen.insert(target.id()) && seen.len() <= 16 => holder = target,
+                Some(_) | None => break,
+            }
+        }
+        let mut defined_results: HashSet<&str> = HashSet::new();
+        let mut primitive_count = 0usize;
+        for child in holder.children().filter(Node::is_element) {
+            if !in_svg(child) {
+                continue;
+            }
+            let name = child.tag_name().name();
+            if !FILTER_PRIMITIVES.contains(&name) {
+                continue;
+            }
+            primitive_count += 1;
+            if is_non_positive(child, "width") || is_non_positive(child, "height") {
+                self.warn(SvgWarning::FilterNotDrawn {
+                    reason: "has a primitive with an empty subregion",
+                });
+            }
+            for input_attr in ["in", "in2"] {
+                if let Some(val) = refs::usvg_attr(child, input_attr).map(|a| a.value())
+                    && !BUILTIN_INPUTS.contains(&val)
+                    && !defined_results.contains(val)
+                {
+                    self.warn(SvgWarning::BrokenReference);
+                }
+            }
+            if name == "feMerge" {
+                for merge_node in child.children().filter(Node::is_element) {
+                    if in_svg(merge_node)
+                        && merge_node.tag_name().name() == "feMergeNode"
+                        && let Some(val) = refs::usvg_attr(merge_node, "in").map(|a| a.value())
+                        && !BUILTIN_INPUTS.contains(&val)
+                        && !defined_results.contains(val)
+                    {
+                        self.warn(SvgWarning::BrokenReference);
+                    }
+                }
+            }
+            if let Some(res) = refs::usvg_attr(child, "result").map(|a| a.value()) {
+                defined_results.insert(res);
+            }
+        }
+        if primitive_count == 0 {
+            self.warn(SvgWarning::FilterNotDrawn {
+                reason: "has no primitives",
+            });
+        }
     }
 
     /// Checks a `transform`, `gradientTransform` or `patternTransform` attribute using

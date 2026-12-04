@@ -467,16 +467,18 @@ fn per_rasterisation_glyph_charging_charges_each_distinct_size_and_rolls_back() 
 
     opts.limits.max_svg_glyphs = 9;
     // Also verify pixel budget is released when the 2nd rasterisation fails for glyphs:
-    // 1st size takes 160*80 = 12_800 px; a later gradient SVG of 40x10 takes 6_400 px.
-    opts.limits.max_svg_pixels = 12_800 + 6_400;
+    // 1st size takes 160*80 = 12_800 px; 2nd size reserves 320*160 = 51_200 px, then fails
+    // glyph charging and must release those 51_200 px so `after.svg` (100x32 -> 400*128 = 51_200 px)
+    // still fits.
+    opts.limits.max_svg_pixels = 12_800 + 51_200;
     opts.assets
         .files
-        .insert("after.svg".into(), gradient_svg(40, 10, "#20A030", "af"));
+        .insert("after.svg".into(), gradient_svg(100, 32, "#20A030", "af"));
     let over = render(
         &format!(
             "<img src='txt.svg' width='40' height='20'>\
              <img src='txt.svg' width='80' height='40'>\
-             <img src='after.svg' width='40' height='10'>{MARK}"
+             <img src='after.svg' width='100' height='32'>{MARK}"
         ),
         &opts,
     )
@@ -489,7 +491,7 @@ fn per_rasterisation_glyph_charging_charges_each_distinct_size_and_rolls_back() 
     );
     let dims = primary_image_dimensions(&over.pdf);
     assert!(
-        dims.contains(&(160, 80)) && dims.contains(&(160, 40)),
+        dims.contains(&(160, 80)) && dims.contains(&(400, 128)),
         "1st size and later fitting SVG must both draw (pixels released on glyph refusal): {dims:?}"
     );
     assert!(

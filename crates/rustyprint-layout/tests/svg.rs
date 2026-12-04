@@ -1234,16 +1234,16 @@ fn an_svg_file_drawn_to_pixels_is_within_the_limit_on_svg_pixels() {
 
 #[test]
 fn the_pixels_of_an_svg_file_that_is_cut_from_are_within_the_limit() {
-    // A part of an image is cut from its pixels, which a file has a thousand of along
-    // its longer side.
+    // A `#xywh=` crop renders through the unified fallback route at the displayed size
+    // (`fade.svg` is 40×10, so 4× gives 160×40 pixels).
     let part = "<div style='width: 20px; height: 10px; \
                 background: url(fade.svg#xywh=0,0,512,256) no-repeat'></div>";
     let painted = paint_within(part, UNLIMITED);
     assert!(painted.warnings.is_empty(), "{:?}", painted.warnings);
-    assert_eq!(painted.svg_pixels, 1024 * 256);
+    assert_eq!(painted.svg_pixels, 160 * 40);
     assert_eq!(images(&painted.items).len(), 1);
     let within = Within {
-        svg_pixels: 1024 * 256 - 1,
+        svg_pixels: 160 * 40 - 1,
         ..UNLIMITED
     };
     let painted = paint_within(part, within);

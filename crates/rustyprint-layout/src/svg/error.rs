@@ -21,7 +21,10 @@ pub(crate) enum SvgError {
     #[error(transparent)]
     Svg(#[from] usvg::Error),
     /// Even one pixel along each side of the drawing is more than an image may have.
-    #[error("an SVG image of {width}×{height} cannot be drawn within {max_pixels} pixels")]
+    #[error(
+        "an SVG image of {width}×{height} cannot be drawn within the limit `max_image_pixels` of \
+         {max_pixels} pixels"
+    )]
     TooManyPixels {
         width: f32,
         height: f32,
@@ -30,9 +33,6 @@ pub(crate) enum SvgError {
     /// No pixels could be made to draw it to.
     #[error("an SVG image of {width}×{height} cannot be drawn")]
     NotDrawable { width: f32, height: f32 },
-    /// The pixels it may be drawn to were all taken.
-    #[error("an SVG image without pixels to draw it to")]
-    NoPixels,
     /// The positions the XML parser gives for the outermost element and its first child do
     /// not mark out that element's start tag in the text, as for a child that an entity
     /// declared before it expands to.
@@ -301,6 +301,24 @@ pub(crate) enum SvgWarning {
     /// A `<textPath>` along a closed path has a negative `startOffset`, which SVG 2 wraps
     /// around the closed path but the SVG library omits.
     TextPathNegativeOffset,
+    /// A pixel fallback could not be sized within `max_image_pixels` even after rounding down.
+    FallbackOverImageLimit { max_pixels: u64 },
+    /// A pattern tile in an SVG exceeds `max_image_pixels` (or the internal tile pixel ceiling)
+    /// and the SVG was refused before rendering.
+    PatternTileOverLimit {
+        width: u32,
+        height: u32,
+        max_pixels: u64,
+    },
+    /// A filter in an SVG exceeds a rendering ceiling (primitive count, parameter bound, region
+    /// size, intermediate buffer memory, or operation count) and the SVG was refused before
+    /// rendering.
+    FilterLimitExceeded { reason: &'static str },
+    /// A filter in an SVG could not be drawn as written (no primitives, empty region, region
+    /// outside the image, or out-of-region tile input).
+    FilterNotDrawn { reason: &'static str },
+    /// A pattern in an SVG could not be drawn because its scaled tile rounds to zero pixels.
+    PatternNotDrawn,
 }
 
 /// Which SVG a warning is about, as it is named in the warning.
@@ -322,7 +340,10 @@ impl SvgWarning {
             | Self::PixelsUsedUp { .. }
             | Self::PathSegmentsUsedUp { .. }
             | Self::GlyphsUsedUp { .. }
-            | Self::ImageOverLimit { .. } => true,
+            | Self::ImageOverLimit { .. }
+            | Self::FallbackOverImageLimit { .. }
+            | Self::PatternTileOverLimit { .. }
+            | Self::FilterLimitExceeded { .. } => true,
             Self::VectorOnlyFallback { .. }
             | Self::CoordinateLeftOut
             | Self::InvalidImage { .. }
@@ -344,7 +365,9 @@ impl SvgWarning {
             | Self::ImageFormatNotDrawn
             | Self::DataUriNotDecoded
             | Self::StyleRuleIgnored
-            | Self::TextPathNegativeOffset => false,
+            | Self::TextPathNegativeOffset
+            | Self::FilterNotDrawn { .. }
+            | Self::PatternNotDrawn => false,
         }
     }
 
@@ -352,7 +375,13 @@ impl SvgWarning {
     /// does, and those that were warned of before this naming keep their text.
     fn names_image(&self) -> bool {
         match self {
-            Self::AnimationIgnored
+            Self::PixelsUsedUp { .. }
+            | Self::FallbackOverImageLimit { .. }
+            | Self::PatternTileOverLimit { .. }
+            | Self::FilterLimitExceeded { .. }
+            | Self::FilterNotDrawn { .. }
+            | Self::PatternNotDrawn
+            | Self::AnimationIgnored
             | Self::HiddenUnlessAnimated
             | Self::UnknownElement
             | Self::SvgFontIgnored
@@ -365,7 +394,6 @@ impl SvgWarning {
             | Self::StyleRuleIgnored
             | Self::TextPathNegativeOffset => true,
             Self::TooManyShapes
-            | Self::PixelsUsedUp { .. }
             | Self::PathSegmentsUsedUp { .. }
             | Self::GlyphsUsedUp { .. }
             | Self::ImageOverLimit { .. }
@@ -520,6 +548,30 @@ impl fmt::Display for SvgWarning {
             Self::TextPathNegativeOffset => f.write_str(
                 "text on a closed `<textPath>` with a negative `startOffset` was not drawn",
             ),
+            Self::FallbackOverImageLimit { max_pixels } => write!(
+                f,
+                "an SVG was left blank: it cannot be drawn within the limit `max_image_pixels` \
+                 of {max_pixels} pixels"
+            ),
+            Self::PatternTileOverLimit {
+                width,
+                height,
+                max_pixels,
+            } => write!(
+                f,
+                "an SVG was left blank: a pattern tile is {width}×{height} pixels, more than the \
+                 limit `max_image_pixels` of {max_pixels}"
+            ),
+            Self::FilterLimitExceeded { reason } => write!(
+                f,
+                "an SVG was left blank: a filter exceeds rendering limits ({reason})"
+            ),
+            Self::FilterNotDrawn { reason } => {
+                write!(f, "a filter in an SVG could not be drawn ({reason})")
+            }
+            Self::PatternNotDrawn => f.write_str(
+                "a pattern in an SVG could not be drawn because its tile rounds to zero pixels",
+            ),
         }
     }
 }
@@ -551,7 +603,8 @@ mod tests {
                 max_pixels: 1000,
             }
             .to_string(),
-            "an SVG image of 300×150.5 cannot be drawn within 1000 pixels"
+            "an SVG image of 300×150.5 cannot be drawn within the limit `max_image_pixels` of \
+             1000 pixels"
         );
         assert_eq!(
             SvgError::NotDrawable {
@@ -560,10 +613,6 @@ mod tests {
             }
             .to_string(),
             "an SVG image of 1000000000×2 cannot be drawn"
-        );
-        assert_eq!(
-            SvgError::NoPixels.to_string(),
-            "an SVG image without pixels to draw it to"
         );
     }
 
@@ -642,10 +691,14 @@ mod loader_tests {
 
     #[test]
     fn a_file_without_a_size() {
+        // Under the unified route, a 0×0 SVG is a valid empty SVG (renders nothing without
+        // warning) in a document `Images` loader, while standalone `Image::decode` reports
+        // `InvalidSize` because it must produce a non-empty `Image`.
         let text = "<svg xmlns='http://www.w3.org/2000/svg' width='0' height='0'/>";
+        assert!(warnings("c.svg", text.as_bytes(), |images| images).is_empty());
         assert_eq!(
-            warnings("c.svg", text.as_bytes(), |images| images),
-            ["could not decode image `c.svg`: SVG has an invalid size"]
+            crate::images::Image::decode(text.as_bytes()).unwrap_err(),
+            "SVG has an invalid size"
         );
     }
 
@@ -655,7 +708,8 @@ mod loader_tests {
         assert_eq!(
             warnings("d.svg", text.as_bytes(), |images| images.with_max_pixels(0)),
             [
-                "could not decode image `d.svg`: an SVG image of 100×20 cannot be drawn within 0 pixels"
+                "an SVG was left blank: it cannot be drawn within the limit `max_image_pixels` \
+                 of 0 pixels (in the SVG image `d.svg`)"
             ]
         );
     }
@@ -668,7 +722,8 @@ mod loader_tests {
                 .with_max_svg_pixels(1)),
             [
                 "an SVG was left blank: it has to be drawn to pixels, and the limit \
-                 `max_svg_pixels` of 1 pixels for such drawings is used up"
+                 `max_svg_pixels` of 1 pixels for such drawings is used up (in the SVG image \
+                 `e.svg`)"
             ]
         );
     }

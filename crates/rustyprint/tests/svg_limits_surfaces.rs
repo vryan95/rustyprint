@@ -1458,11 +1458,12 @@ fn svg_vector_only_raster_refusal_does_not_block_the_ordinary_use_of_the_file() 
         background("s.svg")
     );
 
-    // With the option off, as before: the raster drawing is reused for the ordinary use.
+    // With the option off, the cropped `#xywh=` use draws as pixels while the ordinary
+    // uncropped use shares preparation and stays crisp vector shapes.
     let default = render(&html, &opts).unwrap();
     assert!(default.warnings.is_empty(), "{:?}", default.warnings);
-    assert_eq!(image_draws(&default.pdf), 2);
-    assert_eq!(count_color(&default.pdf, COLOR_B), 0);
+    assert_eq!(image_draws(&default.pdf), 1);
+    assert_eq!(count_color(&default.pdf, COLOR_B), 1);
 
     // With it on, the raster request is refused and the ordinary use draws as shapes.
     opts.svg_vector_only = true;

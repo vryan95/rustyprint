@@ -25,6 +25,16 @@ use super::text::{
     DocumentTextMeta, RealTextOutcome, SpanFontKey, count_group_text_nodes, layout_real_text,
 };
 
+/// Outcome of decoding an embedded raster image inside a vector SVG.
+pub(crate) enum DecodedImage {
+    /// Decoded and within both `max_image_pixels` and `max_svg_pixels`.
+    Ready(Arc<Image>),
+    /// Unavailable, unreadable, or over `max_image_pixels` (already warned).
+    Skipped,
+    /// Exceeded cumulative `max_svg_pixels` (the whole SVG must be refused).
+    PixelsUsedUp,
+}
+
 /// What a drawing needs besides the SVG.
 pub(crate) struct Context<'a> {
     /// The style of the SVG, whose fonts its text is drawn in.
@@ -39,8 +49,8 @@ pub(crate) struct Context<'a> {
     pub nested_text_meta: &'a [(Arc<usvg::fontdb::Database>, DocumentTextMeta)],
     /// Shared document-wide font validator and subsetter trial cache.
     pub fonts: &'a Fonts,
-    /// Decodes an image file the SVG holds, or gives `None` for one that cannot be shown.
-    pub decode: &'a dyn Fn(&[u8]) -> Option<Arc<Image>>,
+    /// Decodes an image file the SVG holds and reserves its pixels against `max_svg_pixels`.
+    pub decode: &'a dyn Fn(&[u8]) -> DecodedImage,
     /// How many more path segments and glyphs the document may draw. A drawing takes what
     /// it draws from it.
     pub shapes: &'a Cell<u64>,
@@ -91,6 +101,8 @@ pub(crate) enum Refused {
     TooLarge,
     /// It exceeds a caller-configured SVG limit (`max_svg_path_segments` or `max_svg_glyphs`).
     LimitExceeded(SvgLimit),
+    /// Its embedded raster images exceed the document's `max_svg_pixels` allowance.
+    PixelsUsedUp,
 }
 
 impl From<Unsupported> for Refused {
@@ -516,7 +528,12 @@ impl Painter<'_> {
                     });
                     return Ok(());
                 }
-                if let Some(decoded) = (self.context.decode)(bytes) {
+                let decoded = match (self.context.decode)(bytes) {
+                    DecodedImage::Ready(image) => Some(image),
+                    DecodedImage::Skipped => None,
+                    DecodedImage::PixelsUsedUp => return Err(Refused::PixelsUsedUp),
+                };
+                if let Some(decoded) = decoded {
                     // The file's own orientation, as `image-orientation: from-image`
                     // shows an image of the page. One turned a quarter is as tall as its
                     // pixels are wide, and keeps that shape in the box of its pixels.
@@ -1062,7 +1079,7 @@ mod tests {
                 text_meta: &parsed.text_meta,
                 nested_text_meta: &parsed.nested_text_meta,
                 fonts: &parsed.fonts,
-                decode: &|_| None,
+                decode: &|_| DecodedImage::Skipped,
                 shapes: &shapes,
                 remaining_segments: 1_000_000,
                 remaining_glyphs,
@@ -1077,6 +1094,7 @@ mod tests {
             Err(Refused::LimitExceeded(l)) => panic!("unexpected limit exceeded: {l:?}"),
             Err(Refused::TooLarge) => panic!("unexpected TooLarge"),
             Err(Refused::Unsupported(f)) => panic!("unexpected Unsupported: {}", f.describe()),
+            Err(Refused::PixelsUsedUp) => panic!("unexpected PixelsUsedUp"),
         };
         assert_eq!(
             drawing.glyphs, 160,

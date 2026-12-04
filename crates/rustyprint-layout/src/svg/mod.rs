@@ -1,14 +1,13 @@
-//! SVG images. An `<svg>` element in a document is drawn as shapes and text, so it prints
-//! sharply and takes no pixels; what shapes cannot express, such as a gradient or a filter,
-//! is drawn to pixels at the size the element is shown at. An SVG file is drawn the same
-//! way, except where its pixels themselves are asked for, as for a part of it: it is then
-//! drawn to pixels once, with more of them than its size in CSS pixels. Text is in the
-//! fonts the engine draws page text in.
+//! SVG images. An `<svg>` element or SVG file is drawn as shapes and text where it can be,
+//! so it prints sharply and takes no pixels; what shapes cannot express, such as a gradient,
+//! filter, or `#xywh=` spatial crop, is drawn to pixels through the single bounded fallback
+//! route in [`fallback`]. Text is in the fonts the engine draws page text in.
 
 mod aspect;
 pub(crate) mod draw;
 pub(crate) mod element;
 mod error;
+pub(crate) mod fallback;
 mod fonts;
 mod guard;
 mod limits;
@@ -28,35 +27,24 @@ pub(crate) use guard::Checked;
 pub(crate) use limits::{FallbackCharge, MAX_SHAPES, PixelBudget, SvgBudget, SvgLimit, SvgUsage};
 pub use limits::{HARD_MAX_SVG_DEPTH, SvgLimits};
 pub(crate) use size::{ContentSpace, IntrinsicSize};
-pub(crate) use sniff::{
-    Sniffed, classify, classify_candidate, classify_within, is_svg_candidate, prefix_is_svg,
-};
+pub(crate) use sniff::{Sniffed, classify, classify_candidate, is_svg_candidate, prefix_is_svg};
 
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use resvg::{tiny_skia, usvg};
+use resvg::usvg;
 use rustyprint_css::ComputedValues;
 #[cfg(test)]
 use usvg::fontdb;
 
 use crate::display::{DisplayItem, Rect};
 use crate::images::{Fit, Image};
-use crate::raster::Raster;
 use fonts::{MEDIUM_FONT_SIZE, font_resolver};
 #[cfg(test)]
 use sniff::SCAN_DEADLINE_STRIDE;
 use sniff::parse_xml;
-
-/// The image pixels drawn for each CSS pixel of the SVG's size: 384 per inch.
-const SCALE: f32 = 4.0;
-/// A small SVG file, such as an icon, is drawn with at least this many pixels along its
-/// longer side, since it may be shown much larger than its own size.
-const MIN_LONG_SIDE: f32 = 1024.0;
-/// The most pixels along the longer side.
-const MAX_LONG_SIDE: f32 = 4096.0;
 
 /// What an SVG is drawn with besides its own markup.
 #[derive(Default)]
@@ -114,7 +102,6 @@ pub(crate) fn restate_limit(error: SvgError, configured: &SvgLimits) -> SvgError
         | SvgError::Svg(_)
         | SvgError::TooManyPixels { .. }
         | SvgError::NotDrawable { .. }
-        | SvgError::NoPixels
         | SvgError::SourceSpan
         | SvgError::UnsupportedEncoding(_)
         | SvgError::ExternalEntity { .. }
@@ -1119,134 +1106,67 @@ fn expanded_shapes(xml: &usvg::roxmltree::Document) -> u64 {
     count.of(xml.root_element())
 }
 
-/// A rasterised SVG document together with its warnings, cumulative usage, and reserved pixels.
-pub(crate) struct Rasterized {
-    pub image: Image,
-    pub warnings: Vec<SvgWarning>,
-    pub usage: SvgUsage,
-    pub pixels: u64,
+/// Computes the default CSS display size `(width, height)` of a parsed SVG.
+fn default_display_size(intrinsic: IntrinsicSize, content_space: ContentSpace) -> (f32, f32) {
+    intrinsic.resolved().unwrap_or(match content_space {
+        ContentSpace::Scaled(w, h) => (w, h),
+        ContentSpace::Unscaled => (
+            intrinsic.width.unwrap_or(size::DEFAULT_SIZE.0),
+            intrinsic.height.unwrap_or(size::DEFAULT_SIZE.1),
+        ),
+    })
 }
 
-/// Draws an already-parsed SVG document with at most `max_pixels` pixels, taken from
-/// `budget`, and says what was left out of it. `None` if the budget has too few pixels left,
-/// which it warns of. Text is drawn in the fonts the engine draws page text in.
-pub(crate) fn rasterize_document(
+/// Computes the default local content transform `(lx, ly, dx, dy)` mapping `usvg` canvas space
+/// into `(0, 0, width, height)`.
+fn default_local_transform(
+    content_space: ContentSpace,
+    fit: Option<Fit>,
+    display_size: (f32, f32),
+) -> (f32, f32, f32, f32) {
+    let (width, height) = display_size;
+    match content_space {
+        ContentSpace::Unscaled => (1.0, 1.0, 0.0, 0.0),
+        ContentSpace::Scaled(cw, ch) => {
+            if cw <= 0.0 || ch <= 0.0 {
+                return (1.0, 1.0, 0.0, 0.0);
+            }
+            let canvas = Rect::new(0.0, 0.0, width, height);
+            let placed = match fit {
+                Some(fit) => fit.place((cw, ch), canvas),
+                None => canvas,
+            };
+            (placed.width / cw, placed.height / ch, placed.x, placed.y)
+        }
+    }
+}
+
+/// Decodes an already-checked SVG file to pixels outside a document context (`Image::decode`),
+/// passing through the same resolution rule and inspection ceilings as in-document fallbacks.
+pub(crate) fn decode_standalone_svg(
     checked: Checked<'_>,
     max_pixels: u64,
-    remaining: &SvgLimits,
-    configured: &SvgLimits,
-    resources: Resources,
-    budget: &PixelBudget,
-) -> Result<Option<Rasterized>, SvgError> {
-    let mut parsed = parse_document_within(checked, max_pixels, remaining, configured, resources)?;
+) -> Result<Image, SvgError> {
+    let limits = SvgLimits::DEFAULT;
+    let parsed =
+        parse_document_within(checked, max_pixels, &limits, &limits, Resources::default())?;
     let Some(tree) = parsed.tree else {
         return Err(SvgError::Svg(usvg::Error::InvalidSize));
     };
     let glyphs = draw::count_tree_glyphs(tree.root());
-    if glyphs > remaining.glyphs {
+    if glyphs > limits.glyphs {
         return Err(SvgError::LimitExceeded {
             limit: SvgLimit::Glyphs,
-            max: configured.glyphs,
+            max: limits.glyphs,
         });
     }
-    parsed.usage.glyphs = glyphs;
-    let (width, height) = parsed
-        .intrinsic
-        .resolved()
-        .unwrap_or(match parsed.content_space {
-            ContentSpace::Scaled(w, h) => (w, h),
-            ContentSpace::Unscaled => (
-                parsed.intrinsic.width.unwrap_or(size::DEFAULT_SIZE.0),
-                parsed.intrinsic.height.unwrap_or(size::DEFAULT_SIZE.1),
-            ),
-        });
-    let long = width.max(height);
-    let scale = SCALE.max(MIN_LONG_SIDE / long).min(MAX_LONG_SIDE / long);
-    let (pixel_width, pixel_height) = pixel_size(width, height, scale, max_pixels);
-    let pixels = u64::from(pixel_width) * u64::from(pixel_height);
-    // At least one pixel on each side may still be more than the limit.
-    if pixels > max_pixels {
-        return Err(SvgError::TooManyPixels {
-            width,
-            height,
-            max_pixels,
-        });
-    }
-    if !budget.take(pixels) {
-        return Ok(None);
-    }
-    rustyprint_dom::budget::check_deadline();
-    let (sx, sy) = (pixel_width as f32 / width, pixel_height as f32 / height);
-    let transform = match parsed.content_space {
-        ContentSpace::Unscaled => tiny_skia::Transform::from_scale(sx, sy),
-        ContentSpace::Scaled(cw, ch) => {
-            let canvas = Rect::new(0.0, 0.0, width, height);
-            let placed = match parsed.fit {
-                Some(fit) => fit.place((cw, ch), canvas),
-                None => canvas,
-            };
-            tiny_skia::Transform::from_row(
-                sx * placed.width / cw,
-                0.0,
-                0.0,
-                sy * placed.height / ch,
-                sx * placed.x,
-                sy * placed.y,
-            )
-        }
-    };
-    let Some(mut image) = draw(&tree, pixel_width, pixel_height, transform) else {
-        budget.release(pixels);
-        return Err(SvgError::NotDrawable { width, height });
-    };
-    image.natural = Some((width, height));
+    let display_size = default_display_size(parsed.intrinsic, parsed.content_space);
+    let local = default_local_transform(parsed.content_space, parsed.fit, display_size);
+    let mut image = fallback::render_standalone(&tree, display_size, local, max_pixels)?;
+    image.natural = Some(display_size);
     image.shape_only = parsed.intrinsic.shape_only();
     image.fit = parsed.fit;
-    Ok(Some(Rasterized {
-        image,
-        warnings: parsed.warnings,
-        usage: parsed.usage,
-        pixels,
-    }))
-}
-
-/// The pixels a drawing `width` by `height` CSS pixels has at `scale` pixels for each, or
-/// fewer so as to stay within `max_pixels`.
-fn pixel_size(width: f32, height: f32, mut scale: f32, max_pixels: u64) -> (u32, u32) {
-    let pixels = f64::from(width * scale) * f64::from(height * scale);
-    if pixels > max_pixels as f64 {
-        scale *= (max_pixels as f64 / pixels).sqrt() as f32;
-    }
-    // Rounded down, so that rounding never passes the limit.
-    let size = |length: f32| ((length * scale).floor() as u32).max(1);
-    (size(width), size(height))
-}
-
-/// Draws `tree`, placed by `transform`, to an image of `width` by `height` pixels.
-fn draw(
-    tree: &usvg::Tree,
-    width: u32,
-    height: u32,
-    transform: tiny_skia::Transform,
-) -> Option<Image> {
-    let pixmap = tiny_skia::Pixmap::new(width, height)?;
-    Some(draw_into(tree, pixmap, transform))
-}
-
-/// Draws `tree`, placed by `transform`, into `pixmap`, as an image of its size.
-fn draw_into(
-    tree: &usvg::Tree,
-    mut pixmap: tiny_skia::Pixmap,
-    transform: tiny_skia::Transform,
-) -> Image {
-    resvg::render(tree, transform, &mut pixmap.as_mut());
-    let rect = Rect::new(0.0, 0.0, pixmap.width() as f32, pixmap.height() as f32);
-    let raster = Raster {
-        pixmap,
-        rect,
-        scale: 1.0,
-    };
-    raster.into_image()
+    Ok(image)
 }
 
 /// The picture of an `<svg>` element, or of an SVG file.
@@ -1266,13 +1186,22 @@ pub struct SvgPicture {
     /// The URL the content was first painted at, shared by the pictures of one SVG file at
     /// several URLs: the one its warnings name.
     painted_at: Arc<OnceLock<Arc<str>>>,
+    /// Optional `#xywh=` spatial media fragment crop.
+    crop: Option<fallback::SvgCrop>,
+    /// Whether `image(rtl ...)` flips this image horizontally.
+    flip: bool,
+    /// Optional `image-set()` resolution multiplier (dppx).
+    dppx: Option<f32>,
 }
 
 #[derive(Debug)]
 enum Content {
-    /// Shapes and text, in the drawing's own CSS pixels.
+    /// Shapes and text, in the drawing's own CSS pixels, plus an optional shared
+    /// [`fallback::RasterSource`] so CSS `#xywh=` crops, `image(rtl)` flips, or `Images::get`
+    /// draw pixels from the same prepared tree through the single fallback route.
     Items {
         items: Arc<[DisplayItem]>,
+        raster: Option<Box<fallback::RasterSource>>,
         /// Emitted path segments per placement (charged on 2nd+ placement).
         path_segments: u64,
         /// Emitted glyphs per placement (charged on 2nd+ placement).
@@ -1284,17 +1213,8 @@ enum Content {
         /// Whether an overflowed placement transform has already emitted `CoordinateLeftOut`.
         placement_overflow_warned: AtomicBool,
     },
-    /// A drawing that shapes cannot express, drawn to pixels for each size it is shown at.
-    Pixels {
-        tree: Box<usvg::Tree>,
-        /// The most pixels of one drawing.
-        max_pixels: u64,
-        budget: Arc<PixelBudget>,
-        drawn: Mutex<Vec<Drawn>>,
-        /// What preparing it used: charged when it is prepared, and given back if it is
-        /// left blank for want of pixels before it is drawn.
-        charge: Arc<FallbackCharge>,
-    },
+    /// A drawing that shapes cannot express, drawn to pixels through the single fallback route.
+    Pixels { raster: Box<fallback::RasterSource> },
     /// A viewBox-less inline `<svg>` whose `usvg` conversion waits until layout resolves its
     /// used viewport `(width, height)` so percentage lengths on shapes resolve against it.
     Deferred {
@@ -1319,9 +1239,15 @@ impl Hold {
         match &*self.0 {
             Content::Items {
                 first_paint_charged,
+                raster,
                 ..
-            } => first_paint_charged.load(Ordering::Acquire),
-            Content::Pixels { charge, .. } => charge.drawn(),
+            } => {
+                first_paint_charged.load(Ordering::Acquire)
+                    || raster.as_ref().is_some_and(|r| r.has_drawn())
+            }
+            Content::Pixels { raster } => {
+                raster.has_drawn() || raster.charge().is_some_and(|c| c.drawn())
+            }
             Content::Deferred { .. } | Content::DeferredFile { .. } => false,
         }
     }
@@ -1336,10 +1262,6 @@ impl Hold {
         Arc::ptr_eq(&self.0, &other.0)
     }
 }
-
-/// A drawing in pixels, or none if there were too few left, keyed by pixel dimensions and
-/// local transform bits so stretched and fitted draws never collide.
-type Drawn = (((u32, u32), [u32; 4]), Option<Arc<Image>>);
 
 /// Prepared SVG picture together with its usage and warnings. The caller commits the usage,
 /// through [`SvgPicture::fallback_charge`] for a picture drawn to pixels, which can give it
@@ -1356,19 +1278,21 @@ pub(crate) enum BuildError {
     Limit(SvgError),
     /// A feature required rasterisation while `svg_vector_only` was set.
     VectorOnly(&'static str),
+    /// An embedded raster exceeded the document's `max_svg_pixels` budget.
+    PixelsUsedUp,
 }
 
 impl SvgPicture {
     /// Builds the picture of a parsed `<svg>` element using its effective style (carrying any
     /// host and SVG-local `@font-face` rules).
     ///
-    /// Returns `Err(BuildError::Limit(..))` or `Err(BuildError::VectorOnly(..))` for
-    /// whole-SVG refusal, discarding all staged items and warnings so nothing partial is
-    /// drawn and no cumulative counters are inflated.
+    /// Returns `Err(BuildError::Limit(..))`, `Err(BuildError::VectorOnly(..))`, or
+    /// `Err(BuildError::PixelsUsedUp)` for whole-SVG refusal, discarding all staged items and
+    /// warnings so nothing partial is drawn and no cumulative counters are inflated.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn build(
         parsed: Parsed,
-        decode: &dyn Fn(&[u8]) -> Option<Arc<Image>>,
+        decode: &dyn Fn(&[u8]) -> draw::DecodedImage,
         max_pixels: u64,
         pixel_budget: &Arc<PixelBudget>,
         svg_budget: &Arc<SvgBudget>,
@@ -1392,8 +1316,12 @@ impl SvgPicture {
             remaining_glyphs: remaining.glyphs,
             vector_only,
         };
+        let natural = default_display_size(parsed.intrinsic, parsed.content_space);
+        let shape_only = parsed.intrinsic.shape_only();
+        let fit = parsed.fit;
         let empty_items = || Content::Items {
             items: Arc::from([]),
+            raster: None,
             path_segments: 0,
             glyphs: 0,
             budget: svg_budget.clone(),
@@ -1411,8 +1339,20 @@ impl SvgPicture {
                             warnings.push(warning);
                         }
                     }
+                    let raster = fallback::RasterSource::new(
+                        Box::new(tree),
+                        drawing.glyphs,
+                        natural,
+                        shape_only,
+                        fit,
+                        max_pixels,
+                        pixel_budget.clone(),
+                        svg_budget.clone(),
+                        None,
+                    );
                     Content::Items {
                         items: drawing.items.into(),
+                        raster: Some(Box::new(raster)),
                         path_segments: drawing.path_segments,
                         glyphs: drawing.glyphs,
                         budget: svg_budget.clone(),
@@ -1425,6 +1365,9 @@ impl SvgPicture {
                         limit,
                         max: configured.max_of(limit).unwrap_or(u64::MAX),
                     }));
+                }
+                Err(Refused::PixelsUsedUp) => {
+                    return Err(BuildError::PixelsUsedUp);
                 }
                 Err(Refused::TooLarge) => {
                     warnings.push(SvgWarning::TooManyShapes);
@@ -1445,12 +1388,20 @@ impl SvgPicture {
                         }));
                     }
                     usage.glyphs = glyphs;
-                    Content::Pixels {
-                        tree: Box::new(tree),
+                    let charge = Arc::new(FallbackCharge::new(usage, svg_budget.clone()));
+                    let raster = fallback::RasterSource::new(
+                        Box::new(tree),
+                        glyphs,
+                        natural,
+                        shape_only,
+                        fit,
                         max_pixels,
-                        budget: pixel_budget.clone(),
-                        drawn: Mutex::new(Vec::new()),
-                        charge: Arc::new(FallbackCharge::new(usage, svg_budget.clone())),
+                        pixel_budget.clone(),
+                        svg_budget.clone(),
+                        Some(charge),
+                    );
+                    Content::Pixels {
+                        raster: Box::new(raster),
                     }
                 }
             },
@@ -1464,6 +1415,9 @@ impl SvgPicture {
                 element: true,
                 url: None,
                 painted_at: Arc::new(OnceLock::new()),
+                crop: None,
+                flip: false,
+                dppx: None,
             },
             usage,
             warnings,
@@ -1492,6 +1446,9 @@ impl SvgPicture {
             element: true,
             url: None,
             painted_at: Arc::new(OnceLock::new()),
+            crop: None,
+            flip: false,
+            dppx: None,
         }
     }
 
@@ -1530,6 +1487,9 @@ impl SvgPicture {
             element: false,
             url: Some(Arc::from(url)),
             painted_at: Arc::new(OnceLock::new()),
+            crop: None,
+            flip: false,
+            dppx: None,
         }
     }
 
@@ -1553,11 +1513,16 @@ impl SvgPicture {
         Hold(self.content.clone(), self.painted_at.clone())
     }
 
+    /// Whether this picture always renders via the pixel fallback route (`Content::Pixels`).
+    pub(crate) fn is_pixels(&self) -> bool {
+        matches!(&*self.content, Content::Pixels { .. })
+    }
+
     /// The preparation charges of a picture drawn to pixels; `None` for a picture drawn as
     /// shapes, whose charges its preparer commits.
     pub(crate) fn fallback_charge(&self) -> Option<&Arc<FallbackCharge>> {
         match &*self.content {
-            Content::Pixels { charge, .. } => Some(charge),
+            Content::Pixels { raster } => raster.charge(),
             Content::Items { .. } | Content::Deferred { .. } | Content::DeferredFile { .. } => None,
         }
     }
@@ -1582,6 +1547,74 @@ impl SvgPicture {
             element: self.element,
             url: Some(Arc::from(url)),
             painted_at: self.painted_at.clone(),
+            crop: self.crop,
+            flip: self.flip,
+            dppx: self.dppx,
+        }
+    }
+
+    /// Returns a view of this picture cropped by a `#xywh=` spatial media fragment.
+    pub(crate) fn with_crop(&self, crop: fallback::SvgCrop) -> Self {
+        Self {
+            intrinsic: self.intrinsic,
+            content_space: self.content_space,
+            fit: self.fit,
+            content: self.content.clone(),
+            element: self.element,
+            url: self.url.clone(),
+            painted_at: self.painted_at.clone(),
+            crop: Some(crop),
+            flip: self.flip,
+            dppx: self.dppx,
+        }
+    }
+
+    /// Returns a view of this picture flipped horizontally (`image(rtl ...)`).
+    pub(crate) fn with_flip(&self, flip: bool) -> Self {
+        Self {
+            intrinsic: self.intrinsic,
+            content_space: self.content_space,
+            fit: self.fit,
+            content: self.content.clone(),
+            element: self.element,
+            url: self.url.clone(),
+            painted_at: self.painted_at.clone(),
+            crop: self.crop,
+            flip,
+            dppx: self.dppx,
+        }
+    }
+
+    /// Returns a view of this picture with an `image-set()` resolution multiplier.
+    pub(crate) fn with_dppx(&self, dppx: f32) -> Self {
+        Self {
+            intrinsic: self.intrinsic,
+            content_space: self.content_space,
+            fit: self.fit,
+            content: self.content.clone(),
+            element: self.element,
+            url: self.url.clone(),
+            painted_at: self.painted_at.clone(),
+            crop: self.crop,
+            flip: self.flip,
+            dppx: Some(dppx),
+        }
+    }
+
+    /// Copies CSS image modifiers (`crop`, `flip`, `dppx`) from `other` (e.g. onto a resolved
+    /// deferred SVG file).
+    pub(crate) fn with_modifiers_from(&self, other: &Self) -> Self {
+        Self {
+            intrinsic: self.intrinsic,
+            content_space: self.content_space,
+            fit: self.fit,
+            content: self.content.clone(),
+            element: self.element,
+            url: self.url.clone(),
+            painted_at: self.painted_at.clone(),
+            crop: other.crop,
+            flip: other.flip,
+            dppx: other.dppx,
         }
     }
 
@@ -1596,30 +1629,98 @@ impl SvgPicture {
         self.intrinsic
     }
 
+    /// Single-axis intrinsic width or height, accounting for crop and `image-set()` dppx.
+    pub(crate) fn intrinsic_axes(&self) -> (Option<f32>, Option<f32>) {
+        if self.crop.is_some() {
+            return (None, None);
+        }
+        let scale = self.dppx_scale();
+        (
+            self.intrinsic.width.map(|w| w * scale),
+            self.intrinsic.height.map(|h| h * scale),
+        )
+    }
+
+    /// Default CSS display size of this SVG before any crop or dppx scaling.
+    pub(crate) fn default_display_size(&self) -> (f32, f32) {
+        default_display_size(self.intrinsic, self.content_space)
+    }
+
+    fn dppx_scale(&self) -> f32 {
+        match self.dppx {
+            Some(dppx) if dppx.is_finite() && dppx > 0.0 => 1.0 / dppx,
+            Some(_) | None => 1.0,
+        }
+    }
+
     /// Concrete natural `(width, height)` in CSS pixels, or `None` if the SVG does not
     /// establish both dimensions.
     pub(crate) fn natural_size(&self) -> Option<(f32, f32)> {
-        self.intrinsic.resolved()
+        let scale = self.dppx_scale();
+        if let Some(crop) = self.crop {
+            let [_, _, cw, ch] = crop.resolve(self.default_display_size())?;
+            return Some((cw * scale, ch * scale));
+        }
+        self.intrinsic
+            .resolved()
+            .map(|(w, h)| (w * scale, h * scale))
     }
 
     /// Concrete size in CSS pixels within a default object area (CSS Images 3 § 5.3.1).
     pub(crate) fn size_in(&self, area: (f32, f32)) -> Option<(f32, f32)> {
-        self.intrinsic.size_in(area)
+        if self.crop.is_some() {
+            return self.natural_size();
+        }
+        if self.intrinsic.shape_only() {
+            return self.intrinsic.size_in(area);
+        }
+        let scale = self.dppx_scale();
+        self.intrinsic
+            .size_in(area)
+            .map(|(w, h)| (w * scale, h * scale))
     }
 
     /// The size of the drawing in CSS pixels (its natural size, `viewBox` size, or 300×150).
     pub fn size(&self) -> (f32, f32) {
-        self.intrinsic
-            .resolved()
-            .unwrap_or(match self.content_space {
-                ContentSpace::Scaled(w, h) => (w, h),
-                ContentSpace::Unscaled => size::DEFAULT_SIZE,
-            })
+        self.natural_size()
+            .unwrap_or_else(|| self.default_display_size())
     }
 
     /// Whether the picture has a shape and no size of its own: a `viewBox` alone.
     pub fn shape_only(&self) -> bool {
-        self.intrinsic.shape_only()
+        self.crop.is_none() && self.intrinsic.shape_only()
+    }
+
+    /// Rasterises this prepared SVG at its default display size through the single fallback
+    /// route (for `Images::get`).
+    pub(crate) fn rasterize_default(
+        &self,
+        images: Option<&crate::images::Images>,
+    ) -> Option<Arc<Image>> {
+        let display_size = self.default_display_size();
+        let local = default_local_transform(self.content_space, self.fit, display_size);
+        match &*self.content {
+            Content::Items {
+                raster: Some(raster),
+                first_paint_charged,
+                ..
+            } => {
+                let already_used = first_paint_charged.load(Ordering::Acquire);
+                let image =
+                    raster.render(display_size, local, already_used, self.url.as_ref(), images)?;
+                first_paint_charged.store(true, Ordering::Release);
+                self.note_painted();
+                Some(image)
+            }
+            Content::Pixels { raster } => {
+                let image = raster.render(display_size, local, false, self.url.as_ref(), images)?;
+                self.note_painted();
+                Some(image)
+            }
+            Content::Items { raster: None, .. }
+            | Content::Deferred { .. }
+            | Content::DeferredFile { .. } => None,
+        }
     }
 
     /// Notes, the first time an SVG file is painted, the URL it is painted at.
@@ -1627,6 +1728,49 @@ impl SvgPicture {
         if let Some(url) = &self.url {
             // Set once: the first URL painted is the one named.
             let _ = self.painted_at.set(url.clone());
+        }
+    }
+
+    /// Computes the local content transform `(scale_x, scale_y, dx, dy)` mapping `usvg` canvas
+    /// coordinates into an origin-based rectangle of size `(width, height)`.
+    fn base_local_transform(
+        &self,
+        width: f32,
+        height: f32,
+        source_size: Option<(f32, f32)>,
+        apply_fit: bool,
+    ) -> Option<(f32, f32, f32, f32)> {
+        let origin_rect = Rect::new(0.0, 0.0, width, height);
+        match self.content_space {
+            ContentSpace::Unscaled => match source_size {
+                Some((sw, sh)) if sw > 0.0 && sh > 0.0 => Some((width / sw, height / sh, 0.0, 0.0)),
+                Some(_) | None => Some((1.0, 1.0, 0.0, 0.0)),
+            },
+            ContentSpace::Scaled(cw, ch) => {
+                if cw <= 0.0 || ch <= 0.0 {
+                    return None;
+                }
+                let placed = if apply_fit {
+                    match self.fit {
+                        Some(fit) => fit.place((cw, ch), origin_rect),
+                        None => origin_rect,
+                    }
+                } else if let (Some(fit), Some((nw, nh))) = (self.fit, self.intrinsic.resolved())
+                    && nw > 0.0
+                    && nh > 0.0
+                {
+                    let base = fit.place((cw, ch), Rect::new(0.0, 0.0, nw, nh));
+                    Rect::new(
+                        base.x * width / nw,
+                        base.y * height / nh,
+                        base.width * width / nw,
+                        base.height * height / nh,
+                    )
+                } else {
+                    origin_rect
+                };
+                Some((placed.width / cw, placed.height / ch, placed.x, placed.y))
+            }
         }
     }
 
@@ -1662,42 +1806,34 @@ impl SvgPicture {
         if rect.width <= 0.0 || rect.height <= 0.0 {
             return;
         }
+        let origin_rect = Rect::new(0.0, 0.0, rect.width, rect.height);
         // Compute the local content fit with the destination at the origin so the raster
         // cache key and local transform never depend on fractional page placement offsets.
-        let origin_rect = Rect::new(0.0, 0.0, rect.width, rect.height);
-        let (scale_x, scale_y, dx, dy) = match self.content_space {
-            ContentSpace::Unscaled => match source_size {
-                Some((sw, sh)) if sw > 0.0 && sh > 0.0 => {
-                    (rect.width / sw, rect.height / sh, 0.0, 0.0)
-                }
-                Some(_) | None => (1.0, 1.0, 0.0, 0.0),
-            },
-            ContentSpace::Scaled(cw, ch) => {
-                if cw <= 0.0 || ch <= 0.0 {
-                    return;
-                }
-                let placed = if apply_fit {
-                    match self.fit {
-                        Some(fit) => fit.place((cw, ch), origin_rect),
-                        None => origin_rect,
-                    }
-                } else if let (Some(fit), Some((nw, nh))) = (self.fit, self.intrinsic.resolved())
-                    && nw > 0.0
-                    && nh > 0.0
-                {
-                    let base = fit.place((cw, ch), Rect::new(0.0, 0.0, nw, nh));
-                    Rect::new(
-                        base.x * rect.width / nw,
-                        base.y * rect.height / nh,
-                        base.width * rect.width / nw,
-                        base.height * rect.height / nh,
-                    )
-                } else {
-                    origin_rect
-                };
-                (placed.width / cw, placed.height / ch, placed.x, placed.y)
-            }
+        let local = if let Some(crop) = self.crop {
+            let base_size = source_size
+                .filter(|&(sw, sh)| sw > 0.0 && sh > 0.0)
+                .unwrap_or_else(|| self.default_display_size());
+            let Some([cx, cy, cw, ch]) = crop.resolve(base_size) else {
+                return;
+            };
+            let Some((bx, by, bdx, bdy)) =
+                self.base_local_transform(base_size.0, base_size.1, source_size, apply_fit)
+            else {
+                return;
+            };
+            let (rx, ry) = (rect.width / cw, rect.height / ch);
+            (bx * rx, by * ry, (bdx - cx) * rx, (bdy - cy) * ry)
+        } else {
+            let Some(local) =
+                self.base_local_transform(rect.width, rect.height, source_size, apply_fit)
+            else {
+                return;
+            };
+            local
         };
+        let (scale_x, scale_y, dx, dy) = local;
+        let needs_pixels = self.crop.is_some() || self.flip;
+        let orientation = if self.flip { 2 } else { 1 };
         match &*self.content {
             Content::Items {
                 items: drawing,
@@ -1706,7 +1842,8 @@ impl SvgPicture {
                 budget,
                 first_paint_charged,
                 placement_overflow_warned,
-            } => {
+                ..
+            } if !needs_pixels => {
                 let clip_item = DisplayItem::PushClip(rect);
                 let transform = DisplayItem::PushTransform([
                     scale_x,
@@ -1748,13 +1885,82 @@ impl SvgPicture {
                 }
                 self.note_painted();
             }
-            Content::Pixels { .. } => {
-                if let Some(image) = self.pixels(rect, (scale_x, scale_y, dx, dy)) {
+            Content::Items {
+                raster,
+                first_paint_charged,
+                ..
+            } => {
+                if images.is_some_and(crate::images::Images::svg_vector_only) {
+                    if let Some(images) = images {
+                        images.warn(
+                            SvgWarning::VectorOnlyFallback {
+                                feature: "rasterised SVG image",
+                            }
+                            .to_string(),
+                        );
+                    }
+                    return;
+                }
+                let Some(raster) = raster else {
+                    return;
+                };
+                let already_used = first_paint_charged.load(Ordering::Acquire);
+                if let Some(image) = raster.render(
+                    (rect.width, rect.height),
+                    local,
+                    already_used,
+                    self.url.as_ref(),
+                    images,
+                ) {
                     let item = DisplayItem::Image {
                         image,
                         rect,
                         smooth,
-                        orientation: 1,
+                        orientation,
+                        alpha: 255,
+                    };
+                    if item.is_drawable() {
+                        items.push(item);
+                        first_paint_charged.store(true, Ordering::Release);
+                        self.note_painted();
+                    }
+                }
+            }
+            Content::Pixels { raster } => {
+                let (draw_rect, render_size, render_local) = if !clip && self.crop.is_none() {
+                    match raster.overflow_extent(origin_rect, local) {
+                        Some(extent) => (
+                            Rect::new(
+                                rect.x + extent.x,
+                                rect.y + extent.y,
+                                extent.width,
+                                extent.height,
+                            ),
+                            (extent.width, extent.height),
+                            (local.0, local.1, local.2 - extent.x, local.3 - extent.y),
+                        ),
+                        None => {
+                            if let Some(images) = images {
+                                let source = match (self.element, self.url.as_deref()) {
+                                    (true, _) | (false, None) => Source::Element,
+                                    (false, Some(url)) => Source::File(url),
+                                };
+                                images.warn(SvgWarning::CoordinateLeftOut.text_in(source));
+                            }
+                            return;
+                        }
+                    }
+                } else {
+                    (rect, (rect.width, rect.height), local)
+                };
+                if let Some(image) =
+                    raster.render(render_size, render_local, false, self.url.as_ref(), images)
+                {
+                    let item = DisplayItem::Image {
+                        image,
+                        rect: draw_rect,
+                        smooth,
+                        orientation,
                         alpha: 255,
                     };
                     if item.is_drawable() {
@@ -1765,83 +1971,6 @@ impl SvgPicture {
             }
             Content::Deferred { .. } | Content::DeferredFile { .. } => {}
         }
-    }
-
-    /// The drawing in pixels for the box `rect`, with local content transform
-    /// `(scale_x, scale_y, dx, dy)` relative to `rect`: four pixels for each CSS pixel of
-    /// the box, or fewer within the limit on an image. `None` with a warning if the document
-    /// has too few pixels left for it.
-    fn pixels(&self, rect: Rect, local: (f32, f32, f32, f32)) -> Option<Arc<Image>> {
-        let (tree, max_pixels, budget, drawn, charge) = match &*self.content {
-            Content::Pixels {
-                tree,
-                max_pixels,
-                budget,
-                drawn,
-                charge,
-            } => (tree, max_pixels, budget, drawn, charge),
-            Content::Items { .. } | Content::Deferred { .. } | Content::DeferredFile { .. } => {
-                return None;
-            }
-        };
-        let scale = SCALE.min(MAX_LONG_SIDE / rect.width.max(rect.height));
-        let size = pixel_size(rect.width, rect.height, scale, *max_pixels);
-        let key = (
-            size,
-            [
-                (local.0 + 0.0).to_bits(),
-                (local.1 + 0.0).to_bits(),
-                (local.2 + 0.0).to_bits(),
-                (local.3 + 0.0).to_bits(),
-            ],
-        );
-        let mut drawn = drawn.lock().ok()?;
-        let known = drawn.iter().find(|(known, _)| *known == key);
-        if let Some((_, Some(image))) = known {
-            return Some(image.clone());
-        }
-        // Its charges, not held when it was to be drawn, did not fit then: this placement is
-        // refused for that, under its own URL.
-        if charge.refused().is_some() {
-            charge.refuse_at(self.url.clone());
-            return None;
-        }
-        if known.is_some() {
-            return None;
-        }
-        let pixels = u64::from(size.0) * u64::from(size.1);
-        let image = if budget.take(pixels) {
-            let (sx, sy) = (size.0 as f32 / rect.width, size.1 as f32 / rect.height);
-            let (lx, ly, dx, dy) = local;
-            let transform =
-                tiny_skia::Transform::from_row(sx * lx, 0.0, 0.0, sy * ly, sx * dx, sy * dy);
-            // Charges not held (given back, or not taken for want of pixels) are taken now,
-            // once there is room to draw it in and before it is drawn; if they no longer fit,
-            // it is not drawn and gives its pixels back.
-            match tiny_skia::Pixmap::new(size.0, size.1) {
-                Some(pixmap) if charge.draw().is_ok() => {
-                    rustyprint_dom::budget::check_deadline();
-                    Some(Arc::new(draw_into(tree, pixmap, transform)))
-                }
-                Some(_) => {
-                    budget.release(pixels);
-                    charge.refuse_at(self.url.clone());
-                    None
-                }
-                None => {
-                    budget.release(pixels);
-                    charge.give_back();
-                    None
-                }
-            }
-        } else {
-            // Left blank for want of pixels: unless it is drawn at another size, what
-            // preparing it used is left to the SVGs after it.
-            charge.give_back();
-            None
-        };
-        drawn.push((key, image.clone()));
-        image
     }
 }
 
@@ -1961,10 +2090,10 @@ mod tests {
     fn svg_is_drawn_with_more_pixels_than_its_size() {
         let image = Image::decode(SHAPE.as_bytes()).unwrap();
         assert_eq!(image.natural, Some((200.0, 50.0)));
-        assert_eq!((image.width, image.height), (1024, 256));
+        assert_eq!((image.width, image.height), (800, 200));
         // The left half is the red path, and the right half is empty.
-        assert_eq!(rgba(&image, 100, 128), [255, 0, 0, 255]);
-        assert_eq!(rgba(&image, 900, 128)[3], 0);
+        assert_eq!(rgba(&image, 100, 100), [255, 0, 0, 255]);
+        assert_eq!(rgba(&image, 700, 100)[3], 0);
         let style = ComputedValues::initial();
         assert_eq!(natural_size(&image, &style), (200.0, 50.0));
     }
@@ -2163,7 +2292,8 @@ mod tests {
             Image::decode(svg.as_bytes()).unwrap()
         };
         let inside = holding(&format!("data:image/png;base64,{}", base64(&photo)));
-        assert_eq!(rgba(&inside, 500, 500), [0, 0, 255, 255]);
+        assert_eq!((inside.width, inside.height), (80, 80));
+        assert_eq!(rgba(&inside, 40, 40), [0, 0, 255, 255]);
 
         let dir = std::env::temp_dir().join(format!("rustyprint-svg-a&b-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -2174,8 +2304,8 @@ mod tests {
         let linked = holding(&path_to_file_uri(path_str));
         std::fs::remove_file(&path).ok();
         std::fs::remove_dir(&dir).ok();
-        assert_eq!(rgba(&outside, 500, 500)[3], 0);
-        assert_eq!(rgba(&linked, 500, 500)[3], 0);
+        assert_eq!(rgba(&outside, 40, 40)[3], 0);
+        assert_eq!(rgba(&linked, 40, 40)[3], 0);
     }
 
     #[test]
