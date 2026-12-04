@@ -179,7 +179,7 @@ impl Writer<'_> {
             self.out.push_str(
                 r#" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink""#,
             );
-            self.size(element, style.as_deref());
+            self.size(node, element, style.as_deref());
         }
         let mut declarations = String::new();
         for attribute in &element.attrs {
@@ -347,9 +347,14 @@ impl Writer<'_> {
     /// SVG stays in `viewBox` space, and a viewBox-less inline `<svg>` receives its resolved
     /// CSS viewport `(width, height)` at paint time so percentage geometry resolves against
     /// its used box with 1:1 CSS pixel user units.
-    fn size(&mut self, element: &Element, style: Option<&ComputedValues>) {
+    fn size(&mut self, node: NodeId, element: &Element, style: Option<&ComputedValues>) {
         let font_size = style.map_or(crate::svg::fonts::MEDIUM_FONT_SIZE, |s| s.font_size);
-        for attr in ["width", "height"] {
+        for (attr, id) in [("width", LonghandId::Width), ("height", LonghandId::Height)] {
+            // When CSS specifies a valid `width`/`height` declaration, the presentation attribute
+            // lost the cascade (SVG 2 §§ 6.6, 7.8): do not warn or blank the drawing.
+            if self.styles.svg_specified(node, id) {
+                continue;
+            }
             match read_root_length(element.attr(attr), font_size) {
                 // Zero dimensions do not disable rendering here: CSS percentages or `min-*`
                 // may still give the element a positive used box, so layout decides.
