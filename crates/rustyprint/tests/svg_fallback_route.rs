@@ -164,6 +164,18 @@ fn base64_encode(bytes: &[u8]) -> String {
     out
 }
 
+fn data_uri_png(bytes: &[u8]) -> String {
+    format!("data:image/png;base64,{}", base64_encode(bytes))
+}
+
+fn rect_svg(w: u32, h: u32, color: &str) -> Vec<u8> {
+    format!(
+        "<svg xmlns='http://www.w3.org/2000/svg' width='{w}' height='{h}'>\
+         <rect width='{w}' height='{h}' fill='{color}'/></svg>"
+    )
+    .into_bytes()
+}
+
 fn gradient_svg(w: u32, h: u32, color: &str, id: &str) -> Vec<u8> {
     format!(
         "<svg xmlns='http://www.w3.org/2000/svg' width='{w}' height='{h}'>\
@@ -750,4 +762,270 @@ fn inline_svg_overflow_visible_drawn_as_pixels_paints_outside_viewport() {
         over.warnings
     );
     assert_eq!(image_count(&over.pdf), 0);
+}
+
+// ---------------------------------------------------------------------------
+// 6. Reporting (B4), A12/A13 coverage, strict mode (B5), and coherent warnings
+// ---------------------------------------------------------------------------
+
+#[test]
+fn output_svg_fallbacks_covers_no_svg_vector_a12_a13_dedup_feimage_and_strict() {
+    let png = solid_png(2, 2, [20, 140, 220]);
+    let png_uri = data_uri_png(&png);
+
+    // No SVG -> (0, 0).
+    let plain = render("<p>Hello world</p>", &RenderOptions::default()).unwrap();
+    assert!(plain.warnings.is_empty());
+    assert_eq!(plain.svg_fallbacks, rustyprint::SvgFallbacks::default());
+
+    // Pure vector SVGs (including vector-supported A12 features: marker and paint-order) -> (0, 0).
+    let vector_cases: &[(&str, &str)] = &[
+        (
+            "plain-rect",
+            "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='10'>\
+             <rect width='40' height='10' fill='#20A030'/></svg>",
+        ),
+        (
+            "marker",
+            "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='20'>\
+             <defs><marker id='m' markerWidth='6' markerHeight='6' refX='3' refY='3'>\
+             <circle cx='3' cy='3' r='2' fill='#D02020'/></marker></defs>\
+             <path d='M5 10 L35 10' stroke='#2040D0' stroke-width='2' marker-end='url(#m)'/></svg>",
+        ),
+        (
+            "paint-order",
+            "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='20'>\
+             <rect x='4' y='4' width='32' height='12' fill='#20A030' stroke='#D02020' \
+              stroke-width='3' paint-order='stroke fill'/></svg>",
+        ),
+    ];
+    for (label, svg) in vector_cases {
+        let out = render(&format!("{svg}{MARK}"), &RenderOptions::default()).unwrap();
+        assert!(out.warnings.is_empty(), "{label}: {:?}", out.warnings);
+        assert_eq!(out.svg_fallbacks.count, 0, "{label}");
+        assert_eq!(out.svg_fallbacks.pixels, 0, "{label}");
+        assert_eq!(image_count(&out.pdf), 0, "{label}");
+    }
+
+    // A12 pixel-fallback features: each renders cleanly in normal mode with count=1 and exact
+    // pixels, and refuses cleanly under `svg_vector_only` with count=0, 0 images, and warning.
+    let a12_fallbacks: &[(&str, String)] = &[
+        (
+            "linear-gradient",
+            "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='10'>\
+             <defs><linearGradient id='lg'><stop offset='0' stop-color='#D02020'/>\
+             <stop offset='1' stop-color='#2040D0'/></linearGradient></defs>\
+             <rect width='40' height='10' fill='url(#lg)'/></svg>"
+                .to_owned(),
+        ),
+        (
+            "radial-gradient",
+            "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='10'>\
+             <defs><radialGradient id='rg'><stop offset='0' stop-color='#D02020'/>\
+             <stop offset='1' stop-color='#20A030'/></radialGradient></defs>\
+             <rect width='40' height='10' fill='url(#rg)'/></svg>"
+                .to_owned(),
+        ),
+        (
+            "pattern",
+            "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='10'>\
+             <defs><pattern id='pat' width='5' height='5' patternUnits='userSpaceOnUse'>\
+             <rect width='5' height='5' fill='#D02020'/></pattern></defs>\
+             <rect width='40' height='10' fill='url(#pat)'/></svg>"
+                .to_owned(),
+        ),
+        (
+            "multi-shape-clip-path",
+            "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='10'>\
+             <defs><clipPath id='cp'><rect x='0' y='0' width='20' height='10'/>\
+             <circle cx='30' cy='5' r='5'/></clipPath></defs>\
+             <rect width='40' height='10' fill='#2040D0' clip-path='url(#cp)'/></svg>"
+                .to_owned(),
+        ),
+        (
+            "mask",
+            "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='10'>\
+             <defs><mask id='mk'><rect width='40' height='10' fill='white'/></mask></defs>\
+             <rect width='40' height='10' fill='#D02020' mask='url(#mk)'/></svg>"
+                .to_owned(),
+        ),
+        (
+            "filter-blur",
+            "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='10'>\
+             <defs><filter id='fl'><feGaussianBlur stdDeviation='1'/></filter></defs>\
+             <rect width='40' height='10' fill='#D02020' filter='url(#fl)'/></svg>"
+                .to_owned(),
+        ),
+        (
+            "filter-feimage-not-double-counted",
+            format!(
+                "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='10'>\
+                 <defs><filter id='fi'><feImage href='{png_uri}' width='40' height='10'/>\
+                 </filter></defs>\
+                 <rect width='40' height='10' filter='url(#fi)'/></svg>"
+            ),
+        ),
+    ];
+
+    for (label, svg) in a12_fallbacks {
+        let normal = render(&format!("{svg}{MARK}"), &RenderOptions::default()).unwrap();
+        assert!(normal.warnings.is_empty(), "{label}: {:?}", normal.warnings);
+        assert_eq!(normal.svg_fallbacks.count, 1, "{label}");
+        assert_eq!(normal.svg_fallbacks.pixels, 160 * 40, "{label}");
+        assert_eq!(
+            primary_image_dimensions(&normal.pdf),
+            vec![(160, 40)],
+            "{label}"
+        );
+
+        let strict_opts = RenderOptions {
+            svg_vector_only: true,
+            ..RenderOptions::default()
+        };
+        let strict = render(&format!("{svg}{MARK}"), &strict_opts).unwrap();
+        assert_eq!(strict.warnings.len(), 1, "{label}: {:?}", strict.warnings);
+        assert!(
+            strict.warnings[0].contains("svg_vector_only"),
+            "{label}: {:?}",
+            strict.warnings
+        );
+        assert_eq!(strict.svg_fallbacks.count, 0, "{label}");
+        assert_eq!(strict.svg_fallbacks.pixels, 0, "{label}");
+        assert_eq!(image_count(&strict.pdf), 0, "{label}");
+    }
+
+    // A13: embedded raster `data:` URI inside a vector SVG.
+    let embedded_svg = format!(
+        "<svg xmlns='http://www.w3.org/2000/svg' width='20' height='20'>\
+         <image href='{png_uri}' width='20' height='20'/></svg>"
+    );
+    let emb_normal = render(
+        &format!("{embedded_svg}{embedded_svg}{embedded_svg}{MARK}"),
+        &RenderOptions::default(),
+    )
+    .unwrap();
+    assert!(emb_normal.warnings.is_empty(), "{:?}", emb_normal.warnings);
+    assert_eq!(emb_normal.svg_fallbacks.count, 1);
+    assert_eq!(emb_normal.svg_fallbacks.pixels, 4);
+    assert_eq!(primary_image_dimensions(&emb_normal.pdf), vec![(2, 2)]);
+
+    let emb_strict = render(
+        &format!("{embedded_svg}{MARK}"),
+        &RenderOptions {
+            svg_vector_only: true,
+            ..RenderOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(emb_strict.warnings.len(), 1, "{:?}", emb_strict.warnings);
+    assert!(emb_strict.warnings[0].contains("svg_vector_only"));
+    assert_eq!(emb_strict.svg_fallbacks.count, 0);
+    assert_eq!(emb_strict.svg_fallbacks.pixels, 0);
+    assert_eq!(image_count(&emb_strict.pdf), 0);
+
+    // Deduplication across placements vs distinct sizes:
+    let mut opts = RenderOptions::default();
+    opts.assets
+        .files
+        .insert("g.svg".into(), gradient_svg(40, 10, "#D02020", "rep"));
+    let three_same = render(
+        "<img src='g.svg' width='40' height='10'>\
+         <img src='g.svg' width='40' height='10'>\
+         <img src='g.svg' width='40' height='10'>",
+        &opts,
+    )
+    .unwrap();
+    assert_eq!(three_same.svg_fallbacks.count, 1);
+    assert_eq!(three_same.svg_fallbacks.pixels, 160 * 40);
+
+    let two_sizes = render(
+        "<img src='g.svg' width='40' height='10'>\
+         <img src='g.svg' width='80' height='20'>",
+        &opts,
+    )
+    .unwrap();
+    assert_eq!(two_sizes.svg_fallbacks.count, 2);
+    assert_eq!(two_sizes.svg_fallbacks.pixels, 160 * 40 + 320 * 80);
+
+    // Hidden fallback is never committed -> (0, 0).
+    let hidden = render("<img src='g.svg' style='visibility:hidden'>", &opts).unwrap();
+    assert!(hidden.warnings.is_empty());
+    assert_eq!(hidden.svg_fallbacks.count, 0);
+    assert_eq!(hidden.svg_fallbacks.pixels, 0);
+}
+
+#[test]
+fn rtl_image_function_on_svg_routes_through_fallback_and_obeys_strict_mode() {
+    let mut opts = RenderOptions::default();
+    opts.assets
+        .files
+        .insert("arrow.svg".into(), rect_svg(20, 20, "#2040D0"));
+    let html = format!(
+        "<div style=\"width:20px;height:20px;\
+         background-image:image(rtl 'arrow.svg');\
+         background-size:20px 20px;background-repeat:no-repeat\"></div>{MARK}"
+    );
+    // In LTR container, `image(rtl ...)` flips horizontally -> uses unified pixel route.
+    let normal = render(&html, &opts).unwrap();
+    assert!(normal.warnings.is_empty(), "{:?}", normal.warnings);
+    assert_eq!(normal.svg_fallbacks.count, 1);
+    assert_eq!(normal.svg_fallbacks.pixels, 80 * 80);
+    assert_eq!(primary_image_dimensions(&normal.pdf), vec![(80, 80)]);
+
+    // Under `svg_vector_only`, refused with warning and 0 images.
+    opts.svg_vector_only = true;
+    let strict = render(&html, &opts).unwrap();
+    assert_eq!(strict.warnings.len(), 1, "{:?}", strict.warnings);
+    assert!(strict.warnings[0].contains("svg_vector_only"));
+    assert_eq!(strict.svg_fallbacks.count, 0);
+    assert_eq!(strict.svg_fallbacks.pixels, 0);
+    assert_eq!(image_count(&strict.pdf), 0);
+}
+
+#[test]
+fn dual_refusal_for_pixels_and_path_segments_emits_coherent_draw_warning() {
+    // Phase 7 owed item: when a fallback is refused for `max_svg_pixels` at one size (giving
+    // its charges back) and then refused for another limit at another size, the draw-time
+    // warning says `could not draw image` (not `could not decode image`) and both warnings are
+    // coherent and distinct.
+    let mut opts = RenderOptions::default();
+    opts.limits.max_svg_path_segments = 12;
+    opts.limits.max_svg_pixels = 6400;
+    opts.assets
+        .files
+        .insert("a.svg".into(), gradient_svg(40, 10, "#D02020", "co"));
+    opts.assets
+        .files
+        .insert("green.svg".into(), rect_svg(20, 20, "#20A030"));
+    let out = render(
+        &format!(
+            "<img src='a.svg' width='400' height='100'>\
+             <img src='green.svg'><img src='green.svg'>\
+             <img src='a.svg' width='40' height='10'>{MARK}"
+        ),
+        &opts,
+    )
+    .unwrap();
+    assert_eq!(out.warnings.len(), 2, "{:?}", out.warnings);
+    assert!(
+        out.warnings
+            .iter()
+            .any(|w| w.contains("`a.svg`") && w.contains("max_svg_pixels")),
+        "{:?}",
+        out.warnings
+    );
+    assert!(
+        out.warnings.iter().any(|w| {
+            w.contains("could not draw image `a.svg`") && w.contains("max_svg_path_segments")
+        }),
+        "{:?}",
+        out.warnings
+    );
+    assert!(
+        !out.warnings.iter().any(|w| w.contains("could not decode")),
+        "draw-time refusal must not contradict decoding: {:?}",
+        out.warnings
+    );
+    assert_eq!(out.svg_fallbacks.count, 0);
+    assert_eq!(out.svg_fallbacks.pixels, 0);
 }
