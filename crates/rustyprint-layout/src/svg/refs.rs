@@ -7276,11 +7276,16 @@ mod tests {
                 false,
             ),
             ("nested svg without a size", " viewBox='0 0 10 10'", false),
+            (
+                "nested svg, style sheet over a visible attribute",
+                " class='h' width='20' height='20' overflow='visible'",
+                true,
+            ),
         ] {
             cases.push((
                 label.to_string(),
                 doc(
-                    "",
+                    "<style>.h { overflow: hidden }</style>",
                     &format!("<svg{attrs}><rect width='9' height='9' fill='#123'/></svg>")
                         .repeat(20),
                 ),
@@ -7407,9 +7412,14 @@ mod tests {
             }
             // For markers the estimate's other charges could hide a missing clip: its rise over
             // the same document with `overflow='visible'` must cover usvg's rectangles.
-            if made > 0 && label.starts_with("marker") && !svg.contains("overflow") {
-                let control =
-                    svg.replacen("<marker id='m'", "<marker id='m' overflow='visible'", 1);
+            if made > 0 && label.starts_with("marker") {
+                let control = if svg.contains(" class='h'") {
+                    svg.replacen(" class='h'", "", 1)
+                } else if svg.contains("overflow") {
+                    continue;
+                } else {
+                    svg.replacen("<marker id='m'", "<marker id='m' overflow='visible'", 1)
+                };
                 let rise = est.saturating_sub(estimated_segments(&control));
                 if rise < made * RECT_SEGMENTS {
                     failures.push(format!(
