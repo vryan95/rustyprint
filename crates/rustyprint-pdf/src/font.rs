@@ -194,3 +194,19 @@ impl FontResource {
             .collect()
     }
 }
+
+/// Checks whether face `index` of `data` can be subsetted by the PDF writer over all
+/// `num_glyphs` glyphs without error.
+///
+/// Used to validate untrusted SVG `@font-face` fonts up front so a font the PDF writer
+/// cannot subset is ignored cleanly instead of failing whole-document PDF writing.
+pub fn can_subset_font(data: &[u8], index: u32, num_glyphs: u16) -> bool {
+    let mut remapper = GlyphRemapper::new();
+    for gid in 1..num_glyphs {
+        remapper.remap(gid);
+    }
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        subsetter::subset(data, index, &remapper).is_ok()
+    }))
+    .unwrap_or(false)
+}

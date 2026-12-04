@@ -280,6 +280,7 @@ fn render_on_this_thread(html: &str, options: &RenderOptions) -> Result<Output, 
     };
     let images = Images::new(&load_file)
         .with_image_loader(&load_image)
+        .with_svg_font_validator(rustyprint_pdf::can_subset_font)
         .with_max_pixels(options.limits.max_image_pixels)
         .with_max_svg_pixels(options.limits.max_svg_pixels)
         .with_svg_limits(SvgLimits {

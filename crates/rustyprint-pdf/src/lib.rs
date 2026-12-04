@@ -25,6 +25,7 @@ use rustyprint_layout::{
 };
 
 use crate::font::FontResource;
+pub use crate::font::can_subset_font;
 
 /// CSS pixels to PDF points.
 const PX_TO_PT: f32 = 0.75;

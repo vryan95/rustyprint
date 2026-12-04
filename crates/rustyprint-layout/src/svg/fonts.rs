@@ -11,8 +11,8 @@ use rustyprint_css::font_rules::{
     FaceDescriptors, FontFace, FontRules, FontRulesRef, FontSource, SourceSpec, looks_like_font,
 };
 use rustyprint_css::properties::types::{FamilyName, FontStyle, GenericFamily};
+use skrifa::FontRef;
 use skrifa::raw::{FileRef, TableProvider};
-use skrifa::{FontRef, MetadataProvider};
 use usvg::fontdb;
 
 use crate::Font;
@@ -34,6 +34,13 @@ const MAX_COLLECTION_FACES: u32 = 32;
 /// Well above any real OpenType font and far below `wuff`'s `u16` `searchRange` overflow at 4096.
 const MAX_FONT_TABLES: u16 = 256;
 
+/// Maximum number of distinct font trial outcomes cached per document.
+const MAX_CACHED_SUBSET_TRIALS: usize = 256;
+
+/// Callback that checks whether face `index` of decoded SFNT/TTC bytes (`data`) with
+/// `num_glyphs` glyphs can be subsetted by the PDF writer.
+pub type SvgFontValidator = fn(&[u8], u32, u16) -> bool;
+
 /// Decoded-font byte ceiling for one SVG, scaled from `max_svg_bytes` and hard-capped at
 /// [`MAX_SVG_FONT_DECODED_BYTES`].
 pub(super) fn max_decoded_bytes(max_svg_bytes: usize) -> usize {
@@ -53,7 +60,11 @@ pub(super) struct SvgFontLoad {
 /// Reads active `@font-face` rules from an SVG's `<style>` sheets and loads those whose
 /// source is a decodable `data:` URI in a font format the engine accepts, within
 /// `max_decoded_bytes` total decoded font bytes.
-pub(super) fn load_svg_font_faces(sheets: &[String], max_decoded_bytes: usize) -> SvgFontLoad {
+pub(super) fn load_svg_font_faces(
+    sheets: &[String],
+    max_decoded_bytes: usize,
+    fonts: &Fonts,
+) -> SvgFontLoad {
     let mut faces = Vec::new();
     let mut ignored = false;
     let mut remaining_bytes = max_decoded_bytes;
@@ -90,7 +101,7 @@ pub(super) fn load_svg_font_faces(sheets: &[String], max_decoded_bytes: usize) -
                             continue;
                         }
                         attempted_files = attempted_files.saturating_add(1);
-                        if let Some(sfnt) = load_data_font(trimmed, remaining_bytes) {
+                        if let Some(sfnt) = load_data_font(trimmed, remaining_bytes, fonts) {
                             remaining_bytes = remaining_bytes.saturating_sub(sfnt.len());
                             face.sources.push(FontSource::Data(sfnt));
                             break;
@@ -145,8 +156,8 @@ fn read_be_u32(bytes: &[u8], offset: usize) -> Option<u32> {
 
 /// Decodes, boundedly decompresses, and validates a single `data:` URI font source.
 /// Returns the decompressed SFNT/TTC bytes on success, or `None` if decoding, bounds, or
-/// table validation fail.
-fn load_data_font(url: &str, max_decoded_bytes: usize) -> Option<Arc<[u8]>> {
+/// PDF-subsetter validation fail.
+fn load_data_font(url: &str, max_decoded_bytes: usize, fonts: &Fonts) -> Option<Arc<[u8]>> {
     rustyprint_dom::budget::check_deadline();
     let payload = url.get(5..)?;
     let raw = crate::data_url::data_url(payload)?;
@@ -157,7 +168,7 @@ fn load_data_font(url: &str, max_decoded_bytes: usize) -> Option<Arc<[u8]>> {
     if sfnt.len() > max_decoded_bytes {
         return None;
     }
-    validate_sfnt(&sfnt)?;
+    let num_glyphs = check_sfnt_bounds(&sfnt)?;
     let font = Font::new(sfnt.clone(), 0).ok()?;
     // Confirm `fontdb` (`ttf-parser`) also accepts face 0 so `usvg` outlines and pixel
     // fallbacks never drop text that `Font::new` accepted.
@@ -166,7 +177,11 @@ fn load_data_font(url: &str, max_decoded_bytes: usize) -> Option<Arc<[u8]>> {
     if ids.is_empty() {
         return None;
     }
-    Some(Arc::from(sfnt))
+    let shared: Arc<[u8]> = Arc::from(sfnt);
+    if !fonts.can_subset(&shared, 0, num_glyphs) {
+        return None;
+    }
+    Some(shared)
 }
 
 /// Sentinel error used to stop `wuff::decompress_woff2_with_custom_brotli` right after `wuff`
@@ -278,10 +293,9 @@ fn check_woff2_bounds(data: &[u8], max_bytes: usize) -> Option<()> {
     (uncompressed <= max_bytes && uncompressed <= total_sfnt).then_some(())
 }
 
-/// Validates SFNT/TTC structure using `skrifa::raw` so truncated tables, out-of-bounds
-/// `loca` offsets, corrupt CFF indices, and oversized collections are rejected before
-/// reaching `fontdb` or PDF subsetting.
-fn validate_sfnt(sfnt: &[u8]) -> Option<()> {
+/// Enforces pre-allocation collection face and table-directory count bounds and reads
+/// face 0's `maxp.num_glyphs` before handing `sfnt` to `fontdb` and the PDF subsetter.
+fn check_sfnt_bounds(sfnt: &[u8]) -> Option<u16> {
     let font_ref = match FileRef::new(sfnt).ok()? {
         FileRef::Collection(collection) => {
             if collection.is_empty() || collection.len() > MAX_COLLECTION_FACES {
@@ -305,47 +319,25 @@ fn validate_sfnt(sfnt: &[u8]) -> Option<()> {
     if !tables_fit {
         return None;
     }
-    let maxp = font_ref.maxp().ok()?;
-    if font_ref
-        .head()
-        .ok()
-        .is_none_or(|head| head.units_per_em() == 0)
-        || font_ref.hhea().is_err()
-        || font_ref.cmap().is_err()
-        || font_ref.hmtx().is_err()
-        || font_ref.post().is_err()
-    {
-        return None;
-    }
-    if let (Ok(glyf), Ok(loca)) = (font_ref.glyf(), font_ref.loca(None)) {
-        let num_glyphs = usize::from(maxp.num_glyphs());
-        if loca.len() < num_glyphs {
-            return None;
-        }
-        let glyf_len = glyf.offset_data().len();
-        let mut prev = 0usize;
-        for idx in 0..=num_glyphs {
-            if idx.is_multiple_of(4096) {
-                rustyprint_dom::budget::check_deadline();
-            }
-            let off = usize::try_from(loca.get_raw(idx)?).ok()?;
-            if off < prev || off > glyf_len {
-                return None;
-            }
-            prev = off;
-        }
-        Some(())
-    } else if font_ref.cff().is_ok() || font_ref.cff2().is_ok() {
-        font_ref.outline_glyphs().format().map(|_| ())
-    } else {
-        None
-    }
+    Some(font_ref.maxp().ok()?.num_glyphs())
 }
 
 /// The fonts given to the SVGs of one document. Each font is given once, without copying
 /// its file, and one that cannot be read is not tried again.
 #[derive(Clone, Default)]
-pub(crate) struct Fonts(Arc<Mutex<FontSet>>);
+pub(crate) struct Fonts {
+    set: Arc<Mutex<FontSet>>,
+    /// PDF subsetter trial callback and document-wide cache of outcomes by exact SFNT bytes,
+    /// shared across `fork()` snapshots so each distinct font is trialled at most once per
+    /// document.
+    subset_check: Arc<SubsetCheck>,
+}
+
+#[derive(Default)]
+struct SubsetCheck {
+    validator: Option<SvgFontValidator>,
+    results: Mutex<HashMap<Arc<[u8]>, bool>>,
+}
 
 #[derive(Clone, Default)]
 struct FontSet {
@@ -365,9 +357,20 @@ impl AsRef<[u8]> for FontBytes {
 }
 
 impl Fonts {
+    /// Creates a font set that validates decoded SVG `@font-face` fonts with `validator`.
+    pub(crate) fn with_validator(validator: SvgFontValidator) -> Self {
+        Self {
+            set: Arc::default(),
+            subset_check: Arc::new(SubsetCheck {
+                validator: Some(validator),
+                results: Mutex::default(),
+            }),
+        }
+    }
+
     /// The database an SVG starts from: every font given so far.
     pub(super) fn database(&self) -> Arc<fontdb::Database> {
-        self.0
+        self.set
             .lock()
             .map(|set| set.database.clone())
             .unwrap_or_default()
@@ -378,9 +381,31 @@ impl Fonts {
     /// document's shared `fontdb`, and so the resulting `usvg::Tree::fontdb()` has a distinct
     /// identity.
     pub(super) fn fork(&self) -> Self {
-        let mut snapshot = self.0.lock().map(|set| set.clone()).unwrap_or_default();
+        let mut snapshot = self.set.lock().map(|set| set.clone()).unwrap_or_default();
         snapshot.database = Arc::new((*snapshot.database).clone());
-        Self(Arc::new(Mutex::new(snapshot)))
+        Self {
+            set: Arc::new(Mutex::new(snapshot)),
+            subset_check: self.subset_check.clone(),
+        }
+    }
+
+    /// Runs the configured PDF-subsetter validator at most once per distinct font per document.
+    pub(super) fn can_subset(&self, sfnt: &Arc<[u8]>, index: u32, num_glyphs: u16) -> bool {
+        let Some(validator) = self.subset_check.validator else {
+            return true;
+        };
+        if let Ok(cache) = self.subset_check.results.lock()
+            && let Some(&ok) = cache.get(sfnt.as_ref())
+        {
+            return ok;
+        }
+        let ok = validator(sfnt, index, num_glyphs);
+        if let Ok(mut cache) = self.subset_check.results.lock()
+            && cache.len() < MAX_CACHED_SUBSET_TRIALS
+        {
+            cache.insert(sfnt.clone(), ok);
+        }
+        ok
     }
 
     /// How many fonts have been given.
@@ -396,7 +421,7 @@ impl Fonts {
         font: &Font,
         database: &mut Arc<fontdb::Database>,
     ) -> Option<fontdb::ID> {
-        let mut set = self.0.lock().ok()?;
+        let mut set = self.set.lock().ok()?;
         // The document's database has every font given so far, which one handed down from
         // the start of an SVG may not.
         if !Arc::ptr_eq(database, &set.database) {
@@ -539,5 +564,30 @@ mod tests {
                 face.families
             );
         }
+    }
+
+    #[test]
+    fn subset_validator_runs_once_per_distinct_font_across_forks() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        fn counting_validator(_data: &[u8], _index: u32, _num_glyphs: u16) -> bool {
+            CALLS.fetch_add(1, Ordering::SeqCst);
+            true
+        }
+
+        CALLS.store(0, Ordering::SeqCst);
+        let fonts = Fonts::with_validator(counting_validator);
+        let forked = fonts.fork();
+        let a: Arc<[u8]> = Arc::from(&b"font-bytes-a"[..]);
+        let a_copy: Arc<[u8]> = Arc::from(&b"font-bytes-a"[..]);
+        let b: Arc<[u8]> = Arc::from(&b"font-bytes-b"[..]);
+
+        assert!(fonts.can_subset(&a, 0, 5));
+        assert!(forked.can_subset(&a_copy, 0, 5));
+        assert_eq!(CALLS.load(Ordering::SeqCst), 1);
+
+        assert!(forked.can_subset(&b, 0, 5));
+        assert!(fonts.can_subset(&b, 0, 5));
+        assert_eq!(CALLS.load(Ordering::SeqCst), 2);
     }
 }

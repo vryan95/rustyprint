@@ -21,6 +21,7 @@ mod style;
 mod tags;
 
 pub(crate) use error::{Source, SvgError, SvgWarning};
+pub use fonts::SvgFontValidator;
 pub(crate) use fonts::{Fonts, font_style};
 pub(crate) use guard::Checked;
 pub(crate) use limits::{FallbackCharge, MAX_SHAPES, PixelBudget, SvgBudget, SvgLimit, SvgUsage};
@@ -594,7 +595,7 @@ pub(crate) fn parse_document_within(
     let (effective_style, font_ignored, parse_fonts) = if !too_many && !sizing.empty {
         let sheets = refs::style_texts(effective_xml);
         let loaded =
-            fonts::load_svg_font_faces(&sheets, fonts::max_decoded_bytes(configured.bytes));
+            fonts::load_svg_font_faces(&sheets, fonts::max_decoded_bytes(configured.bytes), &fonts);
         let has_local_faces = !loaded.faces.is_empty();
         let merged = fonts::with_svg_faces(base_style, loaded.faces);
         let parse_fonts = if has_local_faces { fonts.fork() } else { fonts };
@@ -716,8 +717,11 @@ fn convert_xml(
     let convert_doc = |doc: &usvg::roxmltree::Document| {
         let mut left_out = loss::scan(doc, false);
         let sheets = refs::style_texts(doc);
-        let loaded =
-            fonts::load_svg_font_faces(&sheets, fonts::max_decoded_bytes(configured.bytes));
+        let loaded = fonts::load_svg_font_faces(
+            &sheets,
+            fonts::max_decoded_bytes(configured.bytes),
+            base_fonts,
+        );
         if loaded.ignored && !left_out.contains(&SvgWarning::FontFaceIgnored) {
             left_out.push(SvgWarning::FontFaceIgnored);
         }

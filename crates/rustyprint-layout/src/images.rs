@@ -700,6 +700,15 @@ impl<'a> Images<'a> {
         }
     }
 
+    /// Supplies a validator that checks whether a decoded SVG `@font-face` font can be
+    /// subsetted by the PDF writer before accepting it.
+    pub fn with_svg_font_validator(self, validator: crate::SvgFontValidator) -> Self {
+        Self {
+            svg_fonts: crate::svg::Fonts::with_validator(validator),
+            ..self
+        }
+    }
+
     /// Whether `svg_vector_only` strict mode is enabled.
     pub fn svg_vector_only(&self) -> bool {
         self.svg_vector_only
