@@ -205,6 +205,7 @@ pub(crate) fn scan(xml: &roxmltree::Document) -> Vec<SvgWarning> {
         links: HashMap::new(),
         id_map: HashMap::new(),
         values: HashMap::new(),
+        inherited: HashMap::new(),
         referenced: HashSet::new(),
         warnings: Vec::new(),
         steps: 0,
@@ -280,6 +281,8 @@ struct Scan<'s, 'a, 'input> {
     /// Each element's own values, or `None` where a style sheet's selector could not be
     /// matched within its budget, so they are not known.
     values: HashMap<NodeId, Option<Values>>,
+    /// Each element's value of an inherited property, as [`Scan::inherited`] finds it.
+    inherited: HashMap<(NodeId, &'static str), Result<Option<String>, ()>>,
     /// Every `id` something refers to.
     referenced: HashSet<String>,
     warnings: Vec<SvgWarning>,
@@ -450,13 +453,40 @@ impl<'s, 'a, 'input> Scan<'s, 'a, 'input> {
     /// The value of `property` that `node` has or inherits from the nearest element that sets
     /// it, as the SVG library finds an inherited value. `Err` where it is not known, and
     /// `Ok(None)` for `inherit`, which the SVG library resolves itself.
-    fn inherited(&mut self, node: Node<'a, 'input>, property: &str) -> Result<Option<String>, ()> {
+    ///
+    /// What each element on the way inherits is kept, so that each element is looked at once
+    /// for each property however deep the SVG is.
+    fn inherited(
+        &mut self,
+        node: Node<'a, 'input>,
+        property: &'static str,
+    ) -> Result<Option<String>, ()> {
+        let mut passed = Vec::new();
+        let mut found = Ok(None);
         for element in node.ancestors().filter(Node::is_element) {
-            if let Some(value) = self.value(element, property)? {
-                return Ok((value.trim() != "inherit").then_some(value));
+            self.step();
+            if let Some(known) = self.inherited.get(&(element.id(), property)) {
+                found = known.clone();
+                break;
+            }
+            match self.value(element, property) {
+                Ok(Some(value)) => {
+                    found = Ok((value.trim() != "inherit").then_some(value));
+                    passed.push(element.id());
+                    break;
+                }
+                Ok(None) => passed.push(element.id()),
+                Err(()) => {
+                    found = Err(());
+                    passed.push(element.id());
+                    break;
+                }
             }
         }
-        Ok(None)
+        for id in passed {
+            self.inherited.insert((id, property), found.clone());
+        }
+        found
     }
 
     /// Walks the SVG, warning of what is left out of what is drawn.
