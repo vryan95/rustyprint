@@ -3274,3 +3274,109 @@ fn inline_svg_tiny_viewbox_placement_overflow_warns_once_and_zero_viewport_stays
         out.warnings
     );
 }
+
+#[test]
+fn round2_edge_cases_nested_style_filter_root_override_logical_size_and_deferred_guard() {
+    // Gap A: nested rule or custom property with `{...}` block before `clip-path: url(#c)` in
+    // inline `<style>` must not hide `clip-path: url(#c)`.
+    for (label, style_rule) in [
+        (
+            "custom block before clip-path",
+            ".panel { --tok: { a: 1 }; clip-path: url(#c); fill: red; }",
+        ),
+        (
+            "nested rule before clip-path",
+            ".panel { & .unused { fill: blue; } clip-path: url(#c); fill: red; }",
+        ),
+    ] {
+        let html = page(&format!(
+            r#"<svg width="80" height="40" viewBox="0 0 80 40">
+                 <defs><clipPath id="c"><rect width="20" height="40"/></clipPath></defs>
+                 <style>{style_rule}</style>
+                 <rect class="panel" width="80" height="40"/>
+               </svg>"#
+        ));
+        let out = render(&html, &RenderOptions::default()).expect("render succeeds");
+        assert!(out.warnings.is_empty(), "{label}: {:?}", out.warnings);
+        let red = page_geometry(&out.pdf, 1)
+            .union_fill(RED)
+            .unwrap_or_else(|| panic!("{label}: must paint red"));
+        assert_bbox_near(red, BBox::from_xywh(0.0, 0.0, 20.0, 40.0), label);
+    }
+
+    // Gap B: root `<svg clip-path="url(#c)" style="clip-path: inset(0 40px 0 0)">`: CSS shape
+    // wins over the `clip-path` presentation attribute, so the losing `#c` (20px) must not also
+    // clip the 40×40 result.
+    let root_attr_overridden = page(
+        r#"<svg width="80" height="40" viewBox="0 0 80 40" clip-path="url(#c)" style="clip-path:inset(0 40px 0 0)">
+             <defs><clipPath id="c"><rect width="20" height="40"/></clipPath></defs>
+             <rect width="100%" height="100%" fill="red"/>
+           </svg>"#,
+    );
+    let out = render(&root_attr_overridden, &RenderOptions::default()).expect("render succeeds");
+    assert!(
+        out.warnings.is_empty(),
+        "root_attr_overridden: {:?}",
+        out.warnings
+    );
+    let red = page_geometry(&out.pdf, 1)
+        .union_fill(RED)
+        .expect("root_attr_overridden paints red");
+    assert_bbox_near(
+        red,
+        BBox::from_xywh(0.0, 0.0, 40.0, 40.0),
+        "root_attr_overridden",
+    );
+
+    // Gap C: logical `inline-size` / `block-size` overriding a negative attribute draws cleanly
+    // without warning.
+    let logical_override = page(
+        r#"<svg width="-1" height="-1" style="inline-size:80px;block-size:40px">
+             <rect width="100%" height="100%" fill="red"/>
+           </svg>"#,
+    );
+    let out = render(&logical_override, &RenderOptions::default()).expect("render succeeds");
+    assert!(
+        out.warnings.is_empty(),
+        "logical_override: {:?}",
+        out.warnings
+    );
+    let red = page_geometry(&out.pdf, 1)
+        .union_fill(RED)
+        .expect("logical_override paints red");
+    assert_bbox_near(
+        red,
+        BBox::from_xywh(0.0, 0.0, 80.0, 40.0),
+        "logical_override",
+    );
+
+    // Gap D: an unsized, viewBox-less SVG file that exceeds `max_svg_elements` is rejected at
+    // image-load time so CSS `image(url(...), red)` falls back to `red`.
+    let over_limit_svg = r#"<svg xmlns="http://www.w3.org/2000/svg"><g><g><rect width="100%" height="100%" fill="blue"/></g></g></svg>"#;
+    let fallback_html = "<!doctype html><style>@page{size:200px 200px;margin:0}html,body{margin:0}\
+                         div{width:80px;height:40px;background:image(url(over.svg), red)}\
+                         </style><div></div>";
+    let mut assets = Assets::default();
+    assets
+        .files
+        .insert("over.svg".to_owned(), over_limit_svg.as_bytes().to_vec());
+    let mut opts = RenderOptions {
+        assets,
+        ..RenderOptions::default()
+    };
+    opts.limits.max_svg_elements = 2;
+    let out = render(fallback_html, &opts).expect("render succeeds");
+    assert!(
+        out.warnings.iter().any(|w| w.contains("max_svg_elements")),
+        "over-limit deferred SVG must emit max_svg_elements warning: {:?}",
+        out.warnings
+    );
+    let red = page_geometry(&out.pdf, 1)
+        .union_fill(RED)
+        .expect("image() fallback color red must paint when deferred SVG exceeds element limit");
+    assert_bbox_near(
+        red,
+        BBox::from_xywh(0.0, 0.0, 80.0, 40.0),
+        "deferred guard image() fallback",
+    );
+}
