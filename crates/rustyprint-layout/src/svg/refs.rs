@@ -8503,4 +8503,172 @@ mod tests {
             result.err().map(|e| e.to_string())
         );
     }
+
+    /// Reference cycles that run only through one `url()` of a `filter` list: `first` puts the
+    /// `url()` that leads back first (`url(#back) url(#plain)`), otherwise last. For each kind
+    /// of resource the cycle tests cover, as a cycle of the resource with the filter it uses
+    /// ("self") and through a second resource of the kind ("two"), with the list written by
+    /// attribute, style sheet and inline style. `#plain` floods and leads nowhere.
+    fn filter_list_cycles(first: bool) -> Vec<(String, String)> {
+        let big = " L1 1".repeat(50);
+        let content = format!("<path d='M0 0{big}' fill='none' stroke='blue'/>");
+        // (kind, the property that names it, its opening and closing tags, the element in its
+        // content that carries the filter list, how the document draws it)
+        let kinds: [(&str, &str, &str, &str, &str, &str); 5] = [
+            (
+                "pattern",
+                "fill",
+                "<pattern id='{id}' width='10' height='10' patternUnits='userSpaceOnUse'>",
+                "</pattern>",
+                "rect width='5' height='5'",
+                "<rect width='20' height='20' fill='url(#a)'/>",
+            ),
+            (
+                "marker",
+                "marker-end",
+                "<marker id='{id}' markerWidth='4' markerHeight='4' overflow='visible'>",
+                "</marker>",
+                "path d='M0 0 L1 1'",
+                "<path d='M0 0 L10 10' marker-end='url(#a)'/>",
+            ),
+            (
+                "mask",
+                "mask",
+                "<mask id='{id}'>",
+                "</mask>",
+                "rect width='5' height='5' fill='white'",
+                "<rect width='20' height='20' mask='url(#a)'/>",
+            ),
+            (
+                "clip path",
+                "clip-path",
+                "<clipPath id='{id}'>",
+                "</clipPath>",
+                "rect width='5' height='5'",
+                "<rect width='20' height='20' clip-path='url(#a)'/>",
+            ),
+            (
+                "filter",
+                "filter",
+                "<filter id='{id}'><feImage href='#src-{id}'/>",
+                "</filter>",
+                "rect width='5' height='5'",
+                "<rect width='20' height='20' filter='url(#a)'/>",
+            ),
+        ];
+        let mut docs = Vec::new();
+        for (kind, prop, open, close, carrier, user) in kinds {
+            for by in ["attribute", "style sheet", "inline style"] {
+                for shape in ["self", "two"] {
+                    let mut style = String::new();
+                    let mut defs = String::from("<filter id='plain'><feFlood/></filter>");
+                    // The element that carries the list in the content of `id`, the list's
+                    // `url()` that leads back naming `back`.
+                    let carry = |id: &str, back: &str, style: &mut String| {
+                        let list = if first {
+                            format!("url(#{back}) url(#plain)")
+                        } else {
+                            format!("url(#plain) url(#{back})")
+                        };
+                        match by {
+                            "attribute" => format!("<{carrier} filter='{list}'/>"),
+                            "style sheet" => {
+                                style.push_str(&format!(".from-{id} {{ filter: {list} }} "));
+                                format!("<{carrier} class='from-{id}'/>")
+                            }
+                            _ => format!("<{carrier} style='filter: {list}'/>"),
+                        }
+                    };
+                    if kind == "filter" {
+                        // A filter whose image draws an element that uses, first in its list,
+                        // the same filter ("self") or a second one that leads back ("two").
+                        let pairs: &[(&str, &str)] = if shape == "self" {
+                            &[("a", "a")]
+                        } else {
+                            &[("a", "b"), ("b", "a")]
+                        };
+                        for (id, to) in pairs {
+                            defs.push_str(&open.replace("{id}", id));
+                            defs.push_str(close);
+                            let element = carry(id, to, &mut style);
+                            defs.push_str(&format!("<g id='src-{id}'>{content}{element}</g>"));
+                        }
+                    } else {
+                        // The resource's content uses, first in its list, a filter whose image
+                        // draws an element naming the resource again ("self"), or a second
+                        // resource of the kind that names the first ("two").
+                        let back = if shape == "self" { "a" } else { "b" };
+                        let element = carry("a", "fa", &mut style);
+                        defs.push_str(&open.replace("{id}", "a"));
+                        defs.push_str(&format!("{content}{element}{close}"));
+                        defs.push_str(&format!(
+                            "<filter id='fa'><feImage href='#src-fa'/></filter>\
+                             <g id='src-fa'>{content}<{carrier} {prop}='url(#{back})'/></g>"
+                        ));
+                        if shape == "two" {
+                            defs.push_str(&open.replace("{id}", "b"));
+                            defs.push_str(&format!(
+                                "{content}<{carrier} {prop}='url(#a)'/>{close}"
+                            ));
+                        }
+                    }
+                    docs.push((
+                        format!("{kind}, {shape}, by {by}"),
+                        format!(
+                            "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='100'>\
+                               <style>{style}</style><defs>{defs}</defs>{}</svg>",
+                            user.repeat(20)
+                        ),
+                    ));
+                }
+            }
+        }
+        docs
+    }
+
+    /// The costing walk on its own, and the whole check.
+    fn walk_and_check(svg: &str) -> (Result<u64, String>, Result<u64, String>) {
+        let xml = roxmltree::Document::parse(svg).unwrap();
+        let pass1 = scan_pass1(&xml, &mut WarningSet::default());
+        let walk = check_expanded_segments(
+            &xml,
+            &segments::Bounds::of(&xml),
+            &pass1.id_map,
+            &pass1.link_id_map,
+            &pass1.resource_map,
+            &pass1.duplicates,
+            &pass1.node_refs,
+            pass1.has_resources,
+            &pass1.stripped_nodes,
+            &SvgLimits::default(),
+        )
+        .map_err(|e| e.to_string());
+        let whole = check_svg(svg)
+            .map(|r| r.expanded_segments)
+            .map_err(|e| e.to_string());
+        (walk, whole)
+    }
+
+    /// The cycle pass keeps one `id` per property, so of `filter='url(#back) url(#plain)'` by
+    /// attribute or inline style it records only `#plain` and misses a cycle that runs only
+    /// through the first `url()`. The costing walk follows every `url()` of the list and
+    /// declines each such document for the cycle, whichever `url()` closes it and however the
+    /// list is written, so none is estimated, and none below usvg's count.
+    #[test]
+    fn cycles_through_any_url_of_a_filter_list_are_declined() {
+        let mut failures = Vec::new();
+        for first in [true, false] {
+            for (label, svg) in filter_list_cycles(first) {
+                let label = format!("{label}, {} url()", if first { "first" } else { "last" });
+                let (walk, whole) = walk_and_check(&svg);
+                if !walk.as_ref().is_err_and(|e| e.contains("cycle")) {
+                    failures.push(format!("{label}: the walk gave {walk:?}"));
+                }
+                if !whole.as_ref().is_err_and(|e| e.contains("cycle")) {
+                    failures.push(format!("{label}: the check gave {whole:?}"));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
 }
