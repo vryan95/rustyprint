@@ -263,17 +263,6 @@ impl<'s, 'a, 'input> Scan<'s, 'a, 'input> {
             if found.at_rules.iter().any(|rule| rule == "font-face") {
                 self.warn(SvgWarning::FontFaceIgnored);
             }
-            // The SVG library's CSS reader skips every at-rule (`simplecss`,
-            // `consume_at_rule`), so the rules grouped in one are lost, and every rule whose
-            // selector it cannot read.
-            let grouped = found.at_rules.iter().any(|rule| is_grouping(rule));
-            let unread = found
-                .selectors
-                .iter()
-                .any(|(selector, read)| *read && simplecss::Selector::parse(selector).is_none());
-            if grouped || unread {
-                self.warn(SvgWarning::StyleRuleIgnored);
-            }
         }
     }
 
@@ -827,14 +816,6 @@ fn reference_ids<'v>(property: &str, value: &'v str) -> Vec<&'v str> {
 
 fn is_keyframes(rule: &str) -> bool {
     matches!(rule, "keyframes" | "-webkit-keyframes" | "-moz-keyframes")
-}
-
-/// The at-rules that hold style rules.
-fn is_grouping(rule: &str) -> bool {
-    matches!(
-        rule,
-        "media" | "supports" | "layer" | "container" | "document" | "scope" | "starting-style"
-    )
 }
 
 fn is_animation(property: &str) -> bool {

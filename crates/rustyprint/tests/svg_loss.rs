@@ -281,29 +281,6 @@ fn font_face_rules_in_the_svg_are_named() {
 }
 
 #[test]
-fn style_rules_the_svg_library_does_not_read_are_named() {
-    const CLASS: &str = "a style rule in an SVG was ignored";
-    for style in [
-        "@media print { rect { fill: #AA2222 } }",
-        "@supports (fill: red) { rect { fill: #AA2222 } }",
-        "rect:not(.x) { fill: #AA2222 }",
-        "g > rect:nth-child(2), circle { stroke: red }",
-    ] {
-        let body = format!(
-            "<style>{style}</style><style>{style}</style>\
-             <rect class='x' x='20' width='5' height='5'/><circle cx='30' cy='5' r='2'/>"
-        );
-        one_warning(&svg(&body), CLASS, &["file", "data"]);
-    }
-    // Rules the SVG library reads, those that only interaction would match, and selectors no
-    // CSS reads give none.
-    no_warning(&svg(
-        "<style>rect.a, #b, g > rect + rect, [data-x='1'], rect:first-child { stroke: none }\
-         rect:hover { fill: red } @charset 'utf-8'; :bogus(x) { fill: red }</style>",
-    ));
-}
-
-#[test]
 fn references_that_lead_nowhere_are_named() {
     let body = "<rect x='20' width='5' height='5' fill='url(#none-such)'/>\
                 <rect x='25' width='5' height='5' stroke='url(#none-such-either)'/>\
