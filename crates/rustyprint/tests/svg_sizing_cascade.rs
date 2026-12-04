@@ -1879,3 +1879,316 @@ fn inline_cascade_warnings_stay_in_step_with_what_is_applied() {
         out.warnings
     );
 }
+
+// ---------------------------------------------------------------------------------------------
+// 7. Degenerate numbers (X8): root size, viewBox, preserveAspectRatio, and transforms
+// ---------------------------------------------------------------------------------------------
+
+const MARKER_HTML: &str = "<div style='width:20px;height:20px;background:#0000ff'></div>";
+
+fn assert_valid_pdf_finite_with_marker(pdf: &[u8], context: &str) {
+    let doc = Document::load_mem(pdf).unwrap_or_else(|e| panic!("{context}: invalid PDF: {e}"));
+    let check_ops = |ops: &[lopdf::content::Operation], where_in: &str| {
+        for op in ops {
+            for operand in &op.operands {
+                if let Object::Real(v) = operand {
+                    assert!(
+                        v.is_finite(),
+                        "{context}: non-finite operand {v} in `{}` ({where_in})",
+                        op.operator
+                    );
+                }
+            }
+        }
+    };
+    for (&page_num, &page_id) in &doc.get_pages() {
+        let bytes = doc.get_page_content(page_id);
+        let decoded = lopdf::content::Content::decode(&bytes)
+            .unwrap_or_else(|e| panic!("{context}: bad page {page_num} stream: {e}"));
+        check_ops(&decoded.operations, &format!("page {page_num}"));
+    }
+    for (id, object) in &doc.objects {
+        if let Object::Stream(stream) = object
+            && stream.dict.get(b"Subtype").and_then(Object::as_name).ok() == Some(b"Form")
+        {
+            let bytes = stream
+                .decompressed_content()
+                .unwrap_or_else(|_| stream.content.clone());
+            if let Ok(decoded) = lopdf::content::Content::decode(&bytes) {
+                check_ops(&decoded.operations, &format!("form {id:?}"));
+            }
+        }
+    }
+    let pages = page_count(pdf);
+    assert!(
+        pages <= 2,
+        "{context}: degenerate SVG must not explode page count (got {pages})"
+    );
+    let mut marker_found = false;
+    for p in 1..=(pages as u32) {
+        if page_geometry(pdf, p).union_fill(BLUE).is_some() {
+            marker_found = true;
+            break;
+        }
+    }
+    assert!(marker_found, "{context}: HTML blue marker was not painted");
+}
+
+fn render_degenerate_three_modes(svg: &str) -> Vec<(&'static str, rustyprint::Output)> {
+    render_three_modes(
+        svg,
+        &format!("<img src='{{}}'>{MARKER_HTML}"),
+        &format!("{{}}{MARKER_HTML}"),
+    )
+}
+
+#[test]
+fn degenerate_root_size_zero() {
+    for (label, svg) in [
+        (
+            "width=0",
+            "<svg xmlns='http://www.w3.org/2000/svg' width='0' height='40'>\
+             <rect width='40' height='40' fill='#ff0000'/></svg>",
+        ),
+        (
+            "height=0",
+            "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='0'>\
+             <rect width='40' height='40' fill='#ff0000'/></svg>",
+        ),
+    ] {
+        for (mode, out) in render_degenerate_three_modes(svg) {
+            let ctx = format!("root {label} ({mode})");
+            assert!(out.warnings.is_empty(), "{ctx}: {:?}", out.warnings);
+            assert_valid_pdf_finite_with_marker(&out.pdf, &ctx);
+            assert!(
+                page_geometry(&out.pdf, 1).union_fill(RED).is_none(),
+                "{ctx}: zero-sized SVG must not paint"
+            );
+        }
+    }
+}
+
+#[test]
+fn degenerate_root_size_negative() {
+    let svg = "<svg xmlns='http://www.w3.org/2000/svg' width='-40' height='40'>\
+               <rect width='40' height='40' fill='#ff0000'/></svg>";
+    for (mode, out) in render_degenerate_three_modes(svg) {
+        let ctx = format!("root negative ({mode})");
+        assert!(
+            out.warnings.iter().any(|w| w.contains("could not be read")),
+            "{ctx}: expected unreadable value warning, got {:?}",
+            out.warnings
+        );
+        assert_valid_pdf_finite_with_marker(&out.pdf, &ctx);
+    }
+}
+
+#[test]
+fn degenerate_root_size_nan_and_infinity() {
+    for (label, dim) in [("NaN", "NaN"), ("Infinity", "Infinity")] {
+        let svg = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='{dim}' height='40'>\
+             <rect width='40' height='40' fill='#ff0000'/></svg>"
+        );
+        for (mode, out) in render_degenerate_three_modes(&svg) {
+            let ctx = format!("root {label} ({mode})");
+            assert!(
+                out.warnings.iter().any(|w| w.contains("could not be read")),
+                "{ctx}: expected unreadable value warning, got {:?}",
+                out.warnings
+            );
+            assert_valid_pdf_finite_with_marker(&out.pdf, &ctx);
+        }
+    }
+}
+
+#[test]
+fn degenerate_root_size_huge() {
+    for (label, svg) in [
+        (
+            "width=1e30",
+            "<svg xmlns='http://www.w3.org/2000/svg' width='1e30' height='40'>\
+             <rect width='40' height='40' fill='#ff0000'/></svg>",
+        ),
+        (
+            "height=1e30",
+            "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='1e30'>\
+             <rect width='40' height='40' fill='#ff0000'/></svg>",
+        ),
+    ] {
+        for (mode, out) in render_degenerate_three_modes(svg) {
+            let ctx = format!("root {label} ({mode})");
+            assert!(
+                out.warnings.iter().any(|w| w.contains("too large to draw")),
+                "{ctx}: expected coordinate range warning, got {:?}",
+                out.warnings
+            );
+            assert_valid_pdf_finite_with_marker(&out.pdf, &ctx);
+        }
+    }
+}
+
+#[test]
+fn degenerate_viewbox_zero() {
+    for (label, vb) in [("w=0", "0 0 0 40"), ("h=0", "0 0 40 0")] {
+        let svg = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='40' viewBox='{vb}'>\
+             <rect width='40' height='40' fill='#ff0000'/></svg>"
+        );
+        for (mode, out) in render_degenerate_three_modes(&svg) {
+            let ctx = format!("viewBox {label} ({mode})");
+            assert!(out.warnings.is_empty(), "{ctx}: {:?}", out.warnings);
+            assert_valid_pdf_finite_with_marker(&out.pdf, &ctx);
+            assert!(
+                page_geometry(&out.pdf, 1).union_fill(RED).is_none(),
+                "{ctx}: zero viewBox must not paint"
+            );
+        }
+    }
+}
+
+#[test]
+fn degenerate_viewbox_negative() {
+    let svg = "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='40' viewBox='0 0 -40 40'>\
+               <rect width='40' height='40' fill='#ff0000'/></svg>";
+    for (mode, out) in render_degenerate_three_modes(svg) {
+        let ctx = format!("viewBox negative ({mode})");
+        assert!(
+            out.warnings.iter().any(|w| w.contains("could not be read")),
+            "{ctx}: expected unreadable value warning, got {:?}",
+            out.warnings
+        );
+        assert_valid_pdf_finite_with_marker(&out.pdf, &ctx);
+    }
+}
+
+#[test]
+fn degenerate_viewbox_nan_and_infinity() {
+    for (label, vb) in [("NaN", "0 0 NaN 40"), ("Infinity", "0 0 Infinity 40")] {
+        let svg = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='40' viewBox='{vb}'>\
+             <rect width='40' height='40' fill='#ff0000'/></svg>"
+        );
+        for (mode, out) in render_degenerate_three_modes(&svg) {
+            let ctx = format!("viewBox {label} ({mode})");
+            assert!(
+                out.warnings.iter().any(|w| w.contains("could not be read")),
+                "{ctx}: expected unreadable value warning, got {:?}",
+                out.warnings
+            );
+            assert_valid_pdf_finite_with_marker(&out.pdf, &ctx);
+        }
+    }
+}
+
+#[test]
+fn degenerate_viewbox_huge() {
+    let svg = "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='40' viewBox='0 0 1e30 40'>\
+               <rect width='40' height='40' fill='#ff0000'/></svg>";
+    for (mode, out) in render_degenerate_three_modes(svg) {
+        let ctx = format!("viewBox huge ({mode})");
+        assert!(
+            out.warnings.iter().any(|w| w.contains("too large to draw")),
+            "{ctx}: expected coordinate range warning, got {:?}",
+            out.warnings
+        );
+        assert_valid_pdf_finite_with_marker(&out.pdf, &ctx);
+    }
+}
+
+#[test]
+fn degenerate_preserve_aspect_ratio_invalid() {
+    let svg = "<svg xmlns='http://www.w3.org/2000/svg' width='80' height='40' \
+               viewBox='0 0 40 40' preserveAspectRatio='bogusValue'>\
+               <rect width='40' height='40' fill='#ff0000'/></svg>";
+    for (mode, out) in render_degenerate_three_modes(svg) {
+        let ctx = format!("preserveAspectRatio invalid ({mode})");
+        assert!(
+            out.warnings.iter().any(|w| w.contains("could not be read")),
+            "{ctx}: expected unreadable value warning, got {:?}",
+            out.warnings
+        );
+        assert_valid_pdf_finite_with_marker(&out.pdf, &ctx);
+    }
+}
+
+#[test]
+fn degenerate_transform_zero() {
+    for (label, tf) in [
+        ("scale(0)", "scale(0)"),
+        ("matrix(0)", "matrix(0 0 0 0 0 0)"),
+    ] {
+        let svg = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='40'>\
+             <rect width='40' height='40' fill='#ff0000' transform='{tf}'/></svg>"
+        );
+        for (mode, out) in render_degenerate_three_modes(&svg) {
+            let ctx = format!("transform {label} ({mode})");
+            assert!(out.warnings.is_empty(), "{ctx}: {:?}", out.warnings);
+            assert_valid_pdf_finite_with_marker(&out.pdf, &ctx);
+            assert!(
+                page_geometry(&out.pdf, 1).union_fill(RED).is_none(),
+                "{ctx}: singular transform must not paint"
+            );
+        }
+    }
+}
+
+#[test]
+fn degenerate_transform_negative() {
+    let svg = "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='40'>\
+               <rect x='-30' y='5' width='20' height='20' fill='#ff0000' transform='scale(-1, 1)'/></svg>";
+    for (mode, out) in render_degenerate_three_modes(svg) {
+        let ctx = format!("transform negative ({mode})");
+        assert!(out.warnings.is_empty(), "{ctx}: {:?}", out.warnings);
+        assert_valid_pdf_finite_with_marker(&out.pdf, &ctx);
+        let red = page_geometry(&out.pdf, 1)
+            .union_fill(RED)
+            .unwrap_or_else(|| panic!("{ctx}: reflected rect must paint"));
+        assert_bbox_near(red, BBox::from_xywh(10.0, 5.0, 20.0, 20.0), &ctx);
+    }
+}
+
+#[test]
+fn degenerate_transform_nan_and_infinity() {
+    for (label, tf) in [
+        ("NaN", "translate(NaN, 10)"),
+        ("Infinity", "scale(Infinity)"),
+    ] {
+        let svg = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='40'>\
+             <rect width='40' height='40' fill='#ff0000' transform='{tf}'/></svg>"
+        );
+        for (mode, out) in render_degenerate_three_modes(&svg) {
+            let ctx = format!("transform {label} ({mode})");
+            assert!(
+                out.warnings.iter().any(|w| w.contains("could not be read")),
+                "{ctx}: expected unreadable value warning, got {:?}",
+                out.warnings
+            );
+            assert_valid_pdf_finite_with_marker(&out.pdf, &ctx);
+        }
+    }
+}
+
+#[test]
+fn degenerate_transform_huge() {
+    for (label, tf) in [
+        ("translate(1e30, 0)", "translate(1e30, 0)"),
+        ("scale(1e30)", "scale(1e30)"),
+    ] {
+        let svg = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='40'>\
+             <rect width='40' height='40' fill='#ff0000' transform='{tf}'/></svg>"
+        );
+        for (mode, out) in render_degenerate_three_modes(&svg) {
+            let ctx = format!("transform {label} ({mode})");
+            assert!(
+                out.warnings.iter().any(|w| w.contains("too large to draw")),
+                "{ctx}: expected coordinate range warning, got {:?}",
+                out.warnings
+            );
+            assert_valid_pdf_finite_with_marker(&out.pdf, &ctx);
+        }
+    }
+}
