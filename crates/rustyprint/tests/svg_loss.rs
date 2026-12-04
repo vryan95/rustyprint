@@ -969,7 +969,7 @@ fn style_rules_in_print_media_queries_on_a_size_are_named() {
          @media screen and (min-width: 100px) and (max-width: 200px) {{ .s {{ fill: blue }} }}\
          @media (hover: hover) and (min-width: 100px) {{ .s {{ fill: blue }} }}\
          @media (prefers-color-scheme: dark) and (max-width: 600px) {{ .s {{ fill: blue }} }}\
-         @media not print and (orientation: portrait) {{ .s {{ fill: blue }} }}\
+         @media print and (pointer: fine) and (orientation: portrait) {{ .s {{ fill: blue }} }}\
          </style>{status}"
     )));
 }
