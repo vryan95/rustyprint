@@ -2194,3 +2194,106 @@ fn chart_and_icon_sheets_with_context_paint_beside_patterns_render() {
         assert!(fill_colors(&out.pdf).contains(&MARK_COLOR));
     }
 }
+
+/// The 144-dot texture of the vector-field charts and icon sheet below.
+fn dot_texture() -> String {
+    let dots: String = (0..12)
+        .flat_map(|y| (0..12).map(move |x| (x, y)))
+        .map(|(x, y)| {
+            format!(
+                "<circle cx='{}' cy='{}' r='.55' fill='{}'/>",
+                2 + x * 2,
+                2 + y * 2,
+                ["#5b7989", "#91a7b0"][(x + y) % 2]
+            )
+        })
+        .collect();
+    format!(
+        "<pattern id='texture' width='26' height='26' patternUnits='userSpaceOnUse'>\
+           <rect width='26' height='26' fill='#e9eff2'/>{dots}</pattern>"
+    )
+}
+
+/// Vector-field charts of 1,716 and 2,736 solid-stroke arrows sharing one arrowhead that takes
+/// the arrow's stroke with `context-stroke`, and an icon sheet of 2,496 icons taking the solid
+/// fill of their `<use>` with `context-fill`; only the legend has a pattern. All render, with
+/// their own marks.
+#[test]
+fn vector_field_charts_and_icon_sheet_beside_a_patterned_legend_render() {
+    let colours = ["#4186b2", "#236192", "#327a6a", "#594f86"];
+    let legend = "<rect x='703' y='53' width='32' height='21' fill='url(#texture)'/>\
+                  <text x='743' y='68' font-family='sans-serif' font-size='13'>Reference area</text>";
+    let chart = |cols: usize, rows: usize| {
+        let mut arrows = String::new();
+        for y in 0..rows {
+            for x in 0..cols {
+                arrows.push_str(&format!(
+                    "<path d='M{} {}l{} {}' stroke='{}'/>\n",
+                    35 + 11 * x,
+                    47 + 8 * y,
+                    3 + (x + y) % 4,
+                    ((x / 4 + y / 6) % 7) as i64 - 3,
+                    colours[(x / 10 + y / 8) % 4]
+                ));
+            }
+        }
+        format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='865' height='480'>\
+               <rect width='865' height='480' fill='white'/><defs>{}\
+               <marker id='tip' viewBox='0 0 6 6' markerWidth='4' markerHeight='4' refX='5' \
+                 refY='3' orient='auto'><path d='M0 0L6 3L0 6Z' fill='context-stroke'/></marker>\
+               </defs><path d='M27 41V440H680' fill='none' stroke='#8599a4'/>{legend}\
+               <g fill='none' marker-end='url(#tip)'>{arrows}</g></svg>",
+            dot_texture()
+        )
+    };
+    let icons = {
+        let uses: String = (0..39)
+            .flat_map(|y| (0..64).map(move |x| (x, y)))
+            .map(|(x, y)| {
+                format!(
+                    "<use href='#icon' x='{}' y='{}' fill='{}'/>\n",
+                    24 + 12 * x,
+                    35 + 11 * y,
+                    ["#5d809e", "#236192", "#327a6a", "#594f86"][(x / 8 + y / 5) % 4]
+                )
+            })
+            .collect();
+        format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='900' height='480'>\
+               <rect width='900' height='480' fill='white'/><defs>{}\
+               <g id='icon'><rect width='9' height='9' rx='2' fill='context-fill'/>\
+                 <path d='M2 5L4 7L7 3' stroke='white' fill='none'/></g></defs>{legend}{uses}</svg>",
+            dot_texture()
+        )
+    };
+    let texture: [u8; 3] = [0xE9, 0xEF, 0xF2];
+    let marks = |list: [&str; 2]| {
+        list.map(|hex| {
+            let v = u32::from_str_radix(hex.trim_start_matches('#'), 16).unwrap();
+            [(v >> 16) as u8, (v >> 8) as u8, v as u8]
+        })
+    };
+    for (label, svg, own) in [
+        ("1,716 arrows", chart(44, 39), marks(["#4186b2", "#236192"])),
+        ("2,736 arrows", chart(57, 48), marks(["#327a6a", "#594f86"])),
+        ("2,496 icons", icons, marks(["#236192", "#327a6a"])),
+    ] {
+        let mut opts = RenderOptions::default();
+        opts.assets
+            .files
+            .insert("drawing.svg".into(), svg.into_bytes());
+        let out = render(&format!("<img src='drawing.svg'>{MARK}"), &opts).unwrap();
+        assert!(
+            out.warnings.is_empty(),
+            "{label}: must render without warnings, got {:?}",
+            out.warnings
+        );
+        assert!(image_count(&out.pdf) > 0, "{label}: expected the drawing");
+        for color in own.into_iter().chain([texture]) {
+            let px = pdf_rgb_image_pixel_count(&out.pdf, color, 8);
+            assert!(px >= 10, "{label}: expected pixels of {color:?}, got {px}");
+        }
+        assert!(fill_colors(&out.pdf).contains(&MARK_COLOR));
+    }
+}
