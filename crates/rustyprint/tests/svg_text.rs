@@ -71,6 +71,8 @@ struct PdfTextInfo {
     path_fills: usize,
     /// Embedded font descriptor names (subset fonts have a 6-letter `XXXXXX+` prefix).
     embedded_fonts: Vec<(String, bool)>,
+    /// Number of Image XObjects (`/Subtype /Image`) in the PDF.
+    image_count: usize,
 }
 
 fn inspect_pdf_text(pdf_bytes: &[u8]) -> PdfTextInfo {
@@ -362,10 +364,23 @@ fn inspect_pdf_text(pdf_bytes: &[u8]) -> PdfTextInfo {
         })
         .collect();
 
+    let image_count = pdf
+        .objects
+        .values()
+        .filter(|obj| {
+            obj.as_stream()
+                .ok()
+                .and_then(|s| s.dict.get(b"Subtype").ok())
+                .and_then(|v| v.as_name().ok())
+                == Some(b"Image")
+        })
+        .count();
+
     PdfTextInfo {
         runs,
         path_fills,
         embedded_fonts,
+        image_count,
     }
 }
 
@@ -1433,6 +1448,65 @@ fn glyph_limit_counts_produced_glyphs_for_real_and_outlined_and_expanding_fonts(
         assert_eq!(text, "AFTER", "{kind}: refused SVG must be blank");
     }
 
+    // 2b. Pixel-fallback SVG text (<filter> forces rasterisation): `max_svg_glyphs` counts
+    //     produced glyphs for both plain and expanding-GSUB text before rasterising.
+    for (kind, font_css, family_attr, text_str, fit_limit) in [
+        ("pixel-plain", String::new(), "", "Hello", 5u64),
+        (
+            "pixel-expand",
+            format!(
+                "<style>@font-face {{ font-family: 'Exp4'; src: url('{expand4_uri}') format('truetype'); }}</style>"
+            ),
+            " font-family='Exp4'",
+            "AAAA",
+            16u64,
+        ),
+    ] {
+        let svg = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='160' height='50'>\
+                <defs><filter id='f'><feGaussianBlur stdDeviation='0.5'/></filter></defs>\
+                {font_css}\
+                <g filter='url(#f)'><text x='5' y='32'{family_attr} font-size='20' fill='#000'>{text_str}</text></g>\
+             </svg>"
+        );
+        let html = format!("<!DOCTYPE html><meta charset='utf-8'><body>{svg}<p>AFTER</p></body>");
+
+        let mut opts_fit = RenderOptions::default();
+        opts_fit.limits.max_svg_glyphs = fit_limit;
+        let out_fit = render(&html, &opts_fit).expect("pixel fits");
+        assert!(
+            out_fit.warnings.is_empty(),
+            "{kind} fit: {:?}",
+            out_fit.warnings
+        );
+        assert!(
+            inspect_pdf_text(&out_fit.pdf).image_count > 0,
+            "{kind} fit: expected pixel fallback image"
+        );
+
+        let mut opts_over = RenderOptions::default();
+        opts_over.limits.max_svg_glyphs = fit_limit - 1;
+        let out_over = render(&html, &opts_over).expect("pixel over refuses cleanly");
+        assert_eq!(
+            out_over.warnings.len(),
+            1,
+            "{kind} over: {:?}",
+            out_over.warnings
+        );
+        assert!(
+            out_over.warnings[0].contains("max_svg_glyphs"),
+            "{kind} over: {:?}",
+            out_over.warnings
+        );
+        let info = inspect_pdf_text(&out_over.pdf);
+        assert_eq!(
+            info.image_count, 0,
+            "{kind} over: refused SVG must draw no image"
+        );
+        let text: String = info.runs.iter().map(|(t, ..)| t.as_str()).collect();
+        assert_eq!(text, "AFTER", "{kind} over: page marker must still draw");
+    }
+
     // 3. Hostile chained GSUB font (6 lookups × 2 = 64× expansion) rejected cleanly at font load (X6).
     let hostile_uri = data_uri("font/ttf", &build_gsub_expanding_ttf(6, 2));
     let svg = format!(
@@ -1455,4 +1529,68 @@ fn glyph_limit_counts_produced_glyphs_for_real_and_outlined_and_expanding_fonts(
         "hostile GSUB font must not be embedded: {:?}",
         info.embedded_fonts
     );
+}
+
+#[test]
+fn must_font_family_list_sizes_weights_styles_and_fill_opacity() {
+    let svg = "<svg xmlns='http://www.w3.org/2000/svg' width='260' height='140'>\
+        <text x='10' y='24' font-family='NoSuchFace, serif' font-size='12' font-weight='400' fill='#111'>Regular12</text>\
+        <text x='10' y='52' font-family='NoSuchFace, sans-serif' font-size='18' font-weight='700' fill='#003399'>Bold18</text>\
+        <text x='10' y='82' font-family='monospace' font-size='14' font-style='italic' fill='#990000'>ItalicMono</text>\
+        <text x='10' y='112' font-family='sans-serif' font-size='16' fill='#000000' fill-opacity='0.35'>Translucent</text>\
+    </svg>";
+
+    for (form, out) in [
+        ("inline", render_inline(svg, &RenderOptions::default())),
+        ("file", render_file(svg, &RenderOptions::default())),
+    ] {
+        assert!(out.warnings.is_empty(), "{form}: {:?}", out.warnings);
+        let info = inspect_pdf_text(&out.pdf);
+        assert_eq!(info.image_count, 0, "{form}: no pixel fallback");
+        assert_eq!(info.path_fills, 0, "{form}: no outlined glyphs");
+        assert_subset_fonts_embedded(&info, form);
+        assert_all_runs_visible(&info, form);
+        let joined: String = info.runs.iter().map(|(t, ..)| t.as_str()).collect();
+        assert_eq!(
+            joined, "Regular12Bold18ItalicMonoTranslucent",
+            "{form}: logical order"
+        );
+        if let Some(raw) = pdftotext_raw(&out.pdf) {
+            for word in ["Regular12", "Bold18", "ItalicMono", "Translucent"] {
+                assert!(
+                    raw.contains(word),
+                    "{form}: pdftotext missing {word}: {raw:?}"
+                );
+            }
+        }
+        // Check that `fill-opacity='0.35'` produces a lighter-than-black rasterised row while
+        // `Regular12` (opaque `#111`) renders near black.
+        if let Some((w, h, rgb)) = rasterise_pdf_96dpi(&out.pdf) {
+            let (_, top, _, bottom) = ink_bbox(w, h, &rgb).expect("ink");
+            let min_luma_in_band = |y_min: u32, y_max: u32| -> u8 {
+                let mut best = 255u8;
+                for y in y_min.min(h)..y_max.min(h) {
+                    for x in 0..w {
+                        let off = ((y * w + x) * 3) as usize;
+                        let luma = ((u16::from(rgb[off])
+                            + u16::from(rgb[off + 1])
+                            + u16::from(rgb[off + 2]))
+                            / 3) as u8;
+                        best = best.min(luma);
+                    }
+                }
+                best
+            };
+            let opaque_min = min_luma_in_band(top, top + 14);
+            let translucent_min = min_luma_in_band(bottom.saturating_sub(14), bottom + 1);
+            assert!(
+                opaque_min < 60,
+                "{form}: opaque text should be dark, got luma {opaque_min}"
+            );
+            assert!(
+                translucent_min > 120 && translucent_min < 230,
+                "{form}: fill-opacity=0.35 text should be mid-grey (~166), got luma {translucent_min}"
+            );
+        }
+    }
 }
