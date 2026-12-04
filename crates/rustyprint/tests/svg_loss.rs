@@ -1002,3 +1002,19 @@ fn style_rules_nested_in_a_style_rule_are_named() {
          ]]></style>{status}"
     )));
 }
+
+#[test]
+fn an_embedded_image_whose_data_uri_cannot_be_decoded_names_the_svg() {
+    let bad = PIXEL.replace("Tk", "Tk%25!");
+    let image = format!("<image x='20' width='5' height='5' href='data:image/png;base64,{bad}'/>");
+    let fe_image = format!(
+        "<filter id='f' x='0' y='0' width='1' height='1' primitiveUnits='objectBoundingBox'>\
+         <feImage x='0' y='0' width='1' height='1' href='data:image/png;base64,{bad}'/></filter>\
+         <rect x='30' width='5' height='5' fill='#AA2222' filter='url(#f)'/>"
+    );
+    const UNDECODED: &str =
+        "could not decode an image in an SVG: its `data:` URI could not be decoded (in ";
+    for body in [format!("{image}{image}"), fe_image] {
+        one_warning(&svg(&body), UNDECODED, ALL);
+    }
+}
