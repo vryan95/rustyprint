@@ -943,3 +943,33 @@ fn style_rules_whose_selector_the_svg_library_reads_but_never_matches_are_named(
          </style>{status}"
     )));
 }
+
+#[test]
+fn style_rules_in_print_media_queries_on_a_size_are_named() {
+    let status = "<rect class='s' x='20' width='5' height='5' fill='#AA2222'/>";
+    // Whether a query on a size holds cannot be told here, at whatever size it is.
+    for query in [
+        "print and (min-width: 100px) and (max-width: 200px)",
+        "(100px <= width <= 200px)",
+        "(orientation: landscape)",
+        "all and (max-aspect-ratio: 1/1) and (min-height: 300px)",
+        "not all and (min-resolution: 2dppx)",
+    ] {
+        one_warning(
+            &svg(&format!(
+                "<style>@media {query} {{ .s {{ fill: blue }} }}</style>{status}"
+            )),
+            STYLE_RULE,
+            ALL,
+        );
+    }
+    // Queries a media type or a feature fixed for print output excludes give none.
+    no_warning(&svg(&format!(
+        "<style>\
+         @media screen and (min-width: 100px) and (max-width: 200px) {{ .s {{ fill: blue }} }}\
+         @media (hover: hover) and (min-width: 100px) {{ .s {{ fill: blue }} }}\
+         @media (prefers-color-scheme: dark) and (max-width: 600px) {{ .s {{ fill: blue }} }}\
+         @media not print and (orientation: portrait) {{ .s {{ fill: blue }} }}\
+         </style>{status}"
+    )));
+}
