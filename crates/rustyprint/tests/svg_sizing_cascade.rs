@@ -2764,3 +2764,53 @@ fn fallback_svg_cache_hits_across_fractional_offsets_without_recharging() {
         out_one.warnings
     );
 }
+
+#[test]
+fn border_image_unsized_viewboxless_svg_slices_and_scales_like_raster() {
+    let svg = "<svg xmlns='http://www.w3.org/2000/svg'>\
+               <rect x='20' y='0' width='30' height='20' fill='#ff0000'/></svg>";
+    let data_url = data_svg_uri(svg);
+    // Expected top-strip red bounding box in a 100×100 box with `border: 10px; slice: 20`:
+    // - stretch: slice [20..80] (w=60) maps to [10..90] (w=80, sx=4/3); rect [20..50] -> [10..50]×[0..10]
+    // - repeat: tile_w = 60 * 0.5 = 30, centered over [10..90] -> tiles at [5..35], [35..65], [65..95];
+    //   rect occupies the left half [0..15] of each tile -> clipped union [10..80]×[0..10]
+    // - round: count = round(80/30) = 3, tile_w = 80/3, tiles at [10, 36.67, 63.33];
+    //   rect occupies the left half (13.33) of each tile -> union [10..76.67]×[0..10]
+    let cases: &[(&str, BBox)] = &[
+        ("stretch", BBox::from_xywh(10.0, 0.0, 40.0, 10.0)),
+        ("repeat", BBox::from_xywh(10.0, 0.0, 70.0, 10.0)),
+        ("round", BBox::from_xywh(10.0, 0.0, 66.67, 10.0)),
+    ];
+    for (source_kind, src, files) in [
+        (
+            "file",
+            "border-unsized.svg",
+            vec![("border-unsized.svg", svg.as_bytes().to_vec())],
+        ),
+        ("data", data_url.as_str(), vec![]),
+    ] {
+        for &(mode, expected) in cases {
+            let html = format!(
+                "<!doctype html><style>@page {{ size: 120px 120px; margin: 0; }} \
+                 body {{ margin: 0; }} \
+                 div {{ box-sizing: border-box; width: 100px; height: 100px; \
+                        border: 10px solid transparent; \
+                        border-image: url({src}) 20 / 10px / 0 {mode}; }}</style><div></div>"
+            );
+            let out = render_with_files(&html, &files);
+            assert!(
+                out.warnings.is_empty(),
+                "border-unsized ({source_kind}, {mode}): {:?}",
+                out.warnings
+            );
+            let red = page_geometry(&out.pdf, 1)
+                .union_fill(RED)
+                .unwrap_or_else(|| panic!("border-unsized ({source_kind}, {mode}): missing red"));
+            assert_bbox_near(
+                red,
+                expected,
+                &format!("border-unsized ({source_kind}, {mode})"),
+            );
+        }
+    }
+}
