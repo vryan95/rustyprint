@@ -34,6 +34,18 @@ export interface Limits {
   maxPages?: number
   /** Width times height of an image. Default: 100000000. */
   maxImagePixels?: number
+  /** Cumulative SVG bytes across distinct SVGs in a document. Default: 8388608 (8 MiB). */
+  maxSvgBytes?: number
+  /** Maximum nesting depth within a single SVG; capped at 256 internally. Default: 256. */
+  maxSvgDepth?: number
+  /** Cumulative XML elements across distinct SVGs in a document. Default: 100000. */
+  maxSvgElements?: number
+  /** Cumulative elements instantiated by `<use>` expansion across distinct SVGs in a document. Default: 100000. */
+  maxSvgUseElements?: number
+  /** Cumulative path segments across SVGs in a document. Default: 2000000. */
+  maxSvgPathSegments?: number
+  /** Cumulative glyphs across SVGs in a document. Default: 500000. */
+  maxSvgGlyphs?: number
   /** Pixels drawn, in all, for the svg elements that cannot be drawn as shapes; one that needs more is left blank with a warning. Default: 64000000. */
   maxSvgPixels?: number
   /** How long the render may take, or null for no deadline. Default: 60000. */
@@ -58,6 +70,8 @@ export interface RenderOptions {
   title?: string
   /** A stylesheet applied after the document's own styles. */
   stylesheet?: string
+  /** Refuse SVG features that require rasterisation, with a warning, rather than drawing them to pixels. Default: false. */
+  svgVectorOnly?: boolean
   remote?: RemoteOptions
   limits?: Limits
   /**

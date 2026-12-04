@@ -35,6 +35,7 @@ public class OptionsSchemaTests
             Limits = new RenderLimits { MaxPages = 50, Timeout = TimeSpan.FromSeconds(10) },
         },
         new() { Limits = new RenderLimits { Timeout = Timeout.InfiniteTimeSpan } },
+        new() { SvgVectorOnly = true },
     ];
 
     public static TheoryData<int> ExampleIndexes => new(Enumerable.Range(0, Examples.Length));
@@ -62,6 +63,7 @@ public class OptionsSchemaTests
             Margin = "1cm",
             Title = "Title",
             Stylesheet = "p { color: red }",
+            SvgVectorOnly = false,
             Remote = new RemoteOptions("cdn.example.com")
             {
                 AllowHttp = true,
@@ -77,6 +79,12 @@ public class OptionsSchemaTests
                 MaxDepth = 100,
                 MaxPages = 10,
                 MaxImagePixels = 1_000_000,
+                MaxSvgBytes = 1_000_000,
+                MaxSvgDepth = 64,
+                MaxSvgElements = 10_000,
+                MaxSvgUseElements = 10_000,
+                MaxSvgPathSegments = 100_000,
+                MaxSvgGlyphs = 50_000,
                 MaxSvgPixels = 1_000_000,
                 Timeout = TimeSpan.FromSeconds(30),
             },

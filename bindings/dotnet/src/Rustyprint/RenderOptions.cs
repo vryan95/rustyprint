@@ -38,6 +38,12 @@ public sealed class RenderOptions
     public string? Stylesheet { get; set; }
 
     /// <summary>
+    /// Refuse SVG features that require rasterisation, with a warning, rather than drawing them
+    /// to pixels. Default: false.
+    /// </summary>
+    public bool? SvgVectorOnly { get; set; }
+
+    /// <summary>
     /// Hosts that absolute URLs may be fetched from. Without it, nothing is fetched from the
     /// network.
     /// </summary>
@@ -80,6 +86,7 @@ public sealed class RenderOptions
             if (Margin is not null) json.WriteString("margin", Margin);
             if (Title is not null) json.WriteString("title", Title);
             if (Stylesheet is not null) json.WriteString("stylesheet", Stylesheet);
+            if (SvgVectorOnly is { } svgVectorOnly) json.WriteBoolean("svg_vector_only", svgVectorOnly);
             if (Remote is { } remote)
             {
                 json.WriteStartObject("remote");
@@ -101,6 +108,12 @@ public sealed class RenderOptions
                 if (limits.MaxDepth is { } maxDepth) json.WriteNumber("max_depth", maxDepth);
                 if (limits.MaxPages is { } maxPages) json.WriteNumber("max_pages", maxPages);
                 if (limits.MaxImagePixels is { } maxImagePixels) json.WriteNumber("max_image_pixels", maxImagePixels);
+                if (limits.MaxSvgBytes is { } maxSvgBytes) json.WriteNumber("max_svg_bytes", maxSvgBytes);
+                if (limits.MaxSvgDepth is { } maxSvgDepth) json.WriteNumber("max_svg_depth", maxSvgDepth);
+                if (limits.MaxSvgElements is { } maxSvgElements) json.WriteNumber("max_svg_elements", maxSvgElements);
+                if (limits.MaxSvgUseElements is { } maxSvgUseElements) json.WriteNumber("max_svg_use_elements", maxSvgUseElements);
+                if (limits.MaxSvgPathSegments is { } maxSvgPathSegments) json.WriteNumber("max_svg_path_segments", maxSvgPathSegments);
+                if (limits.MaxSvgGlyphs is { } maxSvgGlyphs) json.WriteNumber("max_svg_glyphs", maxSvgGlyphs);
                 if (limits.MaxSvgPixels is { } maxSvgPixels) json.WriteNumber("max_svg_pixels", maxSvgPixels);
                 if (limits.Timeout is { } timeout) WriteMilliseconds(json, "timeout_ms", timeout);
                 json.WriteEndObject();
@@ -228,6 +241,24 @@ public sealed class RenderLimits
     /// Default: 100000000.
     /// </summary>
     public long? MaxImagePixels { get; set; }
+
+    /// <summary>Cumulative SVG bytes across distinct SVGs in a document. Default: 8388608 (8 MiB).</summary>
+    public long? MaxSvgBytes { get; set; }
+
+    /// <summary>Maximum nesting depth within a single SVG; capped at 256 internally. Default: 256.</summary>
+    public int? MaxSvgDepth { get; set; }
+
+    /// <summary>Cumulative XML elements across distinct SVGs in a document. Default: 100000.</summary>
+    public long? MaxSvgElements { get; set; }
+
+    /// <summary>Cumulative elements instantiated by <c>&lt;use&gt;</c> expansion across distinct SVGs in a document. Default: 100000.</summary>
+    public long? MaxSvgUseElements { get; set; }
+
+    /// <summary>Cumulative path segments across SVGs in a document. Default: 2000000.</summary>
+    public long? MaxSvgPathSegments { get; set; }
+
+    /// <summary>Cumulative glyphs across SVGs in a document. Default: 500000.</summary>
+    public long? MaxSvgGlyphs { get; set; }
 
     /// <summary>
     /// Pixels drawn, in all, for the svg elements and SVG image files that cannot be drawn as
