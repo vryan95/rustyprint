@@ -569,11 +569,23 @@ struct Warning {
     text: String,
     /// That SVG: the warning is reported once it is painted.
     until: Option<crate::svg::Hold>,
+    /// For an SVG file, the warning, which names the URL the file was first painted at, as
+    /// one file at several URLs shares one preparation.
+    of_file: Option<SvgWarning>,
 }
 
 impl Warning {
     fn reported(&self) -> bool {
         self.until.as_ref().is_none_or(crate::svg::Hold::shown)
+    }
+
+    /// Its text, naming the URL the SVG file it is about was first painted at.
+    fn text(&self) -> String {
+        let painted = self.until.as_ref().and_then(crate::svg::Hold::painted_at);
+        match (&self.of_file, painted) {
+            (Some(warning), Some(url)) => warning.text_in(Source::File(&url)),
+            (Some(_), None) | (None, Some(_) | None) => self.text.clone(),
+        }
     }
 }
 
@@ -1237,6 +1249,7 @@ impl<'a> Images<'a> {
             warnings.push(Warning {
                 text: message,
                 until: None,
+                of_file: None,
             });
         }
     }
@@ -1254,9 +1267,14 @@ impl<'a> Images<'a> {
         if !warnings.iter().any(|known| {
             known.text == message && known.until.as_ref().is_none_or(|until| until.same(&hold))
         }) {
+            let of_file = match source {
+                Source::File(_) => Some(warning.clone()),
+                Source::Element => None,
+            };
             warnings.push(Warning {
                 text: message,
                 until: Some(hold),
+                of_file,
             });
         }
     }
@@ -1279,7 +1297,7 @@ impl<'a> Images<'a> {
         for text in reported
             .iter()
             .filter(|warning| warning.reported())
-            .map(|warning| warning.text.clone())
+            .map(Warning::text)
             .chain(refusals)
         {
             if !warnings.contains(&text) {

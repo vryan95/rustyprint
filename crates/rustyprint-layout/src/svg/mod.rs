@@ -31,7 +31,7 @@ pub(crate) use sniff::{
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use resvg::{tiny_skia, usvg};
 use rustyprint_css::ComputedValues;
@@ -824,6 +824,9 @@ pub struct SvgPicture {
     element: bool,
     /// The URL of the SVG file it is the picture of, for warnings about drawing it.
     url: Option<Arc<str>>,
+    /// The URL the content was first painted at, shared by the pictures of one SVG file at
+    /// several URLs: the one its warnings name.
+    painted_at: Arc<OnceLock<Arc<str>>>,
 }
 
 #[derive(Debug)]
@@ -857,7 +860,7 @@ enum Content {
 /// in the document. One drawn as shapes is painted once it is placed on a page; one drawn
 /// to pixels once it is drawn.
 #[derive(Clone)]
-pub(crate) struct Hold(Arc<Content>);
+pub(crate) struct Hold(Arc<Content>, Arc<OnceLock<Arc<str>>>);
 
 impl Hold {
     /// Whether the SVG has been painted.
@@ -869,6 +872,11 @@ impl Hold {
             } => first_paint_charged.load(Ordering::Acquire),
             Content::Pixels { charge, .. } => charge.drawn(),
         }
+    }
+
+    /// The URL of the SVG file it was first painted at, if it is a file and was painted.
+    pub(crate) fn painted_at(&self) -> Option<Arc<str>> {
+        self.1.get().cloned()
     }
 
     /// Whether it is the hold of the same SVG content.
@@ -990,6 +998,7 @@ impl SvgPicture {
                 content: Arc::new(content),
                 element: true,
                 url: None,
+                painted_at: Arc::new(OnceLock::new()),
             },
             usage,
             warnings,
@@ -998,7 +1007,7 @@ impl SvgPicture {
 
     /// What the warnings about what the picture holds wait on: its being painted.
     pub(crate) fn hold(&self) -> Hold {
-        Hold(self.content.clone())
+        Hold(self.content.clone(), self.painted_at.clone())
     }
 
     /// The preparation charges of a picture drawn to pixels; `None` for a picture drawn as
@@ -1029,6 +1038,7 @@ impl SvgPicture {
             content: self.content.clone(),
             element: self.element,
             url: Some(Arc::from(url)),
+            painted_at: self.painted_at.clone(),
         }
     }
 
@@ -1046,6 +1056,14 @@ impl SvgPicture {
     /// Whether the picture has a shape and no size of its own: a `viewBox` alone.
     pub fn shape_only(&self) -> bool {
         self.shape_only
+    }
+
+    /// Notes, the first time an SVG file is painted, the URL it is painted at.
+    fn note_painted(&self) {
+        if let Some(url) = &self.url {
+            // Set once: the first URL painted is the one named.
+            let _ = self.painted_at.set(url.clone());
+        }
     }
 
     /// Paints the picture in `rect`, the box of its element, which clips it.
@@ -1092,6 +1110,7 @@ impl SvgPicture {
                 items.extend(drawing.iter().cloned());
                 items.push(DisplayItem::PopClip);
                 items.push(DisplayItem::PopClip);
+                self.note_painted();
             }
             Content::Pixels { .. } => {
                 if let Some(image) = self.pixels(rect, placed) {
@@ -1104,6 +1123,7 @@ impl SvgPicture {
                     };
                     if item.is_drawable() {
                         items.push(item);
+                        self.note_painted();
                     }
                 }
             }
