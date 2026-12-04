@@ -590,6 +590,7 @@ fn must_all_seven_dominant_baselines_match_outlines() {
         "text-before-edge",
         "text-after-edge",
     ];
+    let mut ys_by_mode: HashMap<(&str, &str), f32> = HashMap::new();
     for baseline in baselines {
         let real_svg = format!(
             "<svg xmlns='http://www.w3.org/2000/svg' width='160' height='80'>\
@@ -628,6 +629,7 @@ fn must_all_seven_dominant_baselines_match_outlines() {
             assert_all_runs_visible(&info, baseline);
             assert_subset_fonts_embedded(&info, baseline);
             assert_eq!(info.runs[0].0, "Hg", "{baseline}/{mode}");
+            ys_by_mode.insert((baseline, mode), info.runs[0].2);
 
             if let (Some((w1, h1, rgb1)), Some((w2, h2, rgb2))) = (
                 rasterise_pdf_96dpi(&out_real.pdf),
@@ -643,6 +645,46 @@ fn must_all_seven_dominant_baselines_match_outlines() {
                 );
             }
         }
+    }
+    // Verify file and inline produce the same baseline shift and every non-auto baseline
+    // moves in the right direction relative to `alphabetic` (PDF y increases upward).
+    for mode in ["file", "inline"] {
+        let y_alpha = ys_by_mode[&("alphabetic", mode)];
+        let y_auto = ys_by_mode[&("auto", mode)];
+        let y_mid = ys_by_mode[&("middle", mode)];
+        let y_central = ys_by_mode[&("central", mode)];
+        let y_hanging = ys_by_mode[&("hanging", mode)];
+        let y_before = ys_by_mode[&("text-before-edge", mode)];
+        let y_after = ys_by_mode[&("text-after-edge", mode)];
+        assert!((y_auto - y_alpha).abs() < 0.1, "{mode}: auto vs alphabetic");
+        assert!(
+            y_after > y_alpha + 2.0,
+            "{mode}: text-after-edge ({y_after}) must sit above alphabetic ({y_alpha})"
+        );
+        assert!(
+            y_mid < y_alpha - 2.0,
+            "{mode}: middle ({y_mid}) must sit below alphabetic ({y_alpha})"
+        );
+        assert!(
+            y_central < y_mid - 1.0,
+            "{mode}: central ({y_central}) must sit below middle ({y_mid})"
+        );
+        assert!(
+            y_hanging < y_central - 2.0,
+            "{mode}: hanging ({y_hanging}) must sit below central ({y_central})"
+        );
+        assert!(
+            y_before < y_hanging - 1.0,
+            "{mode}: text-before-edge ({y_before}) must sit below hanging ({y_hanging})"
+        );
+    }
+    for baseline in baselines {
+        let yf = ys_by_mode[&(baseline, "file")];
+        let yi = ys_by_mode[&(baseline, "inline")];
+        assert!(
+            (yf - yi).abs() < 0.25,
+            "{baseline}: file y ({yf}) vs inline y ({yi}) diverged"
+        );
     }
 }
 

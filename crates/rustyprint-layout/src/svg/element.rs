@@ -55,7 +55,10 @@ const PROPERTIES: &[(LonghandId, Serializer)] = &[
     (LonghandId::Direction, Serializer::Css),
     (LonghandId::UnicodeBidi, Serializer::Css),
     (LonghandId::TextAnchor, Serializer::Css),
-    (LonghandId::DominantBaseline, Serializer::Css),
+    (
+        LonghandId::DominantBaseline,
+        Serializer::Svg(dominant_baseline),
+    ),
     (LonghandId::ShapeRendering, Serializer::Css),
     (LonghandId::Opacity, Serializer::Svg(opacity)),
     (LonghandId::MixBlendMode, Serializer::Css),
@@ -632,6 +635,22 @@ fn overflow(style: &ComputedValues) -> Option<String> {
     let visible = matches!(style.overflow_x, Overflow::Visible)
         && matches!(style.overflow_y, Overflow::Visible);
     Some(if visible { "visible" } else { "hidden" }.to_owned())
+}
+
+fn dominant_baseline(style: &ComputedValues) -> Option<String> {
+    use rustyprint_css::properties::types::DominantBaseline as Baseline;
+    let value = match style.dominant_baseline {
+        Baseline::Auto => "auto",
+        Baseline::Alphabetic => "alphabetic",
+        Baseline::Ideographic => "ideographic",
+        Baseline::Middle => "middle",
+        Baseline::Central => "central",
+        Baseline::Mathematical => "mathematical",
+        Baseline::Hanging => "hanging",
+        Baseline::TextTop | Baseline::TextBeforeEdge => "text-before-edge",
+        Baseline::TextBottom | Baseline::TextAfterEdge => "text-after-edge",
+    };
+    Some(value.to_owned())
 }
 
 fn font_size(style: &ComputedValues) -> Option<String> {

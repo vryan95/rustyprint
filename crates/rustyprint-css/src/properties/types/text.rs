@@ -537,6 +537,7 @@ keywords!(BaselineSource { Auto = "auto", First = "first", Last = "last" });
 keywords!(DominantBaseline {
     Auto = "auto",
     TextBottom = "text-bottom",
+    TextAfterEdge = "text-after-edge",
     Alphabetic = "alphabetic",
     Ideographic = "ideographic",
     Middle = "middle",
@@ -544,6 +545,7 @@ keywords!(DominantBaseline {
     Mathematical = "mathematical",
     Hanging = "hanging",
     TextTop = "text-top",
+    TextBeforeEdge = "text-before-edge",
 });
 
 /// `baseline-shift`.
