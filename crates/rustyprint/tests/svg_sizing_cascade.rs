@@ -3182,3 +3182,47 @@ fn unsized_viewboxless_external_svg_resolves_percentages_against_concrete_viewpo
         out.warnings
     );
 }
+
+#[test]
+fn inline_svg_invalid_or_huge_size_attr_overridden_by_css_draws_without_warning() {
+    for (label, svg) in [
+        (
+            "negative width overridden",
+            r#"<svg width="-1" height="40" style="width:80px"><rect width="100%" height="100%" fill="red"/></svg>"#,
+        ),
+        (
+            "unreadable width overridden",
+            r#"<svg width="bogus" height="40" style="width:80px"><rect width="100%" height="100%" fill="red"/></svg>"#,
+        ),
+        (
+            "huge width overridden",
+            r#"<svg width="1e30" height="40" style="width:80px"><rect width="100%" height="100%" fill="red"/></svg>"#,
+        ),
+        (
+            "negative height overridden",
+            r#"<svg width="80" height="-1" style="height:40px"><rect width="100%" height="100%" fill="red"/></svg>"#,
+        ),
+    ] {
+        let html = page(svg);
+        let out = render(&html, &RenderOptions::default()).expect("render succeeds");
+        assert!(out.warnings.is_empty(), "{label}: {:?}", out.warnings);
+        let red = page_geometry(&out.pdf, 1)
+            .union_fill(RED)
+            .unwrap_or_else(|| panic!("{label}: must paint red"));
+        assert_bbox_near(red, BBox::from_xywh(0.0, 0.0, 80.0, 40.0), label);
+    }
+
+    // Control: when no CSS declaration overrides the invalid attribute, keep the warning and blank.
+    let unoverridden =
+        page(r#"<svg width="-1" height="40"><rect width="100%" height="100%" fill="red"/></svg>"#);
+    let out = render(&unoverridden, &RenderOptions::default()).expect("render succeeds");
+    assert!(
+        out.warnings.iter().any(|w| w.contains("could not be read")),
+        "unoverridden negative width must still warn: {:?}",
+        out.warnings
+    );
+    assert!(
+        page_geometry(&out.pdf, 1).union_fill(RED).is_none(),
+        "unoverridden negative width must stay blank"
+    );
+}
