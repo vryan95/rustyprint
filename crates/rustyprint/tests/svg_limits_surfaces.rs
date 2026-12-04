@@ -38,6 +38,23 @@ fn count_color(pdf: &[u8], color: [u8; 3]) -> usize {
     fill_colors(pdf).into_iter().filter(|&c| c == color).count()
 }
 
+/// How many times the pages draw an XObject, as images are drawn.
+fn image_draws(pdf: &[u8]) -> usize {
+    let doc = lopdf::Document::load_mem(pdf).expect("valid PDF");
+    doc.get_pages()
+        .values()
+        .map(|page| {
+            let content = doc.get_page_content(*page);
+            lopdf::content::Content::decode(&content)
+                .expect("operations")
+                .operations
+                .iter()
+                .filter(|operation| operation.operator == "Do")
+                .count()
+        })
+        .sum()
+}
+
 fn page_text(pdf: &[u8]) -> String {
     let doc = lopdf::Document::load_mem(pdf).expect("valid PDF");
     let pages: Vec<u32> = doc.get_pages().keys().copied().collect();
@@ -899,6 +916,37 @@ fn raster_svg_route_deduplicates_bytes_and_honours_svg_vector_only() {
     let ok = render(&html, &opts).unwrap();
     assert!(ok.warnings.is_empty(), "{:?}", ok.warnings);
     assert_eq!(count_color(&ok.pdf, MARK_COLOR), 1);
+    // Both aliases paint, each as often as one alone does.
+    let one = render(
+        "<div style=\"width:20px;height:20px;background-image:url('f1.svg#xywh=0,0,10,10')\"></div>",
+        &opts,
+    )
+    .unwrap();
+    assert!(one.warnings.is_empty(), "{:?}", one.warnings);
+    let single = image_draws(&one.pdf);
+    assert!(single >= 1, "one alias paints");
+    assert_eq!(image_draws(&ok.pdf), 2 * single, "both aliases paint");
+    assert!(image_count(&ok.pdf) >= 1);
+    // The byte allowance admits one preparation only: other bytes of the same length under a
+    // third URL are refused, naming the limit, while both aliases still paint.
+    opts.assets
+        .files
+        .insert("f3.svg".into(), svg_of_exact_bytes("#20A030", 160, "frg2"));
+    let third = render(
+        &format!(
+            "{html}<div style=\"width:20px;height:20px;\
+             background-image:url('f3.svg#xywh=0,0,10,10')\"></div>"
+        ),
+        &opts,
+    )
+    .unwrap();
+    assert_eq!(third.warnings.len(), 1, "{:?}", third.warnings);
+    assert!(
+        third.warnings[0].contains("max_svg_bytes"),
+        "{:?}",
+        third.warnings
+    );
+    assert_eq!(image_draws(&third.pdf), 2 * single);
 
     // Under `svg_vector_only`, direct SVG rasterisation is refused with 1 warning and 0 images.
     opts.svg_vector_only = true;
