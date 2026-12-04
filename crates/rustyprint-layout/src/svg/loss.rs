@@ -908,9 +908,7 @@ impl<'s, 'a, 'input> Scan<'s, 'a, 'input> {
         if matches!(tag, "image" | "feImage")
             && refs::usvg_attr(node, "href").is_some_and(|href| undecodable(href.value()))
         {
-            self.warn(SvgWarning::InvalidImage {
-                reason: "its `data:` URI could not be decoded".into(),
-            });
+            self.warn(SvgWarning::DataUriNotDecoded);
         }
         if tag.starts_with("fe") {
             for input in ["in", "in2"] {

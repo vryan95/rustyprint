@@ -290,6 +290,9 @@ pub(crate) enum SvgWarning {
     FilterInputNotDrawn,
     /// An image the SVG holds is in a format the SVG library does not draw, such as BMP.
     ImageFormatNotDrawn,
+    /// An `<image>` or `<feImage>` that is drawn names a `data:` URI whose content cannot be
+    /// decoded, so the SVG library leaves it out.
+    DataUriNotDecoded,
     /// A style rule in the SVG's style sheets that applies to a static print rendering, or
     /// may, was not applied: one inside an at-rule such as `@media print`, or one whose
     /// selector the SVG library's CSS reader cannot read, both of which it skips, or whose
@@ -336,6 +339,7 @@ impl SvgWarning {
             | Self::UnreadableValue
             | Self::FilterInputNotDrawn
             | Self::ImageFormatNotDrawn
+            | Self::DataUriNotDecoded
             | Self::StyleRuleIgnored => false,
         }
     }
@@ -353,6 +357,7 @@ impl SvgWarning {
             | Self::UnreadableValue
             | Self::FilterInputNotDrawn
             | Self::ImageFormatNotDrawn
+            | Self::DataUriNotDecoded
             | Self::StyleRuleIgnored => true,
             Self::TooManyShapes
             | Self::PixelsUsedUp { .. }
@@ -499,6 +504,9 @@ impl fmt::Display for SvgWarning {
             Self::ImageFormatNotDrawn => f.write_str(
                 "an image in an SVG is in a format that is not drawn in SVG images (only PNG, \
                  JPEG, GIF and WebP are), and was left out",
+            ),
+            Self::DataUriNotDecoded => f.write_str(
+                "could not decode an image in an SVG: its `data:` URI could not be decoded",
             ),
             Self::StyleRuleIgnored => f.write_str(
                 "a style rule in an SVG was not applied, so what it styles was not drawn as \
