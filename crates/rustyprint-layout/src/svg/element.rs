@@ -9,7 +9,9 @@
 use std::sync::Arc;
 
 use rustyprint_css::cascade::Styles;
-use rustyprint_css::properties::types::{Display, FontStyle, Overflow, Paint};
+use rustyprint_css::properties::types::{
+    ClipPath, Display, FilterFunction, FontStyle, ImageValue, Overflow, Paint,
+};
 use rustyprint_css::properties::{ComputedValues, LonghandId};
 use rustyprint_css::values::{AbsoluteColor, Color, ColorContext};
 use rustyprint_dom::{Document, Element, NodeData, NodeId, local_name, ns};
@@ -209,13 +211,21 @@ impl Writer<'_> {
                     continue;
                 }
                 if local == "style" {
-                    // The outermost element's other declarations are for its box.
-                    if parent.is_some() {
-                        declarations = rustyprint_css::svg_urls::strip_style_declarations(
+                    declarations = if parent.is_none() {
+                        if let Some(root_style) = &style {
+                            rustyprint_css::svg_urls::strip_style_declarations(
+                                &attribute.value,
+                                &|name| !is_root_svg_style_prop(name, root_style),
+                            )
+                        } else {
+                            String::new()
+                        }
+                    } else {
+                        rustyprint_css::svg_urls::strip_style_declarations(
                             &attribute.value,
                             &is_carried,
-                        );
-                    }
+                        )
+                    };
                     continue;
                 }
             }
@@ -436,10 +446,52 @@ const USVG_UNCARRIED_STYLE_PROPS: &[&str] = &[
     "writing-mode",
 ];
 
+/// Whether the lowercased property `name` is an uncarried SVG presentation property that
+/// `usvg` reads from CSS (disjoint from [`is_carried`]).
+pub(crate) fn is_usvg_uncarried_style_prop(name: &str) -> bool {
+    USVG_UNCARRIED_STYLE_PROPS.contains(&name)
+}
+
 /// Whether the lowercased property `name` is understood by `usvg` inside a `style="..."`
 /// attribute (either carried by our host cascade or an uncarried `usvg` presentation property).
 pub(crate) fn is_usvg_style_prop(name: &str) -> bool {
-    is_carried(name) || USVG_UNCARRIED_STYLE_PROPS.contains(&name)
+    is_carried(name) || is_usvg_uncarried_style_prop(name)
+}
+
+/// Whether the lowercased property `name` on the root inline `<svg>`'s `style="..."` attribute
+/// should be kept for `usvg` because it is an uncarried SVG presentation property that the HTML
+/// box itself does not implement (for example `clip-path: url(#c)` or `filter: url(#f)`).
+fn is_root_svg_style_prop(name: &str, style: &ComputedValues) -> bool {
+    if !is_usvg_uncarried_style_prop(name) {
+        return false;
+    }
+    match name {
+        // The HTML box itself paints its background, isolation group and CSS transforms.
+        "background-color" | "isolation" | "transform" | "transform-origin" => false,
+        // The HTML box clips basic shapes (`ClipPath::Shape`), but leaves `url(#id)` to `usvg`.
+        "clip-path" => !matches!(style.clip_path, ClipPath::Shape { .. }),
+        // The HTML box applies CSS filter functions, but leaves `url(#id)` filters to `usvg`.
+        "filter" => {
+            style.filter.is_empty()
+                || style
+                    .filter
+                    .iter()
+                    .any(|f| matches!(f, FilterFunction::Url(_)))
+        }
+        // The HTML box applies image/gradient masks, but leaves `#id` SVG `<mask>` refs to `usvg`.
+        "mask" => !style.mask_image.iter().any(|img| match img {
+            ImageValue::None => false,
+            ImageValue::Url(u) => !u.starts_with('#'),
+            ImageValue::Gradient(_)
+            | ImageValue::SpecifiedGradient(_)
+            | ImageValue::Image(_)
+            | ImageValue::ImageSet(_)
+            | ImageValue::CrossFade(_)
+            | ImageValue::Element(_)
+            | ImageValue::Paint(_) => true,
+        }),
+        _ => true,
+    }
 }
 
 /// The computed value of the property `id`, written by `serializer`, or `None` for one

@@ -795,8 +795,10 @@ fn strip_carried_style_declarations(text: &str, xml: &usvg::roxmltree::Document)
             .filter(usvg::roxmltree::Node::is_text)
             .filter_map(|c| c.text())
             .collect();
-        let stripped =
-            rustyprint_css::svg_urls::strip_stylesheet_declarations(&css, &element::is_carried);
+        let stripped = rustyprint_css::svg_urls::filter_stylesheet_declarations(
+            &css,
+            &element::is_usvg_uncarried_style_prop,
+        );
         if stripped != css {
             let mut escaped = String::with_capacity(stripped.len());
             element::escape_text(&mut escaped, &stripped);

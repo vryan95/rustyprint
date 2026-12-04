@@ -1051,7 +1051,31 @@ pub fn strip_stylesheet_declarations(css: &str, drop_prop: &dyn Fn(&str) -> bool
     let mut parser = Parser::new(css);
     let mut out = String::with_capacity(css.len());
     let mut steps = 0usize;
-    strip_sheet(&mut parser, drop_prop, 0, &mut steps, &mut out);
+    strip_sheet(
+        &mut parser,
+        DeclFilter::Drop(drop_prop),
+        0,
+        &mut steps,
+        &mut out,
+    );
+    out
+}
+
+/// Filters declarations inside style rule blocks (and nested rules / applied grouping at-rules)
+/// of `css` through [`filter_style_declarations`] with `keep_prop`, keeping only declarations
+/// the SVG library's declaration reader can read in full so leading custom or unknown properties
+/// cannot hide following declarations.
+pub fn filter_stylesheet_declarations(css: &str, keep_prop: &dyn Fn(&str) -> bool) -> String {
+    let mut parser = Parser::new(css);
+    let mut out = String::with_capacity(css.len());
+    let mut steps = 0usize;
+    strip_sheet(
+        &mut parser,
+        DeclFilter::Keep(keep_prop),
+        0,
+        &mut steps,
+        &mut out,
+    );
     out
 }
 
@@ -1061,7 +1085,13 @@ pub fn strip_style_declarations(css: &str, drop_prop: &dyn Fn(&str) -> bool) -> 
     let mut parser = Parser::new(css);
     let mut out = String::with_capacity(css.len());
     let mut steps = 0usize;
-    strip_decl_list(&mut parser, drop_prop, 0, &mut steps, &mut out);
+    strip_decl_list(
+        &mut parser,
+        DeclFilter::Drop(drop_prop),
+        0,
+        &mut steps,
+        &mut out,
+    );
     out
 }
 
@@ -1325,9 +1355,15 @@ fn is_applied_grouping_at_rule(name: &str) -> bool {
         || name.eq_ignore_ascii_case("scope")
 }
 
+#[derive(Clone, Copy)]
+enum DeclFilter<'a> {
+    Drop(&'a dyn Fn(&str) -> bool),
+    Keep(&'a dyn Fn(&str) -> bool),
+}
+
 fn strip_sheet(
     parser: &mut Parser<'_>,
-    drop_prop: &dyn Fn(&str) -> bool,
+    filter: DeclFilter<'_>,
     depth: usize,
     steps: &mut usize,
     out: &mut String,
@@ -1361,7 +1397,7 @@ fn strip_sheet(
                 Some(AtRuleKind::NestedRules) => {
                     out.push_str(parser.slice_from(seg_start));
                     let _ = parser.parse_nested_block(|nested| {
-                        strip_sheet(nested, drop_prop, depth + 1, steps, out);
+                        strip_sheet(nested, filter, depth + 1, steps, out);
                         Ok::<(), cssparser::ParseError<()>>(())
                     });
                     out.push('}');
@@ -1370,7 +1406,7 @@ fn strip_sheet(
                 None => {
                     out.push_str(parser.slice_from(seg_start));
                     let _ = parser.parse_nested_block(|nested| {
-                        strip_decl_list(nested, drop_prop, depth + 1, steps, out);
+                        strip_decl_list(nested, filter, depth + 1, steps, out);
                         Ok::<(), cssparser::ParseError<()>>(())
                     });
                     out.push('}');
@@ -1412,7 +1448,7 @@ fn strip_sheet(
 
 fn strip_decl_list(
     parser: &mut Parser<'_>,
-    drop_prop: &dyn Fn(&str) -> bool,
+    filter: DeclFilter<'_>,
     depth: usize,
     steps: &mut usize,
     out: &mut String,
@@ -1470,7 +1506,7 @@ fn strip_decl_list(
                     let recurse = matches!(nested_at_rule, None | Some(AtRuleKind::NestedRules));
                     let _ = parser.parse_nested_block(|nested| {
                         if recurse {
-                            strip_decl_list(nested, drop_prop, depth + 1, steps, out);
+                            strip_decl_list(nested, filter, depth + 1, steps, out);
                         } else {
                             let start = nested.position();
                             while nested.next_including_whitespace_and_comments().is_ok() {}
@@ -1521,9 +1557,18 @@ fn strip_decl_list(
             break;
         }
         if !handled_block {
-            let drop = seen_colon && prop.as_deref().is_some_and(drop_prop);
-            if !drop {
-                out.push_str(parser.slice_from(decl_start));
+            match filter {
+                DeclFilter::Drop(drop_prop) => {
+                    let drop = seen_colon && prop.as_deref().is_some_and(drop_prop);
+                    if !drop {
+                        out.push_str(parser.slice_from(decl_start));
+                    }
+                }
+                DeclFilter::Keep(keep_prop) => {
+                    let filtered =
+                        filter_style_declarations(parser.slice_from(decl_start), keep_prop);
+                    out.push_str(&filtered);
+                }
             }
         }
         if !ended_by_semi && parser.is_exhausted() {
@@ -1925,5 +1970,12 @@ mod tests {
             filtered, "clip-path:url(#c) !important;vector-effect:non-scaling-stroke;",
             "uppercase !IMPORTANT must normalize to lowercase and backslash-escaped tokens must drop"
         );
+    }
+
+    #[test]
+    fn filter_stylesheet_declarations_drops_custom_and_carried_props_keeping_usvg_decls() {
+        let css = ".panel { --ink: red; -webkit-foo: 1; clip-path: url(#c); fill: var(--ink); }";
+        let filtered = filter_stylesheet_declarations(css, &|name| name == "clip-path");
+        assert_eq!(filtered, ".panel {clip-path:url(#c);}");
     }
 }
