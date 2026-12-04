@@ -521,9 +521,9 @@ pub(crate) enum FilePicture {
 /// viewport `(width_bits, height_bits)` when converted without a `viewBox`.
 type SvgElementKey = (String, Option<(u32, u32)>);
 
-/// Cache key for unsized, viewBox-less external/`data:` SVG files: exact file bytes plus
-/// normalized `(width, height)` bits of the concrete CSS viewport.
-type SvgFileViewportKey = (Vec<u8>, (u32, u32));
+/// Cache key for unsized, viewBox-less external/`data:` SVG files: interned source identity
+/// plus normalized `(width, height)` bits of the concrete CSS viewport.
+type SvgFileViewportKey = (usize, (u32, u32));
 
 /// Loads and decodes the images a document refers to, each once.
 pub struct Images<'a> {
@@ -547,8 +547,13 @@ pub struct Images<'a> {
     /// The pictures of SVG files by their exact bytes: the same file at two URLs is one
     /// picture, with no hash-collision risk. Total key bytes are bounded by `max_svg_bytes`.
     svg_file_pictures: RefCell<HashMap<Vec<u8>, Arc<SvgPicture>>>,
-    /// Unsized, viewBox-less SVG file pictures keyed by `(file bytes, viewport size bits)` so
-    /// each concrete CSS viewport size is converted and charged once.
+    /// Guarded unsized, viewBox-less SVG files by their exact bytes: identical bytes under
+    /// different URLs share one deferred picture and source identity so aliases hit the
+    /// viewport cache without duplicating bytes or re-charging the first conversion.
+    svg_deferred_files: RefCell<HashMap<Arc<[u8]>, Arc<SvgPicture>>>,
+    /// Unsized, viewBox-less SVG file pictures keyed by `(source_id, viewport size bits)` so
+    /// each concrete CSS viewport size is converted and charged once without storing extra
+    /// copies of the source bytes for refused sizes.
     svg_file_viewports: RefCell<HashMap<SvgFileViewportKey, Option<Arc<SvgPicture>>>>,
     /// Rasterised SVG images (e.g. CSS media fragments) by their exact bytes: identical SVG
     /// bytes under different URLs reuse one decoded raster without re-charging budgets.
@@ -645,6 +650,7 @@ impl<'a> Images<'a> {
             svg_raster_urls: RefCell::new(HashMap::new()),
             svg_file_urls: RefCell::new(HashMap::new()),
             svg_file_pictures: RefCell::new(HashMap::new()),
+            svg_deferred_files: RefCell::new(HashMap::new()),
             svg_file_viewports: RefCell::new(HashMap::new()),
             svg_raster_images: RefCell::new(HashMap::new()),
             svgs: RefCell::new(HashMap::new()),
@@ -816,6 +822,13 @@ impl<'a> Images<'a> {
                             .insert(url.to_owned(), svg.clone());
                         return Some(FilePicture::Svg(svg));
                     }
+                    if let Some(svg) = self.svg_deferred_files.borrow().get(bytes.as_slice()) {
+                        let svg = Arc::new(svg.at_url(url));
+                        self.svg_file_urls
+                            .borrow_mut()
+                            .insert(url.to_owned(), svg.clone());
+                        return Some(FilePicture::Svg(svg));
+                    }
                     let remaining = self.svg_budget.remaining();
                     let configured = self.svg_budget.configured();
                     match crate::svg::classify_candidate(&bytes, &remaining) {
@@ -838,11 +851,19 @@ impl<'a> Images<'a> {
                                     self.cache.borrow_mut().insert(url.to_owned(), None);
                                     return None;
                                 }
+                                let shared: Arc<[u8]> = Arc::from(bytes);
+                                let source_id = self.svg_deferred_files.borrow().len();
                                 let svg = Arc::new(SvgPicture::deferred_file(
-                                    bytes,
+                                    source_id,
+                                    shared.clone(),
                                     url,
                                     sizing.intrinsic,
                                 ));
+                                self.max_cached_file_bytes
+                                    .set(self.max_cached_file_bytes.get().max(shared.len()));
+                                self.svg_deferred_files
+                                    .borrow_mut()
+                                    .insert(shared, svg.clone());
                                 self.svg_file_urls
                                     .borrow_mut()
                                     .insert(url.to_owned(), svg.clone());
@@ -876,17 +897,18 @@ impl<'a> Images<'a> {
         }
     }
 
-    /// Converts an unsized, viewBox-less SVG file `bytes` (loaded from `url`) against its
-    /// concrete CSS viewport `viewport`, caching by `(bytes, viewport)` so the same viewport
-    /// size is converted and charged once.
+    /// Converts an unsized, viewBox-less SVG file `bytes` (interned as `source_id`, loaded
+    /// from `url`) against its concrete CSS viewport `viewport`, caching by `(source_id,
+    /// viewport)` so identical bytes at the same viewport size are converted and charged once.
     pub(crate) fn svg_file_in_viewport(
         &self,
         url: &str,
+        source_id: usize,
         bytes: &[u8],
         viewport: (f32, f32),
     ) -> Option<Arc<SvgPicture>> {
         let key = (
-            bytes.to_vec(),
+            source_id,
             ((viewport.0 + 0.0).to_bits(), (viewport.1 + 0.0).to_bits()),
         );
         if let Some(cached) = self.svg_file_viewports.borrow().get(&key) {

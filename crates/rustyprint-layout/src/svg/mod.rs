@@ -1127,7 +1127,7 @@ enum Content {
     },
     /// An external or `data:` SVG file without a `viewBox` or complete natural size whose `usvg`
     /// conversion waits until CSS establishes its concrete viewport `(width, height)`.
-    DeferredFile { bytes: Arc<[u8]> },
+    DeferredFile { id: usize, bytes: Arc<[u8]> },
 }
 
 /// What the warnings about what an SVG holds wait on: its content being painted somewhere
@@ -1331,25 +1331,28 @@ impl SvgPicture {
 
     /// An external or `data:` SVG file without a `viewBox` or complete natural size, deferred
     /// until CSS establishes its concrete source viewport.
-    pub(crate) fn deferred_file(bytes: Vec<u8>, url: &str, intrinsic: IntrinsicSize) -> Self {
+    pub(crate) fn deferred_file(
+        id: usize,
+        bytes: Arc<[u8]>,
+        url: &str,
+        intrinsic: IntrinsicSize,
+    ) -> Self {
         Self {
             intrinsic,
             content_space: ContentSpace::Unscaled,
             fit: None,
-            content: Arc::new(Content::DeferredFile {
-                bytes: Arc::from(bytes),
-            }),
+            content: Arc::new(Content::DeferredFile { id, bytes }),
             element: false,
             url: Some(Arc::from(url)),
             painted_at: Arc::new(OnceLock::new()),
         }
     }
 
-    /// If this picture is a deferred unsized external/`data:` SVG file, returns its raw bytes
-    /// and source URL.
-    pub(crate) fn deferred_file_parts(&self) -> Option<(&[u8], &str)> {
+    /// If this picture is a deferred unsized external/`data:` SVG file, returns its interned
+    /// source identity, raw bytes and source URL.
+    pub(crate) fn deferred_file_parts(&self) -> Option<(usize, &[u8], &str)> {
         match (&*self.content, self.url.as_deref()) {
-            (Content::DeferredFile { bytes }, Some(url)) => Some((bytes, url)),
+            (Content::DeferredFile { id, bytes }, Some(url)) => Some((*id, bytes, url)),
             (
                 Content::Items { .. }
                 | Content::Pixels { .. }

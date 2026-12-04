@@ -513,12 +513,14 @@ impl Picture {
             }
             Picture::Svg(svg) => {
                 let resolved = match (svg.deferred_file_parts(), images) {
-                    (Some((bytes, url)), Some(images)) => {
+                    (Some((source_id, bytes, url)), Some(images)) => {
                         let viewport = match source_size {
                             Some((sw, sh)) if sw > 0.0 && sh > 0.0 => (sw, sh),
                             Some(_) | None => (rect.width, rect.height),
                         };
-                        let Some(pic) = images.svg_file_in_viewport(url, bytes, viewport) else {
+                        let Some(pic) =
+                            images.svg_file_in_viewport(url, source_id, bytes, viewport)
+                        else {
                             return;
                         };
                         Some(pic)
