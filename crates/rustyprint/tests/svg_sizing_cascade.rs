@@ -2622,3 +2622,76 @@ fn inline_svg_style_element_applies_document_wide_in_document_order() {
         );
     }
 }
+
+#[test]
+fn inline_svg_style_attr_with_custom_unknown_vendor_or_invalid_decl_keeps_computed_paint() {
+    const LIME: [u8; 3] = [0, 255, 0];
+    const PURPLE: [u8; 3] = [128, 0, 128];
+
+    // Custom property on inline `style` alongside a stylesheet rule (`var-custom-plus-attr-inline`).
+    let custom_plus_sheet = "<!doctype html><style>@page { size: 300px 200px; margin: 0; } \
+         body { margin: 0; } svg { display: block; }</style>\
+         <svg xmlns='http://www.w3.org/2000/svg' width='100' height='100'>\
+           <style>rect { fill: lime; }</style>\
+           <rect style='--ink: lime' width='100' height='100'/>\
+         </svg>";
+    let out = render_with_files(custom_plus_sheet, &[]);
+    assert!(out.warnings.is_empty(), "custom+sheet: {:?}", out.warnings);
+    assert_bbox_near(
+        page_geometry(&out.pdf, 1)
+            .union_fill(LIME)
+            .expect("custom+sheet must paint lime"),
+        BBox::from_xywh(0.0, 0.0, 100.0, 100.0),
+        "custom property on inline style preserves stylesheet fill",
+    );
+
+    // Custom property used via `var()` inside `@media print` (`nested.html`).
+    let var_print = "<!doctype html><style>@page { size: 200px 200px; margin: 0; } \
+         body { margin: 0; }</style>\
+         <svg width='100' height='100' viewBox='0 0 100 100'>\
+           <style>\
+             .glyph { fill: blue; }\
+             @media print { .glyph { fill: var(--ink, green); } }\
+           </style>\
+           <rect class='glyph' style='--ink: purple' width='100' height='100'/>\
+         </svg>";
+    let out = render_with_files(var_print, &[]);
+    assert!(out.warnings.is_empty(), "var print: {:?}", out.warnings);
+    assert_bbox_near(
+        page_geometry(&out.pdf, 1)
+            .union_fill(PURPLE)
+            .expect("var print must paint purple"),
+        BBox::from_xywh(0.0, 0.0, 100.0, 100.0),
+        "var() in @media print with inline --ink paints purple",
+    );
+
+    // A `style` attribute containing, before a carried property: a custom property,
+    // an unknown property, a vendor-prefixed property, and a declaration with an invalid value
+    // must never cut short the carried property (or a valid uncarried SVG property after it).
+    for (label, prefix) in [
+        ("custom property", "--ink: red"),
+        ("unknown property", "not-a-real-prop: 1 / 2"),
+        ("vendor-prefixed property", "-webkit-custom-prop: foo / bar"),
+        ("invalid empty value", "clip-path: "),
+        ("invalid token value", "clip-path: @bogus"),
+        ("invalid slash value", "stop-color: 1 / 2"),
+    ] {
+        let html = format!(
+            "<!doctype html><style>@page {{ size: 200px 200px; margin: 0; }} \
+             body {{ margin: 0; }}</style>\
+             <svg width='100' height='100' viewBox='0 0 100 100'>\
+               <defs><clipPath id='half'><rect x='0' y='0' width='50' height='100'/></clipPath></defs>\
+               <rect style='{prefix}; fill: lime; clip-path: url(#half)' width='100' height='100'/>\
+             </svg>"
+        );
+        let out = render_with_files(&html, &[]);
+        let lime = page_geometry(&out.pdf, 1)
+            .union_fill(LIME)
+            .unwrap_or_else(|| panic!("{label}: rect must paint lime"));
+        assert_bbox_near(
+            lime,
+            BBox::from_xywh(0.0, 0.0, 50.0, 100.0),
+            &format!("{label}: carried fill and uncarried clip-path both apply"),
+        );
+    }
+}

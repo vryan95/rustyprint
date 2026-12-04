@@ -1586,4 +1586,54 @@ mod tests {
             "non-carried declaration must stay: {stripped}"
         );
     }
+
+    #[test]
+    fn strip_stylesheet_declarations_recurses_into_nested_rules_and_applied_at_rules() {
+        let css = "\
+            g { \
+                & .a { fill: red !important; clip-path: url(#c); \
+                    & rect { fill: blue; mask: url(#m); } \
+                } \
+                @media print { fill: orange; & .b { fill: yellow; filter: url(#f); } } \
+                @keyframes spin { from { fill: purple; } } \
+            } \
+            @document url-prefix() { rect { fill: teal; } }";
+        let stripped = strip_stylesheet_declarations(css, &|name| name == "fill");
+        assert!(
+            !stripped.contains("fill: red"),
+            "nested rule fill must be stripped: {stripped}"
+        );
+        assert!(
+            !stripped.contains("fill: blue"),
+            "deeply nested rule fill must be stripped: {stripped}"
+        );
+        assert!(
+            !stripped.contains("fill: orange"),
+            "nested @media fill must be stripped: {stripped}"
+        );
+        assert!(
+            !stripped.contains("fill: yellow"),
+            "rule inside nested @media must be stripped: {stripped}"
+        );
+        assert!(
+            stripped.contains("clip-path: url(#c)"),
+            "non-carried clip-path in nested rule must stay: {stripped}"
+        );
+        assert!(
+            stripped.contains("mask: url(#m)"),
+            "non-carried mask in deeply nested rule must stay: {stripped}"
+        );
+        assert!(
+            stripped.contains("filter: url(#f)"),
+            "non-carried filter in nested @media must stay: {stripped}"
+        );
+        assert!(
+            stripped.contains("fill: purple"),
+            "unapplied @keyframes must not be stripped: {stripped}"
+        );
+        assert!(
+            stripped.contains("fill: teal"),
+            "unapplied @document must not be stripped: {stripped}"
+        );
+    }
 }
