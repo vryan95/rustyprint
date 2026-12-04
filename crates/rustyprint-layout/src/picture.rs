@@ -307,7 +307,19 @@ impl Picture {
     /// Paints the image filling `rect`. An SVG image keeps its shape in it as its
     /// `preserveAspectRatio` says.
     pub fn paint(&self, style: &ComputedValues, rect: Rect, items: &mut Vec<DisplayItem>) {
-        self.paint_faded(style, rect, 1.0, true, None, items);
+        self.paint_faded(style, rect, 1.0, true, None, None, items);
+    }
+
+    /// Paints the image filling `rect`, converting an unsized, viewBox-less SVG file against
+    /// `(rect.width, rect.height)` through `images`.
+    pub(crate) fn paint_in(
+        &self,
+        style: &ComputedValues,
+        rect: Rect,
+        images: &Images,
+        items: &mut Vec<DisplayItem>,
+    ) {
+        self.paint_faded(style, rect, 1.0, true, None, Some(images), items);
     }
 
     /// Paints the image stretched to `rect` along each axis, an SVG image too: for a rect
@@ -318,19 +330,29 @@ impl Picture {
         rect: Rect,
         items: &mut Vec<DisplayItem>,
     ) {
-        self.paint_faded(style, rect, 1.0, false, None, items);
+        self.paint_faded(style, rect, 1.0, false, None, None, items);
     }
 
     /// Paints the image stretched from its chosen `source_size` viewport into `rect`, so an
-    /// unsized, viewBox-less SVG sliced by `border-image` maps each slice with both scales.
+    /// unsized, viewBox-less SVG sliced by `border-image` converts against `source_size` and
+    /// maps each slice with both scales.
     pub(crate) fn paint_stretched_from(
         &self,
         style: &ComputedValues,
         source_size: (f32, f32),
         rect: Rect,
+        images: &Images,
         items: &mut Vec<DisplayItem>,
     ) {
-        self.paint_faded(style, rect, 1.0, false, Some(source_size), items);
+        self.paint_faded(
+            style,
+            rect,
+            1.0,
+            false,
+            Some(source_size),
+            Some(images),
+            items,
+        );
     }
 
     /// Paints an inline `<svg>` element directly into its used content box `rect`. A
@@ -370,6 +392,7 @@ impl Picture {
         svg.paint(rect, true, clip, style.image_rendering.smooth(), items);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn paint_faded(
         &self,
         style: &ComputedValues,
@@ -377,6 +400,7 @@ impl Picture {
         opacity: f32,
         fit: bool,
         source_size: Option<(f32, f32)>,
+        images: Option<&Images>,
         items: &mut Vec<DisplayItem>,
     ) {
         if rect.width <= 0.0 || rect.height <= 0.0 || opacity <= 0.0 {
@@ -474,11 +498,26 @@ impl Picture {
                 items.push(DisplayItem::PopClip);
             }
             Picture::Svg(svg) => {
+                let resolved = match (svg.deferred_file_parts(), images) {
+                    (Some((bytes, url)), Some(images)) => {
+                        let viewport = match source_size {
+                            Some((sw, sh)) if sw > 0.0 && sh > 0.0 => (sw, sh),
+                            Some(_) | None => (rect.width, rect.height),
+                        };
+                        let Some(pic) = images.svg_file_in_viewport(url, bytes, viewport) else {
+                            return;
+                        };
+                        Some(pic)
+                    }
+                    (Some(_), None) => return,
+                    (None, _) => None,
+                };
+                let target = resolved.as_deref().unwrap_or(svg);
                 let start = items.len();
-                let clip = !svg.is_element()
+                let clip = !target.is_element()
                     || style.overflow_x != Overflow::Visible
                     || style.overflow_y != Overflow::Visible;
-                svg.paint_from_area(
+                target.paint_from_area(
                     rect,
                     source_size,
                     fit,
@@ -510,6 +549,7 @@ impl Picture {
                         opacity * layer_opacity,
                         fit,
                         source_size,
+                        images,
                         items,
                     );
                 }

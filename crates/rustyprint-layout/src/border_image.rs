@@ -8,6 +8,7 @@ use rustyprint_css::properties::types::{
 
 use crate::display::{DisplayItem, Rect};
 use crate::fragment::Sides;
+use crate::images::Images;
 use crate::picture::Picture;
 
 /// How an image is cut and drawn: `border-image-*` or `mask-border-*`.
@@ -42,6 +43,7 @@ pub(crate) fn paint(
     nine: &NineSlice,
     border: Sides,
     border_box: Rect,
+    images: &Images,
     items: &mut Vec<DisplayItem>,
 ) {
     let area = area(nine, border, border_box);
@@ -98,6 +100,7 @@ pub(crate) fn paint(
             dest,
             scale,
             nine.repeat,
+            images,
             items,
         );
     };
@@ -174,6 +177,7 @@ fn draw_slice(
     dest: Rect,
     scale: (Option<f32>, Option<f32>),
     repeat: (ImageRepeat, ImageRepeat),
+    images: &Images,
     items: &mut Vec<DisplayItem>,
 ) {
     if source.width <= 0.0 || source.height <= 0.0 || dest.width <= 0.0 || dest.height <= 0.0 {
@@ -208,8 +212,8 @@ fn draw_slice(
             );
             items.push(DisplayItem::PushClip(Rect::new(x, y, w, h)));
             // The rect places the whole image, scaled to the slice: an SVG image is not
-            // fitted again, and an unsized SVG scales from the chosen border-image area `size`.
-            picture.paint_stretched_from(style, size, rect, items);
+            // fitted again, and an unsized SVG converts against and scales from `size`.
+            picture.paint_stretched_from(style, size, rect, images, items);
             items.push(DisplayItem::PopClip);
         }
     }

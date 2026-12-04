@@ -665,11 +665,18 @@ fn convert_xml(
     }
 }
 
+/// Analyses the root `<svg>` element of an already-checked SVG document using the default
+/// font size, to determine intrinsic sizing and whether conversion should wait for the concrete
+/// CSS viewport.
+pub(crate) fn analyze_checked_root(checked: &Checked<'_>) -> size::RootSizing {
+    size::analyze_root(checked.xml.root_element(), MEDIUM_FONT_SIZE)
+}
+
 /// Prepares `text` for `usvg::Tree::from_xmltree`: strips root `width`/`height` when root
-/// sizing overrides `usvg`, and for inline `<svg>` strips carried property declarations from
-/// `<style>` elements so `usvg` cannot override the host CSS cascade (for instance, `usvg`
-/// lets an `!important` rule in `<style>` override an `!important` inline `style` attribute).
-/// Returns `None` if no rewrite is needed.
+/// sizing overrides `usvg` or a concrete viewport replaces them, and for inline `<svg>` strips
+/// carried property declarations from `<style>` elements so `usvg` cannot override the host CSS
+/// cascade (for instance, `usvg` lets an `!important` rule in `<style>` override an `!important`
+/// inline `style` attribute). Returns `None` if no rewrite is needed.
 fn rewrite_for_usvg(
     text: &str,
     xml: &usvg::roxmltree::Document,
@@ -678,7 +685,8 @@ fn rewrite_for_usvg(
     viewport: Option<(f32, f32)>,
 ) -> Option<String> {
     let mut current: Option<String> = None;
-    if strip_root_size && let Some(stripped) = size::strip_root_size_attrs(text, xml.root_element())
+    if (strip_root_size || viewport.is_some())
+        && let Some(stripped) = size::strip_root_size_attrs(text, xml.root_element())
     {
         current = Some(stripped);
     }
@@ -1103,6 +1111,9 @@ enum Content {
         style: Arc<ComputedValues>,
         writer_warnings: Mutex<Vec<SvgWarning>>,
     },
+    /// An external or `data:` SVG file without a `viewBox` or complete natural size whose `usvg`
+    /// conversion waits until CSS establishes its concrete viewport `(width, height)`.
+    DeferredFile { bytes: Arc<[u8]> },
 }
 
 /// What the warnings about what an SVG holds wait on: its content being painted somewhere
@@ -1120,7 +1131,7 @@ impl Hold {
                 ..
             } => first_paint_charged.load(Ordering::Acquire),
             Content::Pixels { charge, .. } => charge.drawn(),
-            Content::Deferred { .. } => false,
+            Content::Deferred { .. } | Content::DeferredFile { .. } => false,
         }
     }
 
@@ -1298,7 +1309,38 @@ impl SvgPicture {
                     .unwrap_or_default();
                 Some((markup, style, warnings))
             }
-            Content::Items { .. } | Content::Pixels { .. } => None,
+            Content::Items { .. } | Content::Pixels { .. } | Content::DeferredFile { .. } => None,
+        }
+    }
+
+    /// An external or `data:` SVG file without a `viewBox` or complete natural size, deferred
+    /// until CSS establishes its concrete source viewport.
+    pub(crate) fn deferred_file(bytes: Vec<u8>, url: &str, intrinsic: IntrinsicSize) -> Self {
+        Self {
+            intrinsic,
+            content_space: ContentSpace::Unscaled,
+            fit: None,
+            content: Arc::new(Content::DeferredFile {
+                bytes: Arc::from(bytes),
+            }),
+            element: false,
+            url: Some(Arc::from(url)),
+            painted_at: Arc::new(OnceLock::new()),
+        }
+    }
+
+    /// If this picture is a deferred unsized external/`data:` SVG file, returns its raw bytes
+    /// and source URL.
+    pub(crate) fn deferred_file_parts(&self) -> Option<(&[u8], &str)> {
+        match (&*self.content, self.url.as_deref()) {
+            (Content::DeferredFile { bytes }, Some(url)) => Some((bytes, url)),
+            (
+                Content::Items { .. }
+                | Content::Pixels { .. }
+                | Content::Deferred { .. }
+                | Content::DeferredFile { .. },
+                _,
+            ) => None,
         }
     }
 
@@ -1312,7 +1354,7 @@ impl SvgPicture {
     pub(crate) fn fallback_charge(&self) -> Option<&Arc<FallbackCharge>> {
         match &*self.content {
             Content::Pixels { charge, .. } => Some(charge),
-            Content::Items { .. } | Content::Deferred { .. } => None,
+            Content::Items { .. } | Content::Deferred { .. } | Content::DeferredFile { .. } => None,
         }
     }
 
@@ -1502,7 +1544,7 @@ impl SvgPicture {
                     }
                 }
             }
-            Content::Deferred { .. } => {}
+            Content::Deferred { .. } | Content::DeferredFile { .. } => {}
         }
     }
 
@@ -1519,7 +1561,9 @@ impl SvgPicture {
                 drawn,
                 charge,
             } => (tree, max_pixels, budget, drawn, charge),
-            Content::Items { .. } | Content::Deferred { .. } => return None,
+            Content::Items { .. } | Content::Deferred { .. } | Content::DeferredFile { .. } => {
+                return None;
+            }
         };
         let scale = SCALE.min(MAX_LONG_SIDE / rect.width.max(rect.height));
         let size = pixel_size(rect.width, rect.height, scale, *max_pixels);

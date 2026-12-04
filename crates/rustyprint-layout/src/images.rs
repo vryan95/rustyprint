@@ -521,6 +521,10 @@ pub(crate) enum FilePicture {
 /// viewport `(width_bits, height_bits)` when converted without a `viewBox`.
 type SvgElementKey = (String, Option<(u32, u32)>);
 
+/// Cache key for unsized, viewBox-less external/`data:` SVG files: exact file bytes plus
+/// normalized `(width, height)` bits of the concrete CSS viewport.
+type SvgFileViewportKey = (Vec<u8>, (u32, u32));
+
 /// Loads and decodes the images a document refers to, each once.
 pub struct Images<'a> {
     load: LoadFile<'a>,
@@ -543,6 +547,9 @@ pub struct Images<'a> {
     /// The pictures of SVG files by their exact bytes: the same file at two URLs is one
     /// picture, with no hash-collision risk. Total key bytes are bounded by `max_svg_bytes`.
     svg_file_pictures: RefCell<HashMap<Vec<u8>, Arc<SvgPicture>>>,
+    /// Unsized, viewBox-less SVG file pictures keyed by `(file bytes, viewport size bits)` so
+    /// each concrete CSS viewport size is converted and charged once.
+    svg_file_viewports: RefCell<HashMap<SvgFileViewportKey, Option<Arc<SvgPicture>>>>,
     /// Rasterised SVG images (e.g. CSS media fragments) by their exact bytes: identical SVG
     /// bytes under different URLs reuse one decoded raster without re-charging budgets.
     svg_raster_images: RefCell<HashMap<Vec<u8>, Arc<Image>>>,
@@ -638,6 +645,7 @@ impl<'a> Images<'a> {
             svg_raster_urls: RefCell::new(HashMap::new()),
             svg_file_urls: RefCell::new(HashMap::new()),
             svg_file_pictures: RefCell::new(HashMap::new()),
+            svg_file_viewports: RefCell::new(HashMap::new()),
             svg_raster_images: RefCell::new(HashMap::new()),
             svgs: RefCell::new(HashMap::new()),
             svg_images: RefCell::new(HashMap::new()),
@@ -821,7 +829,20 @@ impl<'a> Images<'a> {
                             None
                         }
                         crate::svg::Sniffed::Svg(checked) => {
-                            let svg = self.svg_file_parsed(url, checked, &remaining);
+                            let sizing = crate::svg::analyze_checked_root(&checked);
+                            if sizing.unscaled && !sizing.empty {
+                                let svg = Arc::new(SvgPicture::deferred_file(
+                                    bytes,
+                                    url,
+                                    sizing.intrinsic,
+                                ));
+                                self.svg_file_urls
+                                    .borrow_mut()
+                                    .insert(url.to_owned(), svg.clone());
+                                return Some(FilePicture::Svg(svg));
+                            }
+                            let svg =
+                                self.svg_file_parsed_in_viewport(url, checked, &remaining, None);
                             match &svg {
                                 Some(svg) => {
                                     self.max_cached_file_bytes
@@ -848,18 +869,63 @@ impl<'a> Images<'a> {
         }
     }
 
-    /// The picture of an already-parsed SVG document loaded from `url`.
-    /// Commits its cumulative resource usage atomically only when the whole SVG succeeds.
-    fn svg_file_parsed(
+    /// Converts an unsized, viewBox-less SVG file `bytes` (loaded from `url`) against its
+    /// concrete CSS viewport `viewport`, caching by `(bytes, viewport)` so the same viewport
+    /// size is converted and charged once.
+    pub(crate) fn svg_file_in_viewport(
+        &self,
+        url: &str,
+        bytes: &[u8],
+        viewport: (f32, f32),
+    ) -> Option<Arc<SvgPicture>> {
+        let key = (
+            bytes.to_vec(),
+            ((viewport.0 + 0.0).to_bits(), (viewport.1 + 0.0).to_bits()),
+        );
+        if let Some(cached) = self.svg_file_viewports.borrow().get(&key) {
+            return cached.as_ref().map(|pic| Arc::new(pic.at_url(url)));
+        }
+        rustyprint_dom::budget::check_deadline();
+        let remaining = self.svg_budget.remaining();
+        let configured = self.svg_budget.configured();
+        let picture = match crate::svg::classify_candidate(bytes, &remaining) {
+            crate::svg::Sniffed::Svg(checked) => {
+                let pic =
+                    self.svg_file_parsed_in_viewport(url, checked, &remaining, Some(viewport));
+                if pic.is_some() {
+                    self.max_cached_file_bytes
+                        .set(self.max_cached_file_bytes.get().max(bytes.len()));
+                }
+                pic
+            }
+            crate::svg::Sniffed::InvalidSvg(error) => {
+                let error = crate::svg::restate_limit(error, &configured);
+                self.warn(format!("could not decode image `{url}`: {error}"));
+                None
+            }
+            crate::svg::Sniffed::NotSvg => None,
+        };
+        self.svg_file_viewports
+            .borrow_mut()
+            .insert(key, picture.clone());
+        picture
+    }
+
+    /// The picture of an already-parsed SVG document loaded from `url`, optionally converted
+    /// against a concrete CSS viewport. Commits its cumulative resource usage atomically only
+    /// when the whole SVG succeeds.
+    fn svg_file_parsed_in_viewport(
         &self,
         url: &str,
         checked: crate::svg::Checked<'_>,
         remaining: &SvgLimits,
+        viewport: Option<(f32, f32)>,
     ) -> Option<Arc<SvgPicture>> {
         rustyprint_dom::budget::check_deadline();
         let configured = self.svg_budget.configured();
         let resources = crate::svg::Resources {
             fonts: self.svg_fonts.clone(),
+            viewport,
             ..Default::default()
         };
         let parsed = match crate::svg::parse_document_within(

@@ -516,7 +516,7 @@ fn paint_border_or_image(
             outset: &style.border_image_outset,
             repeat: style.border_image_repeat,
         };
-        crate::border_image::paint(&picture, style, &nine, border, shape.rect, items);
+        crate::border_image::paint(&picture, style, &nine, border, shape.rect, images, items);
         return;
     }
     paint_borders(style, border, shape, items);
@@ -622,7 +622,7 @@ fn paint_replaced(
             .and_then(|_| picture.size_in(style, (content.width, content.height)))
     });
     let Some((natural_w, natural_h)) = natural else {
-        picture.paint(style, content, items);
+        picture.paint_in(style, content, images, items);
         return;
     };
     if natural_w <= 0.0 || natural_h <= 0.0 || content.width <= 0.0 || content.height <= 0.0 {
@@ -657,7 +657,7 @@ fn paint_replaced(
     if overflows {
         items.push(DisplayItem::PushClip(content));
     }
-    picture.paint(style, rect, items);
+    picture.paint_in(style, rect, images, items);
     if overflows {
         items.push(DisplayItem::PopClip);
     }
