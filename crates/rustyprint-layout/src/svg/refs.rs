@@ -2637,7 +2637,7 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_id_and_multi_filter_and_step_cap_never_undercount_usvg() {
+    fn duplicate_id_and_multi_filter_never_undercount_usvg() {
         // 1. Duplicate `id`: in `usvg`, `doc.links` (used by `url(#id)`) is last-wins among
         // recognized SVG elements, whereas `<use>` `id_map` is first-wins.
         let dup_cases = [
@@ -2713,32 +2713,75 @@ mod tests {
             "multi-url filter list must charge both referenced filters, got {}",
             report.usage.path_segments
         );
+    }
 
-        // 3. Step-cap exhaustion (`BudgetedXmlNode` hitting `SELECTOR_MATCH_STEP_CAP = 256`):
-        // backtracking `g g g path` on a 40-deep nested `<g>` tree exceeds 256 ancestor steps and
-        // falls back conservatively without undercounting `usvg`.
-        let mut open_g = String::new();
-        let mut close_g = String::new();
-        for _ in 0..40 {
-            open_g.push_str("<g>");
-            close_g.push_str("</g>");
-        }
-        let deep_svg = format!(
-            "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='55'>\
-               <style>g g g path {{ marker-end: url(#arrow) }}</style>\
-               <defs><marker id='arrow' markerWidth='5' markerHeight='5' viewBox='0 0 5 5'>\
-                 <path d='M0 0 L4 2 L0 4 Z' fill='red'/>\
-               </marker></defs>\
-               {open_g}\
-               <path d='M10 10 H75' stroke='blue'/>\
-               <path d='M10 20 H75' stroke='blue'/>\
-               {close_g}\
-             </svg>"
-        );
-        let (est, actual, _) = checked_and_actual_segments(&deep_svg);
+    /// Matching `nomatch g path` against a path nested in `depth` groups tries every group
+    /// ancestor as the `g` and walks from each to the root looking for `nomatch`: about
+    /// `depth * depth / 2` steps, which exceeds the step cap at 40 groups but not at 10.
+    const SHALLOW_GROUPS: usize = 10;
+    const DEEP_GROUPS: usize = 40;
+
+    fn deep_groups(depth: usize, inner: &str) -> String {
+        format!("{}{inner}{}", "<g>".repeat(depth), "</g>".repeat(depth))
+    }
+
+    #[test]
+    fn selector_match_reports_step_cap_exhaustion() {
+        let sheet = simplecss::StyleSheet::parse("nomatch g path { marker-end: url(#arrow) }");
+        let [rule] = sheet.rules.as_slice() else {
+            panic!("expected one rule, got {}", sheet.rules.len());
+        };
+        let match_at_depth = |depth: usize| {
+            let svg = format!(
+                "<svg xmlns='http://www.w3.org/2000/svg'>{}</svg>",
+                deep_groups(depth, "<path id='p' d='M0 0 H1'/>")
+            );
+            let xml = roxmltree::Document::parse(&svg).unwrap();
+            let path = xml
+                .descendants()
+                .find(|n| n.attribute("id") == Some("p"))
+                .unwrap();
+            selector_matches(path, &rule.selector)
+        };
         assert!(
-            est >= actual,
-            "step-cap deep selector: estimate {est} < usvg actual {actual}"
+            match_at_depth(SHALLOW_GROUPS) == MatchResult::NotMatched,
+            "a shallow non-matching selector must not exhaust the step cap"
+        );
+        assert!(
+            match_at_depth(DEEP_GROUPS) == MatchResult::Exhausted,
+            "backtracking past the step cap must report exhaustion"
+        );
+    }
+
+    /// A rule whose match ran out of steps is charged as if it matched: removing the step cap
+    /// could only make it match or not match, and the estimate must cover both.
+    #[test]
+    fn exhausted_selector_match_is_charged_as_matching() {
+        let svg_with = |css: &str| {
+            format!(
+                "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='55'>\
+                   <style>{css}</style>\
+                   <defs><marker id='arrow' markerWidth='5' markerHeight='5' viewBox='0 0 5 5'>\
+                     <path d='M0 0 L4 2 L0 4 Z' fill='red'/>\
+                   </marker></defs>\
+                   {}\
+                 </svg>",
+                deep_groups(
+                    DEEP_GROUPS,
+                    "<path d='M10 10 H75' stroke='blue'/><path d='M10 20 H75' stroke='blue'/>"
+                )
+            )
+        };
+        let exhausted = estimated_segments(&svg_with("nomatch g path { marker-end: url(#arrow) }"));
+        let matched = estimated_segments(&svg_with("g path { marker-end: url(#arrow) }"));
+        let absent = estimated_segments(&svg_with(""));
+        assert!(
+            matched > absent,
+            "control: a matching marker rule must be charged ({matched} vs {absent})"
+        );
+        assert_eq!(
+            exhausted, matched,
+            "an exhausted rule must be charged as matching (absent rule: {absent})"
         );
     }
 }
