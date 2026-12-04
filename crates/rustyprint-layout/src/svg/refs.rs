@@ -2786,4 +2786,27 @@ mod tests {
         assert_eq!(one, none + per_filter, "first filter: {none} -> {one}");
         assert_eq!(both, one + per_filter, "second filter: {one} -> {both}");
     }
+
+    /// A later recognised element of another kind that reuses a marker's `id` hides the marker
+    /// from `usvg`, which then draws no marker. The estimate keeps the marker charge: it may be
+    /// higher than the converted count here, never lower.
+    #[test]
+    fn later_resource_id_of_another_kind_estimates_not_lower_than_usvg() {
+        let lines = "<path d='M10 10 H75' stroke='blue' marker-end='url(#arrow)'/>\
+                     <path d='M10 20 H75' stroke='blue' marker-end='url(#arrow)'/>";
+        let marker = "<marker id='arrow' markerWidth='5' markerHeight='5' viewBox='0 0 5 5'>\
+                        <path d='M0 0 L4 2 L0 4 Z' fill='red'/>\
+                      </marker>";
+        let shadowed = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='55'>\
+               <defs>{marker}<g id='arrow'/></defs>{lines}\
+             </svg>"
+        );
+        let (est, actual, _) = checked_and_actual_segments(&shadowed);
+        assert_eq!(actual, 4, "usvg must resolve `#arrow` to the later group");
+        assert!(
+            est >= actual,
+            "shadowed marker id: estimate {est} < usvg actual {actual}"
+        );
+    }
 }
