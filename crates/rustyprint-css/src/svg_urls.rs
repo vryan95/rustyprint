@@ -702,10 +702,9 @@ mod tests {
         assert_eq!(written, ["rebeccapurple", "rebeccapurple"]);
         assert!(found.rebeccapurple.iter().all(|r| r.start > 40));
         let style = "font-family:rebeccapurple;color:rebeccapurple";
-        assert_eq!(
-            features(style, CssText::Declarations).rebeccapurple,
-            [32..45]
-        );
+        let found = features(style, CssText::Declarations).rebeccapurple;
+        assert_eq!(found.len(), 1);
+        assert_eq!(found.first(), Some(&(32..45)));
     }
 
     #[test]
