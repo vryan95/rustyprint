@@ -808,41 +808,42 @@ fn embedded_images_whose_data_uri_cannot_be_decoded_are_named() {
 
 #[test]
 fn one_svg_at_two_urls_is_named_by_the_url_that_is_painted() {
-    let lossy = svg("<blob/>");
-    let mut options = RenderOptions::default();
-    for name in ["first.svg", "second.svg"] {
-        options
-            .assets
-            .files
-            .insert(name.into(), lossy.as_bytes().to_vec());
-    }
     const UNKNOWN: &str = "an SVG element this engine does not draw";
-    // The first is hidden: the warning names the second, which is painted.
-    let out = render(
-        &format!("<img style='visibility:hidden' src='first.svg'><img src='second.svg'>{MARK}"),
-        &options,
-    )
-    .expect("renders");
-    let found: Vec<&String> = out
-        .warnings
-        .iter()
-        .filter(|w| w.contains(UNKNOWN))
-        .collect();
-    assert_eq!(found.len(), 1, "{:?}", out.warnings);
-    assert!(found[0].contains("`second.svg`"), "{:?}", found[0]);
-    // Both painted: the first painted is named, once.
-    let out = render(
-        &format!("<img src='first.svg'><img src='second.svg'>{MARK}"),
-        &options,
-    )
-    .expect("renders");
-    let found: Vec<&String> = out
-        .warnings
-        .iter()
-        .filter(|w| w.contains(UNKNOWN))
-        .collect();
-    assert_eq!(found.len(), 1, "{:?}", out.warnings);
-    assert!(found[0].contains("`first.svg`"), "{:?}", found[0]);
+    // Drawn as shapes, and drawn to pixels (a filter makes it so).
+    for lossy in [
+        svg("<blob/>"),
+        svg(
+            "<blob/><filter id='f'><feGaussianBlur stdDeviation='1'/></filter>\
+             <rect x='20' width='5' height='5' filter='url(#f)'/>",
+        ),
+    ] {
+        let mut options = RenderOptions::default();
+        for name in ["first.svg", "second.svg"] {
+            options
+                .assets
+                .files
+                .insert(name.into(), lossy.as_bytes().to_vec());
+        }
+        let named = |html: String| {
+            let out = render(&html, &options).expect("renders");
+            let found: Vec<String> = out
+                .warnings
+                .iter()
+                .filter(|w| w.contains(UNKNOWN))
+                .cloned()
+                .collect();
+            assert_eq!(found.len(), 1, "{html}: {:?}", out.warnings);
+            found.concat()
+        };
+        // The first is hidden: the warning names the second, which is painted.
+        let found = named(format!(
+            "<img style='visibility:hidden' src='first.svg'><img src='second.svg'>{MARK}"
+        ));
+        assert!(found.contains("`second.svg`"), "{found}");
+        // Both painted: the first painted is named, once.
+        let found = named(format!("<img src='first.svg'><img src='second.svg'>{MARK}"));
+        assert!(found.contains("`first.svg`"), "{found}");
+    }
 }
 
 const STYLE_RULE: &str = "a style rule in an SVG was not applied";
