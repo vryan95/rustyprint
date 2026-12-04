@@ -1,0 +1,1456 @@
+//! Phase 11: SVG text as real, searchable PDF text (S4, section 5.4, F1–F5, L2, B1, X6).
+
+mod common;
+
+use std::collections::HashMap;
+use std::io::Write;
+use std::path::Path;
+use std::process::Command;
+
+use common::image_count;
+use rustyprint::{Output, RenderOptions, render};
+
+const SIMPLE_TTF: &[u8] = include_bytes!("../../../tests/fixtures/css-at-rules/assets/simple.ttf");
+const NARROW_TTF: &[u8] = include_bytes!("../../../tests/fixtures/css-at-rules/assets/narrow.ttf");
+
+fn base64(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = u32::from(*chunk.get(1).unwrap_or(&0));
+        let b2 = u32::from(*chunk.get(2).unwrap_or(&0));
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((n >> 6) & 63) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(n & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+fn data_uri(mime: &str, bytes: &[u8]) -> String {
+    format!("data:{mime};base64,{}", base64(bytes))
+}
+
+fn render_inline(svg: &str, options: &RenderOptions) -> Output {
+    let html = format!("<!DOCTYPE html><meta charset='utf-8'><body>{svg}</body>");
+    render(&html, options).expect("inline SVG renders")
+}
+
+fn render_file(svg: &str, options: &RenderOptions) -> Output {
+    let mut opts = options.clone();
+    opts.assets
+        .files
+        .insert("test.svg".into(), svg.as_bytes().to_vec());
+    let html = "<!DOCTYPE html><meta charset='utf-8'><body><img src='test.svg'></body>";
+    render(html, &opts).expect("file SVG renders")
+}
+
+fn render_data(svg: &str, options: &RenderOptions) -> Output {
+    let uri = data_uri("image/svg+xml", svg.as_bytes());
+    let html = format!("<!DOCTYPE html><meta charset='utf-8'><body><img src='{uri}'></body>");
+    render(&html, options).expect("data URI SVG renders")
+}
+
+/// Decoded text runs extracted structurally from page 1 (recursing into Form XObjects),
+/// checking that every text object paints visibly (`Tr 0` or `Tr 2` for synthetic bold).
+#[derive(Debug)]
+struct PdfTextInfo {
+    /// Text runs in content stream order, each with `(text, x_pt, y_pt, tr_mode)`.
+    runs: Vec<(String, f32, f32, i64)>,
+    /// Number of filled path operators (`f` / `f*`) outside clip paths.
+    path_fills: usize,
+    /// Embedded font descriptor names (subset fonts have a 6-letter `XXXXXX+` prefix).
+    embedded_fonts: Vec<(String, bool)>,
+}
+
+fn inspect_pdf_text(pdf_bytes: &[u8]) -> PdfTextInfo {
+    use lopdf::content::Content;
+    use lopdf::{Document, Object, ObjectId};
+
+    let pdf = Document::load_mem(pdf_bytes).expect("valid PDF");
+    let page_id = pdf.get_pages()[&1];
+
+    let utf16 = |bytes: &[u8]| -> String {
+        let units: Vec<u16> = bytes
+            .chunks(2)
+            .filter(|pair| pair.len() == 2)
+            .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
+            .collect();
+        String::from_utf16_lossy(&units)
+    };
+
+    let parse_to_unicode = |font_dict: &lopdf::Dictionary| -> HashMap<u16, String> {
+        let mut map = HashMap::new();
+        let Ok(tu_ref) = font_dict.get(b"ToUnicode").and_then(Object::as_reference) else {
+            return map;
+        };
+        let Ok(stream) = pdf.get_object(tu_ref).and_then(Object::as_stream) else {
+            return map;
+        };
+        let Ok(raw) = stream.decompressed_content() else {
+            return map;
+        };
+        let Ok(cmap) = String::from_utf8(raw) else {
+            return map;
+        };
+        let hex = |h: &str| -> Vec<u8> {
+            (0..h.len())
+                .step_by(2)
+                .filter_map(|i| u8::from_str_radix(&h[i..i + 2], 16).ok())
+                .collect()
+        };
+        for line in cmap.lines() {
+            let parts: Vec<&str> = line
+                .split(['<', '>', ' '])
+                .filter(|p| !p.is_empty())
+                .collect();
+            if let [cid, text] = parts[..]
+                && cid.len() == 4
+                && cid.bytes().all(|b| b.is_ascii_hexdigit())
+                && let Ok(cid) = u16::from_str_radix(cid, 16)
+            {
+                map.insert(cid, utf16(&hex(text)));
+            }
+        }
+        map
+    };
+
+    struct WalkState {
+        runs: Vec<(String, f32, f32, i64)>,
+        path_fills: usize,
+    }
+
+    fn walk_stream(
+        pdf: &Document,
+        content_bytes: &[u8],
+        resources: &lopdf::Dictionary,
+        parse_to_unicode: &dyn Fn(&lopdf::Dictionary) -> HashMap<u16, String>,
+        utf16: &dyn Fn(&[u8]) -> String,
+        ctm: [f32; 6],
+        state: &mut WalkState,
+    ) {
+        let Ok(content) = Content::decode(content_bytes) else {
+            return;
+        };
+        fn resolve_dict<'a>(pdf: &'a Document, obj: &'a Object) -> Option<&'a lopdf::Dictionary> {
+            match obj {
+                Object::Dictionary(d) => Some(d),
+                Object::Reference(id) => pdf.get_object(*id).ok()?.as_dict().ok(),
+                _ => None,
+            }
+        }
+        let font_dict_of = |name: &[u8]| -> Option<&lopdf::Dictionary> {
+            let fonts = resolve_dict(pdf, resources.get(b"Font").ok()?)?;
+            resolve_dict(pdf, fonts.get(name).ok()?)
+        };
+        let xobject_of = |name: &[u8]| -> Option<(ObjectId, &lopdf::Stream)> {
+            let xobjs = resolve_dict(pdf, resources.get(b"XObject").ok()?)?;
+            let id = xobjs.get(name).ok()?.as_reference().ok()?;
+            let stream = pdf.get_object(id).ok()?.as_stream().ok()?;
+            Some((id, stream))
+        };
+        let num = |obj: &Object| -> f32 {
+            match obj {
+                Object::Real(r) => *r,
+                Object::Integer(i) => *i as f32,
+                _ => 0.0,
+            }
+        };
+        let mul = |m: [f32; 6], n: [f32; 6]| -> [f32; 6] {
+            [
+                m[0] * n[0] + m[2] * n[1],
+                m[1] * n[0] + m[3] * n[1],
+                m[0] * n[2] + m[2] * n[3],
+                m[1] * n[2] + m[3] * n[3],
+                m[0] * n[4] + m[2] * n[5] + m[4],
+                m[1] * n[4] + m[3] * n[5] + m[5],
+            ]
+        };
+
+        let mut stack: Vec<[f32; 6]> = Vec::new();
+        let mut cur_ctm = ctm;
+        let mut cur_map: HashMap<u16, String> = HashMap::new();
+        let mut in_text = false;
+        let mut tr_mode: i64 = 0;
+        let mut tm = [1.0f32, 0.0, 0.0, 1.0, 0.0, 0.0];
+        let mut run_text = String::new();
+        let mut actual_text_depth = 0usize;
+
+        for op in &content.operations {
+            match op.operator.as_str() {
+                "q" => stack.push(cur_ctm),
+                "Q" => {
+                    if let Some(prev) = stack.pop() {
+                        cur_ctm = prev;
+                    }
+                }
+                "cm" if op.operands.len() == 6 => {
+                    let m = [
+                        num(&op.operands[0]),
+                        num(&op.operands[1]),
+                        num(&op.operands[2]),
+                        num(&op.operands[3]),
+                        num(&op.operands[4]),
+                        num(&op.operands[5]),
+                    ];
+                    cur_ctm = mul(cur_ctm, m);
+                }
+                "f" | "f*" | "F" => {
+                    state.path_fills += 1;
+                }
+                "Do" => {
+                    if let Some(name) = op.operands.first().and_then(|o| o.as_name().ok())
+                        && let Some((_, stream)) = xobject_of(name)
+                        && stream
+                            .dict
+                            .get(b"Subtype")
+                            .and_then(Object::as_name)
+                            .is_ok_and(|s| s == b"Form")
+                    {
+                        let inner_res = stream
+                            .dict
+                            .get(b"Resources")
+                            .ok()
+                            .and_then(|o| resolve_dict(pdf, o))
+                            .unwrap_or(resources);
+                        if let Ok(inner_bytes) = stream.decompressed_content() {
+                            walk_stream(
+                                pdf,
+                                &inner_bytes,
+                                inner_res,
+                                parse_to_unicode,
+                                utf16,
+                                cur_ctm,
+                                state,
+                            );
+                        }
+                    }
+                }
+                "BT" => {
+                    in_text = true;
+                    tm = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+                    run_text.clear();
+                    actual_text_depth = 0;
+                }
+                "ET" => {
+                    if in_text && !run_text.is_empty() {
+                        let px = cur_ctm[0] * tm[4] + cur_ctm[2] * tm[5] + cur_ctm[4];
+                        let py = cur_ctm[1] * tm[4] + cur_ctm[3] * tm[5] + cur_ctm[5];
+                        state
+                            .runs
+                            .push((std::mem::take(&mut run_text), px, py, tr_mode));
+                    }
+                    in_text = false;
+                }
+                "Tr" => {
+                    if let Some(Object::Integer(mode)) = op.operands.first() {
+                        tr_mode = *mode;
+                    }
+                }
+                "Tf" => {
+                    if let Some(name) = op.operands.first().and_then(|o| o.as_name().ok())
+                        && let Some(dict) = font_dict_of(name)
+                    {
+                        cur_map = parse_to_unicode(dict);
+                    }
+                }
+                "Tm" if op.operands.len() == 6 => {
+                    tm = [
+                        num(&op.operands[0]),
+                        num(&op.operands[1]),
+                        num(&op.operands[2]),
+                        num(&op.operands[3]),
+                        num(&op.operands[4]),
+                        num(&op.operands[5]),
+                    ];
+                }
+                "BDC" => {
+                    let actual = op.operands.get(1).and_then(|o| {
+                        let d = o.as_dict().ok()?;
+                        d.get(b"ActualText").ok()
+                    });
+                    if let Some(Object::String(bytes, _)) = actual {
+                        let decoded = if bytes.starts_with(&[0xFE, 0xFF]) {
+                            utf16(&bytes[2..])
+                        } else {
+                            String::from_utf8_lossy(bytes).into_owned()
+                        };
+                        run_text.push_str(&decoded);
+                        actual_text_depth += 1;
+                    } else if actual_text_depth > 0 {
+                        actual_text_depth += 1;
+                    }
+                }
+                "EMC" if actual_text_depth > 0 => {
+                    actual_text_depth -= 1;
+                }
+                "TJ" | "Tj" if actual_text_depth == 0 => {
+                    if let Some(arg) = op.operands.first() {
+                        let strings: Vec<&Object> = match arg {
+                            Object::Array(items) => items.iter().collect(),
+                            other => vec![other],
+                        };
+                        for string in strings {
+                            if let Object::String(bytes, _) = string {
+                                for pair in bytes.chunks(2) {
+                                    if pair.len() == 2 {
+                                        let cid = u16::from_be_bytes([pair[0], pair[1]]);
+                                        if let Some(t) = cur_map.get(&cid) {
+                                            run_text.push_str(t);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let page_dict = pdf
+        .get_object(page_id)
+        .and_then(Object::as_dict)
+        .expect("page dict");
+    let resources = match page_dict.get(b"Resources").expect("page resources") {
+        Object::Dictionary(d) => d,
+        Object::Reference(id) => pdf
+            .get_object(*id)
+            .and_then(Object::as_dict)
+            .expect("resources dict"),
+        other => panic!("unexpected resources: {other:?}"),
+    };
+    let content = pdf.get_page_content(page_id);
+    let mut state = WalkState {
+        runs: Vec::new(),
+        path_fills: 0,
+    };
+    walk_stream(
+        &pdf,
+        &content,
+        resources,
+        &parse_to_unicode,
+        &utf16,
+        [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+        &mut state,
+    );
+    let WalkState { runs, path_fills } = state;
+
+    let embedded_fonts = pdf
+        .objects
+        .values()
+        .filter_map(|obj| {
+            let dict = obj.as_dict().ok()?;
+            if dict.get(b"Type").ok()?.as_name().ok()? != b"FontDescriptor" {
+                return None;
+            }
+            let name =
+                String::from_utf8_lossy(dict.get(b"FontName").ok()?.as_name().ok()?).into_owned();
+            let has_file = dict.has(b"FontFile2") || dict.has(b"FontFile3");
+            Some((name, has_file))
+        })
+        .collect();
+
+    PdfTextInfo {
+        runs,
+        path_fills,
+        embedded_fonts,
+    }
+}
+
+fn make_temp_dir(tag: &str) -> Option<std::path::PathBuf> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let id = SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("rp-svg-text-{tag}-{}-{id}", std::process::id()));
+    std::fs::create_dir_all(&dir).ok()?;
+    Some(dir)
+}
+
+/// Extracts logical text via `pdftotext -enc UTF-8 -raw` when `pdftotext` is on PATH.
+/// Strips only Poppler's outer/span `\u{202B}`/`\u{202C}`/`\u{202A}` wrappers and form feeds.
+fn pdftotext_raw(pdf_bytes: &[u8]) -> Option<String> {
+    let dir = make_temp_dir("txt")?;
+    let path = dir.join("out.pdf");
+    std::fs::File::create(&path)
+        .ok()?
+        .write_all(pdf_bytes)
+        .ok()?;
+    let output = Command::new("pdftotext")
+        .args(["-enc", "UTF-8", "-raw"])
+        .arg(&path)
+        .arg("-")
+        .output()
+        .ok();
+    let _ = std::fs::remove_dir_all(&dir);
+    let output = output?;
+    if !output.status.success() {
+        return None;
+    }
+    let raw = String::from_utf8_lossy(&output.stdout).into_owned();
+    Some(
+        raw.replace(['\u{202A}', '\u{202B}', '\u{202C}', '\x0c'], "")
+            .trim()
+            .to_owned(),
+    )
+}
+
+/// Rasterises page 1 of a PDF with `pdftoppm -png -r 96` (1 pixel = 1 CSS pixel) when
+/// available, returning `(width, height, rgb_bytes)`.
+fn rasterise_pdf_96dpi(pdf_bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    let dir = make_temp_dir("ppm")?;
+    let pdf_path = dir.join("page.pdf");
+    let prefix = dir.join("img");
+    std::fs::write(&pdf_path, pdf_bytes).ok()?;
+    let status = Command::new("pdftoppm")
+        .args(["-png", "-r", "96", "-f", "1", "-l", "1"])
+        .arg(&pdf_path)
+        .arg(&prefix)
+        .status()
+        .ok();
+    let result = status
+        .filter(|s| s.success())
+        .and_then(|_| {
+            [
+                dir.join("img-1.png"),
+                dir.join("img-01.png"),
+                dir.join("img-001.png"),
+            ]
+            .into_iter()
+            .find(|p| p.exists())
+        })
+        .and_then(|p| decode_png_rgb(&p));
+    let _ = std::fs::remove_dir_all(&dir);
+    result
+}
+
+fn decode_png_rgb(path: &Path) -> Option<(u32, u32, Vec<u8>)> {
+    let bytes = std::fs::read(path).ok()?;
+    let decoded = rustyprint_layout::Image::decode(&bytes).ok()?;
+    let w = decoded.width;
+    let h = decoded.height;
+    let rgb = match decoded.data {
+        rustyprint_layout::ImageData::Pixels {
+            samples,
+            gray: false,
+            ..
+        } => samples,
+        rustyprint_layout::ImageData::Pixels {
+            samples,
+            gray: true,
+            ..
+        } => samples.into_iter().flat_map(|g| [g, g, g]).collect(),
+        rustyprint_layout::ImageData::Jpeg { .. } => return None,
+    };
+    Some((w, h, rgb))
+}
+
+/// Bounding box `(min_x, min_y, max_x, max_y)` of non-white pixels (`r<240 || g<240 || b<240`).
+fn ink_bbox(w: u32, h: u32, rgb: &[u8]) -> Option<(u32, u32, u32, u32)> {
+    let mut min_x = u32::MAX;
+    let mut min_y = u32::MAX;
+    let mut max_x = 0u32;
+    let mut max_y = 0u32;
+    for y in 0..h {
+        for x in 0..w {
+            let idx = ((y * w + x) * 3) as usize;
+            if rgb[idx] < 240 || rgb[idx + 1] < 240 || rgb[idx + 2] < 240 {
+                min_x = min_x.min(x);
+                min_y = min_y.min(y);
+                max_x = max_x.max(x);
+                max_y = max_y.max(y);
+            }
+        }
+    }
+    (min_x <= max_x).then_some((min_x, min_y, max_x, max_y))
+}
+
+fn assert_subset_fonts_embedded(info: &PdfTextInfo, label: &str) {
+    assert!(
+        !info.embedded_fonts.is_empty(),
+        "{label}: expected embedded fonts"
+    );
+    for (name, has_file) in &info.embedded_fonts {
+        assert!(*has_file, "{label}: font {name} missing embedded FontFile");
+        assert!(
+            name.contains('+'),
+            "{label}: font {name} is not subsetted (missing '+' prefix)"
+        );
+    }
+}
+
+fn assert_all_runs_visible(info: &PdfTextInfo, label: &str) {
+    assert!(
+        !info.runs.is_empty(),
+        "{label}: expected real PDF text runs"
+    );
+    for (text, _, _, tr) in &info.runs {
+        assert!(
+            matches!(tr, 0 | 1 | 2 | 4 | 5 | 6),
+            "{label}: run {text:?} has non-visible Tr {tr}"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. MUST-list features
+// ---------------------------------------------------------------------------
+
+#[test]
+fn must_text_anchor_ltr_and_rtl() {
+    let svg = "<svg xmlns='http://www.w3.org/2000/svg' width='300' height='180'>\
+        <text x='150' y='25' font-size='14' text-anchor='start'>Start</text>\
+        <text x='150' y='50' font-size='14' text-anchor='middle'>Middle</text>\
+        <text x='150' y='75' font-size='14' text-anchor='end'>End</text>\
+        <text x='150' y='110' font-size='14' direction='rtl' text-anchor='start'>مرحبا</text>\
+        <text x='150' y='135' font-size='14' direction='rtl' text-anchor='middle'>مرحبا</text>\
+        <text x='150' y='160' font-size='14' direction='rtl' text-anchor='end'>مرحبا</text>\
+    </svg>";
+
+    for (mode, output) in [
+        ("file", render_file(svg, &RenderOptions::default())),
+        ("inline", render_inline(svg, &RenderOptions::default())),
+    ] {
+        assert!(output.warnings.is_empty(), "{mode}: {:?}", output.warnings);
+        assert_eq!(image_count(&output.pdf), 0, "{mode}: no raster images");
+        let info = inspect_pdf_text(&output.pdf);
+        assert_eq!(info.path_fills, 0, "{mode}: text must not be outlined");
+        assert_all_runs_visible(&info, mode);
+        assert_subset_fonts_embedded(&info, mode);
+        assert_eq!(info.runs.len(), 6, "{mode}: runs = {:?}", info.runs);
+
+        // LTR: start.x > middle.x > end.x (start is right of end because start starts at 150, end ends at 150)
+        let ltr_start_x = info.runs[0].1;
+        let ltr_mid_x = info.runs[1].1;
+        let ltr_end_x = info.runs[2].1;
+        assert!(
+            ltr_start_x > ltr_mid_x && ltr_mid_x > ltr_end_x,
+            "{mode}: LTR anchor x order wrong: start={ltr_start_x}, mid={ltr_mid_x}, end={ltr_end_x}"
+        );
+
+        // RTL: start is right-aligned (visual left x < 150), end is left-aligned (visual left x == 150)
+        // Therefore rtl_start_x < rtl_mid_x < rtl_end_x, and rtl_end_x ≈ ltr_start_x!
+        let rtl_start_x = info.runs[3].1;
+        let rtl_mid_x = info.runs[4].1;
+        let rtl_end_x = info.runs[5].1;
+        assert!(
+            rtl_start_x < rtl_mid_x && rtl_mid_x < rtl_end_x,
+            "{mode}: RTL anchor x order wrong: start={rtl_start_x}, mid={rtl_mid_x}, end={rtl_end_x}"
+        );
+        assert!(
+            (rtl_end_x - ltr_start_x).abs() < 0.5,
+            "{mode}: RTL text-anchor=end ({rtl_end_x}) should match LTR text-anchor=start ({ltr_start_x})"
+        );
+
+        if let Some(extracted) = pdftotext_raw(&output.pdf) {
+            let lines: Vec<&str> = extracted.lines().map(str::trim).collect();
+            assert_eq!(
+                lines,
+                vec!["Start", "Middle", "End", "مرحبا", "مرحبا", "مرحبا"],
+                "{mode}: pdftotext mismatch"
+            );
+        }
+    }
+}
+
+#[test]
+fn must_all_seven_dominant_baselines_match_outlines() {
+    let baselines = [
+        "auto",
+        "alphabetic",
+        "middle",
+        "central",
+        "hanging",
+        "text-before-edge",
+        "text-after-edge",
+    ];
+    for baseline in baselines {
+        let real_svg = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='160' height='80'>\
+                <text x='10' y='40' font-size='20' dominant-baseline='{baseline}' fill='#000000'>Hg</text>\
+             </svg>"
+        );
+        // Same text forced onto outline route via zero-width stroke, to compare against usvg's layout.
+        let outline_svg = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='160' height='80'>\
+                <text x='10' y='40' font-size='20' dominant-baseline='{baseline}' fill='#000000' stroke='#000000' stroke-width='0.01'>Hg</text>\
+             </svg>"
+        );
+        for (mode, out_real, out_outline) in [
+            (
+                "file",
+                render_file(&real_svg, &RenderOptions::default()),
+                render_file(&outline_svg, &RenderOptions::default()),
+            ),
+            (
+                "inline",
+                render_inline(&real_svg, &RenderOptions::default()),
+                render_inline(&outline_svg, &RenderOptions::default()),
+            ),
+        ] {
+            assert!(
+                out_real.warnings.is_empty(),
+                "{baseline}/{mode}: {:?}",
+                out_real.warnings
+            );
+            assert_eq!(image_count(&out_real.pdf), 0, "{baseline}/{mode}");
+            let info = inspect_pdf_text(&out_real.pdf);
+            assert_eq!(
+                info.path_fills, 0,
+                "{baseline}/{mode}: must not be outlined"
+            );
+            assert_all_runs_visible(&info, baseline);
+            assert_subset_fonts_embedded(&info, baseline);
+            assert_eq!(info.runs[0].0, "Hg", "{baseline}/{mode}");
+
+            if let (Some((w1, h1, rgb1)), Some((w2, h2, rgb2))) = (
+                rasterise_pdf_96dpi(&out_real.pdf),
+                rasterise_pdf_96dpi(&out_outline.pdf),
+            ) {
+                let b1 = ink_bbox(w1, h1, &rgb1).expect("real text has ink");
+                let b2 = ink_bbox(w2, h2, &rgb2).expect("outline text has ink");
+                let dy_top = b1.1.abs_diff(b2.1);
+                let dy_bot = b1.3.abs_diff(b2.3);
+                assert!(
+                    dy_top <= 2 && dy_bot <= 2,
+                    "{baseline}/{mode}: real bbox {b1:?} vs outline bbox {b2:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn must_tspan_single_valued_x_y_dx_dy_and_mid_run_font_change() {
+    let svg = "<svg xmlns='http://www.w3.org/2000/svg' width='260' height='100'>\
+        <text x='10' y='25' font-size='14'>Alpha <tspan x='10' dy='20'>Beta</tspan></text>\
+        <text x='10' y='70' font-size='14' font-family='serif'>Left<tspan dx='12' dy='4' font-family='monospace' font-weight='700'>Right</tspan></text>\
+    </svg>";
+
+    for (mode, output) in [
+        ("file", render_file(svg, &RenderOptions::default())),
+        ("inline", render_inline(svg, &RenderOptions::default())),
+    ] {
+        assert!(output.warnings.is_empty(), "{mode}: {:?}", output.warnings);
+        assert_eq!(image_count(&output.pdf), 0, "{mode}");
+        let info = inspect_pdf_text(&output.pdf);
+        assert_eq!(
+            info.path_fills, 0,
+            "{mode}: tspan with single-valued dx/dy must be real text, not outlined"
+        );
+        assert_all_runs_visible(&info, mode);
+        assert_subset_fonts_embedded(&info, mode);
+        let joined: String = info.runs.iter().map(|(t, ..)| t.as_str()).collect();
+        assert_eq!(
+            joined, "Alpha BetaLeftRight",
+            "{mode}: runs = {:?}",
+            info.runs
+        );
+        // Both NotoSerif and NotoSansMono-Bold must be embedded.
+        assert!(
+            info.embedded_fonts
+                .iter()
+                .any(|(n, _)| n.contains("NotoSerif")),
+            "{mode}: {:?}",
+            info.embedded_fonts
+        );
+        assert!(
+            info.embedded_fonts
+                .iter()
+                .any(|(n, _)| n.contains("NotoSansMono-Bold")),
+            "{mode}: {:?}",
+            info.embedded_fonts
+        );
+    }
+}
+
+#[test]
+fn must_transforms_rotation_and_nested_transforms() {
+    let svg = "<svg xmlns='http://www.w3.org/2000/svg' width='240' height='200'>\
+        <text transform='rotate(-90 30 120)' x='30' y='120' font-size='14'>AxisLabel</text>\
+        <text transform='rotate(30 120 60)' x='120' y='60' font-size='14'>Angled</text>\
+        <g transform='translate(20 130)'>\
+          <g transform='rotate(10) scale(1.2 0.9) skewX(8)'>\
+            <text x='10' y='20' font-size='14'>Nested</text>\
+          </g>\
+        </g>\
+    </svg>";
+
+    for (mode, output) in [
+        ("file", render_file(svg, &RenderOptions::default())),
+        ("inline", render_inline(svg, &RenderOptions::default())),
+    ] {
+        assert!(output.warnings.is_empty(), "{mode}: {:?}", output.warnings);
+        assert_eq!(image_count(&output.pdf), 0, "{mode}");
+        let info = inspect_pdf_text(&output.pdf);
+        assert_eq!(
+            info.path_fills, 0,
+            "{mode}: rotated/transformed text must not be outlined"
+        );
+        assert_all_runs_visible(&info, mode);
+        assert_subset_fonts_embedded(&info, mode);
+        let labels: Vec<&str> = info.runs.iter().map(|(t, ..)| t.as_str()).collect();
+        assert_eq!(labels, vec!["AxisLabel", "Angled", "Nested"], "{mode}");
+    }
+}
+
+#[test]
+fn must_whitespace_default_and_xml_space_preserve() {
+    let svg = "<svg xmlns='http://www.w3.org/2000/svg' width='260' height='80'>\
+        <text x='10' y='25' font-size='14'>   one   \n\t  two   </text>\
+        <text x='10' y='55' font-size='14' xml:space='preserve'>a   b\tc</text>\
+    </svg>";
+
+    for (mode, output) in [
+        ("file", render_file(svg, &RenderOptions::default())),
+        ("inline", render_inline(svg, &RenderOptions::default())),
+    ] {
+        assert!(output.warnings.is_empty(), "{mode}: {:?}", output.warnings);
+        assert_eq!(image_count(&output.pdf), 0, "{mode}");
+        let info = inspect_pdf_text(&output.pdf);
+        assert_eq!(info.path_fills, 0, "{mode}");
+        assert_all_runs_visible(&info, mode);
+        assert_eq!(info.runs.len(), 2, "{mode}: {:?}", info.runs);
+        assert_eq!(info.runs[0].0, "one two", "{mode}");
+        assert_eq!(info.runs[1].0, "a   b c", "{mode}");
+    }
+}
+
+#[test]
+fn must_fixture_a16_rtl_and_non_latin_script_fallback() {
+    let svg = "<svg xmlns='http://www.w3.org/2000/svg' width='260' height='100'>\
+        <text x='240' y='35' font-size='16' direction='rtl' text-anchor='start'>مرحبا بالعالم</text>\
+        <text x='10' y='75' font-size='16'>简体中文测试</text>\
+    </svg>";
+
+    for (mode, output) in [
+        ("file", render_file(svg, &RenderOptions::default())),
+        ("data", render_data(svg, &RenderOptions::default())),
+        ("inline", render_inline(svg, &RenderOptions::default())),
+    ] {
+        assert!(output.warnings.is_empty(), "{mode}: {:?}", output.warnings);
+        assert_eq!(image_count(&output.pdf), 0, "{mode}");
+        let info = inspect_pdf_text(&output.pdf);
+        assert_eq!(
+            info.path_fills, 0,
+            "{mode}: Arabic and CJK fallback text must be real text, not outlined"
+        );
+        assert_all_runs_visible(&info, mode);
+        assert_subset_fonts_embedded(&info, mode);
+        assert!(
+            info.embedded_fonts
+                .iter()
+                .any(|(n, _)| n.contains("Arabic")),
+            "{mode}: expected Arabic bundled font, got {:?}",
+            info.embedded_fonts
+        );
+        #[cfg(feature = "cjk")]
+        assert!(
+            info.embedded_fonts
+                .iter()
+                .any(|(n, _)| n.contains("NotoSansSC")),
+            "{mode}: expected NotoSansSC bundled font, got {:?}",
+            info.embedded_fonts
+        );
+        if let Some(extracted) = pdftotext_raw(&output.pdf) {
+            let lines: Vec<&str> = extracted.lines().map(str::trim).collect();
+            assert_eq!(lines, vec!["مرحبا بالعالم", "简体中文测试"], "{mode}");
+        }
+    }
+}
+
+#[test]
+fn must_mixed_direction_and_unicode_bidi_on_spans() {
+    let svg = "<svg xmlns='http://www.w3.org/2000/svg' width='300' height='130'>\
+        <text x='10' y='30' font-size='16'>Hello مرحبا world</text>\
+        <text x='280' y='65' font-size='16' direction='rtl' text-anchor='start'>مرحبا <tspan font-weight='700'>ABC</tspan> عالم</text>\
+        <text x='10' y='100' font-size='16'>Pre <tspan direction='rtl' unicode-bidi='bidi-override'>ABC</tspan> Post</text>\
+    </svg>";
+
+    for (mode, output) in [
+        ("file", render_file(svg, &RenderOptions::default())),
+        ("inline", render_inline(svg, &RenderOptions::default())),
+    ] {
+        assert!(output.warnings.is_empty(), "{mode}: {:?}", output.warnings);
+        assert_eq!(image_count(&output.pdf), 0, "{mode}");
+        let info = inspect_pdf_text(&output.pdf);
+        assert_eq!(
+            info.path_fills, 0,
+            "{mode}: mixed/bidi text must be real text"
+        );
+        assert_all_runs_visible(&info, mode);
+        assert_subset_fonts_embedded(&info, mode);
+
+        // Verify bidi-override actually emitted "ABC" with reversed visual glyph order ("CBA" in ToUnicode stream).
+        assert!(
+            info.runs.iter().any(|(t, ..)| t == "CBA"),
+            "{mode}: expected bidi-override RTL 'ABC' to shape visually as 'CBA', runs = {:?}",
+            info.runs
+        );
+
+        if let Some(extracted) = pdftotext_raw(&output.pdf) {
+            let lines: Vec<&str> = extracted.lines().map(str::trim).collect();
+            assert_eq!(lines[0], "Hello مرحبا world", "{mode}: line 0");
+            assert_eq!(lines[1], "مرحبا ABC عالم", "{mode}: line 1");
+        }
+    }
+
+    // Inline <svg> inherits host `dir="rtl"` from an HTML ancestor.
+    let host_rtl = "<!DOCTYPE html><meta charset='utf-8'><body dir='rtl'>\
+        <svg width='260' height='50'>\
+          <text x='240' y='30' font-size='16' text-anchor='start'>مرحبا ABC عالم</text>\
+        </svg></body>";
+    let output = render(host_rtl, &RenderOptions::default()).expect("renders");
+    assert!(output.warnings.is_empty(), "{:?}", output.warnings);
+    let info = inspect_pdf_text(&output.pdf);
+    assert_eq!(info.path_fills, 0);
+    // Right-aligned at x=240: first logical run ("مرحبا") is to the RIGHT of "ABC" which is to the RIGHT of "عالم".
+    let first_x = info.runs.first().map(|r| r.1).unwrap_or(0.0);
+    let last_x = info.runs.last().map(|r| r.1).unwrap_or(0.0);
+    assert!(
+        first_x > last_x,
+        "host dir=rtl should order RTL chunk visually right-to-left: runs = {:?}",
+        info.runs
+    );
+}
+
+#[test]
+fn must_text_cloned_by_use_under_differing_directions_and_id_selector() {
+    let svg = "<svg xmlns='http://www.w3.org/2000/svg' width='260' height='100'>\
+        <style>[id] { fill: #0000cc; }</style>\
+        <defs><text id='lbl' x='130' y='30' font-size='16' text-anchor='start'>مرحبا</text></defs>\
+        <g direction='ltr'><use href='#lbl'/></g>\
+        <g direction='rtl' transform='translate(0 40)'><use href='#lbl'/></g>\
+    </svg>";
+
+    for (mode, output) in [
+        ("file", render_file(svg, &RenderOptions::default())),
+        ("inline", render_inline(svg, &RenderOptions::default())),
+    ] {
+        assert!(output.warnings.is_empty(), "{mode}: {:?}", output.warnings);
+        assert_eq!(image_count(&output.pdf), 0, "{mode}");
+        let info = inspect_pdf_text(&output.pdf);
+        assert_eq!(info.path_fills, 0, "{mode}");
+        assert_eq!(info.runs.len(), 2, "{mode}: runs = {:?}", info.runs);
+        // First <use> has direction=ltr -> text-anchor=start puts visual left at x=130.
+        // Second <use> has direction=rtl -> text-anchor=start puts visual right at x=130 (left < 130).
+        let ltr_x = info.runs[0].1;
+        let rtl_x = info.runs[1].1;
+        assert!(
+            ltr_x > rtl_x + 10.0,
+            "{mode}: <use> under ltr ({ltr_x}) vs rtl ({rtl_x}) must honour each ancestor's direction"
+        );
+        if let Some(extracted) = pdftotext_raw(&output.pdf) {
+            let lines: Vec<&str> = extracted.lines().map(str::trim).collect();
+            assert_eq!(lines, vec!["مرحبا", "مرحبا"], "{mode}");
+        }
+    }
+}
+
+#[test]
+fn must_fixture_a6_three_embed_forms() {
+    let svg = "<svg xmlns='http://www.w3.org/2000/svg' width='400' height='260'>\
+        <text x='10' y='20' font-size='12' text-anchor='start' dominant-baseline='auto'>AutoStart</text>\
+        <text x='200' y='45' font-size='16' font-weight='700' text-anchor='middle' dominant-baseline='alphabetic'>AlphaMid</text>\
+        <text x='390' y='70' font-size='14' text-anchor='end' dominant-baseline='middle'>MiddleEnd</text>\
+        <text x='10' y='100' font-size='14' dominant-baseline='central'>Central</text>\
+        <text x='10' y='130' font-size='14' dominant-baseline='hanging'>Hanging</text>\
+        <text x='10' y='160' font-size='14' dominant-baseline='text-before-edge'>BeforeEdge</text>\
+        <text x='10' y='195' font-size='14' dominant-baseline='text-after-edge'>AfterEdge</text>\
+        <text transform='rotate(-90 360 220)' x='360' y='220' font-size='12' font-style='italic'>Rotated</text>\
+    </svg>";
+
+    let expected = vec![
+        "AutoStart",
+        "AlphaMid",
+        "MiddleEnd",
+        "Central",
+        "Hanging",
+        "BeforeEdge",
+        "AfterEdge",
+        "Rotated",
+    ];
+    for (mode, output) in [
+        ("file", render_file(svg, &RenderOptions::default())),
+        ("data", render_data(svg, &RenderOptions::default())),
+        ("inline", render_inline(svg, &RenderOptions::default())),
+    ] {
+        assert!(output.warnings.is_empty(), "{mode}: {:?}", output.warnings);
+        assert_eq!(image_count(&output.pdf), 0, "{mode}");
+        let info = inspect_pdf_text(&output.pdf);
+        assert_eq!(
+            info.path_fills, 0,
+            "{mode}: A6 labels must all be real text"
+        );
+        assert_all_runs_visible(&info, mode);
+        assert_subset_fonts_embedded(&info, mode);
+        let got: Vec<&str> = info.runs.iter().map(|(t, ..)| t.as_str()).collect();
+        assert_eq!(got, expected, "{mode}");
+        if let Some(extracted) = pdftotext_raw(&output.pdf) {
+            let lines: Vec<&str> = extracted.lines().map(str::trim).collect();
+            assert_eq!(lines, expected, "{mode}: pdftotext order");
+        }
+    }
+}
+
+#[test]
+fn must_fixture_a14_data_font_with_alias() {
+    let font_uri = data_uri("font/ttf", SIMPLE_TTF);
+    let svg = format!(
+        "<svg xmlns='http://www.w3.org/2000/svg' width='140' height='60'>\
+            <style>@font-face {{ font-family: 'A14Alias'; src: url('{font_uri}') format('truetype'); }}</style>\
+            <text x='12' y='40' font-family='A14Alias' font-size='28' fill='#1f4e9c'>AB</text>\
+         </svg>"
+    );
+    for (mode, output) in [
+        ("file", render_file(&svg, &RenderOptions::default())),
+        ("data", render_data(&svg, &RenderOptions::default())),
+        ("inline", render_inline(&svg, &RenderOptions::default())),
+    ] {
+        assert!(output.warnings.is_empty(), "{mode}: {:?}", output.warnings);
+        assert_eq!(image_count(&output.pdf), 0, "{mode}");
+        let info = inspect_pdf_text(&output.pdf);
+        assert_eq!(info.path_fills, 0, "{mode}");
+        assert_all_runs_visible(&info, mode);
+        assert_subset_fonts_embedded(&info, mode);
+        assert!(
+            info.embedded_fonts
+                .iter()
+                .any(|(n, _)| n.contains("TestSimple")),
+            "{mode}: {:?}",
+            info.embedded_fonts
+        );
+        assert_eq!(info.runs[0].0, "AB", "{mode}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. MAY-list features, unicode-range for outlines/pixels, closed-path negative startOffset
+// ---------------------------------------------------------------------------
+
+#[test]
+fn may_list_features_draw_visibly_in_right_place() {
+    let cases = [
+        (
+            "stroked",
+            "<text x='10' y='35' font-size='22' fill='#000' stroke='#c00' stroke-width='1'>Hi</text>",
+        ),
+        (
+            "per-glyph rotate",
+            "<text x='10' y='35' font-size='22' rotate='15 -15'>Hi</text>",
+        ),
+        (
+            "multi-valued x",
+            "<text x='10 45' y='35' font-size='22'>Hi</text>",
+        ),
+        (
+            "multi-valued dx",
+            "<text x='10' y='35' dx='0 15' font-size='22'>Hi</text>",
+        ),
+        (
+            "letter-spacing",
+            "<text x='10' y='35' font-size='22' letter-spacing='6'>Hi</text>",
+        ),
+        (
+            "word-spacing",
+            "<text x='10' y='35' font-size='22' word-spacing='14'>A B</text>",
+        ),
+        (
+            "text-decoration",
+            "<text x='10' y='35' font-size='22' text-decoration='underline'>Hi</text>",
+        ),
+        (
+            "textLength",
+            "<text x='10' y='35' font-size='22' textLength='90'>Hi</text>",
+        ),
+        (
+            "textPath",
+            "<defs><path id='p' d='M 10 35 L 120 35'/></defs>\
+             <text font-size='22'><textPath href='#p'>Hi</textPath></text>",
+        ),
+        (
+            "vertical writing-mode",
+            "<text x='40' y='15' font-size='18' writing-mode='vertical-rl'>Hi</text>",
+        ),
+        (
+            "gradient fill",
+            "<defs><linearGradient id='g'><stop offset='0' stop-color='#f00'/><stop offset='1' stop-color='#00f'/></linearGradient></defs>\
+             <text x='10' y='35' font-size='22' fill='url(#g)'>Hi</text>",
+        ),
+    ];
+
+    for (name, body) in cases {
+        let svg =
+            format!("<svg xmlns='http://www.w3.org/2000/svg' width='150' height='60'>{body}</svg>");
+        let output = render_file(&svg, &RenderOptions::default());
+        assert!(output.warnings.is_empty(), "{name}: {:?}", output.warnings);
+        if let Some((w, h, rgb)) = rasterise_pdf_96dpi(&output.pdf) {
+            let bbox = ink_bbox(w, h, &rgb);
+            assert!(bbox.is_some(), "{name}: expected visible ink on page");
+        }
+    }
+}
+
+#[test]
+fn may_unicode_range_applies_to_outlined_and_pixel_fallback_text() {
+    let simple_uri = data_uri("font/ttf", SIMPLE_TTF);
+    let narrow_uri = data_uri("font/ttf", NARROW_TTF);
+    let split_style = format!(
+        "<style>\
+            @font-face {{ font-family: 'Split'; src: url('{simple_uri}') format('truetype'); unicode-range: U+0041; }}\
+            @font-face {{ font-family: 'Split'; src: url('{narrow_uri}') format('truetype'); unicode-range: U+0042; }}\
+         </style>"
+    );
+    let all_simple_style = format!(
+        "<style>\
+            @font-face {{ font-family: 'Split'; src: url('{simple_uri}') format('truetype'); }}\
+         </style>"
+    );
+
+    // 1) Stroked (outlined) text: "AB" with Split (A=simple, B=narrow) must be narrower than "AB" with all-simple!
+    let split_outlined = format!(
+        "<svg xmlns='http://www.w3.org/2000/svg' width='140' height='60'>{split_style}\
+            <text x='10' y='45' font-family='Split' font-size='36' fill='#000' stroke='#000' stroke-width='0.5'>AB</text>\
+         </svg>"
+    );
+    let simple_outlined = format!(
+        "<svg xmlns='http://www.w3.org/2000/svg' width='140' height='60'>{all_simple_style}\
+            <text x='10' y='45' font-family='Split' font-size='36' fill='#000' stroke='#000' stroke-width='0.5'>AB</text>\
+         </svg>"
+    );
+
+    // 2) Pixel-fallback text (gradient fill): same width distinction!
+    let grad = "<defs><linearGradient id='g'><stop offset='0' stop-color='#000'/><stop offset='1' stop-color='#333'/></linearGradient></defs>";
+    let split_pixel = format!(
+        "<svg xmlns='http://www.w3.org/2000/svg' width='140' height='60'>{split_style}{grad}\
+            <text x='10' y='45' font-family='Split' font-size='36' fill='url(#g)'>AB</text>\
+         </svg>"
+    );
+    let simple_pixel = format!(
+        "<svg xmlns='http://www.w3.org/2000/svg' width='140' height='60'>{all_simple_style}{grad}\
+            <text x='10' y='45' font-family='Split' font-size='36' fill='url(#g)'>AB</text>\
+         </svg>"
+    );
+
+    for (label, split_svg, simple_svg) in [
+        ("outlined-file", &split_outlined, &simple_outlined),
+        ("pixel-file", &split_pixel, &simple_pixel),
+    ] {
+        let out_split = render_file(split_svg, &RenderOptions::default());
+        let out_simple = render_file(simple_svg, &RenderOptions::default());
+        assert!(
+            out_split.warnings.is_empty(),
+            "{label}: {:?}",
+            out_split.warnings
+        );
+        assert!(
+            out_simple.warnings.is_empty(),
+            "{label}: {:?}",
+            out_simple.warnings
+        );
+
+        if let (Some((w1, h1, rgb1)), Some((w2, h2, rgb2))) = (
+            rasterise_pdf_96dpi(&out_split.pdf),
+            rasterise_pdf_96dpi(&out_simple.pdf),
+        ) {
+            let b_split = ink_bbox(w1, h1, &rgb1).expect("split has ink");
+            let b_simple = ink_bbox(w2, h2, &rgb2).expect("simple has ink");
+            let width_split = b_split.2 - b_split.0;
+            let width_simple = b_simple.2 - b_simple.0;
+            assert!(
+                width_split + 4 < width_simple,
+                "{label}: expected narrow 'B' via unicode-range (split width {width_split} vs all-simple width {width_simple})"
+            );
+        }
+    }
+
+    // 3) Fallback from unicode-range face to an unrestricted face (must NOT clobber 'A'!).
+    let mixed_style = format!(
+        "<style>\
+            @font-face {{ font-family: 'Mix'; src: url('{narrow_uri}') format('truetype'); unicode-range: U+0041; }}\
+            @font-face {{ font-family: 'Mix'; src: url('{simple_uri}') format('truetype'); }}\
+         </style>"
+    );
+    let mix_outlined = format!(
+        "<svg xmlns='http://www.w3.org/2000/svg' width='140' height='60'>{mixed_style}\
+            <text x='10' y='45' font-family='Mix' font-size='36' fill='#000' stroke='#000' stroke-width='0.5'>AB</text>\
+         </svg>"
+    );
+    let out_mix = render_file(&mix_outlined, &RenderOptions::default());
+    let out_simple = render_file(&simple_outlined, &RenderOptions::default());
+    assert!(out_mix.warnings.is_empty(), "{:?}", out_mix.warnings);
+    if let (Some((w1, h1, rgb1)), Some((w2, h2, rgb2))) = (
+        rasterise_pdf_96dpi(&out_mix.pdf),
+        rasterise_pdf_96dpi(&out_simple.pdf),
+    ) {
+        let b_mix = ink_bbox(w1, h1, &rgb1).expect("mix has ink");
+        let b_simple = ink_bbox(w2, h2, &rgb2).expect("simple has ink");
+        assert!(
+            (b_mix.2 - b_mix.0) + 4 < (b_simple.2 - b_simple.0),
+            "fallback to unrestricted face must not clobber unicode-range face on 'A': mix={b_mix:?}, simple={b_simple:?}"
+        );
+    }
+}
+
+#[test]
+fn may_closed_path_negative_start_offset_warns_not_silent_loss() {
+    let svg = "<svg xmlns='http://www.w3.org/2000/svg' width='120' height='120'>\
+        <defs><circle id='c' cx='60' cy='60' r='40'/></defs>\
+        <text font-size='14'><textPath href='#c' startOffset='-25%'>Arc</textPath></text>\
+    </svg>";
+
+    for (mode, output, expected_source) in [
+        (
+            "file",
+            render_file(svg, &RenderOptions::default()),
+            "test.svg",
+        ),
+        (
+            "inline",
+            render_inline(svg, &RenderOptions::default()),
+            "<svg>",
+        ),
+    ] {
+        assert!(
+            !output.warnings.is_empty(),
+            "{mode}: negative startOffset on closed path must warn (B1), got no warnings"
+        );
+        assert!(
+            output
+                .warnings
+                .iter()
+                .any(|w| w.contains("textPath") && w.contains(expected_source)),
+            "{mode}: warning must name feature class and image, got {:?}",
+            output.warnings
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. F5 missing glyph behaviour
+// ---------------------------------------------------------------------------
+
+#[test]
+fn missing_glyph_matches_html_real_text_behaviour() {
+    // U+E000 is Private Use Area, absent from all bundled fonts.
+    let svg = "<svg xmlns='http://www.w3.org/2000/svg' width='140' height='50'>\
+        <text x='10' y='30' font-size='16'>A\u{E000}B</text>\
+    </svg>";
+    let html_ref = "<!DOCTYPE html><meta charset='utf-8'><body><p>A\u{E000}B</p></body>";
+
+    let out_html = render(html_ref, &RenderOptions::default()).expect("html renders");
+    let info_html = inspect_pdf_text(&out_html.pdf);
+
+    for (mode, output) in [
+        ("file", render_file(svg, &RenderOptions::default())),
+        ("inline", render_inline(svg, &RenderOptions::default())),
+    ] {
+        assert!(output.warnings.is_empty(), "{mode}: {:?}", output.warnings);
+        assert_eq!(image_count(&output.pdf), 0, "{mode}");
+        let info = inspect_pdf_text(&output.pdf);
+        assert_eq!(
+            info.path_fills, 0,
+            "{mode}: missing glyph must stay real text (.notdef) like HTML, not fall back to outlines"
+        );
+        assert_all_runs_visible(&info, mode);
+        let svg_text: String = info.runs.iter().map(|(t, ..)| t.as_str()).collect();
+        let html_text: String = info_html.runs.iter().map(|(t, ..)| t.as_str()).collect();
+        assert_eq!(
+            svg_text, html_text,
+            "{mode}: SVG missing-glyph text must match HTML"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Glyph limit (L2) and GSUB shaping expansion bounds (X6)
+// ---------------------------------------------------------------------------
+
+/// Builds a valid SFNT TrueType font based on `SIMPLE_TTF` with an added `GSUB` table
+/// containing `lookups` chained `MultipleSubst` lookups, each expanding glyph 1 ('A') into
+/// `fanout` copies of glyph 1.
+fn build_gsub_expanding_ttf(lookups: usize, fanout: usize) -> Vec<u8> {
+    // Parse existing SFNT tables from SIMPLE_TTF.
+    let num_tables = u16::from_be_bytes([SIMPLE_TTF[4], SIMPLE_TTF[5]]) as usize;
+    let mut tables: Vec<([u8; 4], Vec<u8>)> = Vec::with_capacity(num_tables + 1);
+    for i in 0..num_tables {
+        let rec = 12 + i * 16;
+        let tag = [
+            SIMPLE_TTF[rec],
+            SIMPLE_TTF[rec + 1],
+            SIMPLE_TTF[rec + 2],
+            SIMPLE_TTF[rec + 3],
+        ];
+        let offset = u32::from_be_bytes([
+            SIMPLE_TTF[rec + 8],
+            SIMPLE_TTF[rec + 9],
+            SIMPLE_TTF[rec + 10],
+            SIMPLE_TTF[rec + 11],
+        ]) as usize;
+        let length = u32::from_be_bytes([
+            SIMPLE_TTF[rec + 12],
+            SIMPLE_TTF[rec + 13],
+            SIMPLE_TTF[rec + 14],
+            SIMPLE_TTF[rec + 15],
+        ]) as usize;
+        tables.push((tag, SIMPLE_TTF[offset..offset + length].to_vec()));
+    }
+
+    // Build a minimal GSUB v1.0 with ScriptList ('DFLT' + 'latn'), FeatureList ('ccmp'), LookupList.
+    let mut gsub = Vec::new();
+    let push_u16 = |buf: &mut Vec<u8>, v: u16| buf.extend_from_slice(&v.to_be_bytes());
+    let push_u32 = |buf: &mut Vec<u8>, v: u32| buf.extend_from_slice(&v.to_be_bytes());
+
+    // Header (10 bytes): major=1, minor=0, scriptListOffset, featureListOffset, lookupListOffset
+    push_u16(&mut gsub, 1);
+    push_u16(&mut gsub, 0);
+    let script_list_off_pos = gsub.len();
+    push_u16(&mut gsub, 0);
+    let feature_list_off_pos = gsub.len();
+    push_u16(&mut gsub, 0);
+    let lookup_list_off_pos = gsub.len();
+    push_u16(&mut gsub, 0);
+
+    // ScriptList: 2 scripts ('DFLT', 'latn') sharing one ScriptTable -> one DefaultLangSys -> feature 0
+    let script_list_off = gsub.len() as u16;
+    push_u16(&mut gsub, 2); // scriptCount
+    gsub.extend_from_slice(b"DFLT");
+    push_u16(&mut gsub, 14); // offset from ScriptList to ScriptTable
+    gsub.extend_from_slice(b"latn");
+    push_u16(&mut gsub, 14);
+    // ScriptTable (4 bytes): defaultLangSysOffset=4, langSysCount=0
+    push_u16(&mut gsub, 4);
+    push_u16(&mut gsub, 0);
+    // LangSysTable (8 bytes): lookupOrder=0, reqFeatureIndex=0xFFFF, featureIndexCount=1, featureIndex[0]=0
+    push_u16(&mut gsub, 0);
+    push_u16(&mut gsub, 0xFFFF);
+    push_u16(&mut gsub, 1);
+    push_u16(&mut gsub, 0);
+
+    // FeatureList: 1 feature 'ccmp' referencing all `lookups` lookups 0..lookups
+    let feature_list_off = gsub.len() as u16;
+    push_u16(&mut gsub, 1); // featureCount
+    gsub.extend_from_slice(b"ccmp");
+    push_u16(&mut gsub, 8); // offset from FeatureList to FeatureTable
+    // FeatureTable: featureParams=0, lookupIndexCount=lookups, lookupListIndices=0..lookups
+    push_u16(&mut gsub, 0);
+    push_u16(&mut gsub, lookups as u16);
+    for idx in 0..lookups {
+        push_u16(&mut gsub, idx as u16);
+    }
+
+    // LookupList: `lookups` identical MultipleSubst (type 2) lookups sharing one subtable.
+    let lookup_list_off = gsub.len() as u16;
+    push_u16(&mut gsub, lookups as u16);
+    let lookup_table_off = (2 + lookups * 2) as u16;
+    for _ in 0..lookups {
+        push_u16(&mut gsub, lookup_table_off);
+    }
+    // LookupTable (8 bytes): lookupType=2 (Multiple), lookupFlag=0, subTableCount=1, subtableOffset=8
+    push_u16(&mut gsub, 2);
+    push_u16(&mut gsub, 0);
+    push_u16(&mut gsub, 1);
+    push_u16(&mut gsub, 8);
+    // MultipleSubstFormat1: format=1, coverageOffset=8, sequenceCount=1, sequenceOffset=14
+    push_u16(&mut gsub, 1);
+    push_u16(&mut gsub, 8);
+    push_u16(&mut gsub, 1);
+    push_u16(&mut gsub, 14);
+    // CoverageFormat1 (6 bytes): format=1, glyphCount=1, glyphArray=[2 ('A')]
+    push_u16(&mut gsub, 1);
+    push_u16(&mut gsub, 1);
+    push_u16(&mut gsub, 2);
+    // SequenceTable: glyphCount=fanout, substituteGlyphIDs=[2; fanout]
+    push_u16(&mut gsub, fanout as u16);
+    for _ in 0..fanout {
+        push_u16(&mut gsub, 2);
+    }
+
+    gsub[script_list_off_pos..script_list_off_pos + 2]
+        .copy_from_slice(&script_list_off.to_be_bytes());
+    gsub[feature_list_off_pos..feature_list_off_pos + 2]
+        .copy_from_slice(&feature_list_off.to_be_bytes());
+    gsub[lookup_list_off_pos..lookup_list_off_pos + 2]
+        .copy_from_slice(&lookup_list_off.to_be_bytes());
+
+    tables.push((*b"GSUB", gsub));
+    tables.sort_by_key(|(tag, _)| *tag);
+
+    // Zero head.checkSumAdjustment before assembling.
+    for (tag, data) in &mut tables {
+        if tag == b"head" && data.len() >= 12 {
+            data[8..12].copy_from_slice(&[0, 0, 0, 0]);
+        }
+    }
+
+    let n = tables.len() as u16;
+    let entry_selector = (n as f32).log2().floor() as u16;
+    let search_range = (1u16 << entry_selector) * 16;
+    let range_shift = n * 16 - search_range;
+
+    let mut out = Vec::new();
+    push_u32(&mut out, 0x0001_0000);
+    push_u16(&mut out, n);
+    push_u16(&mut out, search_range);
+    push_u16(&mut out, entry_selector);
+    push_u16(&mut out, range_shift);
+
+    let checksum = |data: &[u8]| -> u32 {
+        let mut sum = 0u32;
+        for chunk in data.chunks(4) {
+            let mut b = [0u8; 4];
+            b[..chunk.len()].copy_from_slice(chunk);
+            sum = sum.wrapping_add(u32::from_be_bytes(b));
+        }
+        sum
+    };
+
+    let mut offset = 12 + tables.len() * 16;
+    let mut head_offset = 0usize;
+    for (tag, data) in &tables {
+        if tag == b"head" {
+            head_offset = offset;
+        }
+        out.extend_from_slice(tag);
+        push_u32(&mut out, checksum(data));
+        push_u32(&mut out, offset as u32);
+        push_u32(&mut out, data.len() as u32);
+        offset += (data.len() + 3) & !3;
+    }
+    for (_, data) in &tables {
+        out.extend_from_slice(data);
+        while out.len() % 4 != 0 {
+            out.push(0);
+        }
+    }
+    let whole_checksum = checksum(&out);
+    let adj = 0xB1B0_AFBAu32.wrapping_sub(whole_checksum);
+    out[head_offset + 8..head_offset + 12].copy_from_slice(&adj.to_be_bytes());
+    out
+}
+
+#[test]
+fn glyph_limit_counts_produced_glyphs_for_real_and_outlined_and_expanding_fonts() {
+    // 1. Plain real text & outlined text ("Hello" = 5 glyphs): just under (5) and just over (4).
+    for (kind, extra) in [
+        ("real", ""),
+        ("outlined", " stroke='#000' stroke-width='0.5'"),
+    ] {
+        let svg = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='120' height='40'>\
+                <text x='5' y='25' font-size='16' fill='#000'{extra}>Hello</text>\
+             </svg>"
+        );
+        let html = format!("<!DOCTYPE html><meta charset='utf-8'><body>{svg}<p>AFTER</p></body>");
+
+        let mut opts_fit = RenderOptions::default();
+        opts_fit.limits.max_svg_glyphs = 5;
+        let out_fit = render(&html, &opts_fit).expect("fits");
+        assert!(
+            out_fit.warnings.is_empty(),
+            "{kind} fit: {:?}",
+            out_fit.warnings
+        );
+
+        let mut opts_over = RenderOptions::default();
+        opts_over.limits.max_svg_glyphs = 4;
+        let out_over = render(&html, &opts_over).expect("refuses cleanly");
+        assert_eq!(
+            out_over.warnings.len(),
+            1,
+            "{kind} over: {:?}",
+            out_over.warnings
+        );
+        assert!(
+            out_over.warnings[0].contains("max_svg_glyphs"),
+            "{kind} over: {:?}",
+            out_over.warnings
+        );
+        let info = inspect_pdf_text(&out_over.pdf);
+        let text: String = info.runs.iter().map(|(t, ..)| t.as_str()).collect();
+        assert_eq!(
+            text, "AFTER",
+            "{kind}: refused SVG must be blank, page marker kept"
+        );
+        assert_eq!(
+            info.path_fills, 0,
+            "{kind}: refused SVG must draw no outlines"
+        );
+    }
+
+    // 2. Mildly expanding GSUB font (1 lookup, 1 -> 4 glyphs): "AAAA" (4 chars) produces 16 glyphs!
+    let expand4_uri = data_uri("font/ttf", &build_gsub_expanding_ttf(1, 4));
+    for (kind, extra) in [
+        ("real-expand", ""),
+        ("outlined-expand", " stroke='#000' stroke-width='0.5'"),
+    ] {
+        let svg = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='200' height='50'>\
+                <style>@font-face {{ font-family: 'Exp4'; src: url('{expand4_uri}') format('truetype'); }}</style>\
+                <text x='5' y='35' font-family='Exp4' font-size='20' fill='#000'{extra}>AAAA</text>\
+             </svg>"
+        );
+        let html = format!("<!DOCTYPE html><meta charset='utf-8'><body>{svg}<p>AFTER</p></body>");
+
+        let mut opts_fit = RenderOptions::default();
+        opts_fit.limits.max_svg_glyphs = 16;
+        let out_fit = render(&html, &opts_fit).expect("fits");
+        assert!(
+            out_fit.warnings.is_empty(),
+            "{kind} fit: {:?}",
+            out_fit.warnings
+        );
+
+        let mut opts_over = RenderOptions::default();
+        opts_over.limits.max_svg_glyphs = 15;
+        let out_over = render(&html, &opts_over).expect("refuses cleanly");
+        assert_eq!(
+            out_over.warnings.len(),
+            1,
+            "{kind} over: {:?}",
+            out_over.warnings
+        );
+        assert!(
+            out_over.warnings[0].contains("max_svg_glyphs"),
+            "{kind} over: expected max_svg_glyphs for 16 produced glyphs from 4 chars, got {:?}",
+            out_over.warnings
+        );
+        let info = inspect_pdf_text(&out_over.pdf);
+        let text: String = info.runs.iter().map(|(t, ..)| t.as_str()).collect();
+        assert_eq!(text, "AFTER", "{kind}: refused SVG must be blank");
+    }
+
+    // 3. Hostile chained GSUB font (6 lookups × 2 = 64× expansion) rejected cleanly at font load (X6).
+    let hostile_uri = data_uri("font/ttf", &build_gsub_expanding_ttf(6, 2));
+    let svg = format!(
+        "<svg xmlns='http://www.w3.org/2000/svg' width='140' height='50'>\
+            <style>@font-face {{ font-family: 'HostileGsub'; src: url('{hostile_uri}') format('truetype'); }}</style>\
+            <text x='5' y='35' font-family='HostileGsub' font-size='20'>AAAA</text>\
+         </svg>"
+    );
+    let out = render_file(&svg, &RenderOptions::default());
+    assert!(
+        out.warnings.iter().any(|w| w.contains("@font-face")),
+        "hostile chained GSUB font must be ignored with @font-face warning, got {:?}",
+        out.warnings
+    );
+    let info = inspect_pdf_text(&out.pdf);
+    assert!(
+        info.embedded_fonts
+            .iter()
+            .all(|(n, _)| !n.contains("TestSimple")),
+        "hostile GSUB font must not be embedded: {:?}",
+        info.embedded_fonts
+    );
+}
