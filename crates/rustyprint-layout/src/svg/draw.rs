@@ -21,6 +21,7 @@ use crate::images::Image;
 use crate::{Font, fonts};
 
 use super::error::SvgWarning;
+use super::limits::SvgLimit;
 
 /// What a drawing needs besides the SVG.
 pub(crate) struct Context<'a> {
@@ -31,11 +32,17 @@ pub(crate) struct Context<'a> {
     /// How many more path segments and glyphs the document may draw. A drawing takes what
     /// it draws from it.
     pub shapes: &'a Cell<u64>,
+    /// Remaining `max_svg_path_segments` budget for this SVG.
+    pub remaining_segments: u64,
+    /// Remaining `max_svg_glyphs` budget for this SVG.
+    pub remaining_glyphs: u64,
+    /// Whether `svg_vector_only` strict mode is enabled.
+    pub vector_only: bool,
 }
 
 /// What an SVG has that display items cannot express.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Unsupported {
+pub(crate) enum Unsupported {
     /// A filter on a group.
     Filter,
     /// A mask on a group.
@@ -50,17 +57,33 @@ enum Unsupported {
     Pattern,
 }
 
+impl Unsupported {
+    pub(crate) fn describe(self) -> &'static str {
+        match self {
+            Self::Filter => "a filter",
+            Self::Mask => "a mask",
+            Self::ClipPathOfSeveralShapes => "a multi-shape clip path",
+            Self::ClippedClipPath => "a clipped or filtered clip path",
+            Self::Gradient => "a gradient",
+            Self::Pattern => "a pattern",
+        }
+    }
+}
+
 /// Why an SVG is not drawn as display items.
 pub(crate) enum Refused {
-    /// It has what display items cannot express, and is drawn to pixels.
-    Unsupported,
+    /// It has what display items cannot express, and is drawn to pixels unless
+    /// `svg_vector_only` is set.
+    Unsupported(Unsupported),
     /// It has more shapes than the document has left, and is left blank.
     TooLarge,
+    /// It exceeds a caller-configured SVG limit (`max_svg_path_segments` or `max_svg_glyphs`).
+    LimitExceeded(SvgLimit),
 }
 
 impl From<Unsupported> for Refused {
-    fn from(_: Unsupported) -> Self {
-        Refused::Unsupported
+    fn from(feature: Unsupported) -> Self {
+        Refused::Unsupported(feature)
     }
 }
 
@@ -70,6 +93,10 @@ pub(crate) struct Drawing {
     pub items: Vec<DisplayItem>,
     /// What was left out of it.
     pub warnings: Vec<SvgWarning>,
+    /// Path segments emitted into `items`.
+    pub path_segments: u64,
+    /// Glyphs emitted into `items` (shaped text runs and outlined text glyphs).
+    pub glyphs: u64,
 }
 
 /// The display items of `tree`.
@@ -78,16 +105,63 @@ pub(crate) fn items(tree: &usvg::Tree, context: &Context) -> Result<Drawing, Ref
         context,
         items: Vec::new(),
         left_out: false,
+        warnings: Vec::new(),
         shapes: context.shapes.get(),
+        segments_used: 0,
+        glyphs_used: 0,
         fonts: HashMap::new(),
     };
     painter.group(tree.root())?;
     context.shapes.set(painter.shapes);
-    let warnings = painter.left_out.then_some(SvgWarning::CoordinateLeftOut);
+    let mut warnings = painter.warnings;
+    if painter.left_out {
+        warnings.push(SvgWarning::CoordinateLeftOut);
+    }
     Ok(Drawing {
         items: painter.items,
-        warnings: warnings.into_iter().collect(),
+        warnings,
+        path_segments: painter.segments_used,
+        glyphs: painter.glyphs_used,
     })
+}
+
+/// Counts glyph outline paths across all `<text>` nodes in `group`, for enforcing
+/// `max_svg_glyphs` on trees drawn to pixels.
+pub(crate) fn count_tree_glyphs(group: &usvg::Group) -> u64 {
+    let mut count = 0u64;
+    for child in group.children() {
+        match child {
+            usvg::Node::Group(inner) => {
+                count = count.saturating_add(count_tree_glyphs(inner));
+            }
+            usvg::Node::Path(_) => {}
+            usvg::Node::Image(image) => {
+                if let usvg::ImageKind::SVG(tree) = image.kind() {
+                    count = count.saturating_add(count_tree_glyphs(tree.root()));
+                }
+            }
+            usvg::Node::Text(text) => {
+                count = count.saturating_add(count_flattened_glyphs(text.flattened()));
+            }
+        }
+    }
+    count
+}
+
+fn count_flattened_glyphs(group: &usvg::Group) -> u64 {
+    let mut count = 0u64;
+    for child in group.children() {
+        match child {
+            usvg::Node::Group(inner) => {
+                count = count.saturating_add(count_flattened_glyphs(inner));
+            }
+            usvg::Node::Path(_) => {
+                count = count.saturating_add(1);
+            }
+            usvg::Node::Image(_) | usvg::Node::Text(_) => {}
+        }
+    }
+    count
 }
 
 struct Painter<'a> {
@@ -95,8 +169,14 @@ struct Painter<'a> {
     items: Vec<DisplayItem>,
     /// Whether something was left out for a number that cannot be drawn.
     left_out: bool,
+    /// Warnings collected while building display items (e.g. strict-mode embedded raster skip).
+    warnings: Vec<SvgWarning>,
     /// How many more path segments and glyphs may be drawn.
     shapes: u64,
+    /// Path segments emitted so far for this SVG.
+    segments_used: u64,
+    /// Glyphs emitted so far for this SVG.
+    glyphs_used: u64,
     /// The engine's choice for each font the text asks for.
     fonts: HashMap<usvg::Font, FontChoice>,
 }
@@ -112,12 +192,40 @@ impl Painter<'_> {
         }
     }
 
+    fn warn(&mut self, warning: SvgWarning) {
+        if !self.warnings.contains(&warning) {
+            self.warnings.push(warning);
+        }
+    }
+
     /// Takes `count` path segments or glyphs from what the document has left.
     fn take(&mut self, count: usize) -> Result<(), Refused> {
         self.shapes = self
             .shapes
             .checked_sub(count as u64)
             .ok_or(Refused::TooLarge)?;
+        Ok(())
+    }
+
+    /// Charges `count` emitted path segments against `remaining_segments` and `shapes`.
+    fn take_segments(&mut self, count: usize) -> Result<(), Refused> {
+        let count_u64 = u64::try_from(count).unwrap_or(u64::MAX);
+        let next = self.segments_used.saturating_add(count_u64);
+        if next > self.context.remaining_segments {
+            return Err(Refused::LimitExceeded(SvgLimit::PathSegments));
+        }
+        self.take(count)?;
+        self.segments_used = next;
+        Ok(())
+    }
+
+    /// Charges `count` glyphs against `remaining_glyphs`.
+    fn take_glyphs(&mut self, count: u64) -> Result<(), Refused> {
+        let next = self.glyphs_used.saturating_add(count);
+        if next > self.context.remaining_glyphs {
+            return Err(Refused::LimitExceeded(SvgLimit::Glyphs));
+        }
+        self.glyphs_used = next;
         Ok(())
     }
 
@@ -158,7 +266,7 @@ impl Painter<'_> {
                 return Ok(());
             }
             for (path, rule) in clips {
-                self.take(path.segments.len())?;
+                self.take_segments(path.segments.len())?;
                 self.items.push(DisplayItem::PushClipPath { path, rule });
                 pushed += 1;
             }
@@ -209,7 +317,7 @@ impl Painter<'_> {
         }
         // A shape that is filled and stroked is written twice, from one outline.
         let paints = usize::from(path.fill().is_some()) + usize::from(path.stroke().is_some());
-        self.take(path.data().len() * paints)?;
+        self.take_segments(path.data().len() * paints)?;
         let outline = outline(path.data());
         // A paint that is wholly transparent paints nothing.
         let fill = match path.fill() {
@@ -275,6 +383,12 @@ impl Painter<'_> {
             | usvg::ImageKind::PNG(bytes)
             | usvg::ImageKind::GIF(bytes)
             | usvg::ImageKind::WEBP(bytes) => {
+                if self.context.vector_only {
+                    self.warn(SvgWarning::VectorOnlyFallback {
+                        feature: "an embedded raster image",
+                    });
+                    return Ok(());
+                }
                 if let Some(decoded) = (self.context.decode)(bytes) {
                     // The file's own orientation, as `image-orientation: from-image`
                     // shows an image of the page. One turned a quarter is as tall as its
@@ -328,12 +442,18 @@ impl Painter<'_> {
         match self.runs(text) {
             Some(runs) => {
                 for run in runs {
+                    let glyph_count = u64::try_from(run.glyphs.len()).unwrap_or(u64::MAX);
+                    self.take_glyphs(glyph_count)?;
                     self.take(run.glyphs.len())?;
                     self.paint(DisplayItem::Text(run));
                 }
                 Ok(())
             }
-            None => self.group(text.flattened()),
+            None => {
+                let glyphs = count_flattened_glyphs(text.flattened());
+                self.take_glyphs(glyphs)?;
+                self.group(text.flattened())
+            }
         }
     }
 

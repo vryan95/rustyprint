@@ -1,39 +1,56 @@
 //! Limits on SVGs: what one SVG may hold before it is parsed and read into shapes, and what
-//! the SVGs of one document share: the path segments and glyphs they are drawn with as
-//! shapes, and the pixels they are drawn to where they cannot be.
+//! the SVGs of one document share: bytes, elements, `<use>` expansion, path segments, glyphs,
+//! and pixels where they cannot be drawn as shapes.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-use super::error::SvgWarning;
+use super::error::{SvgError, SvgWarning};
 
-/// What one SVG may hold. Each is checked before the work it bounds: the bytes before the
-/// file is read in full, decoded or parsed, the entities before they are expanded, and the
-/// nodes as the XML is parsed; the depth, elements, path segments and style sheet work
-/// before the XML is read into shapes. Past any of them the SVG is not drawn, with a
-/// warning that names the limit, and the rest of the document is.
+/// Hard implementation ceiling on effective SVG nesting depth (`max_svg_depth`), applied even
+/// if a caller configures a larger value, so recursive conversion and drawing stay well within
+/// stack bounds.
+pub const HARD_MAX_SVG_DEPTH: usize = 256;
+
+/// Resource limits for SVG images and inline `<svg>` elements in a document.
+///
+/// Bytes, elements, `<use>` expansion, path segments and glyphs are cumulative across the
+/// document; depth is per SVG and capped at [`HARD_MAX_SVG_DEPTH`]. Past any limit that SVG is
+/// not drawn, with a warning that names the limit, and the rest of the document still renders.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct SvgLimits {
-    /// The size of the SVG file or markup in bytes (`max_svg_bytes`).
+pub struct SvgLimits {
+    /// Cumulative SVG bytes across distinct SVGs in a document (`max_svg_bytes`).
     pub bytes: usize,
-    /// How deeply its elements nest, the outermost `<svg>` being 1 (`max_svg_depth`).
+    /// Per-SVG nesting depth, the outermost `<svg>` being 1 (`max_svg_depth`).
     pub depth: usize,
-    /// How many elements it has (`max_svg_elements`).
+    /// Cumulative XML elements across distinct SVGs in a document (`max_svg_elements`).
     pub elements: usize,
-    /// How many elements `<use>` expansion may instantiate (`max_svg_use_elements`).
+    /// Cumulative elements instantiated by `<use>` expansion (`max_svg_use_elements`).
     pub use_elements: u64,
-    /// How many path segments its shapes are made of (`max_svg_path_segments`).
+    /// Cumulative path segments across SVGs in a document (`max_svg_path_segments`).
     pub path_segments: u64,
+    /// Cumulative glyphs across SVGs in a document (`max_svg_glyphs`).
+    pub glyphs: u64,
 }
 
 impl SvgLimits {
     /// The limits a document has unless it says otherwise.
     pub const DEFAULT: Self = Self {
         bytes: 8 * 1024 * 1024,
-        depth: 256,
+        depth: HARD_MAX_SVG_DEPTH,
         elements: 100_000,
         use_elements: 100_000,
         path_segments: 2_000_000,
+        glyphs: 500_000,
     };
+
+    /// The effective per-SVG depth cap, clamped at [`HARD_MAX_SVG_DEPTH`].
+    pub const fn effective_depth(&self) -> usize {
+        if self.depth < HARD_MAX_SVG_DEPTH {
+            self.depth
+        } else {
+            HARD_MAX_SVG_DEPTH
+        }
+    }
 
     /// The XML nodes the parser keeps at most, elements, text and comments together: four
     /// for each element allowed, and 64 more. The parser stops at it, so a file of short
@@ -43,14 +60,15 @@ impl SvgLimits {
     }
 
     /// The largest allowed value of `limit` among these, for the limits that are options.
-    pub fn max_of(&self, limit: SvgLimit) -> Option<u64> {
+    pub(crate) fn max_of(&self, limit: SvgLimit) -> Option<u64> {
         let max = match limit {
             SvgLimit::Bytes => self.bytes,
-            SvgLimit::Depth => self.depth,
+            SvgLimit::Depth => self.effective_depth(),
             SvgLimit::Elements => self.elements,
             SvgLimit::Nodes => self.nodes(),
             SvgLimit::UseElements => return Some(self.use_elements),
             SvgLimit::PathSegments => return Some(self.path_segments),
+            SvgLimit::Glyphs => return Some(self.glyphs),
             SvgLimit::EffectDepth
             | SvgLimit::EntityReferences
             | SvgLimit::EntityBytes
@@ -68,13 +86,14 @@ impl SvgLimits {
 
     /// What is left of these limits for an SVG held in one that has used `used` of them:
     /// an SVG in an `<image>` counts towards the limits of the SVG holding it.
-    pub fn after(&self, used: &SvgUsage) -> Self {
+    pub(crate) fn after(&self, used: &SvgUsage) -> Self {
         Self {
             bytes: self.bytes.saturating_sub(used.bytes),
-            depth: self.depth.saturating_sub(used.depth),
+            depth: self.effective_depth().saturating_sub(used.depth),
             elements: self.elements.saturating_sub(used.elements),
             use_elements: self.use_elements.saturating_sub(used.use_elements),
             path_segments: self.path_segments.saturating_sub(used.path_segments),
+            glyphs: self.glyphs.saturating_sub(used.glyphs),
         }
     }
 }
@@ -93,6 +112,7 @@ pub(crate) struct SvgUsage {
     pub elements: usize,
     pub use_elements: u64,
     pub path_segments: u64,
+    pub glyphs: u64,
 }
 
 impl SvgUsage {
@@ -104,8 +124,191 @@ impl SvgUsage {
             elements: self.elements.saturating_add(other.elements),
             use_elements: self.use_elements.saturating_add(other.use_elements),
             path_segments: self.path_segments.saturating_add(other.path_segments),
+            glyphs: self.glyphs.saturating_add(other.glyphs),
         }
     }
+}
+
+/// Document-wide cumulative SVG resource counters, shared across all SVGs in one render.
+///
+/// Counters advance atomically only when a whole SVG commits (or when an additional vector
+/// placement is emitted). A refused SVG rolls back any tentative reservation so unrelated
+/// later SVGs that fit within the remaining budget still draw.
+#[derive(Debug)]
+pub(crate) struct SvgBudget {
+    limits: SvgLimits,
+    used_bytes: AtomicUsize,
+    used_elements: AtomicUsize,
+    used_use_elements: AtomicU64,
+    used_path_segments: AtomicU64,
+    used_glyphs: AtomicU64,
+    refused_path_segments: AtomicU64,
+    refused_glyphs: AtomicU64,
+}
+
+impl SvgBudget {
+    pub fn new(limits: SvgLimits) -> Self {
+        Self {
+            limits: SvgLimits {
+                depth: limits.effective_depth(),
+                ..limits
+            },
+            used_bytes: AtomicUsize::new(0),
+            used_elements: AtomicUsize::new(0),
+            used_use_elements: AtomicU64::new(0),
+            used_path_segments: AtomicU64::new(0),
+            used_glyphs: AtomicU64::new(0),
+            refused_path_segments: AtomicU64::new(0),
+            refused_glyphs: AtomicU64::new(0),
+        }
+    }
+
+    /// The configured document limits (with depth clamped at [`HARD_MAX_SVG_DEPTH`]).
+    pub fn configured(&self) -> SvgLimits {
+        self.limits
+    }
+
+    /// What remains of each cumulative limit, alongside the per-SVG depth cap.
+    pub fn remaining(&self) -> SvgLimits {
+        SvgLimits {
+            bytes: self
+                .limits
+                .bytes
+                .saturating_sub(self.used_bytes.load(Ordering::Acquire)),
+            depth: self.limits.effective_depth(),
+            elements: self
+                .limits
+                .elements
+                .saturating_sub(self.used_elements.load(Ordering::Acquire)),
+            use_elements: self
+                .limits
+                .use_elements
+                .saturating_sub(self.used_use_elements.load(Ordering::Acquire)),
+            path_segments: self
+                .limits
+                .path_segments
+                .saturating_sub(self.used_path_segments.load(Ordering::Acquire)),
+            glyphs: self
+                .limits
+                .glyphs
+                .saturating_sub(self.used_glyphs.load(Ordering::Acquire)),
+        }
+    }
+
+    /// Remaining byte allowance for new distinct SVGs in the document.
+    pub fn remaining_bytes(&self) -> usize {
+        self.limits
+            .bytes
+            .saturating_sub(self.used_bytes.load(Ordering::Acquire))
+    }
+
+    /// Atomically charges `usage` against all cumulative limits. On failure, rolls back every
+    /// counter touched for this call and returns [`SvgError::LimitExceeded`] naming the
+    /// configured limit.
+    pub fn commit(&self, usage: &SvgUsage) -> Result<(), SvgError> {
+        let exceeded = |limit: SvgLimit| SvgError::LimitExceeded {
+            limit,
+            max: self.limits.max_of(limit).unwrap_or(u64::MAX),
+        };
+        if !take_usize(&self.used_bytes, self.limits.bytes, usage.bytes) {
+            return Err(exceeded(SvgLimit::Bytes));
+        }
+        if !take_usize(&self.used_elements, self.limits.elements, usage.elements) {
+            self.used_bytes.fetch_sub(usage.bytes, Ordering::Release);
+            return Err(exceeded(SvgLimit::Elements));
+        }
+        if !take_u64(
+            &self.used_use_elements,
+            self.limits.use_elements,
+            usage.use_elements,
+        ) {
+            self.used_elements
+                .fetch_sub(usage.elements, Ordering::Release);
+            self.used_bytes.fetch_sub(usage.bytes, Ordering::Release);
+            return Err(exceeded(SvgLimit::UseElements));
+        }
+        if !take_u64(
+            &self.used_path_segments,
+            self.limits.path_segments,
+            usage.path_segments,
+        ) {
+            self.used_use_elements
+                .fetch_sub(usage.use_elements, Ordering::Release);
+            self.used_elements
+                .fetch_sub(usage.elements, Ordering::Release);
+            self.used_bytes.fetch_sub(usage.bytes, Ordering::Release);
+            return Err(exceeded(SvgLimit::PathSegments));
+        }
+        if !take_u64(&self.used_glyphs, self.limits.glyphs, usage.glyphs) {
+            self.used_path_segments
+                .fetch_sub(usage.path_segments, Ordering::Release);
+            self.used_use_elements
+                .fetch_sub(usage.use_elements, Ordering::Release);
+            self.used_elements
+                .fetch_sub(usage.elements, Ordering::Release);
+            self.used_bytes.fetch_sub(usage.bytes, Ordering::Release);
+            return Err(exceeded(SvgLimit::Glyphs));
+        }
+        Ok(())
+    }
+
+    /// Charges an additional vector placement's emitted path segments and glyphs. On failure,
+    /// leaves counters unchanged, records the refusal, and returns `false`.
+    pub fn take_placement(&self, path_segments: u64, glyphs: u64) -> bool {
+        if !take_u64(
+            &self.used_path_segments,
+            self.limits.path_segments,
+            path_segments,
+        ) {
+            self.refused_path_segments.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        if !take_u64(&self.used_glyphs, self.limits.glyphs, glyphs) {
+            self.used_path_segments
+                .fetch_sub(path_segments, Ordering::Release);
+            self.refused_glyphs.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        true
+    }
+
+    /// Warnings for any vector placements refused at paint time.
+    pub fn warnings(&self) -> Vec<SvgWarning> {
+        let mut out = Vec::new();
+        if self.refused_path_segments.load(Ordering::Relaxed) > 0 {
+            out.push(SvgWarning::PathSegmentsUsedUp {
+                max_segments: self.limits.path_segments,
+            });
+        }
+        if self.refused_glyphs.load(Ordering::Relaxed) > 0 {
+            out.push(SvgWarning::GlyphsUsedUp {
+                max_glyphs: self.limits.glyphs,
+            });
+        }
+        out
+    }
+}
+
+fn take_usize(counter: &AtomicUsize, max: usize, amount: usize) -> bool {
+    if amount == 0 {
+        return true;
+    }
+    counter
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+            (amount <= max.saturating_sub(used)).then_some(used + amount)
+        })
+        .is_ok()
+}
+
+fn take_u64(counter: &AtomicU64, max: u64, amount: u64) -> bool {
+    if amount == 0 {
+        return true;
+    }
+    counter
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+            (amount <= max.saturating_sub(used)).then_some(used + amount)
+        })
+        .is_ok()
 }
 
 /// How deeply linked resource definitions (`<mask>`, `<clipPath>`, `<pattern>`, `<filter>`,
@@ -151,6 +354,8 @@ pub(crate) enum SvgLimit {
     /// Elements instantiated by `<use>` expansion (`max_svg_use_elements`).
     UseElements,
     PathSegments,
+    /// Glyphs in SVG `<text>` (`max_svg_glyphs`).
+    Glyphs,
     /// Linked `<mask>`, `<clipPath>`, `<pattern>`, `<filter>`, or `<marker>` chain depth.
     EffectDepth,
     EntityReferences,
@@ -195,7 +400,7 @@ impl PixelBudget {
 
     /// How many pixels have been drawn.
     pub fn used(&self) -> u64 {
-        self.used.load(Ordering::Relaxed)
+        self.used.load(Ordering::Acquire)
     }
 
     /// How many drawings were left blank so far.
@@ -210,14 +415,94 @@ impl PixelBudget {
         }
     }
 
-    /// Takes `pixels` from what is left, or counts a drawing left blank.
+    /// Atomically takes `pixels` from what is left, or counts a drawing left blank.
     pub(crate) fn take(&self, pixels: u64) -> bool {
-        let used = self.used();
-        if pixels > self.max.saturating_sub(used) {
+        let taken = self
+            .used
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+                (pixels <= self.max.saturating_sub(used)).then_some(used + pixels)
+            })
+            .is_ok();
+        if !taken {
             self.refused.fetch_add(1, Ordering::Relaxed);
-            return false;
         }
-        self.used.store(used + pixels, Ordering::Relaxed);
-        true
+        taken
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::thread;
+
+    use super::*;
+
+    #[test]
+    fn pixel_budget_take_is_atomic_under_contention() {
+        let budget = Arc::new(PixelBudget::new(1_000));
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let b = budget.clone();
+            handles.push(thread::spawn(move || {
+                let mut won = 0u64;
+                for _ in 0..200 {
+                    if b.take(10) {
+                        won += 1;
+                    }
+                }
+                won
+            }));
+        }
+        let total_won: u64 = handles.into_iter().map(|h| h.join().unwrap()).sum();
+        assert_eq!(total_won, 100);
+        assert_eq!(budget.used(), 1_000);
+        assert_eq!(budget.refused(), 8 * 200 - 100);
+    }
+
+    #[test]
+    fn svg_budget_commit_rolls_back_all_counters_on_failure() {
+        let budget = SvgBudget::new(SvgLimits {
+            bytes: 100,
+            depth: 10,
+            elements: 20,
+            use_elements: 10,
+            path_segments: 50,
+            glyphs: 5,
+        });
+        // Exceeds glyphs (6 > 5) while fitting in all earlier counters.
+        let err = budget
+            .commit(&SvgUsage {
+                bytes: 80,
+                depth: 3,
+                elements: 15,
+                use_elements: 8,
+                path_segments: 40,
+                glyphs: 6,
+            })
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            SvgError::LimitExceeded {
+                limit: SvgLimit::Glyphs,
+                max: 5
+            }
+        ));
+        // Every counter remains untouched.
+        assert_eq!(budget.remaining(), budget.configured());
+    }
+
+    #[test]
+    fn svg_budget_placement_rolls_back_segments_when_glyphs_fail() {
+        let budget = SvgBudget::new(SvgLimits {
+            path_segments: 20,
+            glyphs: 4,
+            ..SvgLimits::DEFAULT
+        });
+        assert!(!budget.take_placement(15, 5));
+        assert_eq!(budget.remaining().path_segments, 20);
+        assert_eq!(budget.remaining().glyphs, 4);
+        assert!(budget.take_placement(15, 4));
+        assert_eq!(budget.remaining().path_segments, 5);
+        assert_eq!(budget.remaining().glyphs, 0);
     }
 }

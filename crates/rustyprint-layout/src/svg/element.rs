@@ -73,7 +73,7 @@ pub(crate) fn picture(
         out: String::new(),
         empty: false,
         initial: ComputedValues::initial(),
-        max_bytes: images.svg_limits().bytes,
+        max_bytes: images.svg_inline_byte_limit(),
         over: false,
         warnings: Vec::new(),
     };
@@ -81,22 +81,22 @@ pub(crate) fn picture(
         writer.warn(SvgWarning::ForeignObjectIgnored);
     }
     writer.element(node, None);
-    for warning in writer.warnings {
-        images.warn(warning.to_string());
-    }
     if writer.over {
         let error = SvgError::LimitExceeded {
             limit: SvgLimit::Bytes,
-            max: u64::try_from(writer.max_bytes).unwrap_or(u64::MAX),
+            max: u64::try_from(images.svg_limits().bytes).unwrap_or(u64::MAX),
         };
         images.warn(format!("could not draw an `<svg>` element: {error}"));
         return None;
     }
     // An element without a size, as one that only holds definitions has, draws nothing.
     if writer.empty {
+        for warning in writer.warnings {
+            images.warn(warning.to_string());
+        }
         return None;
     }
-    images.svg_element(&writer.out, style)
+    images.svg_element(&writer.out, style, writer.warnings)
 }
 
 /// Writes an `<svg>` element and its descendants as an SVG file.

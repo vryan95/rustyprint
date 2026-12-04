@@ -21,13 +21,15 @@ mod tags;
 pub(crate) use error::{SvgError, SvgWarning};
 pub(crate) use fonts::{Fonts, font_style};
 pub(crate) use guard::Checked;
-pub(crate) use limits::{MAX_SHAPES, PixelBudget, SvgLimit, SvgLimits};
+pub use limits::{HARD_MAX_SVG_DEPTH, SvgLimits};
+pub(crate) use limits::{MAX_SHAPES, PixelBudget, SvgBudget, SvgLimit, SvgUsage};
 pub(crate) use sniff::{
     Sniffed, classify, classify_candidate, classify_within, is_svg_candidate, prefix_is_svg,
 };
 
 use std::cell::Cell;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use resvg::{tiny_skia, usvg};
@@ -70,6 +72,32 @@ pub(crate) struct Parsed {
     pub fit: Option<Fit>,
     /// What was left out of it, such as an image over the limit.
     pub warnings: Vec<SvgWarning>,
+    /// Total cumulative resource usage of this SVG and any nested SVGs it accepted.
+    pub usage: SvgUsage,
+}
+
+/// Restates a `LimitExceeded` error so it reports the configured limit rather than the
+/// remaining allowance.
+pub(crate) fn restate_limit(error: SvgError, configured: &SvgLimits) -> SvgError {
+    match error {
+        SvgError::LimitExceeded { limit, max } => SvgError::LimitExceeded {
+            limit,
+            max: configured.max_of(limit).unwrap_or(max),
+        },
+        error @ (SvgError::Utf8(_)
+        | SvgError::Xml(_)
+        | SvgError::Svg(_)
+        | SvgError::TooManyPixels { .. }
+        | SvgError::NotDrawable { .. }
+        | SvgError::NoPixels
+        | SvgError::SourceSpan
+        | SvgError::UnsupportedEncoding(_)
+        | SvgError::ExternalEntity { .. }
+        | SvgError::ParameterEntity { .. }
+        | SvgError::EntityLoop { .. }
+        | SvgError::Doctype
+        | SvgError::CyclicReference { .. }) => error,
+    }
 }
 
 /// Reads an SVG file, whose images may have at most `max_pixels` pixels each, within the
@@ -88,21 +116,36 @@ pub(crate) fn parse(
 }
 
 /// Reads an SVG file within `limits`, whose images may have at most `max_pixels` pixels each.
+#[cfg(test)]
 pub(crate) fn parse_within(
     bytes: &[u8],
     max_pixels: u64,
     limits: &SvgLimits,
     resources: Resources,
 ) -> Result<Parsed, SvgError> {
-    let checked = guard::read(bytes, limits)?;
-    parse_document(checked, max_pixels, limits, resources)
+    parse_within_budget(bytes, max_pixels, limits, limits, resources)
 }
 
-/// What the SVGs that one SVG holds in `<image>` elements share: the limits, what the SVG
-/// and those read so far have used of them, and what each image it holds came to, by its
-/// bytes, so that one used many times is read once.
+/// Reads an SVG file against `remaining` limits while reporting `configured` limits in any
+/// refusal warning.
+pub(crate) fn parse_within_budget(
+    bytes: &[u8],
+    max_pixels: u64,
+    remaining: &SvgLimits,
+    configured: &SvgLimits,
+    resources: Resources,
+) -> Result<Parsed, SvgError> {
+    let checked = guard::read(bytes, remaining).map_err(|e| restate_limit(e, configured))?;
+    parse_document_within(checked, max_pixels, remaining, configured, resources)
+}
+
+/// What the SVGs that one SVG holds in `<image>` elements share: the remaining limits, the
+/// configured limits (for error messages), what the SVG and those read so far have used of
+/// them, and what each image it holds came to, by its bytes, so that one used many times is
+/// read once.
 struct Nest {
     limits: SvgLimits,
+    configured: SvgLimits,
     used: limits::SvgUsage,
     max_pixels: u64,
     known: HashMap<Vec<u8>, Held>,
@@ -134,6 +177,12 @@ struct HeldSvg {
     /// Whether an SVG it holds was refused for its depth, which a holder of another depth
     /// might not refuse.
     cut: bool,
+    /// Structural element cost of cloning `kind` on reuse.
+    elements: usize,
+    /// `<use>` expansion cost of cloning `kind` on reuse.
+    use_elements: u64,
+    /// Path segment cost of cloning `kind` on reuse.
+    path_segments: u64,
 }
 
 impl HeldSvg {
@@ -166,7 +215,7 @@ fn held_image(
     };
     {
         let mut nest = nest.lock().ok()?;
-        let (at, max_depth) = (nest.used.depth, nest.limits.depth);
+        let (at, max_depth) = (nest.used.depth, nest.limits.effective_depth());
         match nest.known.get(bytes.as_slice()) {
             Some(Held::Fixed(kind)) => return kind.clone(),
             Some(Held::Svg { depth, .. }) if at.saturating_add(*depth) > max_depth => {
@@ -178,7 +227,37 @@ fn held_image(
             Some(Held::Svg {
                 read: Some(read), ..
             }) if read.fits(at, max_depth) => {
+                // Cloning `usvg::ImageKind::SVG` deep-clones the nested `usvg::Tree`; charge
+                // its structural cost against the remaining element/use/segment budgets first.
+                let over_limit =
+                    if nest.used.elements.saturating_add(read.elements) > nest.limits.elements {
+                        Some(SvgLimit::Elements)
+                    } else if nest.used.use_elements.saturating_add(read.use_elements)
+                        > nest.limits.use_elements
+                    {
+                        Some(SvgLimit::UseElements)
+                    } else if nest.used.path_segments.saturating_add(read.path_segments)
+                        > nest.limits.path_segments
+                    {
+                        Some(SvgLimit::PathSegments)
+                    } else {
+                        None
+                    };
+                if let Some(limit) = over_limit {
+                    let max = nest.configured.max_of(limit).unwrap_or(u64::MAX);
+                    drop(nest);
+                    warn(SvgWarning::NestedSvgNotDrawn {
+                        reason: SvgError::LimitExceeded { limit, max }.to_string(),
+                    });
+                    return None;
+                }
+                let elements = read.elements;
+                let use_elements = read.use_elements;
+                let path_segments = read.path_segments;
                 let (kind, reached) = (read.kind.clone(), at.saturating_add(read.reach));
+                nest.used.elements = nest.used.elements.saturating_add(elements);
+                nest.used.use_elements = nest.used.use_elements.saturating_add(use_elements);
+                nest.used.path_segments = nest.used.path_segments.saturating_add(path_segments);
                 nest.reached = nest.reached.max(reached);
                 return Some(kind);
             }
@@ -231,38 +310,22 @@ fn held_svg(
     options: &usvg::Options,
     warn: &dyn Fn(SvgWarning),
 ) -> Result<Option<usvg::ImageKind>, SvgError> {
-    let Some((limits, left, used)) = nest
-        .lock()
-        .ok()
-        .map(|nest| (nest.limits, nest.limits.after(&nest.used), nest.used))
-    else {
+    let Some((limits, configured, left, used)) = nest.lock().ok().map(|nest| {
+        (
+            nest.limits,
+            nest.configured,
+            nest.limits.after(&nest.used),
+            nest.used,
+        )
+    }) else {
         return Ok(None);
     };
-    // An error names the limit as set, not what was left of it.
-    let full = |error: SvgError| match error {
-        SvgError::LimitExceeded { limit, max } => SvgError::LimitExceeded {
-            limit,
-            max: limits.max_of(limit).unwrap_or(max),
-        },
-        // Every other error names no limit, and passes on as it is.
-        error @ (SvgError::Utf8(_)
-        | SvgError::Xml(_)
-        | SvgError::Svg(_)
-        | SvgError::TooManyPixels { .. }
-        | SvgError::NotDrawable { .. }
-        | SvgError::NoPixels
-        | SvgError::SourceSpan
-        | SvgError::UnsupportedEncoding(_)
-        | SvgError::ExternalEntity { .. }
-        | SvgError::ParameterEntity { .. }
-        | SvgError::EntityLoop { .. }
-        | SvgError::Doctype
-        | SvgError::CyclicReference { .. }) => error,
-    };
-    // Checked for everything but depth, which depends on where it is held, and is checked
-    // against its own depth next.
+    // An error names the configured limit, not what was left of it.
+    let full = |error: SvgError| restate_limit(error, &configured);
+    // Checked for everything against remaining allowances and its own depth against the
+    // effective depth cap; combined depth with its holder is checked next.
     let anywhere = SvgLimits {
-        depth: usize::MAX,
+        depth: limits.effective_depth(),
         ..left
     };
     let checked = guard::read(bytes, &anywhere).map_err(full)?;
@@ -271,7 +334,8 @@ fn held_svg(
     usage.bytes = bytes.len();
     let at = used.depth;
     let depth = usage.depth;
-    if at.saturating_add(depth) > limits.depth {
+    let max_depth = limits.effective_depth();
+    if at.saturating_add(depth) > max_depth {
         if let Ok(mut nest) = nest.lock() {
             nest.too_deep += 1;
             // Keep what it was read into where it fitted.
@@ -283,7 +347,7 @@ fn held_svg(
                 }
             }
         }
-        warn(too_deep(limits.depth));
+        warn(too_deep(max_depth));
         return Ok(None);
     }
     // What its checks left out, such as an external document type definition or reference.
@@ -310,12 +374,18 @@ fn held_svg(
     nest.reached = nest.reached.max(reached);
     // What the SVG held used stays used, except its depth: an SVG held beside it is not
     // inside it.
+    let total_elements = nest.used.elements.saturating_sub(used.elements);
+    let total_use_elements = nest.used.use_elements.saturating_sub(used.use_elements);
+    let total_path_segments = nest.used.path_segments.saturating_sub(used.path_segments);
     nest.used.depth = used.depth;
     let read = HeldSvg {
         kind: usvg::ImageKind::SVG(tree?),
         reach,
         at,
         cut,
+        elements: total_elements,
+        use_elements: total_use_elements,
+        path_segments: total_path_segments,
     };
     let kind = read.kind.clone();
     nest.known.insert(
@@ -373,11 +443,12 @@ fn held_raster(
 }
 
 /// Converts an already-parsed SVG XML document into shapes, after checking it against
-/// `limits`.
-pub(crate) fn parse_document(
+/// `remaining` limits while reporting `configured` limits in any refusal warning.
+pub(crate) fn parse_document_within(
     checked: Checked<'_>,
     max_pixels: u64,
-    limits: &SvgLimits,
+    remaining: &SvgLimits,
+    configured: &SvgLimits,
     resources: Resources,
 ) -> Result<Parsed, SvgError> {
     let Checked {
@@ -385,14 +456,16 @@ pub(crate) fn parse_document(
         xml,
         warnings: mut checked_warnings,
     } = checked;
-    let report = guard::check_tree_full(&xml, limits)?;
+    let report =
+        guard::check_tree_full(&xml, remaining).map_err(|e| restate_limit(e, configured))?;
     let mut usage = report.usage;
     usage.bytes = text.len();
     checked_warnings.extend(report.warnings);
     let Resources { style, fonts } = resources;
     let warnings: Arc<Mutex<Vec<SvgWarning>>> = Arc::new(Mutex::new(checked_warnings));
     let nest = Arc::new(Mutex::new(Nest {
-        limits: *limits,
+        limits: *remaining,
+        configured: *configured,
         used: usage,
         max_pixels,
         known: HashMap::new(),
@@ -401,6 +474,7 @@ pub(crate) fn parse_document(
     }));
     let data = {
         let warnings = warnings.clone();
+        let nest = nest.clone();
         move |mime: &str, bytes: Arc<Vec<u8>>, options: &usvg::Options| {
             held_image(&nest, &warnings, mime, bytes, options)
         }
@@ -421,15 +495,20 @@ pub(crate) fn parse_document(
         // The font of text that names none, as for page text.
         font_family: "serif".into(),
         font_size: MEDIUM_FONT_SIZE,
-        max_depth: u32::try_from(limits.depth.saturating_mul(2).saturating_add(4))
-            .unwrap_or(u32::MAX),
+        max_depth: u32::try_from(
+            remaining
+                .effective_depth()
+                .saturating_mul(2)
+                .saturating_add(4),
+        )
+        .unwrap_or(u32::MAX),
         ..usvg::Options::default()
     };
     let clean_xml = match report.stripped_xml.as_deref() {
         Some(clean) => {
             let parse_opts = usvg::roxmltree::ParsingOptions {
                 allow_dtd: false,
-                nodes_limit: u32::try_from(limits.nodes()).unwrap_or(u32::MAX),
+                nodes_limit: u32::try_from(remaining.nodes()).unwrap_or(u32::MAX),
                 entity_resolver: None,
             };
             Some(usvg::roxmltree::Document::parse_with_options(
@@ -461,6 +540,7 @@ pub(crate) fn parse_document(
         )
     };
     drop(options);
+    let total_usage = nest.lock().map(|n| n.used).unwrap_or(usage);
     let mut warnings = warnings
         .lock()
         .map(|mut warnings| std::mem::take(&mut *warnings))
@@ -473,6 +553,7 @@ pub(crate) fn parse_document(
         shape_only,
         fit,
         warnings,
+        usage: total_usage,
     })
 }
 
@@ -602,11 +683,20 @@ fn expanded_shapes(xml: &usvg::roxmltree::Document) -> u64 {
 pub(crate) fn rasterize_document(
     checked: Checked<'_>,
     max_pixels: u64,
-    limits: &SvgLimits,
+    remaining: &SvgLimits,
+    configured: &SvgLimits,
     resources: Resources,
     budget: &PixelBudget,
-) -> Result<Option<(Image, Vec<SvgWarning>)>, SvgError> {
-    let parsed = parse_document(checked, max_pixels, limits, resources)?;
+) -> Result<Option<(Image, Vec<SvgWarning>, SvgUsage)>, SvgError> {
+    let mut parsed = parse_document_within(checked, max_pixels, remaining, configured, resources)?;
+    let glyphs = draw::count_tree_glyphs(parsed.tree.root());
+    if glyphs > remaining.glyphs {
+        return Err(SvgError::LimitExceeded {
+            limit: SvgLimit::Glyphs,
+            max: configured.glyphs,
+        });
+    }
+    parsed.usage.glyphs = glyphs;
     let (width, height) = (parsed.tree.size().width(), parsed.tree.size().height());
     let long = width.max(height);
     let scale = SCALE.max(MIN_LONG_SIDE / long).min(MAX_LONG_SIDE / long);
@@ -630,7 +720,7 @@ pub(crate) fn rasterize_document(
     image.natural = Some((width, height));
     image.shape_only = parsed.shape_only;
     image.fit = parsed.fit;
-    Ok(Some((image, parsed.warnings)))
+    Ok(Some((image, parsed.warnings, parsed.usage)))
 }
 
 /// The pixels a drawing `width` by `height` CSS pixels has at `scale` pixels for each, or
@@ -677,7 +767,17 @@ pub struct SvgPicture {
 #[derive(Debug)]
 enum Content {
     /// Shapes and text, in the drawing's own CSS pixels.
-    Items(Arc<[DisplayItem]>),
+    Items {
+        items: Arc<[DisplayItem]>,
+        /// Emitted path segments per placement (charged on 2nd+ placement).
+        path_segments: u64,
+        /// Emitted glyphs per placement (charged on 2nd+ placement).
+        glyphs: u64,
+        /// Document-wide cumulative budget for additional placements.
+        budget: Arc<SvgBudget>,
+        /// First placement is already accounted for at preparation time.
+        first_paint_charged: AtomicBool,
+    },
     /// A drawing that shapes cannot express, drawn to pixels for each size it is shown at.
     Pixels {
         tree: Box<usvg::Tree>,
@@ -691,55 +791,111 @@ enum Content {
 /// A drawing in pixels, or none if there were too few left, by its size in pixels.
 type Drawn = ((u32, u32), Option<Arc<Image>>);
 
+/// Prepared SVG picture together with its committed usage and warnings.
+pub(crate) struct PreparedPicture {
+    pub picture: SvgPicture,
+    pub usage: SvgUsage,
+    pub warnings: Vec<SvgWarning>,
+}
+
 impl SvgPicture {
-    /// The picture of a parsed `<svg>` element whose style is `style`. Images it holds are
-    /// decoded by `decode`; `max_pixels` and `budget` limit what is drawn to pixels,
-    /// `shapes` is how many more path segments and glyphs the document may draw, and
-    /// `warn` is told what was left out.
-    pub(crate) fn new(
+    /// Builds the picture of a parsed `<svg>` element whose style is `style`.
+    ///
+    /// Returns `Err(SvgError::LimitExceeded { .. })` for whole-SVG refusal if emitting the
+    /// picture exceeds `remaining` path segments or glyphs, discarding all staged items and
+    /// warnings so nothing partial is drawn.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn build(
         parsed: Parsed,
         style: &ComputedValues,
         decode: &dyn Fn(&[u8]) -> Option<Arc<Image>>,
         max_pixels: u64,
-        budget: &Arc<PixelBudget>,
+        pixel_budget: &Arc<PixelBudget>,
+        svg_budget: &Arc<SvgBudget>,
         shapes: &Cell<u64>,
-        warn: &dyn Fn(SvgWarning),
-    ) -> Self {
+        vector_only: bool,
+    ) -> Result<PreparedPicture, SvgError> {
         use draw::Refused;
+        let remaining = svg_budget.remaining();
+        let configured = svg_budget.configured();
         let size = (parsed.tree.size().width(), parsed.tree.size().height());
+        let mut usage = parsed.usage;
+        let mut warnings = parsed.warnings;
         let context = draw::Context {
             style,
             decode,
             shapes,
+            remaining_segments: remaining.path_segments,
+            remaining_glyphs: remaining.glyphs,
+            vector_only,
+        };
+        let empty_items = || Content::Items {
+            items: Arc::from([]),
+            path_segments: 0,
+            glyphs: 0,
+            budget: svg_budget.clone(),
+            first_paint_charged: AtomicBool::new(false),
         };
         let content = match draw::items(&parsed.tree, &context) {
             Ok(drawing) => {
-                drawing.warnings.into_iter().for_each(warn);
-                Content::Items(drawing.items.into())
+                usage.path_segments = usage.path_segments.max(drawing.path_segments);
+                usage.glyphs = drawing.glyphs;
+                warnings.extend(drawing.warnings);
+                Content::Items {
+                    items: drawing.items.into(),
+                    path_segments: drawing.path_segments,
+                    glyphs: drawing.glyphs,
+                    budget: svg_budget.clone(),
+                    first_paint_charged: AtomicBool::new(false),
+                }
+            }
+            Err(Refused::LimitExceeded(limit)) => {
+                return Err(SvgError::LimitExceeded {
+                    limit,
+                    max: configured.max_of(limit).unwrap_or(u64::MAX),
+                });
             }
             Err(Refused::TooLarge) => {
-                warn(SvgWarning::TooManyShapes);
-                Content::Items(Arc::from([]))
+                warnings.push(SvgWarning::TooManyShapes);
+                empty_items()
             }
             // Nothing of it shows, as in a hidden element that makes nothing visible, so
             // there is nothing to draw to pixels.
-            Err(Refused::Unsupported) if !shows(parsed.tree.root()) => {
-                Content::Items(Arc::from([]))
+            Err(Refused::Unsupported(_)) if !shows(parsed.tree.root()) => empty_items(),
+            Err(Refused::Unsupported(feature)) if vector_only => {
+                warnings.push(SvgWarning::VectorOnlyFallback {
+                    feature: feature.describe(),
+                });
+                empty_items()
             }
-            Err(Refused::Unsupported) => Content::Pixels {
-                tree: Box::new(parsed.tree),
-                max_pixels,
-                budget: budget.clone(),
-                drawn: Mutex::new(Vec::new()),
-            },
+            Err(Refused::Unsupported(_)) => {
+                let glyphs = draw::count_tree_glyphs(parsed.tree.root());
+                if glyphs > remaining.glyphs {
+                    return Err(SvgError::LimitExceeded {
+                        limit: SvgLimit::Glyphs,
+                        max: configured.glyphs,
+                    });
+                }
+                usage.glyphs = glyphs;
+                Content::Pixels {
+                    tree: Box::new(parsed.tree),
+                    max_pixels,
+                    budget: pixel_budget.clone(),
+                    drawn: Mutex::new(Vec::new()),
+                }
+            }
         };
-        Self {
-            size,
-            shape_only: parsed.shape_only,
-            fit: parsed.fit,
-            content,
-            element: true,
-        }
+        Ok(PreparedPicture {
+            picture: Self {
+                size,
+                shape_only: parsed.shape_only,
+                fit: parsed.fit,
+                content,
+                element: true,
+            },
+            usage,
+            warnings,
+        })
     }
 
     /// The picture as that of an SVG file, which the document's styles do not reach.
@@ -778,7 +934,13 @@ impl SvgPicture {
             None => rect,
         };
         match &self.content {
-            Content::Items(drawing) => {
+            Content::Items {
+                items: drawing,
+                path_segments,
+                glyphs,
+                budget,
+                first_paint_charged,
+            } => {
                 let clip = DisplayItem::PushClip(rect);
                 let transform = DisplayItem::PushTransform([
                     placed.width / width,
@@ -789,6 +951,13 @@ impl SvgPicture {
                     placed.y,
                 ]);
                 if !clip.is_drawable() || !transform.is_drawable() {
+                    return;
+                }
+                // First placement is charged at preparation time; subsequent placements clone
+                // all emitted display items into the page, so charge their segments and glyphs.
+                if first_paint_charged.swap(true, Ordering::AcqRel)
+                    && !budget.take_placement(*path_segments, *glyphs)
+                {
                     return;
                 }
                 items.push(clip);
@@ -825,7 +994,7 @@ impl SvgPicture {
                 budget,
                 drawn,
             } => (tree, max_pixels, budget, drawn),
-            Content::Items(_) => return None,
+            Content::Items { .. } => return None,
         };
         let scale = SCALE.min(MAX_LONG_SIDE / rect.width.max(rect.height));
         let size = pixel_size(rect.width, rect.height, scale, *max_pixels);

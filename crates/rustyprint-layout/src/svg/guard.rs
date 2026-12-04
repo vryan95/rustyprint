@@ -606,8 +606,8 @@ pub(crate) fn check_tree_full(
         if !node.is_element() {
             continue;
         }
-        if depth > limits.depth {
-            return Err(over(SvgLimit::Depth, limits.depth));
+        if depth > limits.effective_depth() {
+            return Err(over(SvgLimit::Depth, limits.effective_depth()));
         }
         usage.depth = usage.depth.max(depth);
         usage.elements += 1;

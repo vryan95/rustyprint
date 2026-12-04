@@ -1003,8 +1003,9 @@ fn check_uses<'a, 'input>(
             if self.steps.is_multiple_of(4096) {
                 rustyprint_dom::budget::check_deadline();
             }
-            if depth > self.limits.depth {
-                return Err(over(SvgLimit::Depth, self.limits.depth));
+            let max_depth = self.limits.effective_depth();
+            if depth > max_depth {
+                return Err(over(SvgLimit::Depth, max_depth));
             }
             if self.stripped_nodes.contains(&node.id()) {
                 return Ok((
@@ -1017,8 +1018,8 @@ fn check_uses<'a, 'input>(
                 ));
             }
             if let Some(&cached) = self.memo.get(&node.id()) {
-                if depth.saturating_sub(1).saturating_add(cached.height) > self.limits.depth {
-                    return Err(over(SvgLimit::Depth, self.limits.depth));
+                if depth.saturating_sub(1).saturating_add(cached.height) > max_depth {
+                    return Err(over(SvgLimit::Depth, max_depth));
                 }
                 return Ok((cached, false));
             }
@@ -1073,8 +1074,8 @@ fn check_uses<'a, 'input>(
 
             self.open.pop();
             let height = 1usize.saturating_add(max_child_height);
-            if depth.saturating_sub(1).saturating_add(height) > self.limits.depth {
-                return Err(over(SvgLimit::Depth, self.limits.depth));
+            if depth.saturating_sub(1).saturating_add(height) > max_depth {
+                return Err(over(SvgLimit::Depth, max_depth));
             }
             let metrics = UseMetrics {
                 expanded_elements,

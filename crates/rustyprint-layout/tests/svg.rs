@@ -1154,7 +1154,8 @@ fn a_photo_in_an_svg_element_is_turned_as_its_file_says() {
 #[test]
 fn the_shapes_of_a_document_are_within_one_limit() {
     // Each drawing has 1.4 million segments, 2000 used 700 times, which is within the
-    // limit of four million; the third takes the document past it.
+    // cumulative `max_svg_path_segments` default of 2,000,000; the second takes the document
+    // past it, and the third is refused as well while the first stays drawn.
     let path = "l1 1".repeat(2000);
     let drawing = |color: &str| {
         let uses: String = (0..700)
@@ -1169,7 +1170,7 @@ fn the_shapes_of_a_document_are_within_one_limit() {
     let painted = paint_within(&body, UNLIMITED);
     assert_eq!(painted.warnings.len(), 1, "{:?}", painted.warnings);
     assert!(
-        painted.warnings[0].contains("an SVG was left blank"),
+        painted.warnings[0].contains("max_svg_path_segments"),
         "{:?}",
         painted.warnings
     );
@@ -1178,10 +1179,8 @@ fn the_shapes_of_a_document_are_within_one_limit() {
         painted.items.iter().filter(stroked).count()
     };
     assert_eq!(strokes(Color::rgba(255, 0, 0, 255)), 700);
-    assert_eq!(strokes(Color::rgba(0, 128, 0, 255)), 700);
+    assert_eq!(strokes(Color::rgba(0, 128, 0, 255)), 0);
     assert_eq!(strokes(Color::rgba(0, 0, 255, 255)), 0);
-    // The blank one keeps its box.
-    assert_eq!(drawings(&painted.items).len(), 3);
 }
 
 #[test]

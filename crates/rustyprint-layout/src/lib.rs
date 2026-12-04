@@ -51,7 +51,7 @@ pub use display::{
 pub use font::{Font, FontError, VerticalMetrics};
 pub use fonts::{FontChoice, font_metrics, select, select_font};
 pub use fragment::{Sides, Turn};
-pub use images::{Image, ImageData, Images};
+pub use images::{HARD_MAX_SVG_DEPTH, Image, ImageData, Images, SvgLimits};
 pub use margins::MarginBoxFragment;
 pub use paginate::LaidPage;
 pub use text::{Glyph, shape};

@@ -116,6 +116,9 @@ impl SvgLimit {
             Self::PathSegments => format!(
                 "the SVG has more path segments than the limit `max_svg_path_segments` of {max}"
             ),
+            Self::Glyphs => {
+                format!("the SVG has more glyphs than the limit `max_svg_glyphs` of {max}")
+            }
             Self::EffectDepth => format!(
                 "the SVG chains linked masks, clip paths, patterns, filters or markers deeper \
                  than the limit of {max}"
@@ -223,6 +226,15 @@ pub(crate) enum SvgWarning {
     /// The pixels the SVGs of the document may be drawn to, `max_pixels` of them, are used
     /// up, and a drawing was left blank.
     PixelsUsedUp { max_pixels: u64 },
+    /// The path segments the SVGs of the document may draw, `max_segments` of them, are used
+    /// up, and a placement was left blank.
+    PathSegmentsUsedUp { max_segments: u64 },
+    /// The glyphs the SVGs of the document may draw, `max_glyphs` of them, are used up, and a
+    /// placement was left blank.
+    GlyphsUsedUp { max_glyphs: u64 },
+    /// An SVG feature required rasterisation while `svg_vector_only` was set, so it was not
+    /// drawn.
+    VectorOnlyFallback { feature: &'static str },
     /// Something with a coordinate that is not a number, or too large to draw, was left out.
     CoordinateLeftOut,
     /// An image the SVG holds has more pixels than an image may have, and was left out.
@@ -265,8 +277,23 @@ impl fmt::Display for SvgWarning {
             ),
             Self::PixelsUsedUp { max_pixels } => write!(
                 f,
-                "an SVG was left blank: it has to be drawn to pixels, and the limit of \
-                 {max_pixels} pixels for such drawings is used up"
+                "an SVG was left blank: it has to be drawn to pixels, and the limit \
+                 `max_svg_pixels` of {max_pixels} pixels for such drawings is used up"
+            ),
+            Self::PathSegmentsUsedUp { max_segments } => write!(
+                f,
+                "an SVG was left blank: the SVGs of the document draw more path segments than \
+                 the limit `max_svg_path_segments` of {max_segments}"
+            ),
+            Self::GlyphsUsedUp { max_glyphs } => write!(
+                f,
+                "an SVG was left blank: the SVGs of the document draw more glyphs than the \
+                 limit `max_svg_glyphs` of {max_glyphs}"
+            ),
+            Self::VectorOnlyFallback { feature } => write!(
+                f,
+                "an SVG feature ({feature}) requires rasterisation and was not drawn because \
+                 `svg_vector_only` is set"
             ),
             Self::CoordinateLeftOut => f.write_str(
                 "part of an SVG was left out: it has a coordinate that is not a number, or is \
@@ -374,8 +401,8 @@ mod tests {
         );
         assert_eq!(
             SvgWarning::PixelsUsedUp { max_pixels: 2_500 }.to_string(),
-            "an SVG was left blank: it has to be drawn to pixels, and the limit of 2500 \
-             pixels for such drawings is used up"
+            "an SVG was left blank: it has to be drawn to pixels, and the limit `max_svg_pixels` \
+             of 2500 pixels for such drawings is used up"
         );
         assert_eq!(
             SvgWarning::CoordinateLeftOut.to_string(),
@@ -457,8 +484,8 @@ mod loader_tests {
             warnings("e.svg", text.as_bytes(), |images| images
                 .with_max_svg_pixels(1)),
             [
-                "an SVG was left blank: it has to be drawn to pixels, and the limit of 1 pixels \
-                 for such drawings is used up"
+                "an SVG was left blank: it has to be drawn to pixels, and the limit \
+                 `max_svg_pixels` of 1 pixels for such drawings is used up"
             ]
         );
     }
