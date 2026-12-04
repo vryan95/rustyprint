@@ -1390,3 +1390,88 @@ fn over_limit_embedded_raster_refuses_entire_svg_on_vector_and_pixel_routes() {
     assert_eq!(image_count(&out_inline_pix.pdf), 0);
     assert_eq!(count_color(&out_inline_pix.pdf, MARK_COLOR), 1);
 }
+
+#[test]
+fn embedded_raster_reserves_svg_pixels_before_decoding() {
+    // Build a PNG with a valid 4×4 header (16 pixels) and corrupted IDAT bytes so any call to
+    // the full decoder fails with an invalid-image warning.
+    let mut corrupt_png = solid_png(4, 4, [0xD0, 0x20, 0x20]);
+    let len = corrupt_png.len();
+    for byte in &mut corrupt_png[len - 20..len - 12] {
+        *byte ^= 0xFF;
+    }
+    let corrupt_b64 = base64_encode(&corrupt_png);
+    let valid_b64 = base64_encode(&solid_png(4, 4, [0x20, 0xA0, 0x30]));
+
+    let corrupt_svg = format!(
+        "<svg xmlns='http://www.w3.org/2000/svg' width='20' height='20'>\
+         <rect width='20' height='20' fill='#10B040'/>\
+         <image href='data:image/png;base64,{corrupt_b64}' width='10' height='10'/></svg>"
+    )
+    .into_bytes();
+    let valid_svg = format!(
+        "<svg xmlns='http://www.w3.org/2000/svg' width='20' height='20'>\
+         <image href='data:image/png;base64,{valid_b64}' width='10' height='10'/></svg>"
+    )
+    .into_bytes();
+
+    // 1. With max_svg_pixels = 0, header reservation (16 > 0) must fail BEFORE decoding, so no
+    //    decode-error warning is produced and the entire SVG is refused for `max_svg_pixels`.
+    let mut zero_opts = RenderOptions::default();
+    zero_opts.limits.max_svg_pixels = 0;
+    zero_opts
+        .assets
+        .files
+        .insert("corrupt.svg".into(), corrupt_svg.clone());
+    let zero_out = render(&format!("<img src='corrupt.svg'>{MARK}"), &zero_opts).unwrap();
+    assert_eq!(zero_out.warnings.len(), 1, "{:?}", zero_out.warnings);
+    assert!(
+        zero_out.warnings[0].contains("max_svg_pixels"),
+        "expected max_svg_pixels refusal before decode, got: {:?}",
+        zero_out.warnings
+    );
+    assert!(
+        !zero_out
+            .warnings
+            .iter()
+            .any(|w| w.contains("could not decode")),
+        "corrupt payload must not have been decoded when budget is 0: {:?}",
+        zero_out.warnings
+    );
+    assert_eq!(count_color(&zero_out.pdf, [0x10, 0xB0, 0x40]), 0);
+    assert_eq!(image_count(&zero_out.pdf), 0);
+    assert_eq!(count_color(&zero_out.pdf, MARK_COLOR), 1);
+
+    // 2. With max_svg_pixels = 16, the reservation succeeds so decoding runs and reports the
+    //    corrupt image, then releases the unused 16 pixels so a subsequent valid 4×4 SVG fits.
+    let mut fits_opts = RenderOptions::default();
+    fits_opts.limits.max_svg_pixels = 16;
+    fits_opts
+        .assets
+        .files
+        .insert("corrupt.svg".into(), corrupt_svg);
+    fits_opts.assets.files.insert("valid.svg".into(), valid_svg);
+    let fits_out = render(
+        &format!("<img src='corrupt.svg'><img src='valid.svg'>{MARK}"),
+        &fits_opts,
+    )
+    .unwrap();
+    assert!(
+        fits_out
+            .warnings
+            .iter()
+            .any(|w| w.contains("could not decode")),
+        "corrupt PNG should be decoded and warned when budget allows: {:?}",
+        fits_out.warnings
+    );
+    assert!(
+        !fits_out
+            .warnings
+            .iter()
+            .any(|w| w.contains("max_svg_pixels")),
+        "unused pixels from failed decode must be released for valid.svg: {:?}",
+        fits_out.warnings
+    );
+    assert_eq!(primary_image_dimensions(&fits_out.pdf), vec![(4, 4)]);
+    assert_eq!(count_color(&fits_out.pdf, MARK_COLOR), 1);
+}
