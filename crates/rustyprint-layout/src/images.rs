@@ -1000,7 +1000,6 @@ impl<'a> Images<'a> {
         };
         let prepared = match SvgPicture::build(
             parsed,
-            &ComputedValues::initial(),
             &|bytes| self.svg_image(bytes),
             self.max_pixels,
             &self.svg_pixels,
@@ -1247,7 +1246,6 @@ impl<'a> Images<'a> {
         ) {
             Ok(parsed) => match SvgPicture::build(
                 parsed,
-                style,
                 &|bytes| self.svg_image(bytes),
                 self.max_pixels,
                 &self.svg_pixels,

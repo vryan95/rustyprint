@@ -392,9 +392,6 @@ impl<'s, 'a, 'input> Scan<'s, 'a, 'input> {
             {
                 self.warn(SvgWarning::AnimationIgnored);
             }
-            if found.at_rules.iter().any(|rule| rule == "font-face") {
-                self.warn(SvgWarning::FontFaceIgnored);
-            }
             // The SVG library's CSS reader skips every at-rule (`simplecss`,
             // `consume_at_rule`), and the style rules inside it, and does not apply a rule
             // nested in a style rule. For inline `<svg>`, the host CSS cascade evaluates those

@@ -485,8 +485,8 @@ impl fmt::Display for SvgWarning {
                 "an SVG font (`<font>`, `<glyph>` or `<font-face>`) in an SVG was ignored",
             ),
             Self::FontFaceIgnored => f.write_str(
-                "an `@font-face` rule in an SVG was ignored: its text is drawn in the engine's \
-                 own fonts",
+                "an `@font-face` rule in an SVG was ignored: only decodable `data:` font sources \
+                 in supported formats are loaded",
             ),
             Self::BrokenReference => f.write_str(
                 "a reference in an SVG leads nowhere, or cannot be read, so what it applies to \

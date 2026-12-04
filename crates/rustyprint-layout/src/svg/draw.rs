@@ -561,10 +561,12 @@ impl Painter<'_> {
                 if part.is_empty() {
                     continue;
                 }
-                let run = self.run(span, part, width)?;
-                width += run.width();
-                if span.is_visible() && span.fill().is_some() && !run.color.is_transparent() {
-                    runs.push(run);
+                let span_runs = self.span_runs(span, part, width)?;
+                for run in span_runs {
+                    width += run.width();
+                    if span.is_visible() && span.fill().is_some() && !run.color.is_transparent() {
+                        runs.push(run);
+                    }
                 }
             }
             let start = x
@@ -584,9 +586,11 @@ impl Painter<'_> {
         Some(runs)
     }
 
-    /// The run of a span's text `part`, starting `x` along its line, with its baseline
-    /// measured from the line's. `None` for a span that page text cannot express.
-    fn run(&mut self, span: &usvg::TextSpan, part: &str, x: f32) -> Option<TextRun> {
+    /// The runs of a span's text `part`, starting `x` along its line, with each run's
+    /// baseline measured from the line's. Splits across faces when `unicode-range` or
+    /// fallback selects different fonts within one span. `None` for a span that page text
+    /// cannot express.
+    fn span_runs(&mut self, span: &usvg::TextSpan, part: &str, x: f32) -> Option<Vec<TextRun>> {
         let decorated = span.decoration().underline().is_some()
             || span.decoration().overline().is_some()
             || span.decoration().line_through().is_some();
@@ -625,19 +629,50 @@ impl Painter<'_> {
             .fonts
             .entry(span.font().clone())
             .or_insert_with(|| fonts::select(&crate::svg::font_style(style, span.font())));
-        // One font for the whole span: the first of the fallbacks that has all of it.
-        let font = std::iter::once(&choice.font)
-            .chain(&choice.fallbacks)
-            .find(|font| part.chars().all(|c| c.is_whitespace() || font.covers(c)))?
-            .clone();
-        let size = span.font_size().get();
-        let origin = Point::new(x, baseline(span, &font, size));
-        let mut run = TextRun::new(font, size, color, origin, part);
-        run.oblique = choice.synthetic_oblique;
-        if choice.synthetic_bold {
-            run.embolden = size / 24.0;
+        // Pick the first available font (honouring `unicode-range` and family fallback order)
+        // for each non-whitespace character, keeping whitespace with the surrounding run.
+        let pick_font = |c: char| -> Option<&Font> {
+            std::iter::once(&choice.font)
+                .chain(&choice.fallbacks)
+                .find(|font| font.covers(c))
+        };
+        let mut segments: Vec<(usize, usize, Font)> = Vec::new();
+        let mut pending_ws_start: Option<usize> = None;
+        for (idx, c) in part.char_indices() {
+            let end = idx + c.len_utf8();
+            if c.is_whitespace() {
+                if let Some(last) = segments.last_mut() {
+                    last.1 = end;
+                } else if pending_ws_start.is_none() {
+                    pending_ws_start = Some(idx);
+                }
+                continue;
+            }
+            let chosen = pick_font(c)?.clone();
+            let start = pending_ws_start.take().unwrap_or(idx);
+            match segments.last_mut() {
+                Some(last) if last.2 == chosen => last.1 = end,
+                Some(_) | None => segments.push((start, end, chosen)),
+            }
         }
-        Some(run)
+        if segments.is_empty() {
+            segments.push((0, part.len(), choice.font.clone()));
+        }
+        let size = span.font_size().get();
+        let mut cursor_x = x;
+        let mut out = Vec::with_capacity(segments.len());
+        for (start, end, font) in segments {
+            let slice = part.get(start..end)?;
+            let origin = Point::new(cursor_x, baseline(span, &font, size));
+            let mut run = TextRun::new(font, size, color, origin, slice);
+            run.oblique = choice.synthetic_oblique;
+            if choice.synthetic_bold {
+                run.embolden = size / 24.0;
+            }
+            cursor_x += run.width();
+            out.push(run);
+        }
+        Some(out)
     }
 }
 

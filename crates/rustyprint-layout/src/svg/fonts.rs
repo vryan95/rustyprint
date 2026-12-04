@@ -1,10 +1,18 @@
-//! Font bridge between SVG text and the engine's bundled and document fonts.
+//! Font bridge between SVG text and the engine's bundled and document fonts, plus bounded
+//! loading of `data:` `@font-face` rules declared inside an SVG's `<style>` elements.
 
+use std::collections::HashMap;
+use std::fmt;
 use std::sync::{Arc, Mutex};
 
 use resvg::usvg;
 use rustyprint_css::ComputedValues;
+use rustyprint_css::font_rules::{
+    FaceDescriptors, FontFace, FontRules, FontRulesRef, FontSource, SourceSpec, looks_like_font,
+};
 use rustyprint_css::properties::types::{FamilyName, FontStyle, GenericFamily};
+use skrifa::FontRef;
+use skrifa::raw::{FileRef, TableProvider};
 use usvg::fontdb;
 
 use crate::Font;
@@ -12,12 +20,282 @@ use crate::Font;
 /// The size of text that sets none, in CSS pixels: `medium`, as in a browser.
 pub(super) const MEDIUM_FONT_SIZE: f32 = 16.0;
 
+/// The most `@font-face` sources loaded from a single SVG, matching the host document limit.
+const MAX_SVG_FONT_FILES: usize = 64;
+
+/// Hard ceiling on cumulative decoded/decompressed `@font-face` font bytes loaded from one SVG.
+const MAX_SVG_FONT_DECODED_BYTES: usize = 16 * 1024 * 1024;
+
+/// Maximum number of faces allowed in a TrueType/OpenType collection (`ttcf`) from an SVG
+/// `@font-face` source before handing the bytes to `fontdb`.
+const MAX_COLLECTION_FACES: u32 = 32;
+
+/// Decoded-font byte ceiling for one SVG, scaled from `max_svg_bytes` and hard-capped at
+/// [`MAX_SVG_FONT_DECODED_BYTES`].
+pub(super) fn max_decoded_bytes(max_svg_bytes: usize) -> usize {
+    max_svg_bytes
+        .saturating_mul(2)
+        .min(MAX_SVG_FONT_DECODED_BYTES)
+}
+
+/// Result of reading all active `@font-face` rules in an SVG's `<style>` sheets.
+pub(super) struct SvgFontLoad {
+    /// Honoured `@font-face` rules with already-decompressed, validated SFNT bytes.
+    pub faces: Vec<FontFace>,
+    /// True if at least one active `@font-face` rule in the SVG could not be honoured.
+    pub ignored: bool,
+}
+
+/// Reads active `@font-face` rules from an SVG's `<style>` sheets and loads those whose
+/// source is a decodable `data:` URI in a font format the engine accepts, within
+/// `max_decoded_bytes` total decoded font bytes.
+pub(super) fn load_svg_font_faces(sheets: &[String], max_decoded_bytes: usize) -> SvgFontLoad {
+    let mut faces = Vec::new();
+    let mut ignored = false;
+    let mut remaining_bytes = max_decoded_bytes;
+    let mut loaded_files = 0usize;
+
+    for sheet in sheets {
+        rustyprint_dom::budget::check_deadline();
+        for rule in rustyprint_css::svg_urls::font_face_rules(sheet) {
+            rustyprint_dom::budget::check_deadline();
+            let mut descriptors = FaceDescriptors::default();
+            for declaration in &rule.declarations {
+                let _ = descriptors.set(&declaration.name, &declaration.value);
+            }
+            let (Some(family), Some(sources)) = (descriptors.family, descriptors.sources) else {
+                ignored = true;
+                continue;
+            };
+            let mut face = descriptors.face;
+            face.family = Arc::from(family.as_str());
+            for source in sources {
+                match source {
+                    // Only `data:` URI sources are honoured inside SVG `@font-face` rules (F2).
+                    SourceSpec::Local(_) => {}
+                    SourceSpec::Url(url) => {
+                        if loaded_files >= MAX_SVG_FONT_FILES {
+                            break;
+                        }
+                        let trimmed = url.trim();
+                        if !is_data_uri(trimmed) {
+                            continue;
+                        }
+                        if let Some(sfnt) = load_data_font(trimmed, remaining_bytes) {
+                            remaining_bytes = remaining_bytes.saturating_sub(sfnt.len());
+                            loaded_files = loaded_files.saturating_add(1);
+                            face.sources.push(FontSource::Data(sfnt));
+                            break;
+                        }
+                    }
+                }
+            }
+            if face.sources.is_empty() {
+                ignored = true;
+            } else {
+                faces.push(face);
+            }
+        }
+    }
+
+    SvgFontLoad { faces, ignored }
+}
+
+/// Returns a `ComputedValues` whose `font_rules` appends `faces` after `base`'s existing
+/// rules without mutating `base` (so SVG file fonts stay isolated and inline `<svg>` keeps
+/// host document `@font-face` rules).
+pub(super) fn with_svg_faces(
+    base: Arc<ComputedValues>,
+    faces: Vec<FontFace>,
+) -> Arc<ComputedValues> {
+    if faces.is_empty() {
+        return base;
+    }
+    let mut rules: FontRules = (*base.font_rules).clone();
+    rules.faces.extend(faces);
+    let mut merged = (*base).clone();
+    merged.font_rules = FontRulesRef(Arc::new(rules));
+    Arc::new(merged)
+}
+
+fn is_data_uri(url: &str) -> bool {
+    url.get(..5)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("data:"))
+}
+
+fn read_be_u16(bytes: &[u8], offset: usize) -> Option<u16> {
+    let slice = bytes.get(offset..offset.checked_add(2)?)?;
+    let arr: [u8; 2] = slice.try_into().ok()?;
+    Some(u16::from_be_bytes(arr))
+}
+
+fn read_be_u32(bytes: &[u8], offset: usize) -> Option<u32> {
+    let slice = bytes.get(offset..offset.checked_add(4)?)?;
+    let arr: [u8; 4] = slice.try_into().ok()?;
+    Some(u32::from_be_bytes(arr))
+}
+
+/// Decodes, boundedly decompresses, and validates a single `data:` URI font source.
+/// Returns the decompressed SFNT/TTC bytes on success, or `None` if decoding, bounds, or
+/// table validation fail.
+fn load_data_font(url: &str, max_decoded_bytes: usize) -> Option<Arc<[u8]>> {
+    rustyprint_dom::budget::check_deadline();
+    let payload = url.get(5..)?;
+    let raw = crate::data_url::data_url(payload)?;
+    if raw.len() > max_decoded_bytes || !looks_like_font(&raw) {
+        return None;
+    }
+    let sfnt = decompress_within(&raw, max_decoded_bytes)?;
+    if sfnt.len() > max_decoded_bytes {
+        return None;
+    }
+    validate_sfnt(&sfnt)?;
+    let font = Font::new(sfnt.clone(), 0).ok()?;
+    // Confirm `fontdb` (`ttf-parser`) also accepts face 0 so `usvg` outlines and pixel
+    // fallbacks never drop text that `Font::new` accepted.
+    let mut check_db = fontdb::Database::new();
+    let ids = check_db.load_font_source(fontdb::Source::Binary(Arc::new(FontBytes(font))));
+    if ids.is_empty() {
+        return None;
+    }
+    Some(Arc::from(sfnt))
+}
+
+/// Sentinel error used to stop `wuff::decompress_woff2_with_custom_brotli` right after `wuff`
+/// parses the header and table directory and reports `uncompressed_size`, before any brotli
+/// output buffer is allocated.
+#[derive(Debug)]
+struct ProbeStop;
+
+impl fmt::Display for ProbeStop {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("woff2 size probe")
+    }
+}
+
+impl std::error::Error for ProbeStop {}
+
+/// Decompresses WOFF/WOFF2 font data while enforcing `max_bytes` before allocation, or
+/// returns raw SFNT/TTC data unchanged.
+fn decompress_within(data: &[u8], max_bytes: usize) -> Option<Vec<u8>> {
+    rustyprint_dom::budget::check_deadline();
+    match data.get(..4) {
+        Some(b"wOFF") => {
+            check_woff1_bounds(data, max_bytes)?;
+            let out = wuff::decompress_woff1(data).ok()?;
+            (out.len() <= max_bytes).then_some(out)
+        }
+        Some(b"wOF2") => {
+            check_woff2_bounds(data, max_bytes)?;
+            let out = wuff::decompress_woff2(data).ok()?;
+            (out.len() <= max_bytes).then_some(out)
+        }
+        Some(b"\x00\x01\x00\x00" | b"OTTO" | b"true" | b"ttcf") => {
+            (data.len() <= max_bytes).then(|| data.to_vec())
+        }
+        Some(_) | None => None,
+    }
+}
+
+/// Checks WOFF1 header and table directory sizes before `wuff::decompress_woff1` allocates
+/// per-table buffers or concatenates uncompressed slices.
+fn check_woff1_bounds(data: &[u8], max_bytes: usize) -> Option<()> {
+    let num_tables = read_be_u16(data, 12)?;
+    if num_tables == 0 {
+        return None;
+    }
+    let total_sfnt = usize::try_from(read_be_u32(data, 16)?).ok()?;
+    if total_sfnt == 0 || total_sfnt > max_bytes {
+        return None;
+    }
+    let dir_len = usize::from(num_tables).checked_mul(20)?;
+    let dir_end = 44usize.checked_add(dir_len)?;
+    let dir = data.get(44..dir_end)?;
+    let mut expected = 12usize.checked_add(usize::from(num_tables).checked_mul(16)?)?;
+    for entry in dir.as_chunks::<20>().0 {
+        let offset = usize::try_from(read_be_u32(entry, 4)?).ok()?;
+        let comp_len = usize::try_from(read_be_u32(entry, 8)?).ok()?;
+        let orig_len = usize::try_from(read_be_u32(entry, 12)?).ok()?;
+        if comp_len > orig_len {
+            return None;
+        }
+        if offset
+            .checked_add(comp_len)
+            .is_none_or(|end| end > data.len())
+        {
+            return None;
+        }
+        let padded = orig_len.checked_add(3)? & !3;
+        expected = expected.checked_add(padded)?;
+        if expected > max_bytes {
+            return None;
+        }
+    }
+    Some(())
+}
+
+/// Probes a WOFF2 file's uncompressed table size using `wuff`'s own parser before letting
+/// `wuff::decompress_woff2` allocate the brotli output buffer.
+fn check_woff2_bounds(data: &[u8], max_bytes: usize) -> Option<()> {
+    if data.len() < 48 {
+        return None;
+    }
+    let total_sfnt = usize::try_from(read_be_u32(data, 16)?).ok()?;
+    if total_sfnt == 0 || total_sfnt > max_bytes {
+        return None;
+    }
+    let mut probed: Option<usize> = None;
+    let _ = wuff::decompress_woff2_with_custom_brotli(data, &mut |_, expected_size| {
+        probed = Some(expected_size);
+        Err(Box::new(ProbeStop))
+    });
+    let uncompressed = probed?;
+    (uncompressed <= max_bytes).then_some(())
+}
+
+/// Validates SFNT/TTC structure using `skrifa::raw` so truncated tables and oversized
+/// collections are rejected before reaching `fontdb` or PDF subsetting.
+fn validate_sfnt(sfnt: &[u8]) -> Option<()> {
+    let font_ref = match FileRef::new(sfnt).ok()? {
+        FileRef::Collection(collection) => {
+            if collection.is_empty() || collection.len() > MAX_COLLECTION_FACES {
+                return None;
+            }
+            FontRef::from_index(sfnt, 0).ok()?
+        }
+        FileRef::Font(font_ref) => font_ref,
+    };
+    let tables_fit = font_ref.table_directory.table_records().iter().all(|rec| {
+        usize::try_from(rec.offset())
+            .ok()
+            .zip(usize::try_from(rec.length()).ok())
+            .and_then(|(off, len)| off.checked_add(len))
+            .is_some_and(|end| end <= sfnt.len())
+    });
+    if !tables_fit {
+        return None;
+    }
+    if font_ref
+        .head()
+        .ok()
+        .is_none_or(|head| head.units_per_em() == 0)
+        || font_ref.cmap().is_err()
+        || font_ref.hmtx().is_err()
+    {
+        return None;
+    }
+    let has_outlines = (font_ref.glyf().is_ok() && font_ref.loca(None).is_ok())
+        || font_ref.cff().is_ok()
+        || font_ref.cff2().is_ok();
+    has_outlines.then_some(())
+}
+
 /// The fonts given to the SVGs of one document. Each font is given once, without copying
 /// its file, and one that cannot be read is not tried again.
 #[derive(Clone, Default)]
 pub(crate) struct Fonts(Arc<Mutex<FontSet>>);
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct FontSet {
     /// Every font given so far.
     database: Arc<fontdb::Database>,
@@ -41,6 +319,13 @@ impl Fonts {
             .lock()
             .map(|set| set.database.clone())
             .unwrap_or_default()
+    }
+
+    /// Creates an isolated snapshot of the current font set so SVG-local `@font-face` faces
+    /// loaded during one SVG's conversion do not stay in the document's shared `fontdb`.
+    pub(super) fn fork(&self) -> Self {
+        let snapshot = self.0.lock().map(|set| set.clone()).unwrap_or_default();
+        Self(Arc::new(Mutex::new(snapshot)))
     }
 
     /// How many fonts have been given.
@@ -98,16 +383,30 @@ pub(super) fn font_resolver(
     fonts: Fonts,
 ) -> usvg::FontResolver<'static> {
     let (select_style, select_fonts) = (style.clone(), fonts.clone());
+    let fallbacks_by_id: Arc<Mutex<HashMap<fontdb::ID, Vec<Font>>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+    let record_fallbacks = fallbacks_by_id.clone();
     usvg::FontResolver {
         select_font: Box::new(move |font, database| {
             let wanted = font_style(&select_style, font);
-            select_fonts.load(&crate::fonts::select(&wanted).font, database)
+            let choice = crate::fonts::select(&wanted);
+            let id = select_fonts.load(&choice.font, database)?;
+            if let Ok(mut map) = record_fallbacks.lock() {
+                map.insert(id, choice.fallbacks);
+            }
+            Some(id)
         }),
         select_fallback: Box::new(move |c, used, database| {
-            let choice = crate::fonts::select(&style);
-            choice
-                .fallbacks
-                .into_iter()
+            let span_fallbacks = used
+                .first()
+                .and_then(|first| fallbacks_by_id.lock().ok()?.get(first).cloned())
+                .unwrap_or_default();
+            let base = if span_fallbacks.is_empty() {
+                crate::fonts::select(&style).fallbacks
+            } else {
+                span_fallbacks
+            };
+            base.into_iter()
                 .chain(crate::fonts::script_fallback(&style, c))
                 .filter(|font| font.covers(c))
                 .filter_map(|font| fonts.load(&font, database))

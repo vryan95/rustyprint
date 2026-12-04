@@ -81,6 +81,9 @@ pub(crate) struct Parsed {
     /// Coordinate space of `tree`.
     pub content_space: ContentSpace,
     pub fit: Option<Fit>,
+    /// Effective style for drawing text (host style when inline, plus any `@font-face` rules
+    /// loaded from this SVG's `<style>` sheets).
+    pub style: Arc<ComputedValues>,
     /// What was left out of it, such as an image over the limit.
     pub warnings: Vec<SvgWarning>,
     /// Total cumulative resource usage of this SVG and any nested SVGs it accepted.
@@ -375,6 +378,7 @@ fn held_svg(
         &checked.xml,
         report.stripped_xml.as_deref(),
         &limits,
+        &configured,
         options,
     );
     let Ok(mut nest) = nest.lock() else {
@@ -513,34 +517,7 @@ pub(crate) fn parse_document_within(
         }
     };
     let font_size = style.as_ref().map_or(MEDIUM_FONT_SIZE, |s| s.font_size);
-    let mut options = usvg::Options {
-        image_href_resolver: usvg::ImageHrefResolver {
-            // An image held in the SVG, or in an SVG it holds, is under the limit on any
-            // image, and an SVG it holds under the same limits as the SVG itself.
-            resolve_data: Box::new(data),
-            // References inside SVG resolve only to same-document fragments and `data:` URIs.
-            resolve_string: Box::new(|_, _| None),
-        },
-        fontdb: fonts.database(),
-        font_resolver: font_resolver(
-            style.unwrap_or_else(|| Arc::new(ComputedValues::initial())),
-            fonts,
-        ),
-        // The font of text that names none, as for page text.
-        font_family: "serif".into(),
-        font_size: MEDIUM_FONT_SIZE,
-        max_depth: u32::try_from(
-            remaining
-                .effective_depth()
-                .saturating_mul(2)
-                .saturating_add(4),
-        )
-        .unwrap_or(u32::MAX),
-        ..usvg::Options::default()
-    };
-    if let Some(default_size) = usvg::Size::from_wh(size::DEFAULT_SIZE.0, size::DEFAULT_SIZE.1) {
-        options.default_size = default_size;
-    }
+    let base_style = style.unwrap_or_else(|| Arc::new(ComputedValues::initial()));
     let clean_xml = match report.stripped_xml.as_deref() {
         Some(clean) => {
             let parse_opts = usvg::roxmltree::ParsingOptions {
@@ -563,6 +540,42 @@ pub(crate) fn parse_document_within(
     let shape_cap = MAX_SHAPES.max(configured.path_segments.saturating_add(configured.glyphs));
     let too_many = expanded_shapes(effective_xml) > shape_cap;
     let sizing = size::analyze_root(effective_xml.root_element(), font_size);
+    let (effective_style, font_ignored, parse_fonts) = if !too_many && !sizing.empty {
+        let sheets = refs::style_texts(effective_xml);
+        let loaded =
+            fonts::load_svg_font_faces(&sheets, fonts::max_decoded_bytes(configured.bytes));
+        let has_local_faces = !loaded.faces.is_empty();
+        let merged = fonts::with_svg_faces(base_style, loaded.faces);
+        let parse_fonts = if has_local_faces { fonts.fork() } else { fonts };
+        (merged, loaded.ignored, parse_fonts)
+    } else {
+        (base_style, false, fonts)
+    };
+    let mut options = usvg::Options {
+        image_href_resolver: usvg::ImageHrefResolver {
+            // An image held in the SVG, or in an SVG it holds, is under the limit on any
+            // image, and an SVG it holds under the same limits as the SVG itself.
+            resolve_data: Box::new(data),
+            // References inside SVG resolve only to same-document fragments and `data:` URIs.
+            resolve_string: Box::new(|_, _| None),
+        },
+        fontdb: parse_fonts.database(),
+        font_resolver: font_resolver(effective_style.clone(), parse_fonts),
+        // The font of text that names none, as for page text.
+        font_family: "serif".into(),
+        font_size: MEDIUM_FONT_SIZE,
+        max_depth: u32::try_from(
+            remaining
+                .effective_depth()
+                .saturating_mul(2)
+                .saturating_add(4),
+        )
+        .unwrap_or(u32::MAX),
+        ..usvg::Options::default()
+    };
+    if let Some(default_size) = usvg::Size::from_wh(size::DEFAULT_SIZE.0, size::DEFAULT_SIZE.1) {
+        options.default_size = default_size;
+    }
     let (tree, content_space, left_out) = if too_many {
         let tree = if sizing.empty {
             None
@@ -581,7 +594,10 @@ pub(crate) fn parse_document_within(
     } else {
         // What the SVG library will leave out of it, found on the XML it is handed: only for
         // one that is read, since one refused for its shapes is blank.
-        let left_out = loss::scan(effective_xml, inline);
+        let mut left_out = loss::scan(effective_xml, inline);
+        if font_ignored && !left_out.contains(&SvgWarning::FontFaceIgnored) {
+            left_out.push(SvgWarning::FontFaceIgnored);
+        }
         let rewritten = rewrite_for_usvg(
             effective_text,
             effective_xml,
@@ -634,6 +650,7 @@ pub(crate) fn parse_document_within(
         intrinsic: sizing.intrinsic,
         content_space,
         fit: sizing.fit,
+        style: effective_style,
         warnings,
         usage: total_usage,
     })
@@ -645,8 +662,17 @@ fn convert_xml(
     xml: &usvg::roxmltree::Document,
     stripped: Option<&str>,
     limits: &SvgLimits,
+    configured: &SvgLimits,
     options: &usvg::Options,
 ) -> Result<(usvg::Tree, Vec<SvgWarning>), SvgError> {
+    let check_fonts = |doc: &usvg::roxmltree::Document, left_out: &mut Vec<SvgWarning>| {
+        let sheets = refs::style_texts(doc);
+        let loaded =
+            fonts::load_svg_font_faces(&sheets, fonts::max_decoded_bytes(configured.bytes));
+        if loaded.ignored && !left_out.contains(&SvgWarning::FontFaceIgnored) {
+            left_out.push(SvgWarning::FontFaceIgnored);
+        }
+    };
     match stripped {
         Some(clean) => {
             let parse_opts = usvg::roxmltree::ParsingOptions {
@@ -655,11 +681,13 @@ fn convert_xml(
                 entity_resolver: None,
             };
             let clean_xml = usvg::roxmltree::Document::parse_with_options(clean, parse_opts)?;
-            let left_out = loss::scan(&clean_xml, false);
+            let mut left_out = loss::scan(&clean_xml, false);
+            check_fonts(&clean_xml, &mut left_out);
             Ok((usvg::Tree::from_xmltree(&clean_xml, options)?, left_out))
         }
         None => {
-            let left_out = loss::scan(xml, false);
+            let mut left_out = loss::scan(xml, false);
+            check_fonts(xml, &mut left_out);
             Ok((usvg::Tree::from_xmltree(xml, options)?, left_out))
         }
     }
@@ -1182,7 +1210,8 @@ pub(crate) enum BuildError {
 }
 
 impl SvgPicture {
-    /// Builds the picture of a parsed `<svg>` element whose style is `style`.
+    /// Builds the picture of a parsed `<svg>` element using its effective style (carrying any
+    /// host and SVG-local `@font-face` rules).
     ///
     /// Returns `Err(BuildError::Limit(..))` or `Err(BuildError::VectorOnly(..))` for
     /// whole-SVG refusal, discarding all staged items and warnings so nothing partial is
@@ -1190,7 +1219,6 @@ impl SvgPicture {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn build(
         parsed: Parsed,
-        style: &ComputedValues,
         decode: &dyn Fn(&[u8]) -> Option<Arc<Image>>,
         max_pixels: u64,
         pixel_budget: &Arc<PixelBudget>,
@@ -1204,7 +1232,7 @@ impl SvgPicture {
         let mut usage = parsed.usage;
         let mut warnings = parsed.warnings;
         let context = draw::Context {
-            style,
+            style: &parsed.style,
             decode,
             shapes,
             remaining_segments: remaining.path_segments,
