@@ -2833,3 +2833,134 @@ fn border_image_unsized_viewboxless_svg_slices_and_scales_like_raster() {
         }
     }
 }
+
+#[test]
+fn inline_svg_inherited_currentcolor_resolves_against_each_elements_color() {
+    const LIME: [u8; 3] = [0, 255, 0];
+    const TEAL: [u8; 3] = [0, 128, 128];
+
+    // 1. Inherited `fill: currentColor` from an ancestor `<g>` resolves against the `<rect>`'s
+    // own `color: lime`.
+    let from_group = page(
+        r#"<svg width="80" height="40" viewBox="0 0 80 40">
+             <g style="color:red;fill:currentColor">
+               <rect width="80" height="40" style="color:lime"/>
+             </g>
+           </svg>"#,
+    );
+    let out = render(&from_group, &RenderOptions::default()).expect("render succeeds");
+    assert!(out.warnings.is_empty(), "from_group: {:?}", out.warnings);
+    let geom = page_geometry(&out.pdf, 1);
+    assert!(
+        geom.union_fill(RED).is_none(),
+        "from_group must not freeze ancestor red"
+    );
+    let lime = geom
+        .union_fill(LIME)
+        .expect("from_group must paint lime fill");
+    assert_bbox_near(lime, BBox::from_xywh(0.0, 0.0, 80.0, 40.0), "from_group");
+
+    // 2. Inherited `fill: currentColor` from the root `<svg>` resolves against the `<rect>`'s
+    // own `color: lime`.
+    let from_root = page(
+        r#"<svg width="80" height="40" viewBox="0 0 80 40" style="color:red;fill:currentColor">
+             <rect width="80" height="40" style="color:lime"/>
+           </svg>"#,
+    );
+    let out = render(&from_root, &RenderOptions::default()).expect("render succeeds");
+    assert!(out.warnings.is_empty(), "from_root: {:?}", out.warnings);
+    let geom = page_geometry(&out.pdf, 1);
+    assert!(
+        geom.union_fill(RED).is_none(),
+        "from_root must not freeze root red"
+    );
+    let lime = geom
+        .union_fill(LIME)
+        .expect("from_root must paint lime fill");
+    assert_bbox_near(lime, BBox::from_xywh(0.0, 0.0, 80.0, 40.0), "from_root");
+
+    // 3. Inherited `stroke: currentColor` resolves against the inheriting shape's `color`.
+    let stroke_case = page(
+        r#"<svg width="80" height="40" viewBox="0 0 80 40">
+             <g style="color:red;stroke:currentColor;stroke-width:8;fill:none">
+               <rect x="10" y="10" width="60" height="20" style="color:lime"/>
+             </g>
+           </svg>"#,
+    );
+    let out = render(&stroke_case, &RenderOptions::default()).expect("render succeeds");
+    assert!(out.warnings.is_empty(), "stroke_case: {:?}", out.warnings);
+    let geom = page_geometry(&out.pdf, 1);
+    assert!(
+        geom.strokes.iter().all(|s| !color_near(s.color, RED)),
+        "stroke_case must not freeze ancestor red"
+    );
+    assert!(
+        geom.strokes.iter().any(|s| color_near(s.color, LIME)),
+        "stroke_case must stroke in lime, got {:?}",
+        geom.strokes
+    );
+
+    // 4. Inherited paint `url()` fallback `currentColor` for fill and stroke resolves against
+    // the inheriting shape's `color`.
+    let url_fallback_fill = page(
+        r#"<svg width="80" height="40" viewBox="0 0 80 40">
+             <g style="color:red;fill:url(#missing) currentColor">
+               <rect width="80" height="40" style="color:lime"/>
+             </g>
+           </svg>"#,
+    );
+    let out = render(&url_fallback_fill, &RenderOptions::default()).expect("render succeeds");
+    let geom = page_geometry(&out.pdf, 1);
+    assert!(
+        geom.union_fill(RED).is_none(),
+        "url_fallback_fill must not freeze ancestor red"
+    );
+    let lime = geom
+        .union_fill(LIME)
+        .expect("url_fallback_fill must paint lime fallback");
+    assert_bbox_near(
+        lime,
+        BBox::from_xywh(0.0, 0.0, 80.0, 40.0),
+        "url_fallback_fill",
+    );
+
+    let url_fallback_stroke = page(
+        r#"<svg width="80" height="40" viewBox="0 0 80 40">
+             <g style="color:red;fill:none;stroke:url(#missing) currentColor;stroke-width:8">
+               <rect x="10" y="10" width="60" height="20" style="color:lime"/>
+             </g>
+           </svg>"#,
+    );
+    let out = render(&url_fallback_stroke, &RenderOptions::default()).expect("render succeeds");
+    let geom = page_geometry(&out.pdf, 1);
+    assert!(
+        geom.strokes.iter().all(|s| !color_near(s.color, RED)),
+        "url_fallback_stroke must not freeze ancestor red"
+    );
+    assert!(
+        geom.strokes.iter().any(|s| color_near(s.color, LIME)),
+        "url_fallback_stroke must stroke lime fallback, got {:?}",
+        geom.strokes
+    );
+
+    // 5. Inherited `color-mix()` referencing `currentColor` resolves against the descendant's
+    // `color` (lime + blue = teal), not the ancestor's (red + blue = purple).
+    let deferred_mix = page(
+        r#"<svg width="80" height="40" viewBox="0 0 80 40">
+             <g style="color:red;fill:color-mix(in srgb, currentcolor, blue)">
+               <rect width="80" height="40" style="color:lime"/>
+             </g>
+           </svg>"#,
+    );
+    let out = render(&deferred_mix, &RenderOptions::default()).expect("render succeeds");
+    assert!(out.warnings.is_empty(), "deferred_mix: {:?}", out.warnings);
+    let geom = page_geometry(&out.pdf, 1);
+    assert!(
+        geom.union_fill(PURPLE).is_none(),
+        "deferred_mix must not freeze ancestor purple"
+    );
+    let teal = geom
+        .union_fill(TEAL)
+        .expect("deferred_mix must paint teal from descendant color");
+    assert_bbox_near(teal, BBox::from_xywh(0.0, 0.0, 80.0, 40.0), "deferred_mix");
+}
