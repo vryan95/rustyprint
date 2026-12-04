@@ -1043,8 +1043,9 @@ impl Hold {
     }
 }
 
-/// A drawing in pixels, or none if there were too few left, by its size in pixels.
-type Drawn = ((u32, u32), Option<Arc<Image>>);
+/// A drawing in pixels, or none if there were too few left, keyed by pixel dimensions and
+/// local transform bits so stretched and fitted draws never collide.
+type Drawn = (((u32, u32), [u32; 4]), Option<Arc<Image>>);
 
 /// Prepared SVG picture together with its usage and warnings. The caller commits the usage,
 /// through [`SvgPicture::fallback_charge`] for a picture drawn to pixels, which can give it
@@ -1357,8 +1358,17 @@ impl SvgPicture {
         };
         let scale = SCALE.min(MAX_LONG_SIDE / rect.width.max(rect.height));
         let size = pixel_size(rect.width, rect.height, scale, *max_pixels);
+        let key = (
+            size,
+            [
+                local.0.to_bits(),
+                local.1.to_bits(),
+                local.2.to_bits(),
+                local.3.to_bits(),
+            ],
+        );
         let mut drawn = drawn.lock().ok()?;
-        let known = drawn.iter().find(|(known, _)| *known == size);
+        let known = drawn.iter().find(|(known, _)| *known == key);
         if let Some((_, Some(image))) = known {
             return Some(image.clone());
         }
@@ -1402,7 +1412,7 @@ impl SvgPicture {
             charge.give_back();
             None
         };
-        drawn.push((size, image.clone()));
+        drawn.push((key, image.clone()));
         image
     }
 }

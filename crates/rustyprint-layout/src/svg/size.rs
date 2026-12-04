@@ -45,11 +45,11 @@ impl IntrinsicSize {
             (Some(w), Some(h), _) => Some((w, h)),
             (Some(w), None, Some(r)) if r > 0.0 && r.is_finite() => {
                 let h = w / r;
-                (h > 0.0 && h.is_finite()).then_some((w, h))
+                (h >= 0.0 && h.is_finite()).then_some((w, h))
             }
             (None, Some(h), Some(r)) if r > 0.0 && r.is_finite() => {
                 let w = h * r;
-                (w > 0.0 && w.is_finite()).then_some((w, h))
+                (w >= 0.0 && w.is_finite()).then_some((w, h))
             }
             (Some(_), None, Some(_) | None) | (None, Some(_), Some(_) | None) | (None, None, _) => {
                 None
@@ -114,11 +114,19 @@ pub(crate) fn read_root_length(value: Option<&str>, font_size: f32) -> LengthRea
     let Some(raw) = value else {
         return LengthReading::Absent;
     };
-    let Ok(length) = Length::from_str(raw.trim()) else {
-        return LengthReading::Invalid;
+    let trimmed = raw.trim();
+    let Ok(length) = Length::from_str(trimmed) else {
+        return if rustyprint_css::svg_urls::is_overflowing_positive_length(trimmed) {
+            LengthReading::Huge
+        } else {
+            LengthReading::Invalid
+        };
     };
-    if !length.number.is_finite() || length.number < 0.0 {
+    if length.number.is_nan() || length.number < 0.0 {
         return LengthReading::Invalid;
+    }
+    if !length.number.is_finite() {
+        return LengthReading::Huge;
     }
     if length.number == 0.0 {
         return LengthReading::Zero;
@@ -193,11 +201,11 @@ fn read_view_box(value: Option<&str>) -> ViewBoxReading {
             (nums[0], nums[1], nums[2], nums[3])
         }
     };
-    if !x.is_finite() || !y.is_finite() || !w.is_finite() || !h.is_finite() {
+    if x.is_nan() || y.is_nan() || w.is_nan() || h.is_nan() || w < 0.0 || h < 0.0 {
         return ViewBoxReading::Invalid;
     }
-    if w < 0.0 || h < 0.0 {
-        return ViewBoxReading::Invalid;
+    if !x.is_finite() || !y.is_finite() || !w.is_finite() || !h.is_finite() {
+        return ViewBoxReading::Huge;
     }
     let coords = [x as f32, y as f32, w as f32, h as f32];
     if coords
@@ -279,17 +287,17 @@ pub(crate) fn analyze_root(root: roxmltree::Node<'_, '_>, font_size: f32) -> Roo
 
     let width = match w_read {
         LengthReading::Definite(w) => Some(w),
+        LengthReading::Zero => Some(0.0),
         LengthReading::Absent
         | LengthReading::Percent(_)
-        | LengthReading::Zero
         | LengthReading::Huge
         | LengthReading::Invalid => None,
     };
     let height = match h_read {
         LengthReading::Definite(h) => Some(h),
+        LengthReading::Zero => Some(0.0),
         LengthReading::Absent
         | LengthReading::Percent(_)
-        | LengthReading::Zero
         | LengthReading::Huge
         | LengthReading::Invalid => None,
     };
@@ -325,7 +333,7 @@ pub(crate) fn analyze_root(root: roxmltree::Node<'_, '_>, font_size: f32) -> Roo
                 }),
             };
             let ratio = match (width, height) {
-                (Some(w), Some(h)) => Some(w / h),
+                (Some(w), Some(h)) if w > 0.0 && h > 0.0 => Some(w / h),
                 _ => Some(vw / vh),
             };
             (Some((vw, vh)), ratio, fit)
@@ -335,7 +343,7 @@ pub(crate) fn analyze_root(root: roxmltree::Node<'_, '_>, font_size: f32) -> Roo
         | ViewBoxReading::Huge
         | ViewBoxReading::Invalid => {
             let ratio = match (width, height) {
-                (Some(w), Some(h)) => Some(w / h),
+                (Some(w), Some(h)) if w > 0.0 && h > 0.0 => Some(w / h),
                 _ => None,
             };
             (None, ratio, None)
@@ -345,7 +353,7 @@ pub(crate) fn analyze_root(root: roxmltree::Node<'_, '_>, font_size: f32) -> Roo
     let has_percent =
         matches!(w_read, LengthReading::Percent(_)) || matches!(h_read, LengthReading::Percent(_));
     let mismatched_ratio = match (width, height, view_box) {
-        (Some(w), Some(h), Some((vw, vh))) => {
+        (Some(w), Some(h), Some((vw, vh))) if w > 0.0 && h > 0.0 => {
             let r_size = w / h;
             let r_vb = vw / vh;
             (r_size - r_vb).abs() > 1.0e-4 * r_size.max(r_vb)

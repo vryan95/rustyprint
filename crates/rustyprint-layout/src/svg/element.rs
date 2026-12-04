@@ -317,25 +317,8 @@ impl Writer<'_> {
     /// stays in 1:1 CSS pixels.
     fn size(&mut self, element: &Element, style: Option<&ComputedValues>) {
         let font_size = style.map_or(crate::svg::fonts::MEDIUM_FONT_SIZE, |s| s.font_size);
-        for attr in ["width", "height"] {
-            match read_root_length(element.attr(attr), font_size) {
-                LengthReading::Zero => self.empty = true,
-                LengthReading::Huge => {
-                    self.warn(SvgWarning::CoordinateLeftOut);
-                    self.empty = true;
-                }
-                LengthReading::Invalid => {
-                    self.warn(SvgWarning::UnreadableValue);
-                    self.empty = true;
-                }
-                LengthReading::Absent | LengthReading::Definite(_) | LengthReading::Percent(_) => {}
-            }
-        }
-        if element.has_attr("viewBox") {
-            return;
-        }
         let zoom = style.map_or(1.0, |style| style.effective_zoom);
-        let length = |size: Option<&SizeValueOf>, attribute: &str| -> Option<f32> {
+        let css_length = |size: Option<&SizeValueOf>| -> Option<f32> {
             match size {
                 Some(Size::Value(LengthPercentage::Length(px))) => Some(px / zoom),
                 None
@@ -348,7 +331,38 @@ impl Writer<'_> {
                     | Size::FitContent(_)
                     | Size::Stretch
                     | Size::CalcSize(_),
-                ) => match read_root_length(element.attr(attribute), font_size) {
+                ) => None,
+            }
+        };
+        let css_w = css_length(style.map(|s| &s.width));
+        let css_h = css_length(style.map(|s| &s.height));
+        for (attr, css_px) in [("width", css_w), ("height", css_h)] {
+            if css_px.is_some_and(|px| px <= 0.0) {
+                self.empty = true;
+            }
+            match read_root_length(element.attr(attr), font_size) {
+                // CSS `width`/`height` overrides a `0` presentation attribute in SVG 2.
+                LengthReading::Zero if css_px.is_none_or(|px| px <= 0.0) => self.empty = true,
+                LengthReading::Huge => {
+                    self.warn(SvgWarning::CoordinateLeftOut);
+                    self.empty = true;
+                }
+                LengthReading::Invalid => {
+                    self.warn(SvgWarning::UnreadableValue);
+                    self.empty = true;
+                }
+                LengthReading::Absent
+                | LengthReading::Definite(_)
+                | LengthReading::Percent(_)
+                | LengthReading::Zero => {}
+            }
+        }
+        if element.has_attr("viewBox") {
+            return;
+        }
+        let length = |css_px: Option<f32>, attribute: &str| -> Option<f32> {
+            css_px.or_else(
+                || match read_root_length(element.attr(attribute), font_size) {
                     LengthReading::Definite(px) => Some(px),
                     LengthReading::Zero => Some(0.0),
                     LengthReading::Absent
@@ -356,10 +370,10 @@ impl Writer<'_> {
                     | LengthReading::Huge
                     | LengthReading::Invalid => None,
                 },
-            }
+            )
         };
-        let width = length(style.map(|style| &style.width), "width");
-        let height = length(style.map(|style| &style.height), "height");
+        let width = length(css_w, "width");
+        let height = length(css_h, "height");
         if width.is_some_and(|w| w <= 0.0) || height.is_some_and(|h| h <= 0.0) {
             self.empty = true;
         }

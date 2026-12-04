@@ -1195,10 +1195,17 @@ fn strip_decl_list(
                     seen_colon = true;
                 }
                 Token::CurlyBracketBlock => {
-                    // A `{...}` block inside a style rule is a nested rule, not a declaration.
+                    // A `{...}` block inside a style rule is a nested rule, not a declaration;
+                    // consume the nested block and end this item so any declaration after `}`
+                    // starts cleanly.
+                    let _ = parser.parse_nested_block(|nested| {
+                        while nested.next().is_ok() {}
+                        Ok::<(), cssparser::ParseError<()>>(())
+                    });
                     prop = None;
                     seen_colon = false;
-                    non_decl_first = true;
+                    ended_by_semi = true;
+                    break;
                 }
                 Token::AtKeyword(_)
                 | Token::Hash(_)
@@ -1245,6 +1252,58 @@ fn strip_decl_list(
             break;
         }
     }
+}
+
+/// Whether `raw` is a single CSS numeric/length/percentage token whose positive value
+/// overflows `f32`/`f64` (for example `1e400` or `1e400px`), distinct from identifiers such
+/// as `Infinity` or `NaN`.
+pub fn is_overflowing_positive_length(raw: &str) -> bool {
+    let mut parser = Parser::new(raw);
+    parser
+        .parse_entirely(|input| {
+            let token = input.next()?;
+            let huge = match token {
+                Token::Number { value, .. } => value.is_infinite() && value.is_sign_positive(),
+                Token::Percentage { unit_value, .. } => {
+                    unit_value.is_infinite() && unit_value.is_sign_positive()
+                }
+                Token::Dimension { value, unit, .. } => {
+                    value.is_infinite()
+                        && value.is_sign_positive()
+                        && crate::values::LengthUnit::from_name(unit).is_some()
+                }
+                Token::Ident(_)
+                | Token::AtKeyword(_)
+                | Token::Hash(_)
+                | Token::IDHash(_)
+                | Token::QuotedString(_)
+                | Token::UnquotedUrl(_)
+                | Token::Delim(_)
+                | Token::WhiteSpace(_)
+                | Token::Comment(_)
+                | Token::Colon
+                | Token::Semicolon
+                | Token::Comma
+                | Token::IncludeMatch
+                | Token::DashMatch
+                | Token::PrefixMatch
+                | Token::SuffixMatch
+                | Token::SubstringMatch
+                | Token::CDO
+                | Token::CDC
+                | Token::Function(_)
+                | Token::ParenthesisBlock
+                | Token::SquareBracketBlock
+                | Token::CurlyBracketBlock
+                | Token::BadUrl(_)
+                | Token::BadString(_)
+                | Token::CloseParenthesis
+                | Token::CloseSquareBracket
+                | Token::CloseCurlyBracket => false,
+            };
+            Ok::<bool, cssparser::ParseError<()>>(huge)
+        })
+        .unwrap_or(false)
 }
 
 #[cfg(test)]
