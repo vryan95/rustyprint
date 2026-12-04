@@ -188,7 +188,11 @@ fn scan_pass1<'a, 'input>(
                 }
             }
         }
-        // Inline `style="..."` overrides presentation attributes in `usvg` regardless of order.
+        // A reference in the inline style replaces the presentation attribute's reference for
+        // the same property, whatever their order, as usvg resolves the property from the style
+        // (`svgtree/parse.rs` `insert_attribute`). Each property keeps one reference, so the
+        // presentation attribute's is no longer recorded; a declaration that names no
+        // reference leaves it in place.
         for (prop, id) in style_attr_refs {
             refs.record_property(&prop, &id);
         }
