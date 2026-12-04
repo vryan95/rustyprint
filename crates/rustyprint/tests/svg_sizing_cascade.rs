@@ -3052,3 +3052,133 @@ fn inline_svg_retains_local_clip_on_root_style_and_after_custom_property_in_shee
         "clip_root_shape",
     );
 }
+
+#[test]
+fn unsized_viewboxless_external_svg_resolves_percentages_against_concrete_viewport() {
+    let svg = r#"<svg xmlns="http://www.w3.org/2000/svg"><rect width="100%" height="100%" fill="red"/></svg>"#;
+    let files = [("percent-shape.svg", svg.as_bytes().to_vec())];
+    let data_url = data_svg_uri(svg);
+
+    // 1. `<img src="percent-shape.svg">`: default object size 300×150.
+    let img_html = page(r#"<img src="percent-shape.svg">"#);
+    let out = render_with_files(&img_html, &files);
+    assert!(out.warnings.is_empty(), "img-viewport: {:?}", out.warnings);
+    let red = page_geometry(&out.pdf, 1)
+        .union_fill(RED)
+        .expect("img-viewport paints red");
+    assert_bbox_near(red, BBox::from_xywh(0.0, 0.0, 300.0, 150.0), "img-viewport");
+
+    // 2. `<img src="data:...">`: default object size 300×150.
+    let data_html = page(&format!(r#"<img src="{data_url}">"#));
+    let out = render(&data_html, &RenderOptions::default()).expect("render succeeds");
+    assert!(out.warnings.is_empty(), "data-viewport: {:?}", out.warnings);
+    let red = page_geometry(&out.pdf, 1)
+        .union_fill(RED)
+        .expect("data-viewport paints red");
+    assert_bbox_near(
+        red,
+        BBox::from_xywh(0.0, 0.0, 300.0, 150.0),
+        "data-viewport",
+    );
+
+    // 3. `content: url(percent-shape.svg)`: default object size 300×150.
+    let gen_html = "<!doctype html><style>@page{size:520px 320px;margin:0}html,body,p{margin:0}\
+                    p::before{content:url(percent-shape.svg)}</style><p></p>";
+    let out = render_with_files(gen_html, &files);
+    assert!(
+        out.warnings.is_empty(),
+        "generated-viewport: {:?}",
+        out.warnings
+    );
+    let red = page_geometry(&out.pdf, 1)
+        .union_fill(RED)
+        .expect("generated-viewport paints red");
+    assert!(
+        (red.width() - 300.0).abs() <= EPS && (red.height() - 150.0).abs() <= EPS,
+        "generated-viewport: expected 300x150, got {red:?}"
+    );
+
+    // 4. `background-image` on a 200×100 box.
+    let bg_html = "<!doctype html><style>@page{size:520px 320px;margin:0}html,body{margin:0}\
+                   div{width:200px;height:100px;\
+                   background:url(percent-shape.svg) 0 0/100% 100% no-repeat}</style><div></div>";
+    let out = render_with_files(bg_html, &files);
+    assert!(out.warnings.is_empty(), "bg-viewport: {:?}", out.warnings);
+    let red = page_geometry(&out.pdf, 1)
+        .union_fill(RED)
+        .expect("bg-viewport paints red");
+    assert_bbox_near(red, BBox::from_xywh(0.0, 0.0, 200.0, 100.0), "bg-viewport");
+
+    // 5. `border-image-source` on a 140×100 border-image area with `10 fill stretch`.
+    let border_html = "<!doctype html><style>@page{size:520px 320px;margin:0}html,body{margin:0}\
+         div{width:100px;height:60px;border:20px solid transparent;\
+         border-image:url(percent-shape.svg) 10 fill stretch}</style><div></div>";
+    let out = render_with_files(border_html, &files);
+    assert!(
+        out.warnings.is_empty(),
+        "border-viewport: {:?}",
+        out.warnings
+    );
+    let red = page_geometry(&out.pdf, 1)
+        .union_fill(RED)
+        .expect("border-viewport paints red");
+    assert_bbox_near(
+        red,
+        BBox::from_xywh(0.0, 0.0, 140.0, 100.0),
+        "border-viewport",
+    );
+
+    // 6. `list-style-image` marker sized to 1em × 1em (24×24).
+    let list_html = "<!doctype html><style>@page{size:520px 320px;margin:0}html,body{margin:0}\
+         ul{margin:0;padding-left:40px}li{font-size:24px;list-style-image:url(percent-shape.svg)}\
+         </style><ul><li>x</li></ul>";
+    let out = render_with_files(list_html, &files);
+    assert!(out.warnings.is_empty(), "list-viewport: {:?}", out.warnings);
+    let red = page_geometry(&out.pdf, 1)
+        .union_fill(RED)
+        .expect("list-viewport paints red");
+    assert!(
+        (red.width() - 24.0).abs() <= EPS && (red.height() - 24.0).abs() <= EPS,
+        "list-viewport: expected 24x24, got {red:?}"
+    );
+
+    // 7. Same viewport size is cached and charged once; a second distinct viewport size charges
+    // again against `max_svg_elements`.
+    let same_size_html = "<!doctype html><style>@page{size:520px 320px;margin:0}html,body{margin:0}\
+         div{width:200px;height:100px;background:url(percent-shape.svg) 0 0/100% 100% no-repeat}\
+         </style><div></div><div></div>";
+    let mut assets = Assets::default();
+    assets
+        .files
+        .insert("percent-shape.svg".to_owned(), svg.as_bytes().to_vec());
+    let mut opts = RenderOptions {
+        assets: assets.clone(),
+        ..RenderOptions::default()
+    };
+    opts.limits.max_svg_elements = 2;
+    let out = render(same_size_html, &opts).expect("render succeeds");
+    assert!(
+        out.warnings.is_empty(),
+        "same viewport size must be cached and charged once: {:?}",
+        out.warnings
+    );
+    let red = page_geometry(&out.pdf, 1)
+        .union_fill(RED)
+        .expect("same-size cached pair paints both divs");
+    assert_bbox_near(
+        red,
+        BBox::from_xywh(0.0, 0.0, 200.0, 200.0),
+        "same-size cached pair",
+    );
+
+    let diff_size_html = "<!doctype html><style>@page{size:520px 320px;margin:0}html,body{margin:0}\
+         .a{width:200px;height:100px;background:url(percent-shape.svg) 0 0/100% 100% no-repeat}\
+         .b{width:120px;height:80px;background:url(percent-shape.svg) 0 0/100% 100% no-repeat}\
+         </style><div class=a></div><div class=b></div>";
+    let out = render(diff_size_html, &opts).expect("render succeeds");
+    assert!(
+        out.warnings.iter().any(|w| w.contains("max_svg_elements")),
+        "different viewport size must charge again against max_svg_elements: {:?}",
+        out.warnings
+    );
+}
