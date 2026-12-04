@@ -289,13 +289,33 @@ impl SvgBudget {
     }
 }
 
+/// What a counter at `used` becomes after reserving `amount` more within `max`, or `None` if
+/// that would pass `max`. The sum is formed only once it is known to fit, and checked even
+/// then, so no value of the counter or the amount can overflow it.
+fn reserve_u64(used: u64, amount: u64, max: u64) -> Option<u64> {
+    if amount <= max.saturating_sub(used) {
+        used.checked_add(amount)
+    } else {
+        None
+    }
+}
+
+/// [`reserve_u64`] for a counter of `usize`.
+fn reserve_usize(used: usize, amount: usize, max: usize) -> Option<usize> {
+    if amount <= max.saturating_sub(used) {
+        used.checked_add(amount)
+    } else {
+        None
+    }
+}
+
 fn take_usize(counter: &AtomicUsize, max: usize, amount: usize) -> bool {
     if amount == 0 {
         return true;
     }
     counter
         .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
-            (amount <= max.saturating_sub(used)).then_some(used + amount)
+            reserve_usize(used, amount, max)
         })
         .is_ok()
 }
@@ -306,7 +326,7 @@ fn take_u64(counter: &AtomicU64, max: u64, amount: u64) -> bool {
     }
     counter
         .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
-            (amount <= max.saturating_sub(used)).then_some(used + amount)
+            reserve_u64(used, amount, max)
         })
         .is_ok()
 }
@@ -420,7 +440,7 @@ impl PixelBudget {
         let taken = self
             .used
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
-                (pixels <= self.max.saturating_sub(used)).then_some(used + pixels)
+                reserve_u64(used, pixels, self.max)
             })
             .is_ok();
         if !taken {
@@ -496,6 +516,65 @@ mod tests {
         ));
         // Every counter remains untouched.
         assert_eq!(budget.remaining(), budget.configured());
+    }
+
+    #[test]
+    fn pixel_budget_refuses_past_the_largest_count_without_overflow() {
+        let budget = PixelBudget::new(u64::MAX);
+        assert!(budget.take(u64::MAX));
+        assert!(!budget.take(1));
+        assert!(!budget.take(u64::MAX));
+        assert_eq!(budget.used(), u64::MAX);
+        assert_eq!(budget.refused(), 2);
+    }
+
+    #[test]
+    fn counters_refuse_past_the_largest_count_without_overflow() {
+        let wide = AtomicU64::new(0);
+        assert!(take_u64(&wide, u64::MAX, u64::MAX));
+        assert!(!take_u64(&wide, u64::MAX, 1));
+        assert!(!take_u64(&wide, u64::MAX, u64::MAX));
+        assert_eq!(wide.load(Ordering::Acquire), u64::MAX);
+
+        let narrow = AtomicUsize::new(0);
+        assert!(take_usize(&narrow, usize::MAX, usize::MAX));
+        assert!(!take_usize(&narrow, usize::MAX, 1));
+        assert!(!take_usize(&narrow, usize::MAX, usize::MAX));
+        assert_eq!(narrow.load(Ordering::Acquire), usize::MAX);
+    }
+
+    #[test]
+    fn svg_budget_refuses_past_the_largest_count_without_overflow() {
+        let budget = SvgBudget::new(SvgLimits {
+            bytes: usize::MAX,
+            depth: 10,
+            elements: usize::MAX,
+            use_elements: u64::MAX,
+            path_segments: u64::MAX,
+            glyphs: u64::MAX,
+        });
+        let all = SvgUsage {
+            bytes: usize::MAX,
+            depth: 1,
+            elements: usize::MAX,
+            use_elements: u64::MAX,
+            path_segments: u64::MAX,
+            glyphs: u64::MAX,
+        };
+        assert!(budget.commit(&all).is_ok());
+        assert!(
+            budget
+                .commit(&SvgUsage {
+                    bytes: 1,
+                    ..SvgUsage::default()
+                })
+                .is_err()
+        );
+        assert!(!budget.take_placement(1, 0));
+        assert!(!budget.take_placement(0, 1));
+        assert_eq!(budget.remaining().path_segments, 0);
+        assert_eq!(budget.remaining().glyphs, 0);
+        assert_eq!(budget.remaining().bytes, 0);
     }
 
     #[test]
