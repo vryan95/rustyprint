@@ -936,7 +936,12 @@ impl<'s, 'a, 'input> Scan<'s, 'a, 'input> {
             if let Ok(Some(value)) = self.value(node, "mask") {
                 self.check_link(&value, &["mask"], None);
             }
-            if let Ok(Some(value)) = self.value(node, "filter") {
+            if let Ok(Some(value)) = self.value(node, "filter")
+                && !node
+                    .ancestors()
+                    .skip(1)
+                    .any(|a| a.is_element() && in_svg(a) && a.tag_name().name() == "clipPath")
+            {
                 self.check_filter(&value);
             }
         }

@@ -422,7 +422,6 @@ impl RasterSource {
         display_size: (f32, f32),
         local: (f32, f32, f32, f32),
         already_used: bool,
-        cropped: bool,
         url: Option<&Arc<str>>,
         images: Option<&Images>,
     ) -> Option<Arc<Image>> {
@@ -515,18 +514,17 @@ impl RasterSource {
         // Step 1: Pre-render inspection (pattern tiles, filter regions/parameters/chains,
         // intermediate buffers, embedded rasters, and renderer-failure warnings) BEFORE
         // allocating any pixmap or charging document budgets.
-        let inspection =
-            match inspect_tree(&self.tree, (pw, ph), transform, self.max_pixels, cropped) {
-                Ok(info) => info,
-                Err(limit_warning) => {
-                    if let Some(charge) = &self.charge {
-                        charge.give_back();
-                    }
-                    warn(&limit_warning);
-                    drawn.push((key, CachedEntry::RefusedLimit(limit_warning)));
-                    return None;
+        let inspection = match inspect_tree(&self.tree, (pw, ph), transform, self.max_pixels) {
+            Ok(info) => info,
+            Err(limit_warning) => {
+                if let Some(charge) = &self.charge {
+                    charge.give_back();
                 }
-            };
+                warn(&limit_warning);
+                drawn.push((key, CachedEntry::RefusedLimit(limit_warning)));
+                return None;
+            }
+        };
         // Step 2: Atomically reserve output pixels against `max_svg_pixels` BEFORE allocating.
         // For `Content::Pixels` (`charge.is_some()`), embedded rasters inside the fallback tree
         // were rolled back during preparation and are charged on the first rasterisation; for
@@ -618,7 +616,7 @@ pub(crate) fn render_standalone(
     let (sx, sy) = (pw as f32 / width, ph as f32 / height);
     let (lx, ly, dx, dy) = local;
     let transform = tiny_skia::Transform::from_row(sx * lx, 0.0, 0.0, sy * ly, sx * dx, sy * dy);
-    if let Err(warning) = inspect_tree(tree, (pw, ph), transform, max_pixels, false) {
+    if let Err(warning) = inspect_tree(tree, (pw, ph), transform, max_pixels) {
         return Err(SvgError::FallbackRefused(warning));
     }
     let Some(pixmap) = tiny_skia::Pixmap::new(pw, ph) else {
@@ -669,14 +667,12 @@ fn inspect_tree(
     output_size: (u32, u32),
     root_transform: tiny_skia::Transform,
     max_image_pixels: u64,
-    cropped: bool,
 ) -> Result<Inspection, SvgWarning> {
     let output_pixels = u64::from(output_size.0).saturating_mul(u64::from(output_size.1));
     let mut inspector = TreeInspector {
         output_size,
         output_pixels,
         max_image_pixels,
-        cropped,
         total_filter_primitives: 0,
         filter_ops: 0,
         live_intermediate: output_pixels,
@@ -685,18 +681,116 @@ fn inspect_tree(
         embedded_raster_pixels: 0,
         warnings: Vec::new(),
     };
-    inspector.group(tree.root(), root_transform, true)?;
+    let canvas = tiny_skia::Rect::from_xywh(0.0, 0.0, output_size.0 as f32, output_size.1 as f32);
+    inspector.group(tree.root(), root_transform, canvas)?;
     Ok(Inspection {
         warnings: inspector.warnings,
         embedded_raster_pixels: inspector.embedded_raster_pixels,
     })
 }
 
+fn intersect_rect(a: tiny_skia::Rect, b: tiny_skia::Rect) -> Option<tiny_skia::Rect> {
+    let left = a.left().max(b.left());
+    let top = a.top().max(b.top());
+    let right = a.right().min(b.right());
+    let bottom = a.bottom().min(b.bottom());
+    if right > left && bottom > top {
+        tiny_skia::Rect::from_ltrb(left, top, right, bottom)
+    } else {
+        None
+    }
+}
+
+fn union_rect(acc: Option<tiny_skia::Rect>, r: tiny_skia::Rect) -> Option<tiny_skia::Rect> {
+    match acc {
+        None => Some(r),
+        Some(a) => tiny_skia::Rect::from_ltrb(
+            a.left().min(r.left()),
+            a.top().min(r.top()),
+            a.right().max(r.right()),
+            a.bottom().max(r.bottom()),
+        ),
+    }
+}
+
+fn intersects_visible(
+    rect: Option<tiny_skia::Rect>,
+    visible_area: Option<tiny_skia::Rect>,
+) -> bool {
+    match (rect, visible_area) {
+        (Some(r), Some(v)) => intersect_rect(r, v).is_some(),
+        _ => false,
+    }
+}
+
+fn clip_bounds(clip: &usvg::ClipPath, transform: tiny_skia::Transform) -> Option<tiny_skia::Rect> {
+    let own = clip
+        .root()
+        .bounding_box()
+        .and_then(|r| r.transform(transform.pre_concat(clip.transform())))?;
+    match clip.clip_path() {
+        Some(nested) => intersect_rect(own, clip_bounds(nested, transform)?),
+        None => Some(own),
+    }
+}
+
+fn visible_content_bbox(
+    group: &usvg::Group,
+    transform: tiny_skia::Transform,
+) -> Option<tiny_skia::Rect> {
+    if group.opacity().get() <= 0.0 {
+        return None;
+    }
+    let mut acc = None;
+    for child in group.children() {
+        match child {
+            usvg::Node::Group(inner) => {
+                if let Some(r) =
+                    visible_content_bbox(inner, transform.pre_concat(inner.transform()))
+                {
+                    acc = union_rect(acc, r);
+                }
+            }
+            usvg::Node::Path(path) => {
+                if !path.is_visible() {
+                    continue;
+                }
+                let has_fill = path.fill().is_some_and(|f| f.opacity().get() > 0.0);
+                let has_stroke = path.stroke().is_some_and(|s| s.opacity().get() > 0.0);
+                let bbox = if has_stroke {
+                    path.stroke_bounding_box().or_else(|| path.bounding_box())
+                } else if has_fill {
+                    path.bounding_box()
+                } else {
+                    None
+                };
+                if let Some(r) = bbox.and_then(|r| r.transform(transform)) {
+                    acc = union_rect(acc, r);
+                }
+            }
+            usvg::Node::Image(image) => {
+                if image.is_visible()
+                    && let Some(r) = image.bounding_box().transform(transform)
+                {
+                    acc = union_rect(acc, r);
+                }
+            }
+            usvg::Node::Text(text) => {
+                let flat = text.flattened();
+                if let Some(r) = visible_content_bbox(flat, transform.pre_concat(flat.transform()))
+                {
+                    acc = union_rect(acc, r);
+                }
+            }
+        }
+    }
+    acc
+}
+
 struct TreeInspector {
     output_size: (u32, u32),
     output_pixels: u64,
     max_image_pixels: u64,
-    cropped: bool,
     total_filter_primitives: usize,
     filter_ops: u64,
     live_intermediate: u64,
@@ -763,11 +857,29 @@ impl TreeInspector {
         &mut self,
         group: &usvg::Group,
         parent_transform: tiny_skia::Transform,
-        visible: bool,
+        visible_area: Option<tiny_skia::Rect>,
     ) -> Result<(), SvgWarning> {
         rustyprint_dom::budget::check_deadline();
         let transform = parent_transform.pre_concat(group.transform());
-        let visible = visible && group.opacity().get() > 0.0;
+        let mut visible_area = if group.opacity().get() > 0.0 {
+            visible_area
+        } else {
+            None
+        };
+        if let Some(clip) = group.clip_path() {
+            visible_area = visible_area
+                .and_then(|v| clip_bounds(clip, transform).and_then(|c| intersect_rect(v, c)));
+        }
+        if let Some(mask) = group.mask() {
+            let mask_bounds = mask.rect().transform(transform).and_then(|mr| {
+                mask.root()
+                    .layer_bounding_box()
+                    .and_then(|r| r.transform(transform))
+                    .and_then(|lr| intersect_rect(mr.to_rect(), lr.to_rect()))
+            });
+            visible_area =
+                visible_area.and_then(|v| mask_bounds.and_then(|m| intersect_rect(v, m)));
+        }
         let isolated_layer = if group.should_isolate() {
             let layer_px = self.layer_pixels(group, transform);
             self.push_intermediate(layer_px)?;
@@ -780,7 +892,7 @@ impl TreeInspector {
         } else {
             self.output_pixels
         };
-        let result = self.group_inner(group, transform, target_px, visible);
+        let result = self.group_inner(group, transform, target_px, visible_area);
         if isolated_layer > 0 {
             self.pop_intermediate(isolated_layer);
         }
@@ -792,7 +904,7 @@ impl TreeInspector {
         group: &usvg::Group,
         transform: tiny_skia::Transform,
         target_px: u64,
-        visible: bool,
+        visible_area: Option<tiny_skia::Rect>,
     ) -> Result<(), SvgWarning> {
         if group.filters().len() > MAX_FILTERS_PER_GROUP {
             return Err(SvgWarning::FilterLimitExceeded {
@@ -800,20 +912,20 @@ impl TreeInspector {
             });
         }
         for filter in group.filters() {
-            self.filter(filter, transform, visible)?;
+            self.filter(group, filter, transform, visible_area)?;
         }
         if let Some(clip) = group.clip_path() {
-            self.clip_path(clip, transform, target_px, visible)?;
+            self.clip_path(clip, transform, target_px)?;
         }
         if let Some(mask) = group.mask() {
-            self.mask(mask, transform, target_px, visible)?;
+            self.mask(mask, transform, target_px, visible_area)?;
         }
         for child in group.children() {
             match child {
-                usvg::Node::Group(inner) => self.group(inner, transform, visible)?,
-                usvg::Node::Path(path) => self.path(path, transform, visible)?,
-                usvg::Node::Image(image) => self.image(image, transform, visible)?,
-                usvg::Node::Text(text) => self.group(text.flattened(), transform, visible)?,
+                usvg::Node::Group(inner) => self.group(inner, transform, visible_area)?,
+                usvg::Node::Path(path) => self.path(path, transform, visible_area)?,
+                usvg::Node::Image(image) => self.image(image, transform, visible_area)?,
+                usvg::Node::Text(text) => self.group(text.flattened(), transform, visible_area)?,
             }
         }
         Ok(())
@@ -824,16 +936,17 @@ impl TreeInspector {
         clip: &usvg::ClipPath,
         transform: tiny_skia::Transform,
         target_px: u64,
-        visible: bool,
     ) -> Result<(), SvgWarning> {
         rustyprint_dom::budget::check_deadline();
         // `resvg/src/clip.rs:11,25`: clip_pixmap (4 B/px) + alpha mask (1 B/px) ≈ 1.25x target.
         let clip_px = target_px.saturating_add(target_px / 4);
         self.push_intermediate(clip_px)?;
         let res = (|| {
-            self.group(clip.root(), transform.pre_concat(clip.transform()), visible)?;
+            // Paints and filters inside `<clipPath>` are ignored by SVG, so pass `None` to
+            // suppress paint/filter warnings while still enforcing memory and CPU ceilings.
+            self.group(clip.root(), transform.pre_concat(clip.transform()), None)?;
             if let Some(nested) = clip.clip_path() {
-                self.clip_path(nested, transform, target_px, visible)?;
+                self.clip_path(nested, transform, target_px)?;
             }
             Ok(())
         })();
@@ -846,16 +959,16 @@ impl TreeInspector {
         mask: &usvg::Mask,
         transform: tiny_skia::Transform,
         target_px: u64,
-        visible: bool,
+        visible_area: Option<tiny_skia::Rect>,
     ) -> Result<(), SvgWarning> {
         rustyprint_dom::budget::check_deadline();
         // `resvg/src/mask.rs:17,22,44`: mask_pixmap (4 B/px) + 2 masks (2 B/px) ≈ 1.5x target.
         let mask_px = target_px.saturating_add(target_px / 2);
         self.push_intermediate(mask_px)?;
         let res = (|| {
-            self.group(mask.root(), transform, visible)?;
+            self.group(mask.root(), transform, visible_area)?;
             if let Some(nested) = mask.mask() {
-                self.mask(nested, transform, target_px, visible)?;
+                self.mask(nested, transform, target_px, visible_area)?;
             }
             Ok(())
         })();
@@ -867,16 +980,36 @@ impl TreeInspector {
         &mut self,
         path: &usvg::Path,
         transform: tiny_skia::Transform,
-        visible: bool,
+        visible_area: Option<tiny_skia::Rect>,
     ) -> Result<(), SvgWarning> {
         if !path.is_visible() {
             return Ok(());
         }
         if let Some(fill) = path.fill() {
-            self.paint(fill.paint(), transform, visible)?;
+            let fill_visible = fill.opacity().get() > 0.0
+                && intersects_visible(
+                    path.bounding_box().and_then(|r| r.transform(transform)),
+                    visible_area,
+                );
+            self.paint(
+                fill.paint(),
+                transform,
+                fill_visible.then_some(visible_area).flatten(),
+            )?;
         }
         if let Some(stroke) = path.stroke() {
-            self.paint(stroke.paint(), transform, visible)?;
+            let stroke_visible = stroke.opacity().get() > 0.0
+                && intersects_visible(
+                    path.stroke_bounding_box()
+                        .or_else(|| path.bounding_box())
+                        .and_then(|r| r.transform(transform)),
+                    visible_area,
+                );
+            self.paint(
+                stroke.paint(),
+                transform,
+                stroke_visible.then_some(visible_area).flatten(),
+            )?;
         }
         Ok(())
     }
@@ -885,8 +1018,9 @@ impl TreeInspector {
         &mut self,
         paint: &usvg::Paint,
         transform: tiny_skia::Transform,
-        visible: bool,
+        visible_area: Option<tiny_skia::Rect>,
     ) -> Result<(), SvgWarning> {
+        let visible = visible_area.is_some();
         match paint {
             usvg::Paint::Color(_) => Ok(()),
             usvg::Paint::LinearGradient(lg) => {
@@ -911,7 +1045,7 @@ impl TreeInspector {
                 }
                 Ok(())
             }
-            usvg::Paint::Pattern(pattern) => self.pattern(pattern, transform, visible),
+            usvg::Paint::Pattern(pattern) => self.pattern(pattern, transform, visible_area),
         }
     }
 
@@ -919,7 +1053,7 @@ impl TreeInspector {
         &mut self,
         pattern: &usvg::Pattern,
         transform: tiny_skia::Transform,
-        visible: bool,
+        visible_area: Option<tiny_skia::Rect>,
     ) -> Result<(), SvgWarning> {
         rustyprint_dom::budget::check_deadline();
         // Mirrors `resvg/src/path.rs:184-194` tile size calculation.
@@ -943,7 +1077,7 @@ impl TreeInspector {
         }
         if tw < 1.0 || th < 1.0 {
             // `resvg/src/path.rs:190-193`: IntSize::from_wh returns None -> shape silently skipped.
-            if visible {
+            if visible_area.is_some() {
                 self.warn(SvgWarning::PatternNotDrawn);
             }
             return Ok(());
@@ -968,21 +1102,31 @@ impl TreeInspector {
         self.push_intermediate(tile_pixels)?;
         let tile_ts =
             tiny_skia::Transform::from_scale(iw as f32 / rect.width(), ih as f32 / rect.height());
-        let res = self.group(pattern.root(), tile_ts, visible);
+        let tile_visible =
+            visible_area.and_then(|_| tiny_skia::Rect::from_xywh(0.0, 0.0, iw as f32, ih as f32));
+        let res = self.group(pattern.root(), tile_ts, tile_visible);
         self.pop_intermediate(tile_pixels);
         res
     }
 
     fn filter(
         &mut self,
+        group: &usvg::Group,
         filter: &usvg::filter::Filter,
         transform: tiny_skia::Transform,
-        visible: bool,
+        visible_area: Option<tiny_skia::Rect>,
     ) -> Result<(), SvgWarning> {
         rustyprint_dom::budget::check_deadline();
+        let frect = filter.rect();
+        let content_meets_visible = visible_area.is_some()
+            && intersects_visible(visible_content_bbox(group, transform), visible_area);
+        let mapped_filter = frect.transform(transform);
+        let filter_meets_visible =
+            intersects_visible(mapped_filter.map(|r| r.to_rect()), visible_area);
+        let any_visible = content_meets_visible || filter_meets_visible;
         let primitives = filter.primitives();
         if primitives.is_empty() {
-            if visible {
+            if any_visible {
                 self.warn(SvgWarning::FilterNotDrawn {
                     reason: "has no primitives",
                 });
@@ -1003,7 +1147,6 @@ impl TreeInspector {
             });
         }
         let (sx, sy) = transform.get_scale();
-        let frect = filter.rect();
         // Simple region bounds check: check scaled region area and whether it intersects the
         // output canvas `[0, w) × [0, h)`.
         let fw = f64::from(frect.width()) * f64::from(sx);
@@ -1025,10 +1168,12 @@ impl TreeInspector {
             });
         }
         let region_pixels = (region_area as u64).max(1);
-        if visible && !self.cropped {
+        // Only warn for a filter region outside the image when the filtered element's own
+        // visible content meets the visible area (so off-canvas artboard leftovers stay silent).
+        if content_meets_visible {
             let canvas_w = self.output_size.0 as f32;
             let canvas_h = self.output_size.1 as f32;
-            let outside = match frect.transform(transform) {
+            let outside = match mapped_filter {
                 Some(mapped) => {
                     mapped.right() <= 0.0
                         || mapped.left() >= canvas_w
@@ -1047,7 +1192,8 @@ impl TreeInspector {
         // the filter finishes, plus up to 2 working buffers (e.g. `iir_blur` f64 buffer).
         let filter_mem = region_pixels.saturating_mul((primitives.len() as u64).saturating_add(3));
         self.push_intermediate(filter_mem)?;
-        let res = self.filter_primitives(filter, transform, (sx, sy), region_pixels, visible);
+        let prim_visible = any_visible.then_some(visible_area).flatten();
+        let res = self.filter_primitives(filter, transform, (sx, sy), region_pixels, prim_visible);
         self.pop_intermediate(filter_mem);
         res
     }
@@ -1058,8 +1204,9 @@ impl TreeInspector {
         transform: tiny_skia::Transform,
         scale: (f32, f32),
         region_pixels: u64,
-        visible: bool,
+        visible_area: Option<tiny_skia::Rect>,
     ) -> Result<(), SvgWarning> {
+        let visible = visible_area.is_some();
         let (sx, sy) = scale;
         let frect = filter.rect();
         let mut defined: Vec<(&str, usvg::NonZeroRect)> = Vec::new();
@@ -1181,7 +1328,7 @@ impl TreeInspector {
                     self.charge_ops(region_pixels.saturating_mul(4))?;
                 }
                 usvg::filter::Kind::Image(fe) => {
-                    self.group(fe.root(), transform, visible)?;
+                    self.group(fe.root(), transform, visible_area)?;
                     self.charge_ops(region_pixels.saturating_mul(4))?;
                 }
                 usvg::filter::Kind::Blend(fe) => {
@@ -1239,7 +1386,7 @@ impl TreeInspector {
         &mut self,
         image: &usvg::Image,
         transform: tiny_skia::Transform,
-        visible: bool,
+        visible_area: Option<tiny_skia::Rect>,
     ) -> Result<(), SvgWarning> {
         if !image.is_visible() {
             return Ok(());
@@ -1249,7 +1396,7 @@ impl TreeInspector {
                 // `resvg/src/image.rs:42` allocates a full output-sized sub_pixmap.
                 let sub_px = self.output_pixels;
                 self.push_intermediate(sub_px)?;
-                let res = self.group(sub.root(), transform, visible);
+                let res = self.group(sub.root(), transform, visible_area);
                 self.pop_intermediate(sub_px);
                 res
             }
@@ -1300,7 +1447,7 @@ mod tests {
     ) -> Result<Inspection, SvgWarning> {
         let tree = usvg::Tree::from_str(svg, &usvg::Options::default()).unwrap();
         let transform = tiny_skia::Transform::from_scale(scale, scale);
-        inspect_tree(&tree, (out_w, out_h), transform, 100_000_000, false)
+        inspect_tree(&tree, (out_w, out_h), transform, 100_000_000)
     }
 
     #[test]

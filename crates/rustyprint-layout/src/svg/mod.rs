@@ -1709,21 +1709,14 @@ impl SvgPicture {
                 ..
             } => {
                 let already_used = first_paint_charged.load(Ordering::Acquire);
-                let image = raster.render(
-                    display_size,
-                    local,
-                    already_used,
-                    false,
-                    self.url.as_ref(),
-                    images,
-                )?;
+                let image =
+                    raster.render(display_size, local, already_used, self.url.as_ref(), images)?;
                 first_paint_charged.store(true, Ordering::Release);
                 self.note_painted();
                 Some(image)
             }
             Content::Pixels { raster } => {
-                let image =
-                    raster.render(display_size, local, false, false, self.url.as_ref(), images)?;
+                let image = raster.render(display_size, local, false, self.url.as_ref(), images)?;
                 self.note_painted();
                 Some(image)
             }
@@ -1926,7 +1919,6 @@ impl SvgPicture {
                     (rect.width, rect.height),
                     local,
                     already_used,
-                    self.crop.is_some(),
                     self.url.as_ref(),
                     images,
                 ) {
@@ -1974,14 +1966,9 @@ impl SvgPicture {
                 } else {
                     (rect, (rect.width, rect.height), local)
                 };
-                if let Some(image) = raster.render(
-                    render_size,
-                    render_local,
-                    false,
-                    self.crop.is_some(),
-                    self.url.as_ref(),
-                    images,
-                ) {
+                if let Some(image) =
+                    raster.render(render_size, render_local, false, self.url.as_ref(), images)
+                {
                     let item = DisplayItem::Image {
                         image: image.clone(),
                         rect: draw_rect,
