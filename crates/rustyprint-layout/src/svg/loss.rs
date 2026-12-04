@@ -251,6 +251,14 @@ fn set(
     }
 }
 
+/// The first value of the attribute `property` of `node` in a namespace the SVG library reads
+/// it from, which it keeps over any later one (`svgtree/parse.rs`, `insert_attribute`).
+fn attribute<'n>(node: Node<'n, '_>, property: &str) -> Option<&'n str> {
+    node.attributes()
+        .find(|a| a.name() == property && refs::is_usvg_attr_ns(a.namespace()))
+        .map(|a| a.value())
+}
+
 /// Whether the SVG library takes `property` from CSS: only presentation properties
 /// (`svgtree/mod.rs`, `is_presentation`). Geometry it takes from attributes alone.
 fn from_css(property: &str) -> bool {
@@ -484,6 +492,13 @@ impl<'s, 'a, 'input> Scan<'s, 'a, 'input> {
         Some(values)
     }
 
+    /// Whether `node`'s own values are its presentation attributes alone: there is no style
+    /// sheet and it has no `style` attribute. They are then read from it as they are needed,
+    /// and not kept.
+    fn plain(&self, node: Node<'a, 'input>) -> bool {
+        self.sheet.rules.is_empty() && node.attribute("style").is_none()
+    }
+
     /// `node`'s own values. `Err` where they are not known.
     fn own_values(&mut self, node: Node<'a, 'input>) -> Result<Rc<Values>, ()> {
         match self.own(node) {
@@ -494,6 +509,9 @@ impl<'s, 'a, 'input> Scan<'s, 'a, 'input> {
 
     /// `node`'s own value of `property`. `Err` where it is not known.
     fn value(&mut self, node: Node<'a, 'input>, property: &str) -> Result<Option<String>, ()> {
+        if self.plain(node) {
+            return Ok(attribute(node, property).map(str::to_owned));
+        }
         match self.own(node) {
             Some(Some(values)) => Ok(values
                 .read
@@ -656,6 +674,17 @@ impl<'s, 'a, 'input> Scan<'s, 'a, 'input> {
     /// What `node` inherits for its descendants, given what it inherits itself: its own
     /// values over `inherited`, an explicit `inherit` keeping what is inherited.
     fn context(&mut self, node: Node<'a, 'input>, inherited: &Rc<Context>) -> Rc<Context> {
+        const INHERITED: [&str; 6] = [
+            "fill",
+            "stroke",
+            "marker-start",
+            "marker-mid",
+            "marker-end",
+            "visibility",
+        ];
+        if self.plain(node) && INHERITED.iter().all(|p| attribute(node, p).is_none()) {
+            return inherited.clone();
+        }
         let Ok(values) = self.own_values(node) else {
             return Rc::new(Context::unknown());
         };
@@ -838,7 +867,7 @@ impl<'s, 'a, 'input> Scan<'s, 'a, 'input> {
             }
             // Geometry given in CSS, which the SVG library does not read: a loss where a
             // browser reads it and it differs from the attribute the library draws with.
-            let css = match self.own(node) {
+            let css = match (!self.plain(node)).then(|| self.own(node)).flatten() {
                 Some(Some(values)) => values
                     .css_geometry
                     .iter()
