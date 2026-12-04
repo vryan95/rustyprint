@@ -455,6 +455,18 @@ pub struct TopLevelRule {
     pub selectors: Vec<RuleSelector>,
     /// Whether it sets a property that can change a static drawing.
     pub has_effect: bool,
+    /// Lowercased names of every property declared in this rule.
+    properties: Vec<String>,
+}
+
+impl TopLevelRule {
+    /// Whether the rule sets any property that can change a static drawing and is not
+    /// carried by `carried`.
+    pub fn has_effect_outside(&self, carried: &dyn Fn(&str) -> bool) -> bool {
+        self.properties
+            .iter()
+            .any(|name| has_effect(name) && !carried(name))
+    }
 }
 
 /// A selector of a [`TopLevelRule`].
@@ -575,9 +587,12 @@ pub fn top_level_rules(css: &str) -> Vec<TopLevelRule> {
             })
             .collect();
         let (declarations, _) = crate::stylesheet::Stylesheet::parse_style_attribute(&body);
+        let properties: Vec<String> = declarations.into_iter().map(|d| d.name).collect();
+        let has_effect = properties.iter().any(|name| has_effect(name));
         out.push(TopLevelRule {
             selectors,
-            has_effect: declarations.iter().any(|d| has_effect(&d.name)),
+            has_effect,
+            properties,
         });
     }
     out
@@ -609,6 +624,107 @@ pub fn skips_rule_for_print(css: &str) -> bool {
         .rules
         .iter()
         .any(|rule| at_rule_applies(rule, &sheet.namespaces, 0))
+}
+
+/// Inline-`<svg>` counterpart of [`skips_rule_for_print`]: the host cascade evaluates
+/// `@media` (including size features), `@supports`, `@layer`, `@scope`, `@container` and
+/// nested style rules for every property satisfying `carried`. A rule inside those blocks
+/// is still reported as unapplied if an enclosing `@media` or `@supports` condition cannot
+/// be evaluated by the cascade, or if the rule declares an effective property not carried by
+/// the inline cascade (which `usvg` skips inside at-rules and nested rules).
+pub fn skips_rule_for_print_inline(css: &str, carried: &dyn Fn(&str) -> bool) -> bool {
+    let sheet = crate::stylesheet::Stylesheet::parse(css);
+    sheet
+        .rules
+        .iter()
+        .any(|rule| at_rule_applies_inline(rule, &sheet.namespaces, carried, false, 0))
+}
+
+fn at_rule_applies_inline(
+    rule: &crate::stylesheet::CssRule,
+    namespaces: &crate::selector::Namespaces,
+    carried: &dyn Fn(&str) -> bool,
+    uncertain: bool,
+    depth: usize,
+) -> bool {
+    use crate::stylesheet::CssRule;
+    if depth > MAX_BLOCK_DEPTH {
+        return false;
+    }
+    let any = |rules: &[CssRule], next_uncertain: bool| {
+        rules
+            .iter()
+            .any(|rule| rule_applies_inline(rule, namespaces, carried, next_uncertain, depth + 1))
+    };
+    match rule {
+        CssRule::Media { queries, rules } => {
+            if print_media_with(queries, true) == PrintMedia::Excluded {
+                return false;
+            }
+            let next_uncertain =
+                uncertain || print_media_with(queries, false) == PrintMedia::CannotTell;
+            any(rules, next_uncertain)
+        }
+        CssRule::Supports { condition, rules } => {
+            let declaration = |name: &str, value: &str| {
+                crate::properties::parse_declaration_with(
+                    name,
+                    value,
+                    crate::properties::PropertyScope::WithSvg,
+                )
+                .is_ok()
+            };
+            let holds = condition.evaluate(namespaces, &declaration);
+            let unknown = cannot_evaluate(condition, 0);
+            if !holds && !unknown {
+                return false;
+            }
+            any(rules, uncertain || (!holds && unknown))
+        }
+        CssRule::LayerBlock { rules, .. }
+        | CssRule::Scope { rules, .. }
+        | CssRule::Container { rules, .. } => any(rules, uncertain),
+        CssRule::Style(style) => {
+            style.selectors.0.iter().any(|s| !needs_dynamic_state(s))
+                && any(&style.rules, uncertain)
+        }
+        CssRule::CustomMedia { .. }
+        | CssRule::LayerStatement(_)
+        | CssRule::Import(_)
+        | CssRule::Page(_)
+        | CssRule::CounterStyle(_)
+        | CssRule::PositionTry(_)
+        | CssRule::FontFace(_)
+        | CssRule::FontPaletteValues(_)
+        | CssRule::FontFeatureValues(_)
+        | CssRule::Keyframes(_)
+        | CssRule::Property(_)
+        | CssRule::ColorProfile(_)
+        | CssRule::Function { .. } => false,
+    }
+}
+
+fn rule_applies_inline(
+    rule: &crate::stylesheet::CssRule,
+    namespaces: &crate::selector::Namespaces,
+    carried: &dyn Fn(&str) -> bool,
+    uncertain: bool,
+    depth: usize,
+) -> bool {
+    let crate::stylesheet::CssRule::Style(style) = rule else {
+        return at_rule_applies_inline(rule, namespaces, carried, uncertain, depth);
+    };
+    let static_selector = style.selectors.0.iter().any(|s| !needs_dynamic_state(s));
+    let unapplied_decl = style
+        .declarations
+        .iter()
+        .any(|d| has_effect(&d.name) && (uncertain || !carried(&d.name)));
+    static_selector
+        && (unapplied_decl
+            || style
+                .rules
+                .iter()
+                .any(|rule| rule_applies_inline(rule, namespaces, carried, uncertain, depth + 1)))
 }
 
 /// Whether `rule`, a rule the SVG library skips as an at-rule, holds a style rule that
@@ -739,14 +855,27 @@ pub enum PrintMedia {
 /// output. An empty one matches.
 pub fn print_media_of(media: &str) -> PrintMedia {
     let queries = crate::media::MediaQueryList::parse(&mut Parser::new(media));
-    print_media(&queries)
+    print_media_with(&queries, true)
+}
+
+/// How the media query list `media` holds for print output when the host CSS cascade
+/// evaluates size features against the page viewport (so only truly unknown media features
+/// or expressions yield [`PrintMedia::CannotTell`]).
+pub fn print_media_inline_of(media: &str) -> PrintMedia {
+    let queries = crate::media::MediaQueryList::parse(&mut Parser::new(media));
+    print_media_with(&queries, false)
+}
+
+fn print_media(queries: &crate::media::MediaQueryList) -> PrintMedia {
+    print_media_with(queries, true)
 }
 
 /// How `queries` holds for print output, using the engine's three-valued media evaluator.
-/// Each size feature (`width`, `height`, `aspect-ratio`, `orientation`, `resolution`, in any
-/// form) is marked unknown because the size an SVG image's queries are evaluated at is not
-/// known here; anything else the evaluator leaves unknown is also taken as cannot-be-told.
-fn print_media(queries: &crate::media::MediaQueryList) -> PrintMedia {
+/// When `unknown_sizes` is true, each size feature (`width`, `height`, `aspect-ratio`,
+/// `orientation`, `resolution`, in any form) is marked unknown because the size an SVG
+/// image's queries are evaluated at is not known here; anything else the evaluator leaves
+/// unknown is also taken as cannot-be-told.
+fn print_media_with(queries: &crate::media::MediaQueryList, unknown_sizes: bool) -> PrintMedia {
     use crate::media::MediaQuery;
     if queries.0.is_empty() {
         return PrintMedia::Matches;
@@ -770,13 +899,19 @@ fn print_media(queries: &crate::media::MediaQueryList) -> PrintMedia {
                     crate::media::MediaType::All | crate::media::MediaType::Print
                 );
                 let condition = match condition {
-                    Some(condition) => sizes_unknown(condition, 0).evaluate(&env, 0),
+                    Some(condition) if unknown_sizes => {
+                        sizes_unknown(condition, 0).evaluate(&env, 0)
+                    }
+                    Some(condition) => condition.evaluate(&env, 0),
                     None => Some(true),
                 };
                 let holds = if typed { condition } else { Some(false) };
                 if *not { holds.map(|v| !v) } else { holds }
             }
-            MediaQuery::Condition(condition) => sizes_unknown(condition, 0).evaluate(&env, 0),
+            MediaQuery::Condition(condition) if unknown_sizes => {
+                sizes_unknown(condition, 0).evaluate(&env, 0)
+            }
+            MediaQuery::Condition(condition) => condition.evaluate(&env, 0),
             MediaQuery::Invalid => Some(false),
         };
         match holds {
@@ -906,6 +1041,209 @@ pub fn css_reads(kind: SvgValueKind, value: &str) -> bool {
             .parse_entirely(|input| LonghandId::ClipPath.parse(input))
             .is_ok(),
         SvgValueKind::Length => parser.parse_entirely(LengthPercentageValue::parse).is_ok(),
+    }
+}
+
+/// Removes declarations whose lowercased property name satisfies `drop_prop` from style rule
+/// blocks of the CSS stylesheet `css`, preserving all other declarations, selectors, comments
+/// and at-rules verbatim.
+pub fn strip_stylesheet_declarations(css: &str, drop_prop: &dyn Fn(&str) -> bool) -> String {
+    let mut parser = Parser::new(css);
+    let mut out = String::with_capacity(css.len());
+    let mut steps = 0usize;
+    strip_sheet(&mut parser, drop_prop, 0, &mut steps, &mut out);
+    out
+}
+
+/// Removes declarations whose lowercased property name satisfies `drop_prop` from a
+/// declaration list (such as a `style="..."` attribute).
+pub fn strip_style_declarations(css: &str, drop_prop: &dyn Fn(&str) -> bool) -> String {
+    let mut parser = Parser::new(css);
+    let mut out = String::with_capacity(css.len());
+    let mut steps = 0usize;
+    strip_decl_list(&mut parser, drop_prop, 0, &mut steps, &mut out);
+    out
+}
+
+fn strip_sheet(
+    parser: &mut Parser<'_>,
+    drop_prop: &dyn Fn(&str) -> bool,
+    depth: usize,
+    steps: &mut usize,
+    out: &mut String,
+) {
+    if depth > MAX_BLOCK_DEPTH {
+        let start = parser.position();
+        while parser.next_including_whitespace_and_comments().is_ok() {}
+        out.push_str(parser.slice_from(start));
+        return;
+    }
+    let mut seg_start = parser.position();
+    let mut at_rule: Option<AtRuleKind> = None;
+    while let Ok(token) = parser.next_including_whitespace_and_comments() {
+        *steps = steps.saturating_add(1);
+        if (*steps).is_multiple_of(4096) {
+            rustyprint_dom::budget::check_deadline();
+        }
+        match token {
+            Token::AtKeyword(name) => {
+                if name.eq_ignore_ascii_case("media")
+                    || name.eq_ignore_ascii_case("supports")
+                    || name.eq_ignore_ascii_case("layer")
+                    || name.eq_ignore_ascii_case("container")
+                    || name.eq_ignore_ascii_case("document")
+                    || name.eq_ignore_ascii_case("scope")
+                {
+                    at_rule = Some(AtRuleKind::NestedRules);
+                } else {
+                    at_rule = Some(AtRuleKind::Other);
+                }
+            }
+            Token::Semicolon => {
+                at_rule = None;
+            }
+            Token::CurlyBracketBlock => match at_rule.take() {
+                Some(AtRuleKind::Other | AtRuleKind::Import | AtRuleKind::FontFace) => {}
+                Some(AtRuleKind::NestedRules) => {
+                    out.push_str(parser.slice_from(seg_start));
+                    let _ = parser.parse_nested_block(|nested| {
+                        strip_sheet(nested, drop_prop, depth + 1, steps, out);
+                        Ok::<(), cssparser::ParseError<()>>(())
+                    });
+                    out.push('}');
+                    seg_start = parser.position();
+                }
+                None => {
+                    out.push_str(parser.slice_from(seg_start));
+                    let _ = parser.parse_nested_block(|nested| {
+                        strip_decl_list(nested, drop_prop, depth + 1, steps, out);
+                        Ok::<(), cssparser::ParseError<()>>(())
+                    });
+                    out.push('}');
+                    seg_start = parser.position();
+                }
+            },
+            Token::Ident(_)
+            | Token::Hash(_)
+            | Token::IDHash(_)
+            | Token::QuotedString(_)
+            | Token::UnquotedUrl(_)
+            | Token::Delim(_)
+            | Token::Number { .. }
+            | Token::Percentage { .. }
+            | Token::Dimension { .. }
+            | Token::WhiteSpace(_)
+            | Token::Comment(_)
+            | Token::Colon
+            | Token::Comma
+            | Token::IncludeMatch
+            | Token::DashMatch
+            | Token::PrefixMatch
+            | Token::SuffixMatch
+            | Token::SubstringMatch
+            | Token::CDO
+            | Token::CDC
+            | Token::Function(_)
+            | Token::ParenthesisBlock
+            | Token::SquareBracketBlock
+            | Token::BadUrl(_)
+            | Token::BadString(_)
+            | Token::CloseParenthesis
+            | Token::CloseSquareBracket
+            | Token::CloseCurlyBracket => {}
+        }
+    }
+    out.push_str(parser.slice_from(seg_start));
+}
+
+fn strip_decl_list(
+    parser: &mut Parser<'_>,
+    drop_prop: &dyn Fn(&str) -> bool,
+    depth: usize,
+    steps: &mut usize,
+    out: &mut String,
+) {
+    if depth > MAX_BLOCK_DEPTH {
+        let start = parser.position();
+        while parser.next_including_whitespace_and_comments().is_ok() {}
+        out.push_str(parser.slice_from(start));
+        return;
+    }
+    loop {
+        let decl_start = parser.position();
+        let mut prop: Option<String> = None;
+        let mut seen_colon = false;
+        let mut seen_any = false;
+        let mut ended_by_semi = false;
+        let mut non_decl_first = false;
+        while let Ok(token) = parser.next_including_whitespace_and_comments() {
+            *steps = steps.saturating_add(1);
+            if (*steps).is_multiple_of(4096) {
+                rustyprint_dom::budget::check_deadline();
+            }
+            seen_any = true;
+            match token {
+                Token::WhiteSpace(_) | Token::Comment(_) => {}
+                Token::Semicolon => {
+                    ended_by_semi = true;
+                    break;
+                }
+                Token::Ident(name) if prop.is_none() && !seen_colon && !non_decl_first => {
+                    prop = Some(name.to_ascii_lowercase());
+                }
+                Token::Colon if prop.is_some() && !seen_colon => {
+                    seen_colon = true;
+                }
+                Token::CurlyBracketBlock => {
+                    // A `{...}` block inside a style rule is a nested rule, not a declaration.
+                    prop = None;
+                    seen_colon = false;
+                    non_decl_first = true;
+                }
+                Token::AtKeyword(_)
+                | Token::Hash(_)
+                | Token::IDHash(_)
+                | Token::QuotedString(_)
+                | Token::UnquotedUrl(_)
+                | Token::Delim(_)
+                | Token::Number { .. }
+                | Token::Percentage { .. }
+                | Token::Dimension { .. }
+                | Token::Comma
+                | Token::IncludeMatch
+                | Token::DashMatch
+                | Token::PrefixMatch
+                | Token::SuffixMatch
+                | Token::SubstringMatch
+                | Token::CDO
+                | Token::CDC
+                | Token::Function(_)
+                | Token::ParenthesisBlock
+                | Token::SquareBracketBlock
+                | Token::BadUrl(_)
+                | Token::BadString(_)
+                | Token::CloseParenthesis
+                | Token::CloseSquareBracket
+                | Token::CloseCurlyBracket
+                | Token::Ident(_)
+                | Token::Colon => {
+                    if !seen_colon {
+                        non_decl_first = true;
+                        prop = None;
+                    }
+                }
+            }
+        }
+        if !seen_any {
+            break;
+        }
+        let drop = seen_colon && prop.as_deref().is_some_and(drop_prop);
+        if !drop {
+            out.push_str(parser.slice_from(decl_start));
+        }
+        if !ended_by_semi && parser.is_exhausted() {
+            break;
+        }
     }
 }
 

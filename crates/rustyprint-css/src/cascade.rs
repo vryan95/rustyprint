@@ -96,6 +96,9 @@ pub struct Styles {
     pub color_profiles: Arc<[ColorProfile]>,
     /// Whether this document's computed styles expose SVG-only longhands.
     property_scope: PropertyScope,
+    /// Longhands authored (by stylesheet rules, `style` attributes, or presentation attributes,
+    /// excluding UA rules) on each element in the SVG namespace.
+    svg_specified: HashMap<NodeId, Vec<LonghandId>>,
 }
 
 /// A warning with the stylesheet it came from.
@@ -137,6 +140,14 @@ impl Styles {
         self.pseudo_elements.get(&(element, pseudo.clone()))
     }
 
+    /// Whether `element` (in the SVG namespace) had an authored declaration for `id` from a
+    /// non-UA stylesheet rule, `style` attribute, or presentation attribute.
+    pub fn svg_specified(&self, element: NodeId, id: LonghandId) -> bool {
+        self.svg_specified
+            .get(&element)
+            .is_some_and(|ids| ids.contains(&id))
+    }
+
     /// These styles with every element and pseudo-element style replaced by `f`, which gets
     /// the element, the pseudo-element if any, and the style. Page styles stay.
     pub fn map(
@@ -161,6 +172,7 @@ impl Styles {
             size_containers: self.size_containers,
             color_profiles: self.color_profiles.clone(),
             property_scope: self.property_scope,
+            svg_specified: self.svg_specified.clone(),
             position_try: self
                 .position_try
                 .iter()
@@ -338,6 +350,8 @@ struct ParsedSheet {
     origin: Origin,
     owner: Option<NodeId>,
     source: String,
+    /// Outermost `<svg>` root when the sheet came from an SVG `<style>` element.
+    svg_scope: Option<NodeId>,
 }
 
 /// A style rule flattened out of its stylesheet, with one complex selector.
@@ -351,6 +365,8 @@ struct CompiledRule {
     scope: Option<Arc<Scope>>,
     /// The `@container` rules around the rule.
     container: Option<Arc<ContainerChain>>,
+    /// Outermost `<svg>` root when this rule came from an inline SVG `<style>` element.
+    svg_scope: Option<NodeId>,
     order: u32,
     /// Whether a declaration uses a function that depends on the element, such as
     /// `sibling-index()`: elements that match the rule compute values of their own.
@@ -442,6 +458,7 @@ impl<'a> Collector<'a> {
             origin: Origin::UserAgent,
             owner: None,
             source: "UA".into(),
+            svg_scope: None,
         });
     }
 
@@ -452,46 +469,73 @@ impl<'a> Collector<'a> {
             origin,
             owner,
             source: source.to_owned(),
+            svg_scope: None,
         });
     }
 
-    /// Adds `<style>` and `<link rel=stylesheet>` in tree order. Media attributes are kept by
-    /// wrapping the sheet's rules in a media rule.
+    /// Adds `<style>` and `<link rel=stylesheet>` in tree order, including `<style>` elements
+    /// inside inline `<svg>` subtrees (scoped to their outermost `<svg>` root). Media
+    /// attributes are kept by wrapping the sheet's rules in a media rule.
     fn add_document(&mut self, document: &Document) {
         for node in document.descendants(document.root()) {
             let Some(element) = document.element(node) else {
                 continue;
             };
-            if element.name.ns != ns!(html) {
-                continue;
-            }
-            let (css, source) = if element.name.local == local_name!("style") {
-                let is_css = element
-                    .attr("type")
-                    .is_none_or(|t| t.is_empty() || t.eq_ignore_ascii_case("text/css"));
-                if !is_css {
-                    continue;
-                }
-                (document.text_content(node), "<style>".to_owned())
-            } else if element.name.local == local_name!("link") {
-                let rel = element.attr("rel").unwrap_or("").to_ascii_lowercase();
-                let words: Vec<&str> = rel.split_ascii_whitespace().collect();
-                if !words.contains(&"stylesheet")
-                    || words.contains(&"alternate")
-                    || element.has_attr("disabled")
-                {
-                    continue;
-                }
-                let Some(href) = element.attr("href") else {
+            let (css, source, svg_scope) =
+                if element.name.ns == ns!(svg) && element.name.local == local_name!("style") {
+                    let is_css = element
+                        .attr("type")
+                        .is_none_or(|t| t.is_empty() || t.eq_ignore_ascii_case("text/css"));
+                    if !is_css {
+                        continue;
+                    }
+                    let root_svg = document
+                        .ancestors(node)
+                        .filter(|&a| {
+                            document.element(a).is_some_and(|e| {
+                                e.name.ns == ns!(svg) && e.name.local == local_name!("svg")
+                            })
+                        })
+                        .last();
+                    let Some(root_svg) = root_svg else {
+                        continue;
+                    };
+                    (
+                        document.text_content(node),
+                        "<svg> <style>".to_owned(),
+                        Some(root_svg),
+                    )
+                } else if element.name.ns == ns!(html) {
+                    if element.name.local == local_name!("style") {
+                        let is_css = element
+                            .attr("type")
+                            .is_none_or(|t| t.is_empty() || t.eq_ignore_ascii_case("text/css"));
+                        if !is_css {
+                            continue;
+                        }
+                        (document.text_content(node), "<style>".to_owned(), None)
+                    } else if element.name.local == local_name!("link") {
+                        let rel = element.attr("rel").unwrap_or("").to_ascii_lowercase();
+                        let words: Vec<&str> = rel.split_ascii_whitespace().collect();
+                        if !words.contains(&"stylesheet")
+                            || words.contains(&"alternate")
+                            || element.has_attr("disabled")
+                        {
+                            continue;
+                        }
+                        let Some(href) = element.attr("href") else {
+                            continue;
+                        };
+                        match (self.options.load)(href) {
+                            Some(css) => (css, href.to_owned(), None),
+                            None => continue,
+                        }
+                    } else {
+                        continue;
+                    }
+                } else {
                     continue;
                 };
-                match (self.options.load)(href) {
-                    Some(css) => (css, href.to_owned()),
-                    None => continue,
-                }
-            } else {
-                continue;
-            };
             let mut sheet = Stylesheet::parse(&css);
             if let Some(media) = element.attr("media").filter(|m| !m.trim().is_empty()) {
                 let queries = MediaQueryList::parse(&mut cssparser::Parser::new(media));
@@ -505,14 +549,19 @@ impl<'a> Collector<'a> {
                 origin: Origin::Author,
                 owner: Some(node),
                 source,
+                svg_scope,
             });
         }
     }
 
     fn finish(mut self) -> Rules {
-        // Resolve imports first so their custom media and layers count.
+        // Resolve imports first so their custom media and layers count. SVG `<style>` sheets
+        // never resolve `@import` so they cannot trigger external loads.
         let mut warnings = Vec::new();
         for sheet in &mut self.sheets {
+            if sheet.svg_scope.is_some() {
+                continue;
+            }
             let mut seen = Vec::new();
             sheet.sheet.rules = resolve_imports(
                 std::mem::take(&mut sheet.sheet.rules),
@@ -525,7 +574,9 @@ impl<'a> Collector<'a> {
         }
         let mut custom_media = HashMap::new();
         for sheet in &self.sheets {
-            collect_custom_media(&sheet.sheet.rules, &mut custom_media);
+            if sheet.svg_scope.is_none() {
+                collect_custom_media(&sheet.sheet.rules, &mut custom_media);
+            }
         }
         let env = MediaEnvironment {
             width: self.options.page_size.0,
@@ -551,7 +602,7 @@ impl<'a> Collector<'a> {
             custom_reads_element: false,
         };
         for sheet in &self.sheets {
-            if sheet.origin != Origin::UserAgent {
+            if sheet.origin != Origin::UserAgent && sheet.svg_scope.is_none() {
                 flattener
                     .warnings
                     .extend(sheet.sheet.warnings.iter().map(|w| StyleWarning {
@@ -564,6 +615,7 @@ impl<'a> Collector<'a> {
                 source: &sheet.source,
                 namespaces: &sheet.sheet.namespaces,
                 implicit_root: sheet.owner,
+                svg_scope: sheet.svg_scope,
             };
             let root_layer = flattener.layers.root(sheet.origin);
             flattener.flatten(&sheet.sheet.rules, &context, root_layer, None, &None);
@@ -795,6 +847,7 @@ struct SheetContext<'a> {
     source: &'a str,
     namespaces: &'a crate::selector::Namespaces,
     implicit_root: Option<NodeId>,
+    svg_scope: Option<NodeId>,
 }
 
 /// Cascade layers, in the order they are first declared.
@@ -1082,6 +1135,7 @@ impl Flattener<'_> {
                                 layer,
                                 scope: scope.cloned(),
                                 container: container.clone(),
+                                svg_scope: ctx.svg_scope,
                                 order: self.order,
                                 reads_element,
                                 reads_custom,
@@ -1131,6 +1185,9 @@ impl Flattener<'_> {
                     self.flatten(rules, ctx, layer, Some(&scope), container);
                 }
                 CssRule::Page(page) => {
+                    if ctx.svg_scope.is_some() {
+                        continue;
+                    }
                     let (descriptors, properties): (Vec<_>, Vec<_>) = page
                         .declarations
                         .iter()
@@ -1168,6 +1225,9 @@ impl Flattener<'_> {
                     self.order += 1;
                 }
                 CssRule::CounterStyle(rule) => {
+                    if ctx.svg_scope.is_some() {
+                        continue;
+                    }
                     let mut descriptors = Descriptors::default();
                     for declaration in &rule.declarations {
                         if let Err(message) = descriptors.set(&declaration.name, &declaration.value)
@@ -1207,6 +1267,9 @@ impl Flattener<'_> {
                     }
                 }
                 CssRule::FontFace(rule) => {
+                    if ctx.svg_scope.is_some() {
+                        continue;
+                    }
                     let mut descriptors = FaceDescriptors::default();
                     for declaration in &rule.declarations {
                         if let Err(message) = descriptors.set(&declaration.name, &declaration.value)
@@ -1237,6 +1300,9 @@ impl Flattener<'_> {
                     }
                 }
                 CssRule::FontPaletteValues(rule) => {
+                    if ctx.svg_scope.is_some() {
+                        continue;
+                    }
                     let mut palette = PaletteValues::new(&rule.name);
                     for declaration in &rule.declarations {
                         if let Err(message) = palette.set(&declaration.name, &declaration.value) {
@@ -1246,6 +1312,9 @@ impl Flattener<'_> {
                     self.fonts.palettes.push(palette);
                 }
                 CssRule::FontFeatureValues(rule) => {
+                    if ctx.svg_scope.is_some() {
+                        continue;
+                    }
                     let mut values = FeatureValues {
                         families: rule
                             .families
@@ -1292,6 +1361,9 @@ impl Flattener<'_> {
                     self.fonts.feature_values.push(values);
                 }
                 CssRule::PositionTry(rule) => {
+                    if ctx.svg_scope.is_some() {
+                        continue;
+                    }
                     let mut allowed = Vec::new();
                     for declaration in &rule.declarations {
                         if declaration.important {
@@ -1325,6 +1397,9 @@ impl Flattener<'_> {
                     self.order += 1;
                 }
                 CssRule::ColorProfile(rule) => {
+                    if ctx.svg_scope.is_some() {
+                        continue;
+                    }
                     let mut src = None;
                     let mut intent = moxcms::RenderingIntent::RelativeColorimetric;
                     for declaration in &rule.declarations {
@@ -1406,6 +1481,9 @@ impl Flattener<'_> {
                     }
                 }
                 CssRule::Function { name, function } => {
+                    if ctx.svg_scope.is_some() {
+                        continue;
+                    }
                     // Function bodies are not looked into.
                     self.custom_reads_element = true;
                     self.functions.push(CompiledFunction {
@@ -1418,6 +1496,9 @@ impl Flattener<'_> {
                     self.order += 1;
                 }
                 CssRule::Property(rule) => {
+                    if ctx.svg_scope.is_some() {
+                        continue;
+                    }
                     match register(rule, (self.env.width, self.env.height)) {
                         Ok(registration) => {
                             self.properties.push(CompiledProperty {
@@ -1446,6 +1527,9 @@ impl Flattener<'_> {
                     }
                 }
                 CssRule::Keyframes(rule) => {
+                    if ctx.svg_scope.is_some() {
+                        continue;
+                    }
                     let keyframes = self.compile_keyframes(rule, ctx);
                     self.keyframes.push(CompiledKeyframes {
                         origin: ctx.origin,
@@ -1533,10 +1617,19 @@ impl Flattener<'_> {
     ) -> Vec<(PropertyDeclaration, bool)> {
         let mut out = Vec::new();
         for declaration in declarations {
+            if ctx.svg_scope.is_some()
+                && crate::svg_urls::scan_value(&declaration.value)
+                    .iter()
+                    .any(|url| !url.starts_with('#'))
+            {
+                // Never allow SVG `<style>` declarations to introduce external or data URLs
+                // into the host CSS cascade.
+                continue;
+            }
             match parse_declaration_with(&declaration.name, &declaration.value, self.property_scope)
             {
                 Ok(parsed) => out.extend(parsed.into_iter().map(|d| (d, declaration.important))),
-                Err(message) if ctx.origin != Origin::UserAgent => {
+                Err(message) if ctx.origin != Origin::UserAgent && ctx.svg_scope.is_none() => {
                     self.warnings.push(StyleWarning {
                         source: ctx.source.to_owned(),
                         warning: Warning {
@@ -1858,6 +1951,38 @@ impl Engine<'_> {
         let hints = self.hints(element);
         let attribute = self.style_attribute(element, styles);
         let matched = self.matching_rules(element);
+        if self.property_scope == PropertyScope::WithSvg
+            && self
+                .document
+                .element(element)
+                .is_some_and(|e| e.name.ns == ns!(svg))
+        {
+            let mut ids = Vec::new();
+            let mut record = |decl: &PropertyDeclaration| {
+                if let Some(id) = decl.id()
+                    && !ids.contains(&id)
+                {
+                    ids.push(id);
+                }
+            };
+            for (index, _) in &matched {
+                let rule = &self.rules.rules[*index];
+                if rule.origin != Origin::UserAgent && rule.selector.pseudo_element.is_none() {
+                    for (decl, _) in rule.declarations.iter() {
+                        record(decl);
+                    }
+                }
+            }
+            for decl in &hints {
+                record(decl);
+            }
+            for (decl, _) in &attribute {
+                record(decl);
+            }
+            if !ids.is_empty() {
+                styles.svg_specified.insert(element, ids);
+            }
+        }
         // Attributes and functions that depend on the element give it values of its own.
         let shareable = self.share
             && hints.is_empty()
@@ -2086,23 +2211,29 @@ impl Engine<'_> {
         element: NodeId,
         styles: &mut Styles,
     ) -> Vec<(PropertyDeclaration, bool)> {
-        let Some(css) = self.document.element(element).and_then(|e| e.attr("style")) else {
+        let Some(el) = self.document.element(element) else {
             return Vec::new();
         };
+        let Some(css) = el.attr("style") else {
+            return Vec::new();
+        };
+        let is_svg = el.name.ns == ns!(svg);
         let (declarations, warnings) = Stylesheet::parse_style_attribute(css);
         let source = "style attribute".to_owned();
-        styles
-            .warnings
-            .extend(warnings.into_iter().map(|warning| StyleWarning {
-                source: source.clone(),
-                warning,
-            }));
+        if !is_svg {
+            styles
+                .warnings
+                .extend(warnings.into_iter().map(|warning| StyleWarning {
+                    source: source.clone(),
+                    warning,
+                }));
+        }
         let mut out = Vec::new();
         for declaration in declarations {
             match parse_declaration_with(&declaration.name, &declaration.value, self.property_scope)
             {
                 Ok(parsed) => out.extend(parsed.into_iter().map(|d| (d, declaration.important))),
-                Err(message) => styles.warnings.push(StyleWarning {
+                Err(message) if !is_svg => styles.warnings.push(StyleWarning {
                     source: source.clone(),
                     warning: Warning {
                         line: declaration.line,
@@ -2110,6 +2241,7 @@ impl Engine<'_> {
                         message,
                     },
                 }),
+                Err(_) => {}
             }
         }
         out
@@ -2147,6 +2279,12 @@ impl Engine<'_> {
             .into_iter()
             .filter_map(|index| {
                 let rule = &self.rules.rules[index];
+                if let Some(svg_scope) = rule.svg_scope
+                    && element != svg_scope
+                    && !self.document.ancestors(element).any(|a| a == svg_scope)
+                {
+                    return None;
+                }
                 let matched = match &rule.scope {
                     None => rule.selector.matches(&ctx, element).then_some((index, 0)),
                     Some(scope) => self

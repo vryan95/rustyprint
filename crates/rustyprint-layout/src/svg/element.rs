@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use rustyprint_css::cascade::Styles;
 use rustyprint_css::properties::types::{
-    Display, FontStyle, LengthPercentage, Paint, Size, SizeValue,
+    Display, FontStyle, LengthPercentage, Overflow, Paint, Size, SizeValue,
 };
 use rustyprint_css::properties::{ComputedValues, LonghandId, Property};
 use rustyprint_dom::{Document, Element, NodeData, NodeId, local_name, ns};
@@ -21,11 +21,13 @@ use crate::svg::{SvgError, SvgLimit, SvgPicture, SvgWarning};
 
 /// The properties an SVG element is written with, which are also the presentation
 /// attributes and `style` declarations it is written without, each with the way its
-/// computed value is written. All but the last two inherit.
+/// computed value is written.
 const PROPERTIES: &[(LonghandId, Serializer)] = &[
     (LonghandId::Color, Serializer::Svg(color)),
     (LonghandId::Fill, Serializer::Svg(fill)),
     (LonghandId::FillOpacity, Serializer::Svg(fill_opacity)),
+    (LonghandId::FillRule, Serializer::Css),
+    (LonghandId::ClipRule, Serializer::Css),
     (LonghandId::Stroke, Serializer::Svg(stroke)),
     (LonghandId::StrokeOpacity, Serializer::Svg(stroke_opacity)),
     (LonghandId::StrokeWidth, Serializer::Svg(stroke_width)),
@@ -33,8 +35,17 @@ const PROPERTIES: &[(LonghandId, Serializer)] = &[
         LonghandId::StrokeDasharray,
         Serializer::Svg(stroke_dasharray),
     ),
+    (
+        LonghandId::StrokeDashoffset,
+        Serializer::Svg(stroke_dashoffset),
+    ),
     (LonghandId::StrokeLinecap, Serializer::Css),
     (LonghandId::StrokeLinejoin, Serializer::Css),
+    (
+        LonghandId::StrokeMiterlimit,
+        Serializer::Svg(stroke_miterlimit),
+    ),
+    (LonghandId::PaintOrder, Serializer::Svg(paint_order)),
     (LonghandId::Visibility, Serializer::Css),
     (LonghandId::FontFamily, Serializer::Css),
     (LonghandId::FontSize, Serializer::Svg(font_size)),
@@ -44,7 +55,9 @@ const PROPERTIES: &[(LonghandId, Serializer)] = &[
     (LonghandId::DominantBaseline, Serializer::Css),
     (LonghandId::ShapeRendering, Serializer::Css),
     (LonghandId::Opacity, Serializer::Svg(opacity)),
+    (LonghandId::MixBlendMode, Serializer::Css),
     (LonghandId::Display, Serializer::Svg(display)),
+    (LonghandId::OverflowX, Serializer::Svg(overflow)),
 ];
 
 /// How the computed value of a property in [`PROPERTIES`] is written for SVG.
@@ -184,13 +197,16 @@ impl Writer<'_> {
                 continue;
             }
             if prefix.is_empty() && style.is_some() {
-                if is_written(local) {
+                if is_carried(&local.to_ascii_lowercase()) {
                     continue;
                 }
                 if local == "style" {
                     // The outermost element's other declarations are for its box.
                     if parent.is_some() {
-                        declarations = other_declarations(&attribute.value);
+                        declarations = rustyprint_css::svg_urls::strip_style_declarations(
+                            &attribute.value,
+                            &is_carried,
+                        );
                     }
                     continue;
                 }
@@ -198,32 +214,71 @@ impl Writer<'_> {
             self.attribute(&format!("{prefix}{local}"), &attribute.value);
         }
         if let Some(style) = &style {
+            let specified = |id: LonghandId| self.styles.svg_specified(node, id);
+            let mut computed = String::new();
             for &(id, serializer) in PROPERTIES {
-                let value = |style: &ComputedValues| value(style, id, serializer);
-                let Some(own) = value(style) else {
+                if parent.is_none()
+                    && matches!(
+                        id,
+                        LonghandId::Opacity | LonghandId::MixBlendMode | LonghandId::OverflowX
+                    )
+                {
+                    // The outermost `<svg>` box applies its own opacity, blend mode and
+                    // viewport clipping on the page.
+                    continue;
+                }
+                let authored = if id == LonghandId::OverflowX {
+                    specified(LonghandId::OverflowX) || specified(LonghandId::OverflowY)
+                } else if id == LonghandId::FillOpacity {
+                    specified(LonghandId::FillOpacity)
+                        || (specified(LonghandId::Fill)
+                            && (alpha(style, &style.fill) < 1.0
+                                || parent.is_some_and(|p| alpha(p, &p.fill) < 1.0)))
+                } else if id == LonghandId::StrokeOpacity {
+                    specified(LonghandId::StrokeOpacity)
+                        || (specified(LonghandId::Stroke)
+                            && (alpha(style, &style.stroke) < 1.0
+                                || parent.is_some_and(|p| alpha(p, &p.stroke) < 1.0)))
+                } else {
+                    specified(id)
+                };
+                let Some(own) = value(style, id, serializer) else {
                     continue;
                 };
-                let inherited = match parent {
-                    // The outermost element says everything, since the file starts from
-                    // SVG's initial values and not from the document's. Its opacity is
-                    // its box's, which the page applies.
-                    None if id == LonghandId::Opacity => continue,
-                    None => None,
-                    Some(parent) if id.inherited() => value(parent),
-                    Some(_) => value(&self.initial),
-                };
-                // A baseline is written wherever it is set: it is not inherited in SVG 1.1.
-                let baseline = id == LonghandId::DominantBaseline && own != "auto";
-                if inherited.as_ref() != Some(&own) || baseline {
-                    declarations.push_str(id.name());
-                    declarations.push(':');
-                    declarations.push_str(&own);
-                    declarations.push(';');
+                // On the outermost `<svg>`, inherited values coming from a host ancestor
+                // (differing from initial) must enter the SVG document. On descendants, only
+                // properties actually authored on that element are written, so unstyled
+                // elements keep SVG defaults and still inherit (including through `<use>`).
+                let from_host = parent.is_none()
+                    && id.inherited()
+                    && value(&self.initial, id, serializer).as_ref() != Some(&own);
+                // `dominant-baseline` is not inherited in SVG 1.1, so write it wherever a
+                // non-auto value applies.
+                let baseline =
+                    id == LonghandId::DominantBaseline && own != "auto" && parent.is_some();
+                if authored || from_host || baseline {
+                    let write_name = if id == LonghandId::OverflowX {
+                        "overflow"
+                    } else {
+                        id.name()
+                    };
+                    computed.push_str(write_name);
+                    computed.push(':');
+                    computed.push_str(&own);
+                    computed.push(';');
                 }
             }
+            if !computed.is_empty() {
+                if declarations.trim().is_empty() {
+                    declarations.clear();
+                } else if !declarations.trim_end().ends_with(';') {
+                    declarations.push(';');
+                }
+                declarations.push_str(&computed);
+            }
         }
-        if !declarations.is_empty() {
-            self.attribute("style", &declarations);
+        if !declarations.trim().is_empty() {
+            self.attribute("style", declarations.trim());
         }
         self.out.push('>');
         for child in self.document.children(node) {
@@ -342,39 +397,11 @@ pub(super) fn is_event_handler(name: &str) -> bool {
 /// The computed value of `width` and `height`.
 type SizeValueOf = <SizeValue as Property>::Computed;
 
-/// Whether the property called `name` is written from the computed style.
-fn is_written(name: &str) -> bool {
-    PROPERTIES.iter().any(|(id, _)| id.name() == name)
-}
-
-/// The declarations of a `style` attribute for properties that are not written from the
-/// computed style, such as `clip-path`, which the SVG keeps as they are.
-fn other_declarations(css: &str) -> String {
-    let mut out = String::new();
-    // Split at the semicolons outside brackets and strings, as in `url(data:a;b)`.
-    let (mut depth, mut quote, mut start) = (0_u32, None, 0);
-    let mut keep = |declaration: &str| {
-        let name = declaration.split(':').next().unwrap_or("").trim();
-        if !name.is_empty() && !is_written(&name.to_ascii_lowercase()) {
-            out.push_str(declaration.trim());
-            out.push(';');
-        }
-    };
-    for (at, c) in css.char_indices() {
-        match (c, quote) {
-            ('"' | '\'', None) => quote = Some(c),
-            (c, Some(open)) if c == open => quote = None,
-            ('(', None) => depth += 1,
-            (')', None) => depth = depth.saturating_sub(1),
-            (';', None) if depth == 0 => {
-                keep(&css[start..at]);
-                start = at + 1;
-            }
-            _ => {}
-        }
-    }
-    keep(&css[start..]);
-    out
+/// Whether the lowercased property `name` is carried from the host CSS cascade onto inline
+/// `<svg>` elements.
+pub(crate) fn is_carried(name: &str) -> bool {
+    matches!(name, "overflow" | "overflow-x" | "overflow-y" | "font")
+        || PROPERTIES.iter().any(|(id, _)| id.name() == name)
 }
 
 /// The computed value of the property `id`, written by `serializer`, or `None` for one
@@ -447,6 +474,33 @@ fn stroke_dasharray(style: &ComputedValues) -> Option<String> {
     Some(dashes.join(" "))
 }
 
+fn stroke_dashoffset(style: &ComputedValues) -> Option<String> {
+    Some(style.stroke_dashoffset.to_string())
+}
+
+fn stroke_miterlimit(style: &ComputedValues) -> Option<String> {
+    Some(style.stroke_miterlimit.to_string())
+}
+
+fn paint_order(style: &ComputedValues) -> Option<String> {
+    const NAMES: [&str; 3] = ["fill", "stroke", "markers"];
+    if style.paint_order == [0, 1, 2] {
+        return Some("normal".to_owned());
+    }
+    let parts: Vec<&str> = style
+        .paint_order
+        .iter()
+        .filter_map(|&i| NAMES.get(usize::from(i)).copied())
+        .collect();
+    Some(parts.join(" "))
+}
+
+fn overflow(style: &ComputedValues) -> Option<String> {
+    let visible = matches!(style.overflow_x, Overflow::Visible)
+        && matches!(style.overflow_y, Overflow::Visible);
+    Some(if visible { "visible" } else { "hidden" }.to_owned())
+}
+
 fn font_size(style: &ComputedValues) -> Option<String> {
     Some(format!("{}px", style.font_size))
 }
@@ -495,7 +549,7 @@ fn is_xml_name(name: &str) -> bool {
 }
 
 /// Writes text as XML character data or an attribute value.
-fn escape(out: &mut String, text: &str) {
+pub(super) fn escape(out: &mut String, text: &str) {
     for c in text.chars() {
         match c {
             '&' => out.push_str("&amp;"),

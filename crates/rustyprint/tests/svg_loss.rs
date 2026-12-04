@@ -851,20 +851,28 @@ const STYLE_RULE: &str = "a style rule in an SVG was not applied";
 #[test]
 fn style_rules_in_at_rules_that_apply_in_print_are_named() {
     let status = "<rect class='s' x='20' width='5' height='5' fill='#AA2222'/>";
+    // For file and data: SVGs, `usvg` skips every at-rule. Inline `<svg>` evaluates these
+    // through the host CSS cascade, so carried properties apply without warning.
     for sheet in [
         "@media print { .s { fill: blue } } @media all { .s { stroke: blue } }",
         "@supports (fill: blue) { .s { fill: blue } }",
-        // A condition the engine cannot tell may hold.
-        "@supports (unknown-test) { .s { fill: blue } }",
         "@media (min-width: 1px) { .s { fill: blue } }",
         "@layer base { .s { fill: blue } }",
     ] {
         one_warning(
             &svg(&format!("<style>{sheet}</style>{status}")),
             STYLE_RULE,
-            ALL,
+            &["file", "data"],
         );
     }
+    // A condition the engine cannot evaluate may still hold, including inline.
+    one_warning(
+        &svg(&format!(
+            "<style>@supports (unknown-test) {{ .s {{ fill: blue }} }}</style>{status}"
+        )),
+        STYLE_RULE,
+        ALL,
+    );
     // Never in a static print rendering, or with no effect on one.
     no_warning(&svg(&format!(
         "<style>\
@@ -894,10 +902,12 @@ fn style_rules_whose_selector_the_svg_library_cannot_read_are_named() {
         // A rule restating a value already in force was still not applied.
         ".s:not(.x) { fill: #AA2222 }",
     ] {
+        // File and data: SVGs use `simplecss`, which skips these selectors; inline `<svg>`
+        // evaluates them through the host CSS cascade.
         one_warning(
             &svg(&format!("<style>{sheet}</style>{status}")),
             STYLE_RULE,
-            ALL,
+            &["file", "data"],
         );
     }
     // Selectors it reads, a state no static rendering has, properties with no effect on a
@@ -926,10 +936,12 @@ fn style_rules_whose_selector_the_svg_library_reads_but_never_matches_are_named(
         ".s:lang(fr), rect.s { stroke: blue }",
         "rect.s, .s:lang(fr) { stroke: blue }",
     ] {
+        // File and data: SVGs never match `:lang()` or `:link`; inline `<svg>` evaluates them
+        // in the host CSS cascade.
         one_warning(
             &svg(&format!("<style>{sheet}</style>{status}")),
             STYLE_RULE,
-            ALL,
+            &["file", "data"],
         );
     }
     // With a state no static rendering has, or no effect on a drawing, they give none. A
@@ -955,12 +967,14 @@ fn style_rules_in_print_media_queries_on_a_size_are_named() {
         "all and (max-aspect-ratio: 1/1) and (min-height: 300px)",
         "not all and (min-resolution: 2dppx)",
     ] {
+        // For file and data: SVGs, size media queries are skipped; inline `<svg>` evaluates
+        // them against the page viewport in the host CSS cascade.
         one_warning(
             &svg(&format!(
                 "<style>@media {query} {{ .s {{ fill: blue }} }}</style>{status}"
             )),
             STYLE_RULE,
-            ALL,
+            &["file", "data"],
         );
     }
     // Queries a media type or a feature fixed for print output excludes give none.
@@ -984,10 +998,12 @@ fn style_rules_nested_in_a_style_rule_are_named() {
         "g { @media print { fill: blue } }",
         "g { stroke: none; @supports (fill: blue) { & .s { fill: blue } } }",
     ] {
+        // File and data: SVGs skip nested rules; inline `<svg>` evaluates them in the host
+        // CSS cascade.
         one_warning(
             &svg(&format!("<style><![CDATA[{sheet}]]></style>{status}")),
             STYLE_RULE,
-            ALL,
+            &["file", "data"],
         );
     }
     // Nested rules that cannot apply to a static print rendering, or have no effect on one,
@@ -1040,10 +1056,6 @@ fn a_style_sheet_whose_media_excludes_print_is_not_applied() {
     ] {
         for (how, _, out) in three_ways(&body(media)) {
             assert!(out.warnings.is_empty(), "{media} {how}: {:?}", out.warnings);
-            // Inline, the host's cascade decides, and keeps the presentation attribute.
-            if how == "inline" {
-                continue;
-            }
             let colors = colors(&out.pdf);
             assert_eq!(near(&colors, GREEN), applied, "{media} {how}");
             assert_eq!(near(&colors, RED), !applied, "{media} {how}");

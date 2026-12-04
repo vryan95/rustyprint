@@ -1082,6 +1082,7 @@ impl<'a> Images<'a> {
         let resources = crate::svg::Resources {
             style: Some(style.clone()),
             fonts: self.svg_fonts.clone(),
+            inline: true,
         };
         let picture = match crate::svg::parse_within_budget(
             markup.as_bytes(),

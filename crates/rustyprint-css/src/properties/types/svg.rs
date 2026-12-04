@@ -56,6 +56,58 @@ impl Property for StrokeWidth {
     }
 }
 
+/// `stroke-dashoffset`: `<length-percentage> | <number>` (may be negative).
+pub struct StrokeDashoffset;
+
+impl Property for StrokeDashoffset {
+    type Specified = SpecifiedStrokeLength;
+    type Computed = f32;
+
+    fn to_css(computed: &f32) -> String {
+        serialize::px(*computed)
+    }
+
+    fn parse(input: &mut Parser<'_>) -> Result<Self::Specified> {
+        if let Ok(number) = input.try_parse(|input| input.expect_number()) {
+            return if number.is_finite() {
+                Ok(SpecifiedStrokeLength::Number(number))
+            } else {
+                fail()
+            };
+        }
+        parse_length_percentage(input, false, true).map(SpecifiedStrokeLength::Length)
+    }
+
+    fn compute(specified: &Self::Specified, ctx: &ComputeContext) -> f32 {
+        specified.compute(ctx)
+    }
+}
+
+/// `stroke-miterlimit`: `<number>` >= 1.
+pub struct StrokeMiterlimit;
+
+impl Property for StrokeMiterlimit {
+    type Specified = f32;
+    type Computed = f32;
+
+    fn to_css(computed: &f32) -> String {
+        serialize::number(f64::from(*computed))
+    }
+
+    fn parse(input: &mut Parser<'_>) -> Result<Self::Specified> {
+        let n = input.expect_number()?;
+        if n.is_finite() && n >= 1.0 {
+            Ok(n)
+        } else {
+            fail()
+        }
+    }
+
+    fn compute(specified: &Self::Specified, _ctx: &ComputeContext) -> f32 {
+        *specified
+    }
+}
+
 /// `stroke-dasharray`: `none | [<length-percentage> | <number>]+`, with or without commas.
 /// The computed value is the dashes and gaps in CSS pixels, empty for `none`.
 pub struct StrokeDasharray;

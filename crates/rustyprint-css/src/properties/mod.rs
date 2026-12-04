@@ -432,11 +432,15 @@ longhands! {
         // SVG painting, which only the content of an `<svg>` element uses
         Fill "fill" fill: Paint = Paint::Color(crate::values::Color::BLACK), inherited, svg;
         FillOpacity "fill-opacity" fill_opacity: Opacity = 1.0, inherited, svg;
+        FillRule "fill-rule" fill_rule: FillRule = FillRule::Nonzero, inherited, svg;
+        ClipRule "clip-rule" clip_rule: FillRule = FillRule::Nonzero, inherited, svg;
         StrokeOpacity "stroke-opacity" stroke_opacity: Opacity = 1.0, inherited, svg;
         StrokeWidth "stroke-width" stroke_width: StrokeWidth = 1.0, inherited, svg;
         StrokeDasharray "stroke-dasharray" stroke_dasharray: StrokeDasharray = Arc::from([]), inherited, svg;
+        StrokeDashoffset "stroke-dashoffset" stroke_dashoffset: StrokeDashoffset = 0.0, inherited, svg;
         StrokeLinecap "stroke-linecap" stroke_linecap: StrokeLinecap = StrokeLinecap::Butt, inherited, svg;
         StrokeLinejoin "stroke-linejoin" stroke_linejoin: StrokeLinejoin = StrokeLinejoin::Miter, inherited, svg;
+        StrokeMiterlimit "stroke-miterlimit" stroke_miterlimit: StrokeMiterlimit = 4.0, inherited, svg;
         TextAnchor "text-anchor" text_anchor: TextAnchor = TextAnchor::Start, inherited, svg;
         ShapeRendering "shape-rendering" shape_rendering: ShapeRendering = ShapeRendering::Auto, inherited, svg;
         // Display and box

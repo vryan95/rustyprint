@@ -1622,21 +1622,23 @@ fn inline_cascade_specificity_importance_source_order_and_presentation_attribute
         "inherited blue via <use>",
     );
 
-    // 9. File and data: URI forms are unaffected by host styles.
+    // 9. File and data: URI forms are unaffected by host styles, even while the exact same
+    // active host rule overrides an inline `<svg>` in the same document.
     let ext_svg = "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='40'>\
                    <rect class='box' width='40' height='40' fill='#ff0000'/></svg>";
     let ext_html = page(&format!(
         "<style>.box, rect {{ fill: #008000 !important; }}</style>\
-         <img src='e.svg'><img src='{}'>",
+         <img src='e.svg'><img src='{}'>{ext_svg}",
         data_svg_uri(ext_svg)
     ));
     let out = render_with_files(&ext_html, &[("e.svg", ext_svg.as_bytes().to_vec())]);
     assert!(out.warnings.is_empty(), "{:?}", out.warnings);
     let g = page_geometry(&out.pdf, 1);
     assert_eq!(g.all_fills(RED).len(), 2, "both file and data: stay red");
-    assert!(
-        g.union_fill(GREEN).is_none(),
-        "host styles must not leak into file or data: SVG"
+    assert_eq!(
+        g.all_fills(GREEN).len(),
+        1,
+        "only the inline <svg> receives the host rule"
     );
 }
 

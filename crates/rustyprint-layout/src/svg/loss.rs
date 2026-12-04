@@ -15,10 +15,11 @@ use std::str::FromStr;
 
 use resvg::usvg::roxmltree::{self, Node, NodeId};
 use rustyprint_css::svg_urls::{
-    CssText, PrintMedia, SvgValueKind, css_reads, features, print_media_of, scan_value,
-    skips_rule_for_print, top_level_rules,
+    CssText, PrintMedia, SvgValueKind, css_reads, features, print_media_inline_of, print_media_of,
+    scan_value, skips_rule_for_print, skips_rule_for_print_inline, top_level_rules,
 };
 
+use super::element::is_carried;
 use super::error::SvgWarning;
 use super::refs::{self, MatchResult};
 
@@ -201,11 +202,14 @@ fn geometry(tag: &str) -> &'static [&'static str] {
 }
 
 /// What the SVG `xml` leaves out when the SVG library converts it, once for each class.
-pub(crate) fn scan(xml: &roxmltree::Document) -> Vec<SvgWarning> {
+/// When `inline` is true, the SVG's `<style>` rules have already participated in the host CSS
+/// cascade for every carried property, so rules applied by that cascade do not warn.
+pub(crate) fn scan(xml: &roxmltree::Document, inline: bool) -> Vec<SvgWarning> {
     let texts = refs::style_texts(xml);
     let sheet = refs::resolve_css(&texts);
     let mut scan = Scan {
         sheet,
+        inline,
         links: HashMap::new(),
         id_map: HashMap::new(),
         values: HashMap::new(),
@@ -334,6 +338,9 @@ impl Context {
 
 struct Scan<'s, 'a, 'input> {
     sheet: simplecss::StyleSheet<'s>,
+    /// Whether this SVG came from an inline `<svg>` element whose `<style>` sheets ran
+    /// through the host CSS cascade.
+    inline: bool,
     /// The element each `id` names for a paint, clip path, mask, filter or marker: the last
     /// element the SVG library reads with it (`svgtree/parse.rs`, `doc.links`).
     links: HashMap<&'a str, Node<'a, 'input>>,
@@ -390,8 +397,15 @@ impl<'s, 'a, 'input> Scan<'s, 'a, 'input> {
             }
             // The SVG library's CSS reader skips every at-rule (`simplecss`,
             // `consume_at_rule`), and the style rules inside it, and does not apply a rule
-            // nested in a style rule.
-            if skips_rule_for_print(text) {
+            // nested in a style rule. For inline `<svg>`, the host CSS cascade evaluates those
+            // rules for carried properties, so only unevaluable conditions or non-carried
+            // properties remain unapplied.
+            let skipped = if self.inline {
+                skips_rule_for_print_inline(text, &is_carried)
+            } else {
+                skips_rule_for_print(text)
+            };
+            if skipped {
                 self.warn(SvgWarning::StyleRuleIgnored);
             }
             // It also skips a rule's selector it cannot read, and every selector after it in
@@ -400,10 +414,15 @@ impl<'s, 'a, 'input> Scan<'s, 'a, 'input> {
             // `svgtree/parse.rs`, `pseudo_class_matches`), and the rest of the list stays read.
             for rule in top_level_rules(text) {
                 let mut read = true;
+                let unapplied_effect = if self.inline {
+                    rule.has_effect_outside(&is_carried)
+                } else {
+                    rule.has_effect
+                };
                 for selector in &rule.selectors {
                     read = read && simplecss::Selector::parse(&selector.text).is_some();
                     let applied = read && !selector.language_or_link;
-                    if !applied && !selector.dynamic && rule.has_effect {
+                    if !applied && !selector.dynamic && unapplied_effect {
                         self.warn(SvgWarning::StyleRuleIgnored);
                     }
                 }
@@ -418,20 +437,29 @@ impl<'s, 'a, 'input> Scan<'s, 'a, 'input> {
     fn style_media(&mut self, xml: &'a roxmltree::Document<'input>) {
         for node in xml.descendants() {
             self.step();
-            if !refs::is_style_sheet(node)
-                || node
-                    .attribute("media")
-                    .is_none_or(|media| print_media_of(media) != PrintMedia::CannotTell)
-            {
+            if !refs::is_style_sheet(node) {
                 continue;
             }
+            let Some(media) = node.attribute("media") else {
+                continue;
+            };
+            if print_media_of(media) != PrintMedia::CannotTell {
+                continue;
+            }
+            let uncertain_inline =
+                !self.inline || print_media_inline_of(media) == PrintMedia::CannotTell;
             let text: String = node
                 .children()
                 .filter(Node::is_text)
                 .filter_map(|c| c.text())
                 .collect();
             let applies = top_level_rules(&text).iter().any(|rule| {
-                rule.has_effect && rule.selectors.iter().any(|selector| !selector.dynamic)
+                let effect = if uncertain_inline {
+                    rule.has_effect
+                } else {
+                    rule.has_effect_outside(&is_carried)
+                };
+                effect && rule.selectors.iter().any(|selector| !selector.dynamic)
             });
             if applies {
                 self.warn(SvgWarning::StyleRuleIgnored);

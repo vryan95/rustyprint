@@ -64,6 +64,9 @@ pub(crate) struct Resources {
     pub style: Option<Arc<ComputedValues>>,
     /// The fonts given to the document's SVGs so far.
     pub fonts: Fonts,
+    /// Whether this SVG came from an inline `<svg>` element whose `<style>` sheets already
+    /// participated in the host CSS cascade.
+    pub inline: bool,
 }
 
 /// An SVG read into shapes.
@@ -483,7 +486,11 @@ pub(crate) fn parse_document_within(
     let mut usage = report.usage;
     usage.bytes = text.len();
     checked_warnings.extend(report.warnings);
-    let Resources { style, fonts } = resources;
+    let Resources {
+        style,
+        fonts,
+        inline,
+    } = resources;
     let warnings: Arc<Mutex<Vec<SvgWarning>>> = Arc::new(Mutex::new(checked_warnings));
     let nest = Arc::new(Mutex::new(Nest {
         limits: *remaining,
@@ -570,12 +577,13 @@ pub(crate) fn parse_document_within(
     } else {
         // What the SVG library will leave out of it, found on the XML it is handed: only for
         // one that is read, since one refused for its shapes is blank.
-        let left_out = loss::scan(effective_xml);
-        let rewritten = if sizing.strip_root_size {
-            size::strip_root_size_attrs(effective_text, effective_xml.root_element())
-        } else {
-            None
-        };
+        let left_out = loss::scan(effective_xml, inline);
+        let rewritten = rewrite_for_usvg(
+            effective_text,
+            effective_xml,
+            sizing.strip_root_size,
+            inline,
+        );
         let tree = match rewritten.as_deref() {
             Some(stripped) => {
                 let parse_opts = usvg::roxmltree::ParsingOptions {
@@ -642,14 +650,93 @@ fn convert_xml(
                 entity_resolver: None,
             };
             let clean_xml = usvg::roxmltree::Document::parse_with_options(clean, parse_opts)?;
-            let left_out = loss::scan(&clean_xml);
+            let left_out = loss::scan(&clean_xml, false);
             Ok((usvg::Tree::from_xmltree(&clean_xml, options)?, left_out))
         }
         None => {
-            let left_out = loss::scan(xml);
+            let left_out = loss::scan(xml, false);
             Ok((usvg::Tree::from_xmltree(xml, options)?, left_out))
         }
     }
+}
+
+/// Prepares `text` for `usvg::Tree::from_xmltree`: strips root `width`/`height` when root
+/// sizing overrides `usvg`, and for inline `<svg>` strips carried property declarations from
+/// `<style>` elements so `usvg` cannot override the host CSS cascade (for instance, `usvg`
+/// lets an `!important` rule in `<style>` override an `!important` inline `style` attribute).
+/// Returns `None` if no rewrite is needed.
+fn rewrite_for_usvg(
+    text: &str,
+    xml: &usvg::roxmltree::Document,
+    strip_root_size: bool,
+    inline: bool,
+) -> Option<String> {
+    let mut current: Option<String> = None;
+    if strip_root_size && let Some(stripped) = size::strip_root_size_attrs(text, xml.root_element())
+    {
+        current = Some(stripped);
+    }
+    if inline && xml.descendants().any(refs::is_style_sheet) {
+        let base_doc;
+        let (base_text, base_xml) = match current.as_deref() {
+            Some(s) => {
+                base_doc = parse_xml(s).ok()?;
+                (s, &base_doc)
+            }
+            None => (text, xml),
+        };
+        if let Some(stripped) = strip_carried_style_declarations(base_text, base_xml) {
+            current = Some(stripped);
+        }
+    }
+    current
+}
+
+/// Strips carried CSS property declarations from every SVG `<style>` element in `xml`,
+/// returning `None` when nothing changed.
+fn strip_carried_style_declarations(text: &str, xml: &usvg::roxmltree::Document) -> Option<String> {
+    let mut edits: Vec<(std::ops::Range<usize>, String)> = Vec::new();
+    for node in xml.descendants() {
+        if !refs::is_style_sheet(node) {
+            continue;
+        }
+        let (Some(first), Some(last)) = (node.first_child(), node.last_child()) else {
+            continue;
+        };
+        let start = first.range().start;
+        let end = last.range().end;
+        if start > end || !text.is_char_boundary(start) || !text.is_char_boundary(end) {
+            continue;
+        }
+        let css: String = node
+            .children()
+            .filter(usvg::roxmltree::Node::is_text)
+            .filter_map(|c| c.text())
+            .collect();
+        let stripped =
+            rustyprint_css::svg_urls::strip_stylesheet_declarations(&css, &element::is_carried);
+        if stripped != css {
+            let mut escaped = String::with_capacity(stripped.len());
+            element::escape(&mut escaped, &stripped);
+            edits.push((start..end, escaped));
+        }
+    }
+    if edits.is_empty() {
+        return None;
+    }
+    edits.sort_by_key(|(r, _)| r.start);
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    for (range, replacement) in edits {
+        if range.start < cursor {
+            continue;
+        }
+        out.push_str(text.get(cursor..range.start)?);
+        out.push_str(&replacement);
+        cursor = range.end;
+    }
+    out.push_str(text.get(cursor..)?);
+    Some(out)
 }
 
 /// The outermost element of the SVG `text` without its content.
