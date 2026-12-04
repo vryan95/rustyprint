@@ -1,7 +1,6 @@
 # frozen_string_literal: true
 
 require "spec_helper"
-require "rustyprint/pdf_renderer"
 
 RSpec.describe "SVG limits and svg_vector_only" do
   grad_html = "<svg width='40' height='10'><defs><linearGradient id='g'>" \
@@ -60,7 +59,9 @@ RSpec.describe "SVG limits and svg_vector_only" do
     end
   end
 
-  it "passes :svg_vector_only through PdfRenderer::PDF_OPTIONS" do
-    expect(Rustyprint::PdfRenderer::PDF_OPTIONS).to include(:svg_vector_only)
+  it "rejects wrong types and unknown keys for the SVG options" do
+    expect { Rustyprint.render("<p>x</p>", svg_vector_only: "yes") }.to raise_error(Rustyprint::InvalidOptionsError)
+    expect { Rustyprint.render("<p>x</p>", limits: { max_svg_bytes: -1 }) }.to raise_error(Rustyprint::InvalidOptionsError)
+    expect { Rustyprint.render("<p>x</p>", limits: { max_svg_unknown: 1 }) }.to raise_error(Rustyprint::InvalidOptionsError)
   end
 end
