@@ -487,6 +487,26 @@ impl FileKey {
     }
 }
 
+/// What became of a request for an SVG file drawn to pixels, as a CSS media fragment asks.
+/// Kept apart from the entries for images of other URLs, so that a request refused only
+/// because `svg_vector_only` forbids drawing to pixels does not stand for the file itself.
+enum SvgRaster {
+    Drawn(Arc<Image>),
+    /// Not drawn, with a warning, for a reason that holds for any use of the file.
+    NotDrawn,
+    /// Not drawn because `svg_vector_only` is set: the file may still be drawn as shapes.
+    VectorOnly,
+}
+
+impl SvgRaster {
+    fn image(&self) -> Option<Arc<Image>> {
+        match self {
+            Self::Drawn(image) => Some(image.clone()),
+            Self::NotDrawn | Self::VectorOnly => None,
+        }
+    }
+}
+
 /// What the image file at a URL is drawn from.
 pub(crate) enum FilePicture {
     Image(Arc<Image>),
@@ -509,6 +529,8 @@ pub struct Images<'a> {
     /// Largest byte length of any cached inline `<svg>` markup.
     max_cached_inline_bytes: Cell<usize>,
     cache: RefCell<HashMap<String, Option<Arc<Image>>>>,
+    /// SVG files drawn to pixels by request, by URL.
+    svg_raster_urls: RefCell<HashMap<String, SvgRaster>>,
     /// The pictures of SVG files, by URL.
     svg_file_urls: RefCell<HashMap<String, Arc<SvgPicture>>>,
     /// The pictures of SVG files by their exact bytes: the same file at two URLs is one
@@ -554,6 +576,7 @@ impl<'a> Images<'a> {
             max_cached_file_bytes: Cell::new(0),
             max_cached_inline_bytes: Cell::new(0),
             cache: RefCell::new(HashMap::new()),
+            svg_raster_urls: RefCell::new(HashMap::new()),
             svg_file_urls: RefCell::new(HashMap::new()),
             svg_file_pictures: RefCell::new(HashMap::new()),
             svg_raster_images: RefCell::new(HashMap::new()),
@@ -677,6 +700,9 @@ impl<'a> Images<'a> {
         if let Some(cached) = self.cache.borrow().get(url) {
             return cached.clone();
         }
+        if let Some(raster) = self.svg_raster_urls.borrow().get(url) {
+            return raster.image();
+        }
         let known_svg = self.svg_file_urls.borrow().contains_key(url);
         match self.load_image_file(url) {
             Some(ImageFile::SvgOverLimit) => {
@@ -698,6 +724,12 @@ impl<'a> Images<'a> {
         }
         if let Some(cached) = self.cache.borrow().get(url) {
             return cached.clone().map(FilePicture::Image);
+        }
+        // A drawing in pixels made for the file is shared with this use, as any image is.
+        match self.svg_raster_urls.borrow().get(url) {
+            Some(SvgRaster::Drawn(image)) => return Some(FilePicture::Image(image.clone())),
+            Some(SvgRaster::NotDrawn) => return None,
+            Some(SvgRaster::VectorOnly) | None => {}
         }
         match self.load_image_file(url) {
             None => self.decoded_raster(url, None).map(FilePicture::Image),
@@ -822,9 +854,9 @@ impl<'a> Images<'a> {
             Some(bytes) => {
                 if let Some(cached) = self.svg_raster_images.borrow().get(bytes.as_slice()) {
                     let cached = cached.clone();
-                    self.cache
+                    self.svg_raster_urls
                         .borrow_mut()
-                        .insert(url.to_owned(), Some(cached.clone()));
+                        .insert(url.to_owned(), SvgRaster::Drawn(cached.clone()));
                     return Some(cached);
                 }
                 let already_prepared = self
@@ -850,60 +882,25 @@ impl<'a> Images<'a> {
                         None
                     }
                     crate::svg::Sniffed::Svg(checked) => {
-                        if self.svg_vector_only {
-                            self.warn(
-                                SvgWarning::VectorOnlyFallback {
-                                    feature: "rasterised SVG image",
-                                }
-                                .to_string(),
-                            );
-                            None
-                        } else {
-                            let resources = crate::svg::Resources {
-                                fonts: self.svg_fonts.clone(),
-                                ..Default::default()
-                            };
-                            match crate::svg::rasterize_document(
-                                checked,
-                                self.max_pixels,
-                                &remaining,
-                                &configured,
-                                resources,
-                                &self.svg_pixels,
-                            ) {
-                                // Left blank, which the limit on pixels warns of.
-                                Ok(None) => None,
-                                Ok(Some(rasterized)) => {
-                                    let committed = if already_prepared {
-                                        Ok(())
-                                    } else {
-                                        self.svg_budget.commit(&rasterized.usage)
-                                    };
-                                    if let Err(error) = committed {
-                                        self.svg_pixels.release(rasterized.pixels);
-                                        self.warn(format!(
-                                            "could not decode image `{url}`: {error}"
-                                        ));
-                                        None
-                                    } else {
-                                        for warning in rasterized.warnings {
-                                            self.warn(warning.to_string());
-                                        }
-                                        let image = Arc::new(rasterized.image);
-                                        self.max_cached_file_bytes
-                                            .set(self.max_cached_file_bytes.get().max(bytes.len()));
-                                        self.svg_raster_images
-                                            .borrow_mut()
-                                            .insert(bytes, image.clone());
-                                        Some(image)
-                                    }
-                                }
-                                Err(error) => {
-                                    self.warn(format!("could not decode image `{url}`: {error}"));
-                                    None
-                                }
-                            }
+                        let raster = self.svg_raster(
+                            url,
+                            checked,
+                            &remaining,
+                            &configured,
+                            already_prepared,
+                        );
+                        if let SvgRaster::Drawn(image) = &raster {
+                            self.max_cached_file_bytes
+                                .set(self.max_cached_file_bytes.get().max(bytes.len()));
+                            self.svg_raster_images
+                                .borrow_mut()
+                                .insert(bytes, image.clone());
                         }
+                        let image = raster.image();
+                        self.svg_raster_urls
+                            .borrow_mut()
+                            .insert(url.to_owned(), raster);
+                        return image;
                     }
                 }
             }
@@ -912,6 +909,61 @@ impl<'a> Images<'a> {
             .borrow_mut()
             .insert(url.to_owned(), image.clone());
         image
+    }
+
+    /// The SVG file `checked` loaded from `url`, drawn to pixels, or why it is not.
+    fn svg_raster(
+        &self,
+        url: &str,
+        checked: crate::svg::Checked<'_>,
+        remaining: &SvgLimits,
+        configured: &SvgLimits,
+        already_prepared: bool,
+    ) -> SvgRaster {
+        if self.svg_vector_only {
+            self.warn(
+                SvgWarning::VectorOnlyFallback {
+                    feature: "rasterised SVG image",
+                }
+                .to_string(),
+            );
+            return SvgRaster::VectorOnly;
+        }
+        let resources = crate::svg::Resources {
+            fonts: self.svg_fonts.clone(),
+            ..Default::default()
+        };
+        match crate::svg::rasterize_document(
+            checked,
+            self.max_pixels,
+            remaining,
+            configured,
+            resources,
+            &self.svg_pixels,
+        ) {
+            // Left blank, which the limit on pixels warns of.
+            Ok(None) => SvgRaster::NotDrawn,
+            Ok(Some(rasterized)) => {
+                let committed = if already_prepared {
+                    Ok(())
+                } else {
+                    self.svg_budget.commit(&rasterized.usage)
+                };
+                if let Err(error) = committed {
+                    self.svg_pixels.release(rasterized.pixels);
+                    self.warn(format!("could not decode image `{url}`: {error}"));
+                    return SvgRaster::NotDrawn;
+                }
+                for warning in rasterized.warnings {
+                    self.warn(warning.to_string());
+                }
+                SvgRaster::Drawn(Arc::new(rasterized.image))
+            }
+            Err(error) => {
+                self.warn(format!("could not decode image `{url}`: {error}"));
+                SvgRaster::NotDrawn
+            }
+        }
     }
 
     /// Decodes and caches bytes already classified as non-SVG (or missing).

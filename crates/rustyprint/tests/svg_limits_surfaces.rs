@@ -1358,3 +1358,67 @@ fn max_svg_glyphs_counts_text_in_markers() {
                <path d='M0 0 L1 0' stroke='#20A030' marker-start='url(#k)'/></svg>";
     assert_effect_glyphs_counted("marker", svg, |pdf| count_color(pdf, COLOR_B) >= 1);
 }
+
+// ---------------------------------------------------------------------------
+// 12. A refused raster request leaves the ordinary use of the same file alone
+// ---------------------------------------------------------------------------
+
+#[test]
+fn svg_vector_only_raster_refusal_does_not_block_the_ordinary_use_of_the_file() {
+    let mut opts = RenderOptions::default();
+    opts.assets
+        .files
+        .insert("s.svg".into(), rect_svg("#20A030", ""));
+    opts.assets.files.insert("p.png".into(), tiny_png());
+    let background = |url: &str| {
+        format!(
+            "<div style=\"width:20px;height:20px;background-image:url('{url}');\
+             background-size:100% 100%;background-repeat:no-repeat\"></div>"
+        )
+    };
+    let html = format!(
+        "{}{}{MARK}",
+        background("s.svg#xywh=0,0,10,10"),
+        background("s.svg")
+    );
+
+    // With the option off, as before: the raster drawing is reused for the ordinary use.
+    let default = render(&html, &opts).unwrap();
+    assert!(default.warnings.is_empty(), "{:?}", default.warnings);
+    assert_eq!(image_draws(&default.pdf), 2);
+    assert_eq!(count_color(&default.pdf, COLOR_B), 0);
+
+    // With it on, the raster request is refused and the ordinary use draws as shapes.
+    opts.svg_vector_only = true;
+    let strict = render(&html, &opts).unwrap();
+    assert_eq!(strict.warnings.len(), 1, "{:?}", strict.warnings);
+    assert!(
+        strict.warnings[0].contains("svg_vector_only"),
+        "{:?}",
+        strict.warnings
+    );
+    assert_eq!(image_draws(&strict.pdf), 0);
+    assert_eq!(count_color(&strict.pdf, COLOR_B), 1);
+    assert_eq!(count_color(&strict.pdf, MARK_COLOR), 1);
+
+    // The other way round, the ordinary use draws and the raster request is refused.
+    let reversed = format!(
+        "{}{}{MARK}",
+        background("s.svg"),
+        background("s.svg#xywh=0,0,10,10")
+    );
+    let strict = render(&reversed, &opts).unwrap();
+    assert_eq!(strict.warnings.len(), 1, "{:?}", strict.warnings);
+    assert_eq!(count_color(&strict.pdf, COLOR_B), 1);
+
+    // A raster image file is shared by both uses, as before.
+    let png = format!(
+        "{}{}{MARK}",
+        background("p.png#xywh=0,0,1,1"),
+        background("p.png")
+    );
+    let strict = render(&png, &opts).unwrap();
+    assert!(strict.warnings.is_empty(), "{:?}", strict.warnings);
+    assert_eq!(image_draws(&strict.pdf), 2);
+    assert_eq!(image_count(&strict.pdf), 1);
+}
