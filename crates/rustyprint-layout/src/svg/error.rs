@@ -36,6 +36,16 @@ pub(crate) enum SvgError {
     /// A pre-render safety or memory ceiling refused the fallback.
     #[error("{0}")]
     FallbackRefused(SvgWarning),
+    /// An embedded raster image inside the SVG exceeded `max_image_pixels`.
+    #[error(
+        "an image in an SVG is {width}×{height} pixels, more than the limit `max_image_pixels` \
+         of {max_pixels}"
+    )]
+    ImageOverLimit {
+        width: u32,
+        height: u32,
+        max_pixels: u64,
+    },
     /// The positions the XML parser gives for the outermost element and its first child do
     /// not mark out that element's start tag in the text, as for a child that an entity
     /// declared before it expands to.

@@ -258,13 +258,26 @@ pub(crate) fn gif_first_frame(bytes: &[u8]) -> Option<(u32, u32)> {
     }
 }
 
+/// Why [`check_decodes`] refused an image held inside an SVG.
+pub(crate) enum CheckDecodeError {
+    OverLimit {
+        width: u32,
+        height: u32,
+        max_pixels: u64,
+    },
+    Invalid(String),
+}
+
 /// Decodes the image file `bytes` in full, within `max_pixels` pixels, to check that it can
 /// be decoded, and says what format it is in. For an image held in an SVG, which is drawn
 /// from its bytes by more than one decoder: one that fails here is left out, with the reason.
-pub(crate) fn check_decodes(bytes: &[u8], max_pixels: u64) -> Result<image::ImageFormat, String> {
+pub(crate) fn check_decodes(
+    bytes: &[u8],
+    max_pixels: u64,
+) -> Result<image::ImageFormat, CheckDecodeError> {
     let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| CheckDecodeError::Invalid(error.to_string()))?;
     let format = reader.format();
     let mut limits = image::Limits::default();
     // Room for eight bytes for each pixel allowed, as 16-bit RGBA takes, and the decoder's
@@ -275,16 +288,20 @@ pub(crate) fn check_decodes(bytes: &[u8], max_pixels: u64) -> Result<image::Imag
             .saturating_add(64 * 1024 * 1024),
     );
     reader.limits(limits);
-    let decoded = reader.decode().map_err(|error| error.to_string())?;
+    let decoded = reader
+        .decode()
+        .map_err(|error| CheckDecodeError::Invalid(error.to_string()))?;
     let pixels = u64::from(decoded.width()).checked_mul(u64::from(decoded.height()));
     if pixels.is_none_or(|p| p > max_pixels) {
-        return Err(format!(
-            "image is {}×{} pixels, more than the limit `max_image_pixels` of {max_pixels}",
-            decoded.width(),
-            decoded.height()
-        ));
+        return Err(CheckDecodeError::OverLimit {
+            width: decoded.width(),
+            height: decoded.height(),
+            max_pixels,
+        });
     }
-    format.ok_or_else(|| "The image format could not be determined".to_owned())
+    format.ok_or_else(|| {
+        CheckDecodeError::Invalid("The image format could not be determined".to_owned())
+    })
 }
 
 /// The kind of image the SVG library draws a checked image of `format` as, or `None` for a
@@ -1051,6 +1068,21 @@ impl<'a> Images<'a> {
             resources,
         ) {
             Ok(parsed) => parsed,
+            Err(crate::svg::SvgError::ImageOverLimit {
+                width,
+                height,
+                max_pixels,
+            }) => {
+                self.warn(
+                    SvgWarning::ImageOverLimit {
+                        width,
+                        height,
+                        max_pixels,
+                    }
+                    .to_string(),
+                );
+                return None;
+            }
             Err(error) => {
                 self.warn(format!("could not decode image `{url}`: {error}"));
                 return None;
@@ -1075,6 +1107,11 @@ impl<'a> Images<'a> {
             Err(crate::svg::BuildError::VectorOnly(feature)) => {
                 self.rollback_staged_svg_images(&staged);
                 self.warn(SvgWarning::VectorOnlyFallback { feature }.to_string());
+                return None;
+            }
+            Err(crate::svg::BuildError::ImageOverLimit(warning)) => {
+                self.rollback_staged_svg_images(&staged);
+                self.warn(warning.to_string());
                 return None;
             }
             Err(crate::svg::BuildError::PixelsUsedUp) => {
@@ -1228,12 +1265,32 @@ impl<'a> Images<'a> {
                     self.warn(SvgWarning::VectorOnlyFallback { feature }.to_string());
                     None
                 }
+                Err(crate::svg::BuildError::ImageOverLimit(warning)) => {
+                    self.rollback_staged_svg_images(&staged);
+                    self.warn(warning.to_string());
+                    None
+                }
                 Err(crate::svg::BuildError::PixelsUsedUp) => {
                     self.rollback_staged_svg_images(&staged);
                     self.svg_pixels.note_refused_at(None);
                     None
                 }
             },
+            Err(crate::svg::SvgError::ImageOverLimit {
+                width,
+                height,
+                max_pixels,
+            }) => {
+                self.warn(
+                    SvgWarning::ImageOverLimit {
+                        width,
+                        height,
+                        max_pixels,
+                    }
+                    .to_string(),
+                );
+                None
+            }
             Err(error) => {
                 self.warn(format!("could not draw an `<svg>` element: {error}"));
                 None
@@ -1272,11 +1329,6 @@ impl<'a> Images<'a> {
             };
         }
         const WHAT: &str = "an image in an SVG";
-        if let Some(warning) = over_limit(WHAT, bytes, self.max_pixels) {
-            self.warn(warning);
-            self.svg_images.borrow_mut().insert(key, None);
-            return DecodedImage::Skipped;
-        }
         let header_dims = if bytes.starts_with(b"GIF") {
             gif_first_frame(bytes).or_else(|| dimensions(bytes))
         } else {
@@ -1285,12 +1337,11 @@ impl<'a> Images<'a> {
         let reserved = if let Some((w, h)) = header_dims {
             let px = u64::from(w).checked_mul(u64::from(h));
             if px.is_none_or(|p| p > self.max_pixels) {
-                self.warn(format!(
-                    "{WHAT} is {w}×{h} pixels, more than the limit of {}",
-                    self.max_pixels
-                ));
-                self.svg_images.borrow_mut().insert(key, None);
-                return DecodedImage::Skipped;
+                return DecodedImage::OverLimit(SvgWarning::ImageOverLimit {
+                    width: w,
+                    height: h,
+                    max_pixels: self.max_pixels,
+                });
             }
             let px = px.unwrap_or(0);
             if !already_charged {
@@ -1311,12 +1362,11 @@ impl<'a> Images<'a> {
                     if reserved > 0 {
                         self.svg_pixels.release(reserved);
                     }
-                    self.warn(format!(
-                        "{WHAT} is {}×{} pixels, more than the limit of {}",
-                        image.width, image.height, self.max_pixels
-                    ));
-                    self.svg_images.borrow_mut().insert(key, None);
-                    return DecodedImage::Skipped;
+                    return DecodedImage::OverLimit(SvgWarning::ImageOverLimit {
+                        width: image.width,
+                        height: image.height,
+                        max_pixels: self.max_pixels,
+                    });
                 }
                 let actual = actual.unwrap_or(0);
                 if !already_charged {

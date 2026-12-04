@@ -105,6 +105,7 @@ pub(crate) fn restate_limit(error: SvgError, configured: &SvgLimits) -> SvgError
         | SvgError::TooManyPixels { .. }
         | SvgError::NotDrawable { .. }
         | SvgError::FallbackRefused(_)
+        | SvgError::ImageOverLimit { .. }
         | SvgError::SourceSpan
         | SvgError::UnsupportedEncoding(_)
         | SvgError::ExternalEntity { .. }
@@ -176,6 +177,8 @@ struct Nest {
     reached: usize,
     /// How many held SVGs have been refused for their depth so far.
     too_deep: u64,
+    /// First embedded raster refusal for `max_image_pixels`, which refuses the whole SVG.
+    image_over_limit: Option<(u32, u32, u64)>,
 }
 
 /// What an image held in an SVG came to, kept by its bytes. Whether a held SVG fits the
@@ -357,7 +360,27 @@ fn held_image(
             None
         })
     } else {
-        let kind = held_raster(nest.lock().ok()?.max_pixels, bytes.clone(), &warn);
+        let max_pixels = {
+            let nest = nest.lock().ok()?;
+            if nest.image_over_limit.is_some() {
+                return None;
+            }
+            nest.max_pixels
+        };
+        let kind = match held_raster(max_pixels, bytes.clone(), &warn) {
+            HeldRaster::Ready(kind) => kind.map(|k| *k),
+            HeldRaster::OverLimit {
+                width,
+                height,
+                max_pixels,
+            } => {
+                if let Ok(mut nest) = nest.lock() {
+                    nest.image_over_limit
+                        .get_or_insert((width, height, max_pixels));
+                }
+                return None;
+            }
+        };
         nest.lock()
             .ok()?
             .known
@@ -501,52 +524,70 @@ fn held_svg(
     Ok(Some(kind))
 }
 
+/// Result of checking a raster image held inside an SVG.
+enum HeldRaster {
+    /// Allowed (or skipped for non-limit decode/format reasons, already warned).
+    Ready(Option<Box<usvg::ImageKind>>),
+    /// Exceeded `max_image_pixels` (whole SVG must be refused).
+    OverLimit {
+        width: u32,
+        height: u32,
+        max_pixels: u64,
+    },
+}
+
 /// A raster image held in an SVG: refused if its header says it has more than
 /// `max_pixels` pixels, or for a GIF, if its first frame does, and decoded once, within that
 /// limit, to check that it can be.
-fn held_raster(
-    max_pixels: u64,
-    bytes: Arc<Vec<u8>>,
-    warn: &dyn Fn(SvgWarning),
-) -> Option<usvg::ImageKind> {
-    let over = |(width, height): (u32, u32)| {
-        let over = u64::from(width) * u64::from(height) > max_pixels;
-        if over {
-            warn(SvgWarning::ImageOverLimit {
-                width,
-                height,
-                max_pixels,
-            });
-        }
-        over
-    };
-    if crate::images::dimensions(&bytes).is_some_and(over) {
-        return None;
+fn held_raster(max_pixels: u64, bytes: Arc<Vec<u8>>, warn: &dyn Fn(SvgWarning)) -> HeldRaster {
+    if let Some((width, height)) = crate::images::dimensions(&bytes)
+        && u64::from(width) * u64::from(height) > max_pixels
+    {
+        return HeldRaster::OverLimit {
+            width,
+            height,
+            max_pixels,
+        };
     }
     // A GIF's decoders allocate for its first frame, which may be larger than its screen.
     if bytes.starts_with(b"GIF") {
         match crate::images::gif_first_frame(&bytes) {
-            Some(frame) if over(frame) => return None,
+            Some((width, height)) if u64::from(width) * u64::from(height) > max_pixels => {
+                return HeldRaster::OverLimit {
+                    width,
+                    height,
+                    max_pixels,
+                };
+            }
             Some(_) => {}
             None => {
                 warn(SvgWarning::InvalidImage {
                     reason: "the GIF has no image that can be found".into(),
                 });
-                return None;
+                return HeldRaster::Ready(None);
             }
         }
     }
     match crate::images::check_decodes(&bytes, max_pixels) {
         Ok(format) => {
-            let kind = crate::images::held_image_kind(format, bytes);
+            let kind = crate::images::held_image_kind(format, bytes).map(Box::new);
             if kind.is_none() {
                 warn(SvgWarning::ImageFormatNotDrawn);
             }
-            kind
+            HeldRaster::Ready(kind)
         }
-        Err(reason) => {
+        Err(crate::images::CheckDecodeError::OverLimit {
+            width,
+            height,
+            max_pixels,
+        }) => HeldRaster::OverLimit {
+            width,
+            height,
+            max_pixels,
+        },
+        Err(crate::images::CheckDecodeError::Invalid(reason)) => {
             warn(SvgWarning::InvalidImage { reason });
-            None
+            HeldRaster::Ready(None)
         }
     }
 }
@@ -588,6 +629,7 @@ pub(crate) fn parse_document_within(
         nested_text_meta: Vec::new(),
         reached: usage.depth,
         too_deep: 0,
+        image_over_limit: None,
     }));
     let font_size = style.as_ref().map_or(MEDIUM_FONT_SIZE, |s| s.font_size);
     let base_style = style.unwrap_or_else(|| Arc::new(ComputedValues::initial()));
@@ -702,16 +744,24 @@ pub(crate) fn parse_document_within(
         (Some(tree), space, left_out, text_meta)
     };
     drop(options);
-    let (total_usage, nested_styles, nested_text_meta) = nest
+    let (total_usage, nested_styles, nested_text_meta, image_over_limit) = nest
         .lock()
         .map(|mut n| {
             (
                 n.used,
                 std::mem::take(&mut n.nested_styles),
                 std::mem::take(&mut n.nested_text_meta),
+                n.image_over_limit,
             )
         })
-        .unwrap_or((usage, Vec::new(), Vec::new()));
+        .unwrap_or((usage, Vec::new(), Vec::new(), None));
+    if let Some((width, height, max_pixels)) = image_over_limit {
+        return Err(SvgError::ImageOverLimit {
+            width,
+            height,
+            max_pixels,
+        });
+    }
     let mut warnings = warnings
         .lock()
         .map(|mut warnings| std::mem::take(&mut *warnings))
@@ -1281,6 +1331,8 @@ pub(crate) enum BuildError {
     Limit(SvgError),
     /// A feature required rasterisation while `svg_vector_only` was set.
     VectorOnly(&'static str),
+    /// An embedded raster image exceeded `max_image_pixels`.
+    ImageOverLimit(SvgWarning),
     /// An embedded raster exceeded the document's `max_svg_pixels` budget.
     PixelsUsedUp,
 }
@@ -1368,6 +1420,9 @@ impl SvgPicture {
                         limit,
                         max: configured.max_of(limit).unwrap_or(u64::MAX),
                     }));
+                }
+                Err(Refused::ImageOverLimit(warning)) => {
+                    return Err(BuildError::ImageOverLimit(warning));
                 }
                 Err(Refused::PixelsUsedUp) => {
                     return Err(BuildError::PixelsUsedUp);

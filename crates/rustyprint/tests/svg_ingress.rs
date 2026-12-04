@@ -1116,7 +1116,10 @@ fn an_image_over_the_pixel_limit_in_an_svg_is_not_decoded() {
           10000"
         ]
     );
-    assert!(rendered.svg_drawn, "the rest of the SVG is drawn");
+    assert!(
+        !rendered.svg_drawn,
+        "an over-limit embedded raster refuses the entire SVG"
+    );
     assert!(rendered.rest_drawn);
 }
 

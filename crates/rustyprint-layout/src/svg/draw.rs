@@ -29,8 +29,10 @@ use super::text::{
 pub(crate) enum DecodedImage {
     /// Decoded and within both `max_image_pixels` and `max_svg_pixels`.
     Ready(Arc<Image>),
-    /// Unavailable, unreadable, or over `max_image_pixels` (already warned).
+    /// Unavailable or unreadable (already warned).
     Skipped,
+    /// Exceeded `max_image_pixels` (the whole SVG must be refused).
+    OverLimit(SvgWarning),
     /// Exceeded cumulative `max_svg_pixels` (the whole SVG must be refused).
     PixelsUsedUp,
 }
@@ -101,6 +103,8 @@ pub(crate) enum Refused {
     TooLarge,
     /// It exceeds a caller-configured SVG limit (`max_svg_path_segments` or `max_svg_glyphs`).
     LimitExceeded(SvgLimit),
+    /// An embedded raster image exceeded `max_image_pixels`.
+    ImageOverLimit(SvgWarning),
     /// Its embedded raster images exceed the document's `max_svg_pixels` allowance.
     PixelsUsedUp,
 }
@@ -531,6 +535,9 @@ impl Painter<'_> {
                 let decoded = match (self.context.decode)(bytes) {
                     DecodedImage::Ready(image) => Some(image),
                     DecodedImage::Skipped => None,
+                    DecodedImage::OverLimit(warning) => {
+                        return Err(Refused::ImageOverLimit(warning));
+                    }
                     DecodedImage::PixelsUsedUp => return Err(Refused::PixelsUsedUp),
                 };
                 if let Some(decoded) = decoded {
@@ -1094,6 +1101,7 @@ mod tests {
             Err(Refused::LimitExceeded(l)) => panic!("unexpected limit exceeded: {l:?}"),
             Err(Refused::TooLarge) => panic!("unexpected TooLarge"),
             Err(Refused::Unsupported(f)) => panic!("unexpected Unsupported: {}", f.describe()),
+            Err(Refused::ImageOverLimit(w)) => panic!("unexpected ImageOverLimit: {w}"),
             Err(Refused::PixelsUsedUp) => panic!("unexpected PixelsUsedUp"),
         };
         assert_eq!(

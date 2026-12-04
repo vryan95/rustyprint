@@ -975,10 +975,11 @@ fn an_image_over_the_limit_in_a_data_url_is_not_decoded() {
             ],
             "{what}"
         );
-        // The rest of the drawing is there.
-        let (image, _) = &pictures(&painted.items)[0];
-        assert_eq!(rgba(image, 25.0, 25.0), CLEAR, "{what}");
-        assert_eq!(rgba(image, 75.0, 25.0), BLUE, "{what}");
+        // Exceeding a limit refuses the entire SVG atomically.
+        assert!(
+            pictures(&painted.items).is_empty(),
+            "{what}: nothing of the SVG should be drawn"
+        );
     }
 }
 
