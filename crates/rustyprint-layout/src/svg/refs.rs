@@ -637,10 +637,7 @@ const REBECCAPURPLE: &str = "#663399";
 
 /// The presentation attributes whose value is a colour or a paint.
 fn is_color_attr(name: &str) -> bool {
-    matches!(
-        name,
-        "fill" | "stroke" | "color" | "stop-color" | "flood-color" | "lighting-color"
-    )
+    rustyprint_css::svg_urls::is_color_property(name)
 }
 
 /// The value of the attribute `name`, a colour presentation attribute or a `style`, with

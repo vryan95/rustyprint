@@ -309,7 +309,9 @@ pub struct CssFeatures {
     pub at_rules: Vec<String>,
     /// The name of each property declared, lowercased, in order.
     pub properties: Vec<String>,
-    /// The byte range of each `rebeccapurple` keyword in a property value, as written.
+    /// The byte range of each `rebeccapurple` keyword in the value of a property that takes a
+    /// colour or a paint ([`is_color_property`]), as written. A value read as
+    /// [`CssText::Value`] is taken to be one.
     pub rebeccapurple: Vec<std::ops::Range<usize>>,
 }
 
@@ -319,13 +321,23 @@ pub fn features(css: &str, kind: CssText) -> CssFeatures {
     let mut parser = Parser::new(css);
     let mut out = CssFeatures::default();
     let mut steps = 0usize;
-    read_features(&mut parser, kind, 0, &mut steps, &mut out);
+    read_features(&mut parser, kind, true, 0, &mut steps, &mut out);
     out
+}
+
+/// Whether the property `name` takes a colour or a paint, the fallback of a paint `url()`
+/// among them: where a colour keyword is a colour, and not, say, a font family's name.
+pub fn is_color_property(name: &str) -> bool {
+    matches!(
+        name,
+        "fill" | "stroke" | "color" | "stop-color" | "flood-color" | "lighting-color"
+    )
 }
 
 fn read_features(
     parser: &mut Parser<'_>,
     kind: CssText,
+    color: bool,
     depth: usize,
     steps: &mut usize,
     out: &mut CssFeatures,
@@ -338,6 +350,9 @@ fn read_features(
     let mut expect_property = kind == CssText::Declarations;
     // In a style sheet, the at-rule whose prelude is being read.
     let mut at_rule: Option<String> = None;
+    // Whether the value being read is a colour: a value given as one, or that of a property
+    // that takes one.
+    let mut color = kind == CssText::Value && color;
     loop {
         parser.skip_whitespace();
         let start = parser.position().byte_index();
@@ -356,6 +371,7 @@ fn read_features(
             }
             Token::Semicolon => {
                 at_rule = None;
+                color = color && kind == CssText::Value;
                 in_value = kind == CssText::Value;
                 expect_property = kind == CssText::Declarations;
             }
@@ -364,16 +380,20 @@ fn read_features(
                 expect_property = false;
             }
             Token::Ident(name) if expect_property => {
-                out.properties.push(name.to_ascii_lowercase());
+                let name = name.to_ascii_lowercase();
+                color = is_color_property(&name);
+                out.properties.push(name);
                 expect_property = false;
             }
-            Token::Ident(name) if in_value && name.eq_ignore_ascii_case("rebeccapurple") => {
+            Token::Ident(name)
+                if in_value && color && name.eq_ignore_ascii_case("rebeccapurple") =>
+            {
                 let end = parser.position().byte_index();
                 out.rebeccapurple.push(start..end);
             }
             Token::Function(_) if in_value => {
                 let _ = parser.parse_nested_block(|nested| {
-                    read_features(nested, CssText::Value, depth + 1, steps, out);
+                    read_features(nested, CssText::Value, color, depth + 1, steps, out);
                     Ok::<(), cssparser::ParseError<()>>(())
                 });
             }
@@ -388,7 +408,7 @@ fn read_features(
                     Some(_) | None => CssText::Declarations,
                 };
                 let _ = parser.parse_nested_block(|nested| {
-                    read_features(nested, inner, depth + 1, steps, out);
+                    read_features(nested, inner, false, depth + 1, steps, out);
                     Ok::<(), cssparser::ParseError<()>>(())
                 });
             }
@@ -528,7 +548,7 @@ mod tests {
         let style = "font-family:rebeccapurple;color:rebeccapurple";
         assert_eq!(
             features(style, CssText::Declarations).rebeccapurple,
-            [38..51]
+            [32..45]
         );
     }
 
