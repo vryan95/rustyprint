@@ -35,13 +35,17 @@ use super::limits::{FallbackCharge, PixelBudget, SvgBudget, SvgLimit};
 
 /// Summary of SVG-derived raster images committed to the rendered document.
 ///
-/// Counts each distinct SVG fallback pixmap and each distinct embedded raster `<image>` inside
-/// a vector SVG once, regardless of how many times that image is placed on pages.
+/// The reporting unit is the rendered fallback image (and each distinct embedded raster `<image>`
+/// inside a vector SVG): an image that is rendered once is counted once and its pixels once,
+/// however many times and with whatever placement settings (such as interpolation or
+/// `image-rendering`) it appears in the PDF.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SvgFallbacks {
-    /// Number of distinct committed SVG-derived raster images.
+    /// Number of distinct rendered SVG-derived raster images (counted once per rendered image,
+    /// regardless of repeat placements or PDF placement settings).
     pub count: u64,
-    /// Total pixel area (`width * height`) across those distinct images.
+    /// Total pixel area (`width * height`) across those distinct rendered images (counted once
+    /// per rendered image).
     pub pixels: u64,
 }
 

@@ -172,7 +172,10 @@ pub struct Output {
     /// Problems found in the document's CSS, as `source:line: message`, and problems loading
     /// images.
     pub warnings: Vec<String>,
-    /// Distinct SVG-derived raster images committed into the rendered document.
+    /// Rendered SVG-derived raster images (pixel fallbacks and embedded rasters) committed into
+    /// the document. The reporting unit is the rendered image: an image rendered once is counted
+    /// once and its pixels once, however many times and with whatever placement settings (such as
+    /// interpolation or `image-rendering`) it appears in the PDF.
     pub svg_fallbacks: SvgFallbacks,
 }
 

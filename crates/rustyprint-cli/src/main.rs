@@ -69,7 +69,9 @@ struct Args {
     /// them to pixels.
     #[arg(long)]
     svg_vector_only: bool,
-    /// Write a JSON report of warnings and SVG pixel fallbacks to FILE.
+    /// Write a JSON report of warnings and SVG pixel fallbacks to FILE. Counts each rendered
+    /// fallback image (and embedded SVG raster) once and its pixels once, however many times and
+    /// with whatever placement settings (such as interpolation) it appears in the PDF.
     #[arg(long, value_name = "FILE")]
     report: Option<PathBuf>,
     /// Fail, without writing the PDF, if rendering gives any warnings.
