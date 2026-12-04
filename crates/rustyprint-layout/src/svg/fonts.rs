@@ -662,4 +662,100 @@ mod tests {
         claim.resize(total_len, 0);
         assert!(check_woff2_bounds(&claim, MAX_SVG_FONT_DECODED_BYTES).is_none());
     }
+
+    #[test]
+    fn standalone_fontdb_excludes_host_and_sibling_svg_faces() {
+        let simple_ttf: Arc<[u8]> = Arc::from(
+            include_bytes!("../../../../tests/fixtures/css-at-rules/assets/simple.ttf").as_slice(),
+        );
+        let narrow_ttf =
+            include_bytes!("../../../../tests/fixtures/css-at-rules/assets/narrow.ttf");
+
+        let shared = Fonts::default();
+
+        // 1) Inline <svg> with a host @font-face (and no local <style> @font-face) selects
+        //    the host face ("Test Simple").
+        let mut host_face = FaceDescriptors::default().face;
+        host_face.family = Arc::from("HostFace");
+        host_face.sources.push(FontSource::Data(simple_ttf));
+        let mut host_rules = FontRules::default();
+        host_rules.faces.push(host_face);
+        let mut host_style = ComputedValues::initial();
+        host_style.font_rules = FontRulesRef(Arc::new(host_rules));
+        let inline_svg = b"<svg xmlns='http://www.w3.org/2000/svg' width='80' height='40'>\
+            <text x='5' y='25' font-family='HostFace' font-size='16'>A</text></svg>";
+        let inline_parsed = parse(
+            inline_svg,
+            1_000_000,
+            Resources {
+                style: Some(Arc::new(host_style)),
+                fonts: shared.clone(),
+                inline: true,
+                viewport: None,
+            },
+        )
+        .expect("inline svg parses");
+        assert!(inline_parsed.tree.is_some());
+
+        // 2) Sibling standalone SVG declaring its own local data: @font-face ("Test Narrow").
+        let mut b64 = String::new();
+        const B64: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        for chunk in narrow_ttf.chunks(3) {
+            let b0 = usize::from(chunk[0]);
+            let b1 = usize::from(chunk.get(1).copied().unwrap_or(0));
+            let b2 = usize::from(chunk.get(2).copied().unwrap_or(0));
+            b64.push(char::from(B64[b0 >> 2]));
+            b64.push(char::from(B64[((b0 & 3) << 4) | (b1 >> 4)]));
+            b64.push(if chunk.len() > 1 {
+                char::from(B64[((b1 & 0xf) << 2) | (b2 >> 6)])
+            } else {
+                '='
+            });
+            b64.push(if chunk.len() > 2 {
+                char::from(B64[b2 & 0x3f])
+            } else {
+                '='
+            });
+        }
+        let sibling_svg = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='80' height='40'>\
+             <style>@font-face {{ font-family: 'SiblingFace'; src: url('data:font/ttf;base64,{b64}'); }}</style>\
+             <text x='5' y='25' font-family='SiblingFace' font-size='16'>A</text></svg>"
+        );
+        let sibling_parsed = parse(
+            sibling_svg.as_bytes(),
+            1_000_000,
+            Resources {
+                fonts: shared.clone(),
+                ..Default::default()
+            },
+        )
+        .expect("sibling svg parses");
+        assert!(sibling_parsed.tree.is_some());
+
+        // 3) Subsequent standalone SVG with no local @font-face must receive a fontdb holding
+        //    only bundled fonts — neither the host face nor the sibling SVG's face.
+        let standalone_svg = b"<svg xmlns='http://www.w3.org/2000/svg' width='80' height='40'>\
+            <text x='5' y='25' font-size='16'>Hello</text></svg>";
+        let standalone_parsed = parse(
+            standalone_svg,
+            1_000_000,
+            Resources {
+                fonts: shared,
+                ..Default::default()
+            },
+        )
+        .expect("standalone svg parses");
+        let tree = standalone_parsed.tree.expect("tree");
+        let db = tree.fontdb();
+        assert!(!db.is_empty());
+        let families: Vec<String> = db
+            .faces()
+            .flat_map(|f| f.families.iter().map(|(name, _)| name.clone()))
+            .collect();
+        assert!(
+            families.iter().all(|name| name.starts_with("Noto")),
+            "standalone SVG fontdb leaked non-bundled faces: {families:?}"
+        );
+    }
 }
