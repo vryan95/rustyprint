@@ -411,8 +411,9 @@ impl<'s, 'a, 'input> Scan<'s, 'a, 'input> {
         }
     }
 
-    /// Style sheets whose `media` is on a size: the SVG library applies them whatever it is,
-    /// and whether print output matches cannot be told here. Those print excludes were left
+    /// Style sheets whose `media` is on a size, or holds a condition the media reader cannot
+    /// evaluate: the SVG library applies them whatever it is, and whether print output
+    /// matches cannot be told here. Those print excludes were left
     /// out before the SVG library reads the XML (`refs.rs`, `scan_pass1`).
     fn style_media(&mut self, xml: &'a roxmltree::Document<'input>) {
         for node in xml.descendants() {
