@@ -879,7 +879,8 @@ fn is_usvg_attr_ns(ns: Option<&str>) -> bool {
 ///   (`svgtree/mod.rs` `attribute`).
 ///
 /// An attribute of the same local name in any other namespace is skipped, as usvg skips it.
-fn usvg_attr<'a, 'input>(
+/// This is the one source of that rule for the checks made before usvg reads an SVG.
+pub(super) fn usvg_attr<'a, 'input>(
     node: roxmltree::Node<'a, 'input>,
     name: &str,
 ) -> Option<roxmltree::Attribute<'a, 'input>> {

@@ -548,8 +548,11 @@ fn expanded_shapes(xml: &usvg::roxmltree::Document) -> u64 {
             rustyprint_dom::budget::check_deadline();
             self.open.push(node.id());
             // The shortest way to write a segment is two characters, and most take
-            // several times that, so a quarter of the length is not far under.
-            let written = |name: &str| node.attribute(name).map_or(0, |d| d.len() as u64 / 4);
+            // several times that, so a quarter of the length is not far under. The value is
+            // the one usvg reads (`refs::usvg_attr`): one of the same local name in a
+            // namespace it skips is skipped here too.
+            let written =
+                |name: &str| refs::usvg_attr(node, name).map_or(0, |d| d.value().len() as u64 / 4);
             let mut count = match node.tag_name().name() {
                 "path" => written("d"),
                 "polyline" | "polygon" => written("points"),
@@ -558,7 +561,9 @@ fn expanded_shapes(xml: &usvg::roxmltree::Document) -> u64 {
                 _ => 0,
             };
             if node.tag_name().name() == "use" {
-                let link = node.attributes().find(|a| a.name() == "href");
+                // The `href` usvg follows: the unprefixed one over `xlink:href`, and none in
+                // another namespace (`refs::usvg_attr`).
+                let link = refs::usvg_attr(node, "href");
                 let target = link
                     .and_then(|link| link.value().trim().strip_prefix('#'))
                     .and_then(|id| self.by_id.get(id).copied());
@@ -1527,5 +1532,101 @@ mod root_alone_tests {
                  found in its text"
             ]
         );
+    }
+}
+
+#[cfg(test)]
+mod shape_count_tests {
+    use super::*;
+
+    const ROOT: &str = "<svg xmlns='http://www.w3.org/2000/svg' \
+        xmlns:svg='http://www.w3.org/2000/svg' xmlns:xlink='http://www.w3.org/1999/xlink' \
+        xmlns:x='http://example.com/ns' width='40' height='30'";
+
+    fn shapes(svg: &str) -> u64 {
+        expanded_shapes(&usvg::roxmltree::Document::parse(svg).unwrap())
+    }
+
+    /// Whether `parse` leaves the SVG blank for having more shapes than [`MAX_SHAPES`].
+    fn blanked(svg: &str) -> bool {
+        let parsed = parse(svg.as_bytes(), u64::MAX, Resources::default()).unwrap();
+        parsed.warnings.contains(&SvgWarning::TooManyShapes) && !parsed.tree.root().has_children()
+    }
+
+    /// 5,000 `<use>` elements, each with the attributes `link`, of a text of 1,000 characters
+    /// (`#t`) beside one of a single character (`#s`): five million glyphs when each draws `#t`.
+    fn uses(link: &str) -> String {
+        let text = "a".repeat(1_000);
+        let uses = format!("<use {link}/>").repeat(5_000);
+        format!("{ROOT}><defs><text id='t'>{text}</text><text id='s'>a</text></defs>{uses}</svg>")
+    }
+
+    /// The `href` of a `<use>` is counted as usvg reads it: the unprefixed one over
+    /// `xlink:href`, whatever their order, and none in another namespace. Each document is
+    /// counted as the one with only `href='#t'`, and left blank as it is.
+    #[test]
+    fn use_href_is_counted_as_usvg_reads_it() {
+        let plain = uses("href='#t'");
+        let count = shapes(&plain);
+        assert!(count > MAX_SHAPES, "{count}");
+        assert!(blanked(&plain));
+        let mut failures = Vec::new();
+        for link in [
+            "x:href='#s' href='#t'",
+            "svg:href='#s' href='#t'",
+            "xml:href='#s' href='#t'",
+            "xlink:href='#s' href='#t'",
+            "href='#t' x:href='#s'",
+            "href='#t' xlink:href='#s'",
+            "xlink:href='#t'",
+            "x:href='#s' xlink:href='#t'",
+        ] {
+            let svg = uses(link);
+            let seen = shapes(&svg);
+            if seen != count {
+                failures.push(format!("{link}: counted {seen}, {count} with href alone"));
+            } else if !blanked(&svg) {
+                failures.push(format!("{link}: not left blank"));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    /// `d` and `points` are counted as usvg reads them: one in another namespace, before or
+    /// after the one it reads, is skipped. 4,000 `<use>` of a shape of 300 segments, each
+    /// written in 15 characters, which is over [`MAX_SHAPES`] as written.
+    #[test]
+    fn path_data_is_counted_as_usvg_reads_it() {
+        let d = format!("M0 0{}", " L100000 100000".repeat(300));
+        let points = "100000,100000 ".repeat(300);
+        let doc = |element: &str| {
+            format!(
+                "{ROOT}><defs>{element}</defs>{}</svg>",
+                "<use href='#p'/>".repeat(4_000)
+            )
+        };
+        let mut failures = Vec::new();
+        for (name, value) in [("d", &d), ("points", &points)] {
+            let tag = if name == "d" { "path" } else { "polyline" };
+            let plain = doc(&format!("<{tag} id='p' {name}='{value}'/>"));
+            let count = shapes(&plain);
+            assert!(count > MAX_SHAPES, "{name}: {count}");
+            assert!(blanked(&plain), "{name}");
+            for (order, attrs) in [
+                ("before", format!("x:{name}='M0 0' {name}='{value}'")),
+                ("after", format!("{name}='{value}' x:{name}='M0 0'")),
+            ] {
+                let svg = doc(&format!("<{tag} id='p' {attrs}/>"));
+                let seen = shapes(&svg);
+                if seen != count {
+                    failures.push(format!(
+                        "{name}, foreign {order}: counted {seen}, {count} without it"
+                    ));
+                } else if !blanked(&svg) {
+                    failures.push(format!("{name}, foreign {order}: not left blank"));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 }
