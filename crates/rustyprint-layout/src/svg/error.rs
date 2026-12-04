@@ -58,6 +58,14 @@ pub(crate) enum SvgError {
     /// The SVG's document type declaration cannot be read, so its entities cannot be bounded.
     #[error("the SVG's document type declaration cannot be read")]
     Doctype,
+    /// A reference among the SVG's patterns, markers, masks, clip paths and filters, or from a
+    /// filter to the element it draws, leads back to where it started, so how much the SVG
+    /// draws is not estimated.
+    #[error(
+        "the SVG's `<{}>` reference to `#{id}` forms a cycle, so what it draws cannot be bounded",
+        kind.tag()
+    )]
+    CyclicReference { kind: CyclicRefKind, id: String },
 }
 
 /// An encoding an SVG is in, or says it is in, other than UTF-8.
@@ -186,6 +194,8 @@ pub(crate) enum CyclicRefKind {
     LinearGradient,
     RadialGradient,
     Marker,
+    /// An `<feImage>` drawing an element.
+    FeImage,
 }
 
 impl CyclicRefKind {
@@ -199,6 +209,7 @@ impl CyclicRefKind {
             Self::LinearGradient => "linearGradient",
             Self::RadialGradient => "radialGradient",
             Self::Marker => "marker",
+            Self::FeImage => "feImage",
         }
     }
 }

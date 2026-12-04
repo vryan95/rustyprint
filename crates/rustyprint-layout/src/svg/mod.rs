@@ -256,7 +256,8 @@ fn held_svg(
         | SvgError::ExternalEntity { .. }
         | SvgError::ParameterEntity { .. }
         | SvgError::EntityLoop { .. }
-        | SvgError::Doctype) => error,
+        | SvgError::Doctype
+        | SvgError::CyclicReference { .. }) => error,
     };
     // Checked for everything but depth, which depends on where it is held, and is checked
     // against its own depth next.
