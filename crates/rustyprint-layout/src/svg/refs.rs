@@ -35,6 +35,10 @@ struct Pass1Data<'a, 'input> {
     /// `clipPath`, `filter`, `marker`), mirroring `usvg`'s `doc.links` without allowing unknown
     /// elements to shadow a resource.
     resource_map: HashMap<(&'a str, &'a str), roxmltree::Node<'a, 'input>>,
+    /// Every element carrying each `id` that more than one element carries, in document
+    /// order. Lookups of these ids charge the costliest candidate instead of following
+    /// usvg's choice (see [`check_expanded_segments`]).
+    duplicates: HashMap<&'a str, Vec<roxmltree::Node<'a, 'input>>>,
     node_refs: HashMap<roxmltree::NodeId, ElementRefs>,
     has_resources: bool,
 }
@@ -48,6 +52,7 @@ fn scan_pass1<'a, 'input>(
     let mut id_map: HashMap<&'a str, roxmltree::Node<'a, 'input>> = HashMap::new();
     let mut link_id_map: HashMap<&'a str, roxmltree::Node<'a, 'input>> = HashMap::new();
     let mut resource_map: HashMap<(&'a str, &'a str), roxmltree::Node<'a, 'input>> = HashMap::new();
+    let mut carriers: HashMap<&'a str, Vec<roxmltree::Node<'a, 'input>>> = HashMap::new();
     let mut node_refs: HashMap<roxmltree::NodeId, ElementRefs> = HashMap::new();
     let mut has_resources = false;
 
@@ -191,6 +196,21 @@ fn scan_pass1<'a, 'input>(
         {
             id_map.entry(id).or_insert(node);
         }
+        // Every `id` this element carries, as usvg reads one: unprefixed (its `id_map`) or in a
+        // namespace it reads attributes from (its `doc.links`).
+        let mut carried: Vec<&'a str> = Vec::new();
+        for attr in node.attributes() {
+            if attr.name() == "id"
+                && is_usvg_attr_ns(attr.namespace())
+                && !attr.value().is_empty()
+                && !carried.contains(&attr.value())
+            {
+                carried.push(attr.value());
+            }
+        }
+        for id in carried {
+            carriers.entry(id).or_default().push(node);
+        }
         if matches!(node.tag_name().namespace(), None | Some(SVG_NS))
             && tag != "style"
             && let Some(id) = node
@@ -250,12 +270,15 @@ fn scan_pass1<'a, 'input>(
         }
     }
 
+    carriers.retain(|_, nodes| nodes.len() > 1);
+
     Pass1Data {
         stripped_nodes,
         strip_event_handlers,
         id_map,
         link_id_map,
         resource_map,
+        duplicates: carriers,
         node_refs,
         has_resources,
     }
@@ -319,6 +342,7 @@ pub(crate) fn check(
                         &clean_pass1.id_map,
                         &clean_pass1.link_id_map,
                         &clean_pass1.resource_map,
+                        &clean_pass1.duplicates,
                         &clean_pass1.node_refs,
                         &clean_pass1.stripped_nodes,
                         &mut warnings,
@@ -329,6 +353,7 @@ pub(crate) fn check(
                         &clean_pass1.id_map,
                         &clean_pass1.link_id_map,
                         &clean_pass1.resource_map,
+                        &clean_pass1.duplicates,
                         &clean_pass1.node_refs,
                         clean_pass1.has_resources,
                         &clean_pass1.stripped_nodes,
@@ -359,6 +384,7 @@ pub(crate) fn check(
         &pass1.id_map,
         &pass1.link_id_map,
         &pass1.resource_map,
+        &pass1.duplicates,
         &pass1.node_refs,
         &pass1.stripped_nodes,
         &mut warnings,
@@ -371,6 +397,7 @@ pub(crate) fn check(
         &pass1.id_map,
         &pass1.link_id_map,
         &pass1.resource_map,
+        &pass1.duplicates,
         &pass1.node_refs,
         pass1.has_resources,
         &pass1.stripped_nodes,
@@ -1068,6 +1095,7 @@ fn check_resource_cycles<'a, 'input>(
     id_map: &HashMap<&'a str, roxmltree::Node<'a, 'input>>,
     link_id_map: &HashMap<&'a str, roxmltree::Node<'a, 'input>>,
     resource_map: &HashMap<(&'a str, &'a str), roxmltree::Node<'a, 'input>>,
+    duplicates: &HashMap<&'a str, Vec<roxmltree::Node<'a, 'input>>>,
     node_refs: &HashMap<roxmltree::NodeId, ElementRefs>,
     stripped_nodes: &HashSet<roxmltree::NodeId>,
     warnings: &mut WarningSet,
@@ -1112,112 +1140,167 @@ fn check_resource_cycles<'a, 'input>(
         }
     }
 
-    let mut state: HashMap<roxmltree::NodeId, VisitState> = HashMap::new();
-    let mut broken_edges: HashSet<(roxmltree::NodeId, roxmltree::NodeId)> = HashSet::new();
+    let mut walk = ResourceWalk {
+        id_map,
+        link_id_map,
+        resource_map,
+        duplicates,
+        node_refs,
+        stripped_nodes,
+        state: HashMap::new(),
+        groups: HashMap::new(),
+        broken_edges: HashSet::new(),
+        warnings,
+    };
 
     for res in resources {
-        if state.contains_key(&res.id()) {
+        if walk.state.contains_key(&res.id()) {
             continue;
         }
-        dfs_resource(
-            res,
-            id_map,
-            link_id_map,
-            resource_map,
-            node_refs,
-            stripped_nodes,
-            &mut state,
-            &mut broken_edges,
-            warnings,
-        )?;
+        walk.dfs(res)?;
     }
+    let broken_edges = walk.broken_edges;
 
     Ok(broken_edges)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn dfs_resource<'a, 'input>(
-    node: roxmltree::Node<'a, 'input>,
-    id_map: &HashMap<&'a str, roxmltree::Node<'a, 'input>>,
-    link_id_map: &HashMap<&'a str, roxmltree::Node<'a, 'input>>,
-    resource_map: &HashMap<(&'a str, &'a str), roxmltree::Node<'a, 'input>>,
-    node_refs: &HashMap<roxmltree::NodeId, ElementRefs>,
-    stripped_nodes: &HashSet<roxmltree::NodeId>,
-    state: &mut HashMap<roxmltree::NodeId, VisitState>,
-    broken_edges: &mut HashSet<(roxmltree::NodeId, roxmltree::NodeId)>,
-    warnings: &mut WarningSet,
-) -> Result<usize, SvgError> {
-    rustyprint_dom::budget::check_deadline();
-    state.insert(node.id(), VisitState::InProgress);
-    let own = usize::from(resource_kind(node.tag_name().name()).is_some());
-    let mut max_below = 0usize;
+/// The depth-first walk over resource references behind [`check_resource_cycles`].
+struct ResourceWalk<'a, 'input, 'm> {
+    id_map: &'m HashMap<&'a str, roxmltree::Node<'a, 'input>>,
+    link_id_map: &'m HashMap<&'a str, roxmltree::Node<'a, 'input>>,
+    resource_map: &'m HashMap<(&'a str, &'a str), roxmltree::Node<'a, 'input>>,
+    duplicates: &'m HashMap<&'a str, Vec<roxmltree::Node<'a, 'input>>>,
+    node_refs: &'m HashMap<roxmltree::NodeId, ElementRefs>,
+    stripped_nodes: &'m HashSet<roxmltree::NodeId>,
+    state: HashMap<roxmltree::NodeId, VisitState>,
+    /// The deepest chain among the candidates of a duplicated `id`, per expected kind.
+    groups: HashMap<(&'a str, Option<&'static str>), VisitState>,
+    broken_edges: HashSet<(roxmltree::NodeId, roxmltree::NodeId)>,
+    warnings: &'m mut WarningSet,
+}
 
-    let edges = collect_resource_edges(
-        node,
-        id_map,
-        link_id_map,
-        resource_map,
-        node_refs,
-        stripped_nodes,
-    );
-    for (target_id, target_node) in edges {
-        match state.get(&target_node.id()).copied() {
-            Some(VisitState::InProgress) => {
-                if let Some(kind) = resource_kind(target_node.tag_name().name())
-                    .or_else(|| resource_kind(node.tag_name().name()))
-                {
-                    warnings.push(SvgWarning::CyclicReference {
-                        kind,
-                        id: target_id,
-                    });
+impl<'a, 'input> ResourceWalk<'a, 'input, '_> {
+    fn dfs(&mut self, node: roxmltree::Node<'a, 'input>) -> Result<usize, SvgError> {
+        rustyprint_dom::budget::check_deadline();
+        self.state.insert(node.id(), VisitState::InProgress);
+        let own = usize::from(resource_kind(node.tag_name().name()).is_some());
+        let mut max_below = 0usize;
+
+        let (edges, groups) = collect_resource_edges(
+            node,
+            self.id_map,
+            self.link_id_map,
+            self.resource_map,
+            self.duplicates,
+            self.node_refs,
+            self.stripped_nodes,
+        );
+        for (target_id, target_node) in edges {
+            match self.state.get(&target_node.id()).copied() {
+                Some(VisitState::InProgress) => {
+                    if let Some(kind) = resource_kind(target_node.tag_name().name())
+                        .or_else(|| resource_kind(node.tag_name().name()))
+                    {
+                        self.warnings.push(SvgWarning::CyclicReference {
+                            kind,
+                            id: target_id,
+                        });
+                    }
+                    self.broken_edges.insert((node.id(), target_node.id()));
                 }
-                broken_edges.insert((node.id(), target_node.id()));
+                Some(VisitState::Done(child_depth)) => {
+                    max_below = max_below.max(child_depth);
+                }
+                None => {
+                    let child_depth = self.dfs(target_node)?;
+                    max_below = max_below.max(child_depth);
+                }
             }
-            Some(VisitState::Done(child_depth)) => {
-                max_below = max_below.max(child_depth);
-            }
-            None => {
-                let child_depth = dfs_resource(
-                    target_node,
-                    id_map,
-                    link_id_map,
-                    resource_map,
-                    node_refs,
-                    stripped_nodes,
-                    state,
-                    broken_edges,
-                    warnings,
-                )?;
-                max_below = max_below.max(child_depth);
+            if own.saturating_add(max_below) > MAX_EFFECT_CHAIN_DEPTH {
+                return Err(over(SvgLimit::EffectDepth, MAX_EFFECT_CHAIN_DEPTH));
             }
         }
-        if own.saturating_add(max_below) > MAX_EFFECT_CHAIN_DEPTH {
-            return Err(over(SvgLimit::EffectDepth, MAX_EFFECT_CHAIN_DEPTH));
+        // A duplicated `id` counts as deep as its deepest candidate, whichever one usvg
+        // follows. Cycles are still found and broken on the edges above alone.
+        for (key, kind) in groups {
+            let depth = self.group_depth(key, kind)?;
+            max_below = max_below.max(depth);
+            if own.saturating_add(max_below) > MAX_EFFECT_CHAIN_DEPTH {
+                return Err(over(SvgLimit::EffectDepth, MAX_EFFECT_CHAIN_DEPTH));
+            }
         }
+
+        let total = own.saturating_add(max_below);
+        self.state.insert(node.id(), VisitState::Done(total));
+        Ok(total)
     }
 
-    let total = own.saturating_add(max_below);
-    state.insert(node.id(), VisitState::Done(total));
-    Ok(total)
+    /// The deepest chain starting at any element carrying `key` that a reference expecting
+    /// `kind` (any element for `None`) could reach. Each group is walked once; a group or
+    /// candidate already being walked counts as 0, as it closes a cycle.
+    fn group_depth(&mut self, key: &'a str, kind: Option<&'static str>) -> Result<usize, SvgError> {
+        match self.groups.get(&(key, kind)).copied() {
+            Some(VisitState::InProgress) => return Ok(0),
+            Some(VisitState::Done(depth)) => return Ok(depth),
+            None => {}
+        }
+        self.groups.insert((key, kind), VisitState::InProgress);
+        let candidates: &[roxmltree::Node<'a, 'input>] =
+            self.duplicates.get(key).map_or(&[], Vec::as_slice);
+        let mut best = 0usize;
+        for &candidate in candidates {
+            rustyprint_dom::budget::check_deadline();
+            let accepted = kind.is_none_or(|tag| {
+                candidate.tag_name().name() == tag
+                    && matches!(candidate.tag_name().namespace(), None | Some(SVG_NS))
+            });
+            if !accepted || self.stripped_nodes.contains(&candidate.id()) {
+                continue;
+            }
+            let depth = match self.state.get(&candidate.id()).copied() {
+                Some(VisitState::InProgress) => 0,
+                Some(VisitState::Done(depth)) => depth,
+                None => self.dfs(candidate)?,
+            };
+            best = best.max(depth);
+        }
+        self.groups.insert((key, kind), VisitState::Done(best));
+        Ok(best)
+    }
 }
 
 /// Collects direct outgoing resource/feImage targets of `root` (a resource definition or
 /// `<feImage>` target).
+///
+/// Also returns, for each referenced `id` that more than one element carries, that `id` and
+/// the kind expected, so the chain depth can follow every candidate.
+#[allow(clippy::type_complexity)]
 fn collect_resource_edges<'a, 'input>(
     root: roxmltree::Node<'a, 'input>,
     id_map: &HashMap<&'a str, roxmltree::Node<'a, 'input>>,
     link_id_map: &HashMap<&'a str, roxmltree::Node<'a, 'input>>,
     resource_map: &HashMap<(&'a str, &'a str), roxmltree::Node<'a, 'input>>,
+    duplicates: &HashMap<&'a str, Vec<roxmltree::Node<'a, 'input>>>,
     node_refs: &HashMap<roxmltree::NodeId, ElementRefs>,
     stripped_nodes: &HashSet<roxmltree::NodeId>,
-) -> Vec<(String, roxmltree::Node<'a, 'input>)> {
+) -> (
+    Vec<(String, roxmltree::Node<'a, 'input>)>,
+    Vec<(&'a str, Option<&'static str>)>,
+) {
     let mut out = Vec::new();
+    let mut groups: Vec<(&'a str, Option<&'static str>)> = Vec::new();
+    let mut seen_groups: HashSet<(&'a str, Option<&'static str>)> = HashSet::new();
     let tag = root.tag_name().name();
 
-    let mut push_target = |id: Option<&str>, expected_tag: Option<&str>| {
+    let mut push_target = |id: Option<&str>, expected_tag: Option<&'static str>| {
         let Some(id) = id else {
             return;
         };
+        if let Some((&key, _)) = duplicates.get_key_value(id)
+            && seen_groups.insert((key, expected_tag))
+        {
+            groups.push((key, expected_tag));
+        }
         let target = match expected_tag {
             Some(expected) => resource_map.get(&(id, expected)).copied(),
             None => link_id_map.get(id).or_else(|| id_map.get(id)).copied(),
@@ -1298,7 +1381,7 @@ fn collect_resource_edges<'a, 'input>(
         }
     }
 
-    out
+    (out, groups)
 }
 
 // ---------------------------------------------------------------------------
@@ -1772,6 +1855,7 @@ fn check_expanded_segments<'a, 'input>(
     id_map: &HashMap<&'a str, roxmltree::Node<'a, 'input>>,
     link_id_map: &HashMap<&'a str, roxmltree::Node<'a, 'input>>,
     resource_map: &HashMap<(&'a str, &'a str), roxmltree::Node<'a, 'input>>,
+    duplicates: &HashMap<&'a str, Vec<roxmltree::Node<'a, 'input>>>,
     node_refs: &'a HashMap<roxmltree::NodeId, ElementRefs>,
     has_resources: bool,
     stripped_nodes: &HashSet<roxmltree::NodeId>,
@@ -1817,6 +1901,7 @@ fn check_expanded_segments<'a, 'input>(
         id_map: &'m HashMap<&'a str, roxmltree::Node<'a, 'input>>,
         link_id_map: &'m HashMap<&'a str, roxmltree::Node<'a, 'input>>,
         resource_map: &'m HashMap<(&'a str, &'a str), roxmltree::Node<'a, 'input>>,
+        duplicates: &'m HashMap<&'a str, Vec<roxmltree::Node<'a, 'input>>>,
         node_refs: &'a HashMap<roxmltree::NodeId, ElementRefs>,
         has_resources: bool,
         relevant_rules: &'m [&'css simplecss::Rule<'css>],
@@ -1824,6 +1909,10 @@ fn check_expanded_segments<'a, 'input>(
         broken_edges: &'m HashSet<(roxmltree::NodeId, roxmltree::NodeId)>,
         limits: &'m SvgLimits,
         memo: HashMap<(roxmltree::NodeId, InheritedCosts), SegMetrics>,
+        /// The largest cost among the candidates of a duplicated `id`, per resource kind.
+        duplicate_memo: HashMap<(&'a str, CyclicRefKind), ResourceCost>,
+        /// The largest cost among the candidates of a duplicated `id` drawn by `<feImage>`.
+        image_memo: HashMap<&'a str, u64>,
         open: HashSet<roxmltree::NodeId>,
         steps: usize,
         /// A `context-fill` or `context-stroke` was met where its context is not followed.
@@ -1869,6 +1958,10 @@ fn check_expanded_segments<'a, 'input>(
         }
 
         /// The cost of the resource `url(#id)` names, of kind `expected_tag`.
+        ///
+        /// When more than one element carries `id`, the estimate does not try to follow
+        /// usvg's choice among them: it charges the costliest candidate of the expected kind,
+        /// wherever it is in the document.
         #[inline(never)]
         fn resource_segs(
             &mut self,
@@ -1876,17 +1969,66 @@ fn check_expanded_segments<'a, 'input>(
             id: &str,
             expected_tag: &str,
         ) -> Result<ResourceCost, SvgError> {
+            if let Some((&key, candidates)) = self.duplicates.get_key_value(id) {
+                let memo_key = resource_kind(expected_tag).map(|kind| (key, kind));
+                if let Some(cached) = memo_key.and_then(|k| self.duplicate_memo.get(&k)) {
+                    return Ok(*cached);
+                }
+                let mut best = ResourceCost::default();
+                let mut left_out = false;
+                for &candidate in candidates {
+                    self.step();
+                    if candidate.tag_name().name() != expected_tag
+                        || !matches!(candidate.tag_name().namespace(), None | Some(SVG_NS))
+                    {
+                        continue;
+                    }
+                    match self.candidate_cost(from, candidate)? {
+                        Some(cost) => best = best.max(cost),
+                        None => left_out = true,
+                    }
+                }
+                // A candidate left out for closing a cycle here may count elsewhere, so only a
+                // complete maximum is kept; a cached maximum can only be higher than a
+                // recomputed one.
+                if !left_out && let Some(k) = memo_key {
+                    self.duplicate_memo.insert(k, best);
+                }
+                return Ok(best);
+            }
             let Some(&target) = self.resource_map.get(&(id, expected_tag)) else {
                 return Ok(ResourceCost::default());
             };
             Ok(self.candidate_cost(from, target)?.unwrap_or_default())
         }
 
-        /// The cost of the element an `<feImage>` draws, under a context the estimate does
-        /// not follow.
+        /// The cost of the element an `<feImage>` draws. When more than one element carries
+        /// `id`, the costliest of them is charged.
         #[inline(never)]
         fn image_segs(&mut self, from: roxmltree::NodeId, id: &str) -> Result<u64, SvgError> {
             let context = InheritedCosts::in_context(ContextPaint::Unknown);
+            if let Some((&key, candidates)) = self.duplicates.get_key_value(id) {
+                if let Some(&cached) = self.image_memo.get(key) {
+                    return Ok(cached);
+                }
+                let mut best = 0u64;
+                let mut left_out = false;
+                for &candidate in candidates {
+                    self.step();
+                    if self.broken_edges.contains(&(from, candidate.id()))
+                        || self.open.contains(&candidate.id())
+                    {
+                        left_out = true;
+                        continue;
+                    }
+                    let tm = self.visit(candidate, &context, &ParentEffects::default(), false)?;
+                    best = best.max(tm.segments);
+                }
+                if !left_out {
+                    self.image_memo.insert(key, best);
+                }
+                return Ok(best);
+            }
             let Some(&target) = self.link_id_map.get(id).or_else(|| self.id_map.get(id)) else {
                 return Ok(0);
             };
@@ -2536,6 +2678,7 @@ fn check_expanded_segments<'a, 'input>(
         id_map,
         link_id_map,
         resource_map,
+        duplicates,
         node_refs,
         has_resources,
         relevant_rules: &relevant_rules,
@@ -2543,6 +2686,8 @@ fn check_expanded_segments<'a, 'input>(
         broken_edges,
         limits,
         memo: HashMap::new(),
+        duplicate_memo: HashMap::new(),
+        image_memo: HashMap::new(),
         open: HashSet::new(),
         steps: 0,
         context_unknown: false,
@@ -3772,6 +3917,57 @@ mod tests {
         }
     }
 
+    /// Like [`usvg_segments_with_patterns`], and also counts the content of clip paths and masks
+    /// once for each element they apply to, and the element each `<feImage>` draws.
+    fn usvg_segments_with_effects(svg: &str) -> u64 {
+        fn paint(paint: Option<&usvg::Paint>) -> u64 {
+            match paint {
+                Some(usvg::Paint::Pattern(pattern)) => count(pattern.root()),
+                Some(
+                    usvg::Paint::Color(_)
+                    | usvg::Paint::LinearGradient(_)
+                    | usvg::Paint::RadialGradient(_),
+                )
+                | None => 0,
+            }
+        }
+        fn clip(clip_path: Option<&usvg::ClipPath>) -> u64 {
+            clip_path.map_or(0, |c| count(c.root()).saturating_add(clip(c.clip_path())))
+        }
+        fn mask(m: Option<&usvg::Mask>) -> u64 {
+            m.map_or(0, |m| count(m.root()).saturating_add(mask(m.mask())))
+        }
+        fn effects(group: &usvg::Group) -> u64 {
+            let images: u64 = group
+                .filters()
+                .iter()
+                .flat_map(|f| f.primitives())
+                .map(|p| match p.kind() {
+                    usvg::filter::Kind::Image(image) => count(image.root()),
+                    _ => 0,
+                })
+                .sum();
+            clip(group.clip_path())
+                .saturating_add(mask(group.mask()))
+                .saturating_add(images)
+        }
+        fn count(group: &usvg::Group) -> u64 {
+            group
+                .children()
+                .iter()
+                .map(|child| match child {
+                    usvg::Node::Group(g) => count(g).saturating_add(effects(g)),
+                    usvg::Node::Path(p) => (p.data().segments().count() as u64)
+                        .saturating_add(paint(p.fill().map(usvg::Fill::paint)))
+                        .saturating_add(paint(p.stroke().map(usvg::Stroke::paint))),
+                    usvg::Node::Image(_) | usvg::Node::Text(_) => 0,
+                })
+                .sum()
+        }
+        let tree = usvg::Tree::from_str(svg, &usvg::Options::default()).unwrap();
+        count(tree.root())
+    }
+
     /// The two badge drawings from review: a target shape painted `context-fill` or
     /// `context-stroke`, with a pattern on each `<use>`.
     #[test]
@@ -4118,5 +4314,244 @@ mod tests {
                 usvg_segments_with_patterns(&patterned)
             ),
         }
+    }
+
+    /// The reviewed `<feImage>` case: a later element of a kind usvg does not convert reuses the
+    /// target's `id`. usvg still draws the original target, so its charge must stay.
+    #[test]
+    fn fe_image_target_id_reused_by_later_unknown_element_is_still_charged() {
+        let big = "L1 1".repeat(20);
+        let svg_with = |extra: &str| {
+            format!(
+                "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='100'>\
+                   <defs>\
+                     <path id='big' d='M0 0{big}' fill='none' stroke='blue'/>\
+                     <filter id='f'><feImage href='#big'/></filter>\
+                     {extra}\
+                   </defs>\
+                   {}\
+                 </svg>",
+                "<rect filter='url(#f)' width='10' height='10'/>".repeat(10)
+            )
+        };
+        let control = svg_with("");
+        let reused = svg_with("<metadata id='big'/>");
+        let control_actual = usvg_segments_with_effects(&control);
+        assert!(
+            control_actual >= 21,
+            "usvg draws the image target ({control_actual})"
+        );
+        assert_eq!(usvg_segments_with_effects(&reused), control_actual);
+        for (label, svg) in [("control", &control), ("reused id", &reused)] {
+            let est = estimated_segments(svg);
+            let actual = usvg_segments_with_effects(svg);
+            assert!(
+                est >= actual,
+                "{label}: estimate {est} < usvg actual {actual}"
+            );
+        }
+        assert!(estimated_segments(&reused) >= estimated_segments(&control));
+    }
+
+    /// For every kind of `id` lookup, two elements share an `id` and differ in cost, in both
+    /// orders, both reachable or the later one inside an element usvg does not convert. The
+    /// estimate is never below usvg's count.
+    #[test]
+    fn duplicate_ids_of_every_lookup_never_undercount_usvg() {
+        fn path(n: usize) -> String {
+            format!("M0 0{}", " L1 1".repeat(n))
+        }
+        // (kind, definition of a candidate with the given id and segment count, users)
+        let def = |kind: &str, id: &str, n: usize| -> String {
+            let d = path(n);
+            match kind {
+                "use" => format!("<g id='{id}'><path d='{d}' fill='none' stroke='blue'/></g>"),
+                "pattern" => format!(
+                    "<pattern id='{id}' width='10' height='10' patternUnits='userSpaceOnUse'>\
+                       <path d='{d}' fill='none' stroke='red'/></pattern>"
+                ),
+                "marker" => format!(
+                    "<marker id='{id}' markerWidth='4' markerHeight='4'>\
+                       <path d='{d}' fill='none' stroke='red'/></marker>"
+                ),
+                "filter" => format!("<filter id='{id}'><feImage href='#src{n}'/></filter>"),
+                "clipPath" => format!("<clipPath id='{id}'><path d='{d}'/></clipPath>"),
+                "mask" => format!("<mask id='{id}'><path d='{d}' fill='white'/></mask>"),
+                "feImage" => format!("<path id='{id}' d='{d}' fill='none' stroke='blue'/>"),
+                _ => panic!("unknown kind {kind}"),
+            }
+        };
+        let users = |kind: &str| -> String {
+            let one = match kind {
+                "use" => "<use href='#r'/>".to_owned(),
+                "pattern" => "<rect width='20' height='20' fill='url(#r)'/>".to_owned(),
+                "marker" => "<path d='M0 5 H40' stroke='blue' marker-end='url(#r)'/>".to_owned(),
+                "filter" => "<rect width='20' height='20' filter='url(#r)'/>".to_owned(),
+                "clipPath" => "<rect width='20' height='20' clip-path='url(#r)'/>".to_owned(),
+                "mask" => "<rect width='20' height='20' mask='url(#r)'/>".to_owned(),
+                "feImage" => "<rect width='20' height='20' filter='url(#fi)'/>".to_owned(),
+                _ => panic!("unknown kind {kind}"),
+            };
+            // Enough users that the definitions' own geometry cannot cover a missed charge.
+            one.repeat(10)
+        };
+        let svg = |kind: &str, first: usize, second: usize, later_hidden: bool, rename: bool| {
+            let later_id = if rename { "r2" } else { "r" };
+            let later = def(kind, later_id, second);
+            let later = if later_hidden {
+                format!("<unknownwrap>{later}</unknownwrap>")
+            } else {
+                later
+            };
+            format!(
+                "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='100'>\
+                   <defs>\
+                     <path id='src2' d='{}' fill='none' stroke='blue'/>\
+                     <path id='src30' d='{}' fill='none' stroke='blue'/>\
+                     {}{}{later}\
+                   </defs>\
+                   {}\
+                 </svg>",
+                path(2),
+                path(30),
+                if kind == "feImage" {
+                    "<filter id='fi'><feImage href='#r'/></filter>"
+                } else {
+                    ""
+                },
+                def(kind, "r", first),
+                users(kind)
+            )
+        };
+        let mut failures = Vec::new();
+        for kind in [
+            "use", "pattern", "marker", "filter", "clipPath", "mask", "feImage",
+        ] {
+            for (first, second) in [(2, 30), (30, 2)] {
+                for later_hidden in [false, true] {
+                    let doc = svg(kind, first, second, later_hidden, false);
+                    let est = estimated_segments(&doc);
+                    let actual = usvg_segments_with_effects(&doc);
+                    let label = format!(
+                        "{kind}: {first} then {second} segments{}",
+                        if later_hidden {
+                            ", later one hidden"
+                        } else {
+                            ""
+                        }
+                    );
+                    if est < actual {
+                        failures.push(format!("{label}: estimate {est} < usvg actual {actual}"));
+                    }
+                    if kind == "use" {
+                        // `<use>` lookup is exact: usvg and the estimate both take the first
+                        // element with the `id`, so renaming the later one changes neither.
+                        let renamed = svg(kind, first, second, later_hidden, true);
+                        if usvg_segments_with_effects(&renamed) != actual {
+                            failures.push(format!("{label}: usvg does not take the first"));
+                        }
+                        if estimated_segments(&renamed) != est {
+                            failures.push(format!("{label}: estimate does not take the first"));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "{} duplicate-id cases failed:\n{}",
+            failures.len(),
+            failures.join("\n")
+        );
+    }
+
+    /// A document whose ids are unique is estimated exactly as before duplicate ids were
+    /// charged at their costliest candidate.
+    #[test]
+    fn unique_ids_estimate_unchanged() {
+        let svg = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='100'>\
+               <defs>\
+                 <path id='src' d='M0 0{l}' fill='none' stroke='blue'/>\
+                 <g id='u'><path d='M0 0{l}' fill='none' stroke='blue'/></g>\
+                 <pattern id='p' width='10' height='10' patternUnits='userSpaceOnUse'>\
+                   <path d='M0 0{l}' fill='none' stroke='red'/></pattern>\
+                 <marker id='m' markerWidth='4' markerHeight='4'>\
+                   <path d='M0 0{l}' fill='none' stroke='red'/></marker>\
+                 <filter id='f'><feImage href='#src'/></filter>\
+                 <clipPath id='c'><path d='M0 0{l}'/></clipPath>\
+                 <mask id='k'><path d='M0 0{l}' fill='white'/></mask>\
+               </defs>\
+               <use href='#u'/><use href='#u'/>\
+               <rect width='20' height='20' fill='url(#p)' filter='url(#f)'/>\
+               <path d='M0 5 H40 V50' stroke='url(#p)' marker-mid='url(#m)' marker-end='url(#m)'/>\
+               <rect width='20' height='20' clip-path='url(#c)' mask='url(#k)'/>\
+             </svg>",
+            l = " L1 1".repeat(7)
+        );
+        assert_eq!(estimated_segments(&svg), UNIQUE_IDS_ESTIMATE);
+    }
+
+    /// The estimate of [`unique_ids_estimate_unchanged`]'s document before this change.
+    const UNIQUE_IDS_ESTIMATE: u64 = 159;
+
+    /// The linked effect chain depth takes the deepest chain among elements sharing an `id`:
+    /// usvg may follow either one.
+    #[test]
+    fn effect_chain_depth_follows_every_candidate_of_a_duplicate_id() {
+        let chain = |from: usize, to: usize| -> String {
+            (from..to)
+                .map(|i| {
+                    format!(
+                        "<mask id='m{i}' mask='url(#m{})'><rect width='1' height='1' \
+                         fill='white'/></mask>",
+                        i + 1
+                    )
+                })
+                .collect()
+        };
+        let end = "<rect width='1' height='1' fill='white'/>";
+        let svg_with = |defs: &str| {
+            format!(
+                "<svg xmlns='http://www.w3.org/2000/svg' width='10' height='10'>\
+                   <defs>{defs}</defs><rect width='5' height='5' mask='url(#m0)'/>\
+                 </svg>"
+            )
+        };
+        let refused = |svg: &str| {
+            let xml = roxmltree::Document::parse(svg).unwrap();
+            let bounds = segments::Bounds::of(&xml);
+            matches!(
+                check(&xml, &bounds, &SvgLimits::default()),
+                Err(SvgError::LimitExceeded {
+                    limit: SvgLimit::EffectDepth,
+                    ..
+                })
+            )
+        };
+        let long = format!("{}<mask id='m12'>{end}</mask>", chain(0, 12));
+        assert!(
+            refused(&svg_with(&long)),
+            "control: a 13-mask chain is refused"
+        );
+        let short = format!("{}<mask id='m3'>{end}</mask>", chain(0, 3));
+        assert!(
+            !refused(&svg_with(&short)),
+            "control: a 4-mask chain is accepted"
+        );
+        // `m5` continues the chain, and a later `m5` inside an element usvg does not convert
+        // ends it: usvg follows the first.
+        let later_short = format!(
+            "{}<unknownwrap><mask id='m5'>{end}</mask></unknownwrap>",
+            long
+        );
+        assert!(refused(&svg_with(&later_short)), "later short candidate");
+        // The reverse: a short `m5` first, inside an element usvg does not convert, and the
+        // long chain after it.
+        let earlier_short = format!("<unknownwrap><mask id='m5'>{end}</mask></unknownwrap>{long}");
+        assert!(
+            refused(&svg_with(&earlier_short)),
+            "earlier short candidate"
+        );
     }
 }
