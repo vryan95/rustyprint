@@ -7,6 +7,7 @@ mod background;
 mod border_image;
 pub mod boxes;
 mod color_glyphs;
+pub mod data_url;
 pub mod display;
 mod effects;
 mod filter;
