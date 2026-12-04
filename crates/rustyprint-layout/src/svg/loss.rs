@@ -933,7 +933,7 @@ fn same_length(a: &str, b: &str) -> bool {
     };
     match (svgtypes::Length::from_str(a), svgtypes::Length::from_str(b)) {
         (Ok(a), Ok(b)) => px(a) == px(b),
-        (Ok(_) | Err(_), _) => false,
+        (Ok(_) | Err(_), Ok(_) | Err(_)) => false,
     }
 }
 
