@@ -67,7 +67,7 @@ fn colors(pdf: &[u8]) -> Vec<[u8; 3]> {
                     .and_then(|c| c.as_name())
                     .is_ok_and(|c| c == b"DeviceRGB");
                 if rgb {
-                    colors.extend(content.chunks_exact(3).map(|p| [p[0], p[1], p[2]]));
+                    colors.extend(content.as_chunks::<3>().0.iter().copied());
                 }
             }
             _ => {}
