@@ -1,0 +1,171 @@
+//! The CLI with `--fail-on-warnings` fails a document whose SVG leaves something out, with the
+//! warnings exit code, and renders one that leaves nothing out.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+
+const OK: i32 = 0;
+const WARNINGS: i32 = 5;
+
+fn dir(test: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "rustyprint-cli-svg-loss-{}-{test}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn run(args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_rustyprint"))
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap()
+}
+
+fn svg(body: &str) -> String {
+    format!(
+        "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='20'>\
+         <rect width='10' height='10' fill='#1F4E9C'/>{body}</svg>"
+    )
+}
+
+/// Renders `svg` as a file in an `<img>` and inline with `--fail-on-warnings`, and returns
+/// each exit code and standard error.
+fn strict(dir: &Path, name: &str, svg: &str) -> [(i32, String); 2] {
+    fs::write(dir.join(format!("{name}.svg")), svg).unwrap();
+    let file = dir.join(format!("{name}-file.html"));
+    fs::write(&file, format!("<img src='{name}.svg'><p>after</p>")).unwrap();
+    let inline = dir.join(format!("{name}-inline.html"));
+    fs::write(&inline, format!("{svg}<p>after</p>")).unwrap();
+    [file, inline].map(|html| {
+        let pdf = html.with_extension("pdf");
+        let out = run(&[
+            html.to_str().unwrap(),
+            "-o",
+            pdf.to_str().unwrap(),
+            "--fail-on-warnings",
+        ]);
+        (
+            out.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    })
+}
+
+#[test]
+fn each_class_of_loss_fails_a_strict_render() {
+    let d = dir("classes");
+    let cases = [
+        (
+            "animation",
+            "<rect x='20' width='5' height='5'><animate attributeName='x' to='30' dur='1s'/></rect>",
+            "animation in an SVG was ignored",
+        ),
+        (
+            "hidden",
+            "<g visibility='hidden'><set attributeName='visibility' to='visible' begin='1s'/><rect x='20' width='5' height='5'/></g>",
+            "hidden unless animated",
+        ),
+        (
+            "unknown",
+            "<blob/>",
+            "an SVG element this engine does not draw",
+        ),
+        (
+            "fonts",
+            "<defs><font><glyph unicode='a'/></font></defs>",
+            "SVG font",
+        ),
+        (
+            "reference",
+            "<rect x='20' width='5' height='5' fill='url(#none-such)'/>",
+            "a reference in an SVG leads nowhere",
+        ),
+        (
+            "value",
+            "<rect x='20' width='10vw' height='5'/>",
+            "a value in an SVG could not be read",
+        ),
+        (
+            "filter-input",
+            "<filter id='f'><feOffset in='BackgroundImage'/></filter><rect x='20' width='5' height='5' filter='url(#f)'/>",
+            "filter in an SVG takes an input that is not drawn",
+        ),
+        (
+            "foreign-object",
+            "<foreignObject width='5' height='5'><p xmlns='http://www.w3.org/1999/xhtml'>x</p></foreignObject>",
+            "`<foreignObject>`",
+        ),
+    ];
+    for (name, body, class) in cases {
+        for (how, (code, stderr)) in ["file", "inline"].iter().zip(strict(&d, name, &svg(body))) {
+            assert_eq!(code, WARNINGS, "{name} ({how}): {stderr}");
+            assert_eq!(stderr.matches(class).count(), 1, "{name} ({how}): {stderr}");
+        }
+    }
+    // Only an SVG file has its own style sheet.
+    for (name, body, class) in [
+        (
+            "font-face",
+            "<style>@font-face { font-family: A; src: local(A) }</style>",
+            "`@font-face` rule in an SVG was ignored",
+        ),
+        (
+            "keyframes",
+            "<style>@keyframes a { to { opacity: 0 } }</style>",
+            "animation in an SVG was ignored",
+        ),
+    ] {
+        let [(code, stderr), _] = strict(&d, name, &svg(body));
+        assert_eq!(code, WARNINGS, "{name}: {stderr}");
+        assert_eq!(stderr.matches(class).count(), 1, "{name}: {stderr}");
+    }
+    let _ = fs::remove_dir_all(&d);
+}
+
+#[test]
+fn what_is_not_meant_to_be_drawn_passes_a_strict_render() {
+    let d = dir("clean");
+    let cases = [
+        (
+            "metadata",
+            "<title>t</title><desc>d</desc><metadata><x xmlns='http://example.invalid/x'/></metadata>",
+        ),
+        (
+            "hidden",
+            "<g display='none'><blob/></g><rect visibility='hidden' width='5' height='5'/>",
+        ),
+        (
+            "attributes",
+            "<rect role='img' aria-label='a' tabindex='0' class='c' id='i' data-x='1' x='20' width='5' height='5'/>",
+        ),
+        (
+            "link",
+            "<a href='#i'><rect id='i' x='20' width='5' height='5'/></a>",
+        ),
+        (
+            "defs",
+            "<defs><linearGradient id='unused'/><clipPath id='c'><rect width='1' height='1'/></clipPath></defs>",
+        ),
+        (
+            "editor",
+            "<x:layer xmlns:x='http://example.invalid/editor' x:name='a'><x:guide/></x:layer>",
+        ),
+        (
+            "hidden-no-animation",
+            "<g visibility='hidden'><rect x='20' width='5' height='5'/></g>",
+        ),
+    ];
+    for (name, body) in cases {
+        for (how, (code, stderr)) in ["file", "inline"].iter().zip(strict(&d, name, &svg(body))) {
+            assert_eq!(code, OK, "{name} ({how}): {stderr}");
+        }
+    }
+    let _ = fs::remove_dir_all(&d);
+}

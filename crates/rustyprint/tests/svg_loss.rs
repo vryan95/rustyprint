@@ -1,0 +1,487 @@
+//! No silent loss (B1): what an SVG holds that is not drawn gives one warning for each class
+//! of feature, naming the image, however often the feature occurs, whether the SVG is a file,
+//! a `data:` URI or an inline `<svg>` element. What is not meant to be drawn gives none.
+//!
+//! Run with `cargo test -p rustyprint --test svg_loss`.
+
+use rustyprint::{Output, RenderOptions, render};
+
+/// A box drawn after the SVG, proving the rest of the page still renders.
+const MARK: &str = "<div style='width:10px;height:10px;background:#123456'></div>";
+const MARK_COLOR: [u8; 3] = [0x12, 0x34, 0x56];
+/// A rectangle every test SVG draws, proving the rest of the SVG is drawn.
+const SAFE: &str = "<rect width='10' height='10' fill='#1F4E9C'/>";
+const SAFE_COLOR: [u8; 3] = [0x1F, 0x4E, 0x9C];
+
+fn base64(bytes: &[u8]) -> String {
+    const DIGITS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let n =
+            chunk.iter().fold(0u32, |n, &byte| n << 8 | u32::from(byte)) << (8 * (3 - chunk.len()));
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(DIGITS[(n >> (18 - 6 * i) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+/// Every RGB colour set for filling in the page content and the forms it draws, and the
+/// colours of the pixels of every image.
+fn colors(pdf: &[u8]) -> Vec<[u8; 3]> {
+    let doc = lopdf::Document::load_mem(pdf).expect("valid PDF");
+    let mut colors = Vec::new();
+    let read = |content: &[u8], colors: &mut Vec<[u8; 3]>| {
+        let Ok(content) = lopdf::content::Content::decode(content) else {
+            return;
+        };
+        for op in content.operations {
+            if op.operator == "rg" && op.operands.len() == 3 {
+                let channel =
+                    |i: usize| (op.operands[i].as_float().unwrap_or(-1.0) * 255.0).round() as u8;
+                colors.push([channel(0), channel(1), channel(2)]);
+            }
+        }
+    };
+    for page in doc.get_pages().values() {
+        read(&doc.get_page_content(*page), &mut colors);
+    }
+    for object in doc.objects.values() {
+        let Ok(stream) = object.as_stream() else {
+            continue;
+        };
+        let subtype = stream.dict.get(b"Subtype").and_then(|s| s.as_name()).ok();
+        let content = stream
+            .decompressed_content()
+            .unwrap_or_else(|_| stream.content.clone());
+        match subtype {
+            Some(b"Form") => read(&content, &mut colors),
+            Some(b"Image") => {
+                let rgb = stream
+                    .dict
+                    .get(b"ColorSpace")
+                    .and_then(|c| c.as_name())
+                    .is_ok_and(|c| c == b"DeviceRGB");
+                if rgb {
+                    colors.extend(content.chunks_exact(3).map(|p| [p[0], p[1], p[2]]));
+                }
+            }
+            _ => {}
+        }
+    }
+    colors
+}
+
+fn near(colors: &[[u8; 3]], target: [u8; 3]) -> bool {
+    colors
+        .iter()
+        .any(|c| c.iter().zip(target).all(|(a, b)| a.abs_diff(b) <= 3))
+}
+
+/// The SVG `svg` rendered as a file in an `<img>`, as a `data:` URI in an `<img>` and as an
+/// inline `<svg>` element, each followed by the marker, with how each names the image.
+fn three_ways(svg: &str) -> Vec<(&'static str, String, Output)> {
+    let mut options = RenderOptions::default();
+    options
+        .assets
+        .files
+        .insert("loss.svg".into(), svg.as_bytes().to_vec());
+    let file = render(&format!("<img src='loss.svg'>{MARK}"), &options).expect("renders");
+    let data = format!("data:image/svg+xml;base64,{}", base64(svg.as_bytes()));
+    let uri = render(
+        &format!("<img src='{data}'>{MARK}"),
+        &RenderOptions::default(),
+    )
+    .expect("renders");
+    let inline = render(&format!("{svg}{MARK}"), &RenderOptions::default()).expect("renders");
+    vec![
+        ("file", "`loss.svg`".to_owned(), file),
+        ("data", "`data:image/svg+xml;base64,…`".to_owned(), uri),
+        ("inline", "an `<svg>` element".to_owned(), inline),
+    ]
+}
+
+fn svg(body: &str) -> String {
+    format!(
+        "<svg xmlns='http://www.w3.org/2000/svg' xmlns:xlink='http://www.w3.org/1999/xlink' \
+         width='40' height='20'>{SAFE}{body}</svg>"
+    )
+}
+
+/// Checks that `svg`, which has a feature twice, gives exactly one warning holding `class`,
+/// that it names the image, and that the rest of the SVG and the page is drawn, for each way
+/// in `ways`.
+fn one_warning(svg: &str, class: &str, ways: &[&str]) {
+    for (how, name, out) in three_ways(svg) {
+        if !ways.contains(&how) {
+            continue;
+        }
+        let found: Vec<&String> = out.warnings.iter().filter(|w| w.contains(class)).collect();
+        assert_eq!(
+            found.len(),
+            1,
+            "{how}: one `{class}` warning in {:?}",
+            out.warnings
+        );
+        assert!(
+            found[0].contains(&name),
+            "{how}: {:?} does not name {name}",
+            found[0]
+        );
+        let colors = colors(&out.pdf);
+        assert!(
+            near(&colors, SAFE_COLOR),
+            "{how}: the rest of the SVG is not drawn"
+        );
+        assert!(
+            near(&colors, MARK_COLOR),
+            "{how}: the page after the SVG is not drawn"
+        );
+    }
+}
+
+/// Checks that `svg` renders with no warning at all, each way in.
+fn no_warning(svg: &str) {
+    for (how, _, out) in three_ways(svg) {
+        assert!(out.warnings.is_empty(), "{how}: {:?}", out.warnings);
+        let colors = colors(&out.pdf);
+        assert!(near(&colors, SAFE_COLOR), "{how}: the SVG is not drawn");
+        assert!(near(&colors, MARK_COLOR), "{how}");
+    }
+}
+
+const ALL: &[&str] = &["file", "data", "inline"];
+
+// ---------------------------------------------------------------------------
+// One warning per class
+// ---------------------------------------------------------------------------
+
+const ANIMATION: &str = "animation in an SVG was ignored";
+const HIDDEN: &str = "hidden unless animated";
+
+#[test]
+fn smil_animation_of_a_visible_element_gives_the_first_warning_only() {
+    let body = "<rect x='12' width='8' height='8' fill='#2E8B57'>\
+                  <animate attributeName='x' from='12' to='30' dur='2s'/></rect>\
+                <set href='#c' attributeName='fill' to='red' begin='1s'/>\
+                <circle id='c' cx='30' cy='10' r='4' fill='#2E8B57'>\
+                  <animateTransform attributeName='transform' type='rotate' from='0' to='90' dur='1s'/>\
+                  <animateMotion path='M0 0 L5 5' dur='1s'/></circle>";
+    one_warning(&svg(body), ANIMATION, ALL);
+    for (how, _, out) in three_ways(&svg(body)) {
+        assert!(
+            !out.warnings.iter().any(|w| w.contains(HIDDEN)),
+            "{how}: {:?}",
+            out.warnings
+        );
+        // The file's own values are drawn.
+        assert!(near(&colors(&out.pdf), [0x2E, 0x8B, 0x57]), "{how}");
+    }
+}
+
+#[test]
+fn every_smil_animation_element_is_named_as_animation() {
+    for element in [
+        "<animate attributeName='x' to='5' dur='1s'/>",
+        "<set attributeName='x' to='5'/>",
+        "<animateTransform attributeName='transform' type='scale' to='2' dur='1s'/>",
+        "<animateMotion path='M0 0 L5 5' dur='1s'/>",
+        "<animateColor attributeName='fill' to='red' dur='1s'/>",
+        "<discard begin='1s'/>",
+    ] {
+        let body = format!("<rect x='20' width='5' height='5'>{element}</rect>{element}");
+        one_warning(&svg(&body), ANIMATION, ALL);
+    }
+}
+
+#[test]
+fn a_figure_hidden_unless_animated_gives_both_warnings() {
+    for hidden in [
+        "visibility='hidden'><set attributeName='visibility' to='visible' begin='1s'/>",
+        "style='display:none'><set attributeName='display' to='inline' begin='1s'/>",
+        "opacity='0'><animate attributeName='opacity' from='0' to='1' dur='1s' fill='freeze'/>",
+    ] {
+        let body = format!(
+            "<g {hidden}<rect x='20' width='10' height='10' fill='#AA2222'/></g>\
+             <g id='later' visibility='hidden'><rect x='30' width='5' height='5'/></g>\
+             <set href='#later' attributeName='visibility' to='visible' begin='2s'/>"
+        );
+        let svg = svg(&body);
+        one_warning(&svg, HIDDEN, ALL);
+        one_warning(&svg, ANIMATION, ALL);
+    }
+}
+
+#[test]
+fn a_hidden_element_without_animation_gives_no_warning() {
+    no_warning(&svg(
+        "<g visibility='hidden'><rect x='20' width='10' height='10'/></g>\
+         <rect x='30' width='5' height='5' style='display:none'/>\
+         <rect x='30' width='5' height='5' opacity='0'/>",
+    ));
+}
+
+#[test]
+fn css_keyframes_and_animations_give_the_first_warning_only() {
+    for style in [
+        "@keyframes spin { from { opacity: 0 } to { opacity: 1 } }",
+        ".spin { animation: spin 1s infinite }",
+        "rect { transition: fill 1s }",
+    ] {
+        let body = format!(
+            "<style>{style}</style><style>{style}</style>\
+             <rect class='spin' x='20' width='10' height='10' fill='#2222AA'/>"
+        );
+        one_warning(&svg(&body), ANIMATION, &["file", "data"]);
+        for (how, _, out) in three_ways(&svg(&body)) {
+            assert!(!out.warnings.iter().any(|w| w.contains(HIDDEN)), "{how}");
+        }
+    }
+    // An animation in a `style` attribute.
+    one_warning(
+        &svg(
+            "<rect x='20' width='5' height='5' style='animation: spin 1s'/>\
+              <rect x='30' width='5' height='5' style='animation-name: spin'/>",
+        ),
+        ANIMATION,
+        ALL,
+    );
+}
+
+#[test]
+fn an_unknown_svg_element_is_named() {
+    let body = "<blob/><wobble><rect x='20' width='10' height='10' fill='#AA2222'/></wobble>";
+    one_warning(&svg(body), "an SVG element this engine does not draw", ALL);
+}
+
+#[test]
+fn svg_fonts_are_named() {
+    let body = "<defs><font id='f' horiz-adv-x='500'><font-face font-family='Shapes'/>\
+                <glyph unicode='a' d='M0 0 L500 0 L250 500 Z'/><missing-glyph d='M0 0'/></font>\
+                <font-face font-family='Other'><font-face-src><font-face-name name='x'/>\
+                </font-face-src></font-face></defs>\
+                <text x='20' y='15' font-family='Shapes'>a</text>";
+    one_warning(&svg(body), "SVG font", ALL);
+}
+
+#[test]
+fn font_face_rules_in_the_svg_are_named() {
+    let body = "<style>@font-face { font-family: A; src: url(data:font/ttf;base64,AAAA) }</style>\
+                <style>@font-face { font-family: B; src: local(B) }</style>\
+                <text x='20' y='15' font-family='A'>x</text>";
+    one_warning(
+        &svg(body),
+        "`@font-face` rule in an SVG was ignored",
+        &["file", "data"],
+    );
+}
+
+#[test]
+fn references_that_lead_nowhere_are_named() {
+    let body = "<rect x='20' width='5' height='5' fill='url(#none-such)'/>\
+                <rect x='25' width='5' height='5' stroke='url(#none-such-either)'/>\
+                <use href='#missing'/><use xlink:href='#missing-too'/>\
+                <rect x='30' width='5' height='5' clip-path='url(#nothing)'/>\
+                <rect x='30' width='5' height='5' mask='url(#nothing)'/>\
+                <rect x='30' width='5' height='5' filter='url(#nothing)'/>\
+                <path d='M30 15 L35 15' stroke='black' marker-end='url(#nothing)'/>\
+                <rect x='35' width='5' height='5' fill='url(#safe)'/>";
+    one_warning(&svg(body), "a reference in an SVG leads nowhere", ALL);
+    // Each kind alone is enough.
+    for each in [
+        "<rect x='20' width='5' height='5' fill='url(#none-such)'/>",
+        "<rect x='20' width='5' height='5' style='stroke: url(#none-such)'/>",
+        "<use href='#missing'/>",
+        "<rect x='30' width='5' height='5' clip-path='url(#nothing)'/>",
+        "<rect x='30' width='5' height='5' mask='url(#nothing)'/>",
+        "<rect x='30' width='5' height='5' filter='url(#nothing)'/>",
+        "<path d='M30 15 L35 15' stroke='black' marker-start='url(#nothing)'/>",
+        "<text><textPath href='#nothing'>x</textPath></text>",
+        // A paint server named where a clip path is wanted.
+        "<linearGradient id='g'/><rect x='30' width='5' height='5' clip-path='url(#g)'/>",
+    ] {
+        one_warning(&svg(each), "a reference in an SVG leads nowhere", ALL);
+    }
+}
+
+#[test]
+fn references_the_svg_library_cannot_read_are_named() {
+    let filter = "<filter id='f'><feOffset dx='1'/></filter>";
+    for each in [
+        format!("{filter}<rect x='20' width='5' height='5' filter=\"url('#f')\"/>"),
+        format!(
+            "{filter}<rect x='20' width='5' height='5' filter='url(#f) /* soft */ blur(1px)'/>"
+        ),
+        "<linearGradient id='p'><stop stop-color='red'/></linearGradient>\
+         <rect x='20' width='5' height='5' fill='url(#p) bogus'/>"
+            .to_owned(),
+        "<rect id='r' x='20' width='5' height='5'/>\
+         <use xmlns:svg='http://www.w3.org/2000/svg' svg:href='#r' x='5'/>"
+            .to_owned(),
+    ] {
+        one_warning(
+            &svg(&each),
+            "a reference in an SVG leads nowhere",
+            &["file", "data"],
+        );
+    }
+}
+
+#[test]
+fn values_the_svg_library_cannot_read_are_named() {
+    for each in [
+        "<rect x='20' width='10vw' height='5' fill='#AA2222'/><circle cx='30' cy='5' r='1rem'/>",
+        "<rect x='20' width='5' height='5' fill='oklch(0.6 0.2 30)'/>\
+         <rect x='30' width='5' height='5' fill='none' stroke='lab(50% 40 30)'/>",
+        "<rect x='20' width='5' height='5' filter='blur(1px) bogus(2)'/>",
+    ] {
+        one_warning(
+            &svg(each),
+            "a value in an SVG could not be read",
+            &["file", "data"],
+        );
+    }
+}
+
+#[test]
+fn filter_inputs_that_are_not_drawn_are_named() {
+    let body = "<filter id='f'><feOffset in='BackgroundImage' dx='1'/>\
+                <feBlend in='SourceGraphic' in2='FillPaint'/></filter>\
+                <rect x='20' width='10' height='10' fill='#AA2222' filter='url(#f)'/>\
+                <filter id='g'><feFlood flood-color='red'/><feComposite in2='StrokePaint'/></filter>\
+                <rect x='30' width='5' height='5' filter='url(#g)'/>";
+    one_warning(
+        &svg(body),
+        "filter in an SVG takes an input that is not drawn",
+        ALL,
+    );
+}
+
+#[test]
+fn embedded_images_in_a_format_that_is_not_drawn_are_named() {
+    let mut bmp = Vec::new();
+    image::RgbImage::from_pixel(2, 2, image::Rgb([200, 30, 30]))
+        .write_to(&mut std::io::Cursor::new(&mut bmp), image::ImageFormat::Bmp)
+        .expect("BMP encodes");
+    let href = format!("data:image/bmp;base64,{}", base64(&bmp));
+    let body = format!(
+        "<image x='20' width='5' height='5' href='{href}'/>\
+         <image x='30' width='5' height='5' href='{href}'/>"
+    );
+    one_warning(
+        &svg(&body),
+        "an image in an SVG is in a format that is not drawn",
+        ALL,
+    );
+}
+
+// ---------------------------------------------------------------------------
+// What gives no warning
+// ---------------------------------------------------------------------------
+
+#[test]
+fn typical_editor_output_gives_no_warning() {
+    let svg = "<?xml version='1.0' encoding='UTF-8' standalone='no'?>\
+        <svg xmlns='http://www.w3.org/2000/svg' xmlns:xlink='http://www.w3.org/1999/xlink' \
+             xmlns:dc='http://purl.org/dc/elements/1.1/' \
+             xmlns:rdf='http://www.w3.org/1999/02/22-rdf-syntax-ns#' \
+             xmlns:ed='http://example.invalid/editor' \
+             width='40' height='20' version='1.1' id='svg1' ed:version='1.0' ed:docname='drawing.svg'>\
+          <title id='title1'>A drawing</title>\
+          <desc>Made in an editor</desc>\
+          <metadata><rdf:RDF><rdf:Description><dc:title>A drawing</dc:title></rdf:Description></rdf:RDF></metadata>\
+          <ed:namedview id='view1' ed:zoom='2' ed:current-layer='layer1'><ed:grid/></ed:namedview>\
+          <defs id='defs1'>\
+            <linearGradient id='unused'><stop offset='0' stop-color='red'/></linearGradient>\
+            <clipPath id='unused-clip'><rect width='1' height='1'/></clipPath>\
+            <pattern id='unused-pattern' width='2' height='2'><rect width='1' height='1' fill='url(#none-such)'/></pattern>\
+            <ed:path-effect id='effect1' ed:type='spiro'/>\
+          </defs>\
+          <g ed:label='Layer 1' ed:groupmode='layer' id='layer1' role='group' aria-label='layer'>\
+            <rect width='10' height='10' fill='#1F4E9C' id='rect1' ed:rx='0' data-name='box' tabindex='0' class='box'/>\
+            <a href='#rect1'><rect x='12' width='5' height='5' fill='#1F4E9C'/></a>\
+          </g>\
+        </svg>";
+    no_warning(svg);
+}
+
+#[test]
+fn hidden_content_and_non_rendering_attributes_give_no_warning() {
+    no_warning(&svg(
+        "<g display='none'><blob/><rect fill='url(#none-such)'/></g>\
+         <rect visibility='hidden' x='20' width='5' height='5'/>\
+         <rect role='img' aria-hidden='true' tabindex='-1' data-x='1' x='30' width='5' height='5'/>\
+         <switch><rect x='20' width='5' height='5'/><circle requiredExtensions='x' r='2'/></switch>",
+    ));
+}
+
+#[test]
+fn scripts_and_handlers_still_warn_as_before() {
+    for (how, _, out) in three_ways(&svg(
+        "<script>alert(1)</script><script>alert(2)</script><rect x='20' width='5' height='5' onclick='x()'/>",
+    )) {
+        assert_eq!(
+            out.warnings
+                .iter()
+                .filter(|w| w.contains("`<script>` element"))
+                .count(),
+            1,
+            "{how}: {:?}",
+            out.warnings
+        );
+        assert!(out.warnings.iter().any(|w| w.contains("onclick")), "{how}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Never painted
+// ---------------------------------------------------------------------------
+
+#[test]
+fn an_svg_never_painted_gives_no_feature_warning_and_one_painted_does() {
+    let lossy = svg("<blob/>");
+    for shapes in [true, false] {
+        // A filter makes it be drawn to pixels.
+        let lossy = if shapes {
+            lossy.clone()
+        } else {
+            lossy.replace(
+                "<blob/>",
+                "<blob/><filter id='f'><feGaussianBlur stdDeviation='1'/></filter>\
+                 <rect x='20' width='5' height='5' filter='url(#f)'/>",
+            )
+        };
+        let mut options = RenderOptions::default();
+        options
+            .assets
+            .files
+            .insert("loss.svg".into(), lossy.as_bytes().to_vec());
+        for (html, painted) in [
+            (
+                format!("<div style='visibility:hidden'><img src='loss.svg'></div>{MARK}"),
+                false,
+            ),
+            (
+                format!("<div style='visibility:hidden'>{lossy}</div>{MARK}"),
+                false,
+            ),
+            (format!("<img src='loss.svg'>{MARK}"), true),
+            (format!("{lossy}{MARK}"), true),
+        ] {
+            let out = render(&html, &options).expect("renders");
+            let warned = out
+                .warnings
+                .iter()
+                .any(|w| w.contains("an SVG element this engine does not draw"));
+            assert_eq!(
+                warned, painted,
+                "shapes {shapes}, {html}: {:?}",
+                out.warnings
+            );
+        }
+    }
+}
