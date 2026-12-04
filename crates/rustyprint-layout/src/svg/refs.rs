@@ -8451,4 +8451,52 @@ mod tests {
             failures.join("\n")
         );
     }
+
+    /// A `style` in a foreign namespace is the one usvg splits when it is the first `style` by
+    /// local name, and its `fill` replaces the presentation attribute's. Here it closes a cycle
+    /// between two patterns that the attribute alone leaves open, so the cycle pass itself must
+    /// record its reference and decline the document.
+    #[test]
+    fn a_foreign_inline_style_supplies_the_cycle_pass_reference() {
+        let svg = format!(
+            "{NS_ROOT}><defs>\
+               <pattern id='a' width='1' height='1'>\
+                 <rect id='r' width='5' height='5' fill='url(#missing)' x:style='fill: url(#b)'/>\
+               </pattern>\
+               <pattern id='b' width='1' height='1'>\
+                 <rect width='5' height='5' fill='url(#a)'/>\
+               </pattern>\
+             </defs><rect width='15' height='15' fill='url(#a)'/></svg>"
+        );
+        let xml = roxmltree::Document::parse(&svg).unwrap();
+        let mut warnings = WarningSet::default();
+        let pass1 = scan_pass1(&xml, &mut warnings);
+        let rect = xml
+            .descendants()
+            .find(|n| n.attribute("id") == Some("r"))
+            .unwrap();
+        let fill = pass1
+            .node_refs
+            .get(&rect.id())
+            .and_then(|refs| refs.fill.as_deref());
+        assert_eq!(fill, Some("b"));
+        let result = check_resource_cycles(
+            &xml,
+            &pass1.id_map,
+            &pass1.link_id_map,
+            &pass1.resource_map,
+            &pass1.duplicates,
+            &pass1.node_refs,
+            &pass1.stripped_nodes,
+            pass1.has_resources,
+            &mut warnings,
+        );
+        assert!(
+            result
+                .as_ref()
+                .is_err_and(|e| e.to_string().contains("cycle")),
+            "{:?}",
+            result.err().map(|e| e.to_string())
+        );
+    }
 }
