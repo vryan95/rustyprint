@@ -844,3 +844,38 @@ fn one_svg_at_two_urls_is_named_by_the_url_that_is_painted() {
     assert_eq!(found.len(), 1, "{:?}", out.warnings);
     assert!(found[0].contains("`first.svg`"), "{:?}", found[0]);
 }
+
+const STYLE_RULE: &str = "a style rule in an SVG was not applied";
+
+#[test]
+fn style_rules_in_at_rules_that_apply_in_print_are_named() {
+    let status = "<rect class='s' x='20' width='5' height='5' fill='#AA2222'/>";
+    for sheet in [
+        "@media print { .s { fill: blue } } @media all { .s { stroke: blue } }",
+        "@supports (fill: blue) { .s { fill: blue } }",
+        // A condition the engine cannot tell may hold.
+        "@supports (unknown-test) { .s { fill: blue } }",
+        "@media (min-width: 1px) { .s { fill: blue } }",
+        "@layer base { .s { fill: blue } }",
+    ] {
+        one_warning(
+            &svg(&format!("<style>{sheet}</style>{status}")),
+            STYLE_RULE,
+            ALL,
+        );
+    }
+    // Never in a static print rendering, or with no effect on one.
+    no_warning(&svg(&format!(
+        "<style>\
+         @media screen {{ .s {{ fill: blue }} }}\
+         @media (prefers-color-scheme: dark) {{ .s {{ fill: blue }} }}\
+         @media (hover: hover) {{ .s {{ fill: blue }} }}\
+         @media not print {{ .s {{ fill: blue }} }}\
+         @supports (fill: no-such-colour) {{ .s {{ fill: blue }} }}\
+         @supports not (fill: blue) {{ .s {{ fill: blue }} }}\
+         @supports selector(:no-such-class) {{ .s {{ fill: blue }} }}\
+         @media print {{ .s:hover, .s:focus {{ fill: blue }} .s:visited {{ fill: blue }} }}\
+         @media print {{ .s {{ cursor: pointer; pointer-events: none }} }}\
+         </style>{status}"
+    )));
+}

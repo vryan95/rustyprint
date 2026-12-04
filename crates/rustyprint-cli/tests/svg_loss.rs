@@ -174,3 +174,17 @@ fn what_is_not_meant_to_be_drawn_passes_a_strict_render() {
     }
     let _ = fs::remove_dir_all(&d);
 }
+
+#[test]
+fn a_style_rule_for_print_that_is_not_applied_fails_a_strict_render() {
+    let d = dir("style-rule");
+    let svg = svg("<style>@media print { .s { fill: blue } }</style>\
+         <rect class='s' x='20' width='5' height='5' fill='red'/>");
+    for (code, stderr) in strict(&d, "print", &svg) {
+        assert_eq!(code, WARNINGS, "{stderr}");
+        assert!(
+            stderr.contains("a style rule in an SVG was not applied"),
+            "{stderr}"
+        );
+    }
+}
