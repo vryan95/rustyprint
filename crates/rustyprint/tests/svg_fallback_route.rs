@@ -1152,12 +1152,12 @@ fn crop_excludes_offscreen_filter_pattern_warning_names_actual_limit_and_aliases
     );
     assert_eq!(emb_crop.svg_fallbacks.count, 1);
 
-    // 5. Overflowing isolated `<g opacity="0.5">` whose `5w x 5h` layer exceeds 64M intermediate
+    // 5. Overflowing isolated `<g opacity="0.5">` whose `5w x 5h` layer exceeds 320M intermediate
     //    pixels is refused before rendering.
-    let huge_layer = "<svg xmlns='http://www.w3.org/2000/svg' width='500' height='500'>\
+    let huge_layer = "<svg xmlns='http://www.w3.org/2000/svg' width='1000' height='1000'>\
         <defs><linearGradient id='hl'><stop offset='0' stop-color='#D02020'/>\
         <stop offset='1' stop-color='#2040D0'/></linearGradient></defs>\
-        <g opacity='0.5'><rect x='-2000' y='-2000' width='5000' height='5000' fill='url(#hl)'/></g></svg>";
+        <g opacity='0.5'><rect x='-4000' y='-4000' width='10000' height='10000' fill='url(#hl)'/></g></svg>";
     let layer_out = render(&format!("{huge_layer}{MARK}"), &RenderOptions::default()).unwrap();
     assert_eq!(layer_out.warnings.len(), 1, "{:?}", layer_out.warnings);
     assert!(

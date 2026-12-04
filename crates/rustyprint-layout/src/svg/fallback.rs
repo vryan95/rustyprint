@@ -99,17 +99,21 @@ pub(crate) const MAX_CONVOLVE_ENTRIES: u32 = 81;
 pub(crate) const MAX_TURBULENCE_OCTAVES: u32 = 10;
 /// Maximum pixel area of a single `<pattern>` tile pixmap (4096 × 4096 = 64 MiB RGBA).
 pub(crate) const MAX_PATTERN_TILE_PIXELS: u64 = 16_777_216;
-/// Maximum pixel area of a single `<filter>` region pixmap (4096 × 4096 = 64 MiB RGBA).
-pub(crate) const MAX_FILTER_REGION_PIXELS: u64 = 16_777_216;
+/// Maximum pixel area of a single `<filter>` region pixmap (36 MP, e.g. 6000 × 6000; accommodates
+/// the default 120% filter region on a full-bleed 4096 × 4096 fallback with margin).
+pub(crate) const MAX_FILTER_REGION_PIXELS: u64 = 36_000_000;
 /// Maximum ratio of a filter region's scaled area to the output fallback's pixel area.
 pub(crate) const MAX_FILTER_REGION_MULTIPLIER: u64 = 16;
 /// Floor for the relative filter region allowance so small icons with drop shadows still fit.
 pub(crate) const MIN_FILTER_REGION_ALLOWANCE: u64 = 262_144;
 /// Maximum estimated peak live intermediate RGBA pixels during a single `resvg::render` call
-/// (64 MP = 256 MiB RGBA).
-pub(crate) const MAX_INTERMEDIATE_PIXELS: u64 = 64_000_000;
-/// Maximum estimated filter pixel operations during a single `resvg::render` call.
-pub(crate) const MAX_FILTER_OPS: u64 = 64_000_000;
+/// (320 MP; accommodates a multi-primitive composite on a 4096 × 4096 fallback while refusing
+/// unbounded layer/mask/filter buffer stacks).
+pub(crate) const MAX_INTERMEDIATE_PIXELS: u64 = 320_000_000;
+/// Maximum estimated filter pixel operations during a single `resvg::render` call
+/// (calibrated against release render timings across representative page-size and 4096 × 4096
+/// filters at ~200–300 M ops/s).
+pub(crate) const MAX_FILTER_OPS: u64 = 2_500_000_000;
 
 /// Units of a `#xywh=` spatial media fragment (Media Fragments URI 1.0 § 4.2.2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -714,7 +718,7 @@ impl TreeInspector {
         self.peak_intermediate = self.peak_intermediate.max(self.live_intermediate);
         if self.peak_intermediate > MAX_INTERMEDIATE_PIXELS {
             return Err(SvgWarning::FilterLimitExceeded {
-                reason: "intermediate rendering buffers exceed the limit of 64000000 pixels",
+                reason: "intermediate rendering buffers exceed the limit of 320000000 pixels",
             });
         }
         Ok(())
@@ -728,7 +732,7 @@ impl TreeInspector {
         self.filter_ops = self.filter_ops.saturating_add(ops);
         if self.filter_ops > MAX_FILTER_OPS {
             return Err(SvgWarning::FilterLimitExceeded {
-                reason: "filter work exceeds the limit of 64000000 operations",
+                reason: "filter work exceeds the limit of 2500000000 operations",
             });
         }
         Ok(())
@@ -1107,7 +1111,7 @@ impl TreeInspector {
                             reason: "blur radius exceeds the limit of 256 pixels",
                         });
                     }
-                    self.charge_ops(region_pixels.saturating_mul(12))?;
+                    self.charge_ops(region_pixels.saturating_mul(14))?;
                 }
                 usvg::filter::Kind::Morphology(fe) => {
                     check_input(fe.input(), &mut self.warnings);
@@ -1124,7 +1128,10 @@ impl TreeInspector {
                     }
                     let kx = (rx.ceil() as u64).saturating_mul(2).saturating_add(1);
                     let ky = (ry.ceil() as u64).saturating_mul(2).saturating_add(1);
-                    self.charge_ops(region_pixels.saturating_mul(kx).saturating_mul(ky))?;
+                    // Each morphology tap is a simple channel min/max (~4× cheaper per tap than
+                    // a general pixel-op unit calibrated against box blur).
+                    let weight = kx.saturating_mul(ky).saturating_add(3) / 4;
+                    self.charge_ops(region_pixels.saturating_mul(weight.max(1)))?;
                 }
                 usvg::filter::Kind::ConvolveMatrix(fe) => {
                     check_input(fe.input(), &mut self.warnings);
@@ -1150,7 +1157,7 @@ impl TreeInspector {
                     }
                     self.charge_ops(
                         region_pixels
-                            .saturating_mul(4)
+                            .saturating_mul(8)
                             .saturating_mul(u64::from(fe.num_octaves().max(1))),
                     )?;
                 }
@@ -1213,11 +1220,11 @@ impl TreeInspector {
                 }
                 usvg::filter::Kind::DiffuseLighting(fe) => {
                     check_input(fe.input(), &mut self.warnings);
-                    self.charge_ops(region_pixels.saturating_mul(8))?;
+                    self.charge_ops(region_pixels.saturating_mul(6))?;
                 }
                 usvg::filter::Kind::SpecularLighting(fe) => {
                     check_input(fe.input(), &mut self.warnings);
-                    self.charge_ops(region_pixels.saturating_mul(8))?;
+                    self.charge_ops(region_pixels.saturating_mul(6))?;
                 }
                 usvg::filter::Kind::Flood(_) => {
                     self.charge_ops(region_pixels)?;
