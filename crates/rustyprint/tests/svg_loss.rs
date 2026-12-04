@@ -950,7 +950,7 @@ fn style_rules_in_print_media_queries_on_a_size_are_named() {
     // Whether a query on a size holds cannot be told here, at whatever size it is.
     for query in [
         "print and (min-width: 100px) and (max-width: 200px)",
-        "(100px <= width <= 200px)",
+        "(100px &lt;= width &lt;= 200px)",
         "(orientation: landscape)",
         "all and (max-aspect-ratio: 1/1) and (min-height: 300px)",
         "not all and (min-resolution: 2dppx)",
