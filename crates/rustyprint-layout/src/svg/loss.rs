@@ -14,7 +14,9 @@ use std::rc::Rc;
 use std::str::FromStr;
 
 use resvg::usvg::roxmltree::{self, Node, NodeId};
-use rustyprint_css::svg_urls::{CssText, SvgValueKind, css_reads, features, scan_value};
+use rustyprint_css::svg_urls::{
+    CssText, SvgValueKind, css_reads, features, scan_value, skips_rule_for_print,
+};
 
 use super::error::SvgWarning;
 use super::refs::{self, MatchResult};
@@ -368,6 +370,11 @@ impl<'s, 'a, 'input> Scan<'s, 'a, 'input> {
             }
             if found.at_rules.iter().any(|rule| rule == "font-face") {
                 self.warn(SvgWarning::FontFaceIgnored);
+            }
+            // The SVG library's CSS reader skips every at-rule (`simplecss`,
+            // `consume_at_rule`), and the style rules inside it.
+            if !found.at_rules.is_empty() && skips_rule_for_print(text) {
+                self.warn(SvgWarning::StyleRuleIgnored);
             }
         }
     }
