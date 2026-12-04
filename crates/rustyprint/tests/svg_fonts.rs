@@ -26,6 +26,7 @@ const SIMPLE_WOFF: &[u8] =
 const SIMPLE_WOFF2: &[u8] =
     include_bytes!("../../../tests/fixtures/css-at-rules/assets/simple.woff2");
 const NARROW_TTF: &[u8] = include_bytes!("../../../tests/fixtures/css-at-rules/assets/narrow.ttf");
+const VAR_TTF: &[u8] = include_bytes!("../../../tests/fixtures/css-at-rules/assets/var.ttf");
 
 /// A box drawn after the SVG, proving the rest of the page still renders.
 const MARK: &str = "<div style='width:10px;height:10px;background:#123456'></div>";
@@ -2150,5 +2151,93 @@ fn valid_compressed_fonts_exceeding_decoded_size_ceiling_are_ignored() {
                 "{label} ({how}): page marker missing"
             );
         }
+    }
+}
+
+/// Builds a copy of `VAR_TTF` with glyph 0 (`.notdef`) `endPtsOfContours[0]` set to `5000`,
+/// which passes plain TrueType subsetting (verbatim simple-glyph copy) and fails when the
+/// variation subsetter decodes glyph outlines.
+fn var_ttf_corrupt_notdef_contour() -> Vec<u8> {
+    let mut ttf = VAR_TTF.to_vec();
+    let (_, glyf_off) = find_sfnt_table(&ttf, b"glyf");
+    ttf[glyf_off + 10..glyf_off + 12].copy_from_slice(&5000u16.to_be_bytes());
+    ttf
+}
+
+#[test]
+fn variable_font_with_corrupt_glyf_contour_is_ignored_with_warning_and_fallback() {
+    let mut opts = RenderOptions::default();
+    opts.limits.timeout = Some(Duration::from_secs(5));
+
+    // Unmodified variable font draws cleanly at a non-default weight in all three embed forms.
+    let valid_uri = format!("data:font/ttf;base64,{}", base64(VAR_TTF));
+    let valid_doc = format!(
+        "<svg xmlns='http://www.w3.org/2000/svg' width='80' height='40' viewBox='0 0 80 40'>\
+         {SAFE}\
+         <style>@font-face {{ font-family: 'VarOk'; src: url('{valid_uri}'); }}</style>\
+         <text x='15' y='25' font-family='VarOk' font-weight='700' font-size='18'>A</text>\
+         </svg>"
+    );
+    for (how, _, out) in three_ways_with(&valid_doc, &opts) {
+        assert!(
+            out.warnings.is_empty(),
+            "valid var.ttf ({how}) warnings: {:?}",
+            out.warnings
+        );
+        let fonts = embedded_fonts(&out.pdf);
+        assert!(
+            fonts.iter().any(|f| f.contains("TestVar-Regular")),
+            "valid var.ttf ({how}) should embed TestVar-Regular: {fonts:?}"
+        );
+    }
+
+    // Corrupt `.notdef` contour in `VAR_TTF` must be refused at load time with one warning
+    // naming the image and fall back to bundled fonts instead of failing PDF writing.
+    let corrupt_uri = format!(
+        "data:font/ttf;base64,{}",
+        base64(&var_ttf_corrupt_notdef_contour())
+    );
+    let corrupt_doc = format!(
+        "<svg xmlns='http://www.w3.org/2000/svg' width='80' height='40' viewBox='0 0 80 40'>\
+         {SAFE}\
+         <style>@font-face {{ font-family: 'VarBad'; src: url('{corrupt_uri}'); }}</style>\
+         <text x='15' y='25' font-family='VarBad' font-size='18'>A</text>\
+         </svg>"
+    );
+    for (how, name, out) in three_ways_with(&corrupt_doc, &opts) {
+        let ff: Vec<&String> = out
+            .warnings
+            .iter()
+            .filter(|w| w.contains("`@font-face` rule in an SVG was ignored"))
+            .collect();
+        assert_eq!(
+            ff.len(),
+            1,
+            "corrupt var.ttf ({how}): expected 1 FontFaceIgnored warning in {:?}",
+            out.warnings
+        );
+        assert!(
+            ff[0].contains(&name),
+            "corrupt var.ttf ({how}): {:?} does not name {name}",
+            ff[0]
+        );
+        let drawn = colors(&out.pdf);
+        assert!(
+            near(&drawn, SAFE_COLOR),
+            "corrupt var.ttf ({how}): safe rect not drawn"
+        );
+        assert!(
+            near(&drawn, MARK_COLOR),
+            "corrupt var.ttf ({how}): page marker not drawn"
+        );
+        let fonts = embedded_fonts(&out.pdf);
+        assert!(
+            fonts.iter().any(|f| f.contains("Noto")),
+            "corrupt var.ttf ({how}): expected fallback Noto font: {fonts:?}"
+        );
+        assert!(
+            !fonts.iter().any(|f| f.contains("TestVar")),
+            "corrupt var.ttf ({how}): damaged variable font must not be embedded: {fonts:?}"
+        );
     }
 }
