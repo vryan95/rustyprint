@@ -292,9 +292,190 @@ fn scan_tokens(
     }
 }
 
+/// What CSS text is: a style sheet, a declaration list (a `style` attribute) or the value of
+/// one property (a presentation attribute).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CssText {
+    Sheet,
+    Declarations,
+    Value,
+}
+
+/// What a style sheet, declaration list or value holds that an SVG renderer reads, found with
+/// the standard CSS tokenizer.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct CssFeatures {
+    /// The name of each at-rule, lowercased, in order: `keyframes`, `font-face` and so on.
+    pub at_rules: Vec<String>,
+    /// The name of each property declared, lowercased, in order.
+    pub properties: Vec<String>,
+    /// The byte range of each `rebeccapurple` keyword in a property value, as written.
+    pub rebeccapurple: Vec<std::ops::Range<usize>>,
+}
+
+/// Reads `css`, which is `kind` of CSS text, for its at-rules, its properties and the
+/// `rebeccapurple` keywords in its values.
+pub fn features(css: &str, kind: CssText) -> CssFeatures {
+    let mut parser = Parser::new(css);
+    let mut out = CssFeatures::default();
+    let mut steps = 0usize;
+    read_features(&mut parser, kind, 0, &mut steps, &mut out);
+    out
+}
+
+fn read_features(
+    parser: &mut Parser<'_>,
+    kind: CssText,
+    depth: usize,
+    steps: &mut usize,
+    out: &mut CssFeatures,
+) {
+    if depth > MAX_BLOCK_DEPTH {
+        return;
+    }
+    // In a declaration list, whether the property name has been read and its value is next.
+    let mut in_value = kind == CssText::Value;
+    let mut expect_property = kind == CssText::Declarations;
+    // In a style sheet, the at-rule whose prelude is being read.
+    let mut at_rule: Option<String> = None;
+    loop {
+        parser.skip_whitespace();
+        let start = parser.position().byte_index();
+        let Ok(token) = parser.next() else {
+            break;
+        };
+        *steps = steps.saturating_add(1);
+        if (*steps).is_multiple_of(4096) {
+            rustyprint_dom::budget::check_deadline();
+        }
+        match token {
+            Token::AtKeyword(name) if kind == CssText::Sheet => {
+                let name = name.to_ascii_lowercase();
+                out.at_rules.push(name.clone());
+                at_rule = Some(name);
+            }
+            Token::Semicolon => {
+                at_rule = None;
+                in_value = kind == CssText::Value;
+                expect_property = kind == CssText::Declarations;
+            }
+            Token::Colon if kind == CssText::Declarations && !in_value => {
+                in_value = true;
+                expect_property = false;
+            }
+            Token::Ident(name) if expect_property => {
+                out.properties.push(name.to_ascii_lowercase());
+                expect_property = false;
+            }
+            Token::Ident(name) if in_value && name.eq_ignore_ascii_case("rebeccapurple") => {
+                let end = parser.position().byte_index();
+                out.rebeccapurple.push(start..end);
+            }
+            Token::Function(_) if in_value => {
+                let _ = parser.parse_nested_block(|nested| {
+                    read_features(nested, CssText::Value, depth + 1, steps, out);
+                    Ok::<(), cssparser::ParseError<()>>(())
+                });
+            }
+            Token::CurlyBracketBlock if kind == CssText::Sheet => {
+                // Rules hold rules in the at-rules that group them, and declarations
+                // anywhere else, as in a style rule, `@font-face` or `@page`.
+                let inner = match at_rule.take().as_deref() {
+                    Some(
+                        "media" | "supports" | "layer" | "container" | "document" | "scope"
+                        | "keyframes" | "-webkit-keyframes" | "-moz-keyframes",
+                    ) => CssText::Sheet,
+                    Some(_) | None => CssText::Declarations,
+                };
+                let _ = parser.parse_nested_block(|nested| {
+                    read_features(nested, inner, depth + 1, steps, out);
+                    Ok::<(), cssparser::ParseError<()>>(())
+                });
+            }
+            // Anything else in a style sheet is part of a selector or a prelude, and a block in
+            // a declaration list or value holds nothing an SVG renderer reads.
+            Token::AtKeyword(_)
+            | Token::Colon
+            | Token::Ident(_)
+            | Token::Function(_)
+            | Token::CurlyBracketBlock
+            | Token::QuotedString(_)
+            | Token::UnquotedUrl(_)
+            | Token::Hash(_)
+            | Token::IDHash(_)
+            | Token::Delim(_)
+            | Token::Number { .. }
+            | Token::Percentage { .. }
+            | Token::Dimension { .. }
+            | Token::WhiteSpace(_)
+            | Token::Comment(_)
+            | Token::Comma
+            | Token::IncludeMatch
+            | Token::DashMatch
+            | Token::PrefixMatch
+            | Token::SuffixMatch
+            | Token::SubstringMatch
+            | Token::CDO
+            | Token::CDC
+            | Token::ParenthesisBlock
+            | Token::SquareBracketBlock
+            | Token::BadUrl(_)
+            | Token::BadString(_)
+            | Token::CloseParenthesis
+            | Token::CloseSquareBracket
+            | Token::CloseCurlyBracket => {}
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn features_name_at_rules_properties_and_rebeccapurple_keywords() {
+        let css = ".rebeccapurple { fill: RebeccaPurple; stroke: url(#p) rebeccapurple }\
+                   @keyframes spin { from { opacity: 0 } }\
+                   @media print { rect { color: rgb(1 2 3); animation: spin 1s } }\
+                   @font-face { font-family: x; src: local(y) }\
+                   [fill=rebeccapurple] { stop-color: 'rebeccapurple' }";
+        let found = features(css, CssText::Sheet);
+        assert_eq!(found.at_rules, ["keyframes", "media", "font-face"]);
+        assert_eq!(
+            found.properties,
+            [
+                "fill",
+                "stroke",
+                "opacity",
+                "color",
+                "animation",
+                "font-family",
+                "src",
+                "stop-color"
+            ]
+        );
+        let written: Vec<&str> = found
+            .rebeccapurple
+            .iter()
+            .map(|r| &css[r.clone()])
+            .collect();
+        assert_eq!(written, ["RebeccaPurple", "rebeccapurple"]);
+
+        let style = "fill:rebeccapurple;/* rebeccapurple */stroke : rebeccapurple";
+        let found = features(style, CssText::Declarations);
+        assert_eq!(found.properties, ["fill", "stroke"]);
+        assert_eq!(found.rebeccapurple, [5..18, 47..60]);
+        assert!(
+            found
+                .rebeccapurple
+                .iter()
+                .all(|r| &style[r.clone()] == "rebeccapurple")
+        );
+
+        let found = features(" url(#g) rebeccapurple ", CssText::Value);
+        assert_eq!(found.rebeccapurple, [9..22]);
+        assert!(features("rebeccapurple", CssText::Value).rebeccapurple == [0..13]);
+    }
 
     #[test]
     fn scans_imports_font_faces_and_urls_including_bad_urls() {
