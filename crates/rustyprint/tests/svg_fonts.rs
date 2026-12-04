@@ -1343,6 +1343,13 @@ fn compressed_font_bombs_truncated_fonts_and_malformed_ttc_are_bounded() {
             SIMPLE_WOFF2[..SIMPLE_WOFF2.len() / 2].to_vec(),
         ),
         ("malicious-ttc-64-faces", malicious_ttc(64)),
+        ("woff1-4096-tables", woff1_many_tables(4096)),
+        ("ttf-corrupt-loca", ttf_corrupt_loca_out_of_bounds()),
+        (
+            "woff2-capacity-hint-bypass",
+            woff2_small_total_sfnt_huge_orig_length(),
+        ),
+        ("woff2-ttc-flavor", woff2_with_ttc_flavor()),
     ];
 
     let mut opts = RenderOptions::default();
@@ -1394,6 +1401,353 @@ fn compressed_font_bombs_truncated_fonts_and_malformed_ttc_are_bounded() {
             started.elapsed() < Duration::from_secs(5),
             "{label} took too long: {:?}",
             started.elapsed()
+        );
+    }
+}
+
+/// Crafts a WOFF1 container declaring `num_tables` zero-length tables (e.g. 4096, which
+/// overflows `u16` in `wuff::write_table_directory_header` if not capped up front).
+fn woff1_many_tables(num_tables: u16) -> Vec<u8> {
+    let dir_end = 44u32 + u32::from(num_tables) * 20;
+    let total_sfnt = 12u32 + u32::from(num_tables) * 16;
+    let mut out = Vec::with_capacity(dir_end as usize);
+    out.extend_from_slice(b"wOFF");
+    out.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+    out.extend_from_slice(&dir_end.to_be_bytes());
+    out.extend_from_slice(&num_tables.to_be_bytes());
+    out.extend_from_slice(&0u16.to_be_bytes());
+    out.extend_from_slice(&total_sfnt.to_be_bytes());
+    out.extend_from_slice(&1u16.to_be_bytes());
+    out.extend_from_slice(&0u16.to_be_bytes());
+    out.extend_from_slice(&[0u8; 20]);
+    for i in 0..num_tables {
+        out.extend_from_slice(&[b'x', b'0', ((i >> 8) as u8) | 0x40, (i as u8) | 0x40]);
+        out.extend_from_slice(&dir_end.to_be_bytes());
+        out.extend_from_slice(&0u32.to_be_bytes());
+        out.extend_from_slice(&0u32.to_be_bytes());
+        out.extend_from_slice(&0u32.to_be_bytes());
+    }
+    out
+}
+
+/// Mutates `SIMPLE_TTF`'s `loca` table so glyph 1 points past the end of `glyf` while
+/// leaving the outer SFNT table directory intact.
+fn ttf_corrupt_loca_out_of_bounds() -> Vec<u8> {
+    let mut ttf = SIMPLE_TTF.to_vec();
+    let num_tables = u16::from_be_bytes([ttf[4], ttf[5]]) as usize;
+    let mut loca_off = None;
+    for i in 0..num_tables {
+        let entry = 12 + i * 16;
+        if &ttf[entry..entry + 4] == b"loca" {
+            loca_off = Some(u32::from_be_bytes([
+                ttf[entry + 8],
+                ttf[entry + 9],
+                ttf[entry + 10],
+                ttf[entry + 11],
+            ]) as usize);
+            break;
+        }
+    }
+    let off = loca_off.expect("simple.ttf has loca");
+    // Corrupt glyph 1's short loca entry to point far past glyf.len().
+    ttf[off + 2..off + 4].copy_from_slice(&0x7FFFu16.to_be_bytes());
+    ttf
+}
+
+/// Crafts a WOFF2 container whose `totalSfntSize` is artificially tiny (< `uncompressed_size`)
+/// while a table's `origLength` claims 64 MiB (testing the `capacity_hint` fallback guard).
+fn woff2_small_total_sfnt_huge_orig_length() -> Vec<u8> {
+    fn push_u128(out: &mut Vec<u8>, mut val: u32) {
+        let mut bytes = vec![(val & 0x7f) as u8];
+        val >>= 7;
+        while val > 0 {
+            bytes.push(((val & 0x7f) as u8) | 0x80);
+            val >>= 7;
+        }
+        bytes.reverse();
+        out.extend_from_slice(&bytes);
+    }
+    // Table 0: transformed `glyf` (flag 10 = glyf, bits 6..7 = 00 -> transformed):
+    // origLength = 64 MiB, transformLength = 100 bytes.
+    let mut dir = Vec::new();
+    dir.push(10);
+    push_u128(&mut dir, 64 * 1024 * 1024);
+    push_u128(&mut dir, 100);
+    let comp_len: u32 = 16;
+    let total_len = ((48 + dir.len() + comp_len as usize) + 3) & !3;
+    let mut out = Vec::with_capacity(total_len);
+    out.extend_from_slice(b"wOF2");
+    out.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+    out.extend_from_slice(&(total_len as u32).to_be_bytes());
+    out.extend_from_slice(&1u16.to_be_bytes());
+    out.extend_from_slice(&0u16.to_be_bytes());
+    out.extend_from_slice(&10u32.to_be_bytes()); // totalSfntSize < uncompressed_size (100)
+    out.extend_from_slice(&comp_len.to_be_bytes());
+    out.extend_from_slice(&1u16.to_be_bytes());
+    out.extend_from_slice(&0u16.to_be_bytes());
+    out.extend_from_slice(&[0u8; 20]);
+    out.extend_from_slice(&dir);
+    out.resize(total_len, 0);
+    out
+}
+
+/// Crafts a WOFF2 container with `flavor = ttcf`.
+fn woff2_with_ttc_flavor() -> Vec<u8> {
+    let mut out = SIMPLE_WOFF2.to_vec();
+    out[4..8].copy_from_slice(b"ttcf");
+    out
+}
+
+#[test]
+fn nested_image_svg_honours_own_data_font_and_blocks_outer_leak() {
+    let simple = format!("data:font/ttf;base64,{}", base64(SIMPLE_TTF));
+    let narrow = format!("data:font/ttf;base64,{}", base64(NARROW_TTF));
+
+    // (a) Nested `<image href="data:image/svg+xml,...">` declares its own data: @font-face.
+    let inner_own = format!(
+        "<svg xmlns='http://www.w3.org/2000/svg' width='80' height='40' viewBox='0 0 80 40'>\
+         <style>@font-face {{ font-family: 'InnerFace'; src: url('{narrow}'); }}</style>\
+         <text x='5' y='30' font-family='InnerFace' font-size='24'>A</text>\
+         </svg>"
+    );
+    let inner_own_uri = format!("data:image/svg+xml;base64,{}", base64(inner_own.as_bytes()));
+    let outer_hosting_inner = format!(
+        "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='50' viewBox='0 0 100 50'>\
+         <image href='{inner_own_uri}' width='80' height='40'/>\
+         </svg>"
+    );
+    for (how, _, out) in three_ways(&outer_hosting_inner) {
+        assert!(
+            out.warnings.is_empty(),
+            "nested own font ({how}) warnings: {:?}",
+            out.warnings
+        );
+        let fonts = embedded_fonts(&out.pdf);
+        assert!(
+            fonts.iter().any(|f| f.contains("TestNarrow-Regular")),
+            "nested <image> SVG own @font-face was not honoured ({how}): {fonts:?}"
+        );
+    }
+
+    // (b) Outer SVG's @font-face and host @font-face MUST NOT leak into nested `<image>` SVG.
+    let inner_no_font = "<svg xmlns='http://www.w3.org/2000/svg' width='80' height='40' viewBox='0 0 80 40'>\
+        <text x='5' y='30' font-family='OuterOnly, HostOnly' font-size='24'>A</text>\
+        </svg>";
+    let inner_no_font_uri = format!(
+        "data:image/svg+xml;base64,{}",
+        base64(inner_no_font.as_bytes())
+    );
+    let outer_with_font = format!(
+        "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='50' viewBox='0 0 100 50'>\
+         <style>@font-face {{ font-family: 'OuterOnly'; src: url('{simple}'); }}</style>\
+         <image href='{inner_no_font_uri}' width='80' height='40'/>\
+         </svg>"
+    );
+    let html_with_host = format!(
+        "<style>@font-face {{ font-family: 'HostOnly'; src: url('{narrow}'); }}</style>\
+         {outer_with_font}"
+    );
+    let out = render(&html_with_host, &RenderOptions::default()).expect("renders");
+    assert!(
+        out.warnings.is_empty(),
+        "nested isolation: {:?}",
+        out.warnings
+    );
+    let fonts = embedded_fonts(&out.pdf);
+    assert!(
+        !fonts
+            .iter()
+            .any(|f| f.contains("TestSimple-Regular") || f.contains("TestNarrow-Regular")),
+        "outer or host @font-face leaked into nested <image> SVG: {fonts:?}"
+    );
+}
+
+#[test]
+fn conditional_media_and_supports_font_face_warns_without_silent_loss() {
+    let simple = format!("data:font/ttf;base64,{}", base64(SIMPLE_TTF));
+
+    // Unevaluable @media (size feature) and @supports (unknown function) must NOT silently drop
+    // @font-face: each warns FontFaceIgnored.
+    let warn_cases = [
+        (
+            "media-min-width",
+            format!(
+                "@media (min-width: 1px) {{ @font-face {{ font-family: 'Cond'; src: url('{simple}'); }} }}"
+            ),
+        ),
+        (
+            "supports-unknown",
+            format!(
+                "@supports (unknown-fn(1)) {{ @font-face {{ font-family: 'Cond'; src: url('{simple}'); }} }}"
+            ),
+        ),
+    ];
+    for (label, css) in warn_cases {
+        let doc = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='40' viewBox='0 0 100 40'>\
+             <style>{css}</style>\
+             <text x='5' y='28' font-family='Cond' font-size='20'>A</text>\
+             </svg>"
+        );
+        for (how, _, out) in three_ways(&doc) {
+            assert!(
+                out.warnings
+                    .iter()
+                    .any(|w| w.contains("`@font-face` rule in an SVG was ignored")),
+                "{label} ({how}): expected FontFaceIgnored warning, got {:?}",
+                out.warnings
+            );
+            let fonts = embedded_fonts(&out.pdf);
+            assert!(
+                !fonts.iter().any(|f| f.contains("TestSimple-Regular")),
+                "{label} ({how}) must not load conditional font: {fonts:?}"
+            );
+        }
+    }
+
+    // Print-excluded @media screen and false evaluable @supports stay silent and unloaded.
+    let silent_cases = [
+        (
+            "media-screen",
+            format!(
+                "@media screen {{ @font-face {{ font-family: 'Excluded'; src: url('{simple}'); }} }}"
+            ),
+        ),
+        (
+            "supports-false",
+            format!(
+                "@supports (not-a-prop: bogus) {{ @font-face {{ font-family: 'Excluded'; src: url('{simple}'); }} }}"
+            ),
+        ),
+    ];
+    for (label, css) in silent_cases {
+        let doc = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='40' viewBox='0 0 100 40'>\
+             <style>{css}</style>\
+             <text x='5' y='28' font-family='Excluded' font-size='20'>A</text>\
+             </svg>"
+        );
+        for (how, _, out) in three_ways(&doc) {
+            assert!(
+                out.warnings.is_empty(),
+                "{label} ({how}) should not warn: {:?}",
+                out.warnings
+            );
+            let fonts = embedded_fonts(&out.pdf);
+            assert!(
+                !fonts.iter().any(|f| f.contains("TestSimple-Regular")),
+                "{label} ({how}) must not load excluded font: {fonts:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn stretch_percent_uppercase_space_unicode_range_viewboxless_and_ref_fixture() {
+    let simple_b64 = base64(SIMPLE_TTF);
+    let narrow_b64 = base64(NARROW_TTF);
+
+    // (a) font-stretch / font-width selection.
+    let stretch_svg = format!(
+        "<svg xmlns='http://www.w3.org/2000/svg' width='120' height='50' viewBox='0 0 120 50'>\
+         <style>\
+           @font-face {{ font-family: 'WidthFam'; src: url('data:font/ttf;base64,{simple_b64}'); font-stretch: normal; }}\
+           @font-face {{ font-family: 'WidthFam'; src: url('data:font/ttf;base64,{narrow_b64}'); font-stretch: condensed; }}\
+         </style>\
+         <text x='5' y='35' font-family='WidthFam' font-stretch='condensed' font-size='24'>A</text>\
+         </svg>"
+    );
+    for (how, _, out) in three_ways(&stretch_svg) {
+        assert!(
+            out.warnings.is_empty(),
+            "stretch ({how}): {:?}",
+            out.warnings
+        );
+        let fonts = embedded_fonts(&out.pdf);
+        assert!(
+            fonts.iter().any(|f| f.contains("TestNarrow-Regular"))
+                && !fonts.iter().any(|f| f.contains("TestSimple-Regular")),
+            "stretch condensed ({how}) should pick narrow: {fonts:?}"
+        );
+    }
+
+    // (b) Percent-encoded (non-base64) and uppercase DATA:font/ttf;BASE64,... URIs.
+    let pct: String = SIMPLE_TTF.iter().map(|b| format!("%{b:02X}")).collect();
+    for (label, uri) in [
+        ("percent-encoded", format!("data:font/ttf,{pct}")),
+        (
+            "uppercase-data",
+            format!("DATA:font/ttf;BASE64,{simple_b64}"),
+        ),
+    ] {
+        let svg = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='40' viewBox='0 0 100 40'>\
+             <style>@font-face {{ font-family: 'Enc'; src: url('{uri}'); }}</style>\
+             <text x='5' y='30' font-family='Enc' font-size='24'>A</text>\
+             </svg>"
+        );
+        let out = render(&svg, &RenderOptions::default()).expect("renders");
+        assert!(out.warnings.is_empty(), "{label}: {:?}", out.warnings);
+        let fonts = embedded_fonts(&out.pdf);
+        assert!(
+            fonts.iter().any(|f| f.contains("TestSimple-Regular")),
+            "{label} did not embed TestSimple-Regular: {fonts:?}"
+        );
+    }
+
+    // (c) Space inside a unicode-range split span ("A B") falls back to Noto for the space
+    //     rather than emitting .notdef in a subsetted face that does not cover U+0020.
+    let space_split = format!(
+        "<svg xmlns='http://www.w3.org/2000/svg' width='140' height='50' viewBox='0 0 140 50'>\
+         <style>\
+           @font-face {{ font-family: 'SplitSp'; src: url('data:font/ttf;base64,{simple_b64}'); unicode-range: U+41; }}\
+           @font-face {{ font-family: 'SplitSp'; src: url('data:font/ttf;base64,{narrow_b64}'); unicode-range: U+42; }}\
+         </style>\
+         <text x='5' y='35' font-family='SplitSp' font-size='24'>A B</text>\
+         </svg>"
+    );
+    let out = render(&space_split, &RenderOptions::default()).expect("renders");
+    assert!(out.warnings.is_empty(), "space split: {:?}", out.warnings);
+    let fonts = embedded_fonts(&out.pdf);
+    assert!(
+        fonts.iter().any(|f| f.contains("TestSimple-Regular"))
+            && fonts.iter().any(|f| f.contains("TestNarrow-Regular"))
+            && fonts.iter().any(|f| f.contains("Noto")),
+        "space split should embed simple, narrow, and Noto for space: {fonts:?}"
+    );
+
+    // (d) ViewBox-less inline <svg> honours both host @font-face and its own data: @font-face.
+    let viewboxless = format!(
+        "<style>@font-face {{ font-family: 'HostVB'; src: url('data:font/ttf;base64,{simple_b64}'); }}</style>\
+         <svg width='160' height='60'>\
+           <style>@font-face {{ font-family: 'LocalVB'; src: url('data:font/ttf;base64,{narrow_b64}'); }}</style>\
+           <text x='5' y='25' font-family='HostVB' font-size='20'>A</text>\
+           <text x='5' y='50' font-family='LocalVB' font-size='20'>A</text>\
+         </svg>"
+    );
+    let out = render(&viewboxless, &RenderOptions::default()).expect("viewboxless renders");
+    assert!(out.warnings.is_empty(), "viewboxless: {:?}", out.warnings);
+    let fonts = embedded_fonts(&out.pdf);
+    assert!(
+        fonts.iter().any(|f| f.contains("TestSimple-Regular"))
+            && fonts.iter().any(|f| f.contains("TestNarrow-Regular")),
+        "viewboxless inline <svg> missed host or local @font-face: {fonts:?}"
+    );
+
+    // (e) Existing capability fixture `tests/svg-ref/capability/data-font-face.svg` renders
+    //     cleanly with zero warnings and embeds TestSimple-Regular.
+    let cap_svg = include_str!("../../../tests/svg-ref/capability/data-font-face.svg");
+    for (how, _, out) in three_ways(cap_svg) {
+        assert!(
+            out.warnings.is_empty(),
+            "data-font-face.svg ({how}): {:?}",
+            out.warnings
+        );
+        let fonts = embedded_fonts(&out.pdf);
+        assert!(
+            fonts.iter().any(|f| f.contains("TestSimple-Regular"))
+                && fonts.iter().any(|f| f.contains("NotoSans-Regular")),
+            "data-font-face.svg ({how}) unexpected fonts: {fonts:?}"
         );
     }
 }
