@@ -764,3 +764,44 @@ fn rebeccapurple_is_rewritten_only_where_it_is_a_colour() {
         assert_eq!(colors(&a.pdf), colors(&b.pdf), "{written}");
     }
 }
+
+const PIXEL: &str =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNg+P8fAAMBAf+2EqLVAAAAAElFTkSuQmCC";
+
+#[test]
+fn embedded_images_whose_data_uri_cannot_be_decoded_are_named() {
+    let bad = PIXEL.replace("Tk", "Tk%25!");
+    let image = |payload: &str| {
+        format!("<image x='20' width='5' height='5' href='data:image/png;base64,{payload}'/>")
+    };
+    let fe_image = |payload: &str| {
+        format!(
+            "<filter id='f' x='0' y='0' width='1' height='1' primitiveUnits='objectBoundingBox'>\
+             <feImage x='0' y='0' width='1' height='1' href='data:image/png;base64,{payload}'/></filter>\
+             <rect x='30' width='5' height='5' fill='#AA2222' filter='url(#f)'/>"
+        )
+    };
+    const UNDECODED: &str = "could not decode an image in an SVG";
+    for body in [format!("{}{}", image(&bad), image(&bad)), fe_image(&bad)] {
+        for (how, _, out) in three_ways(&svg(&body)) {
+            assert_eq!(
+                out.warnings
+                    .iter()
+                    .filter(|w| w.contains(UNDECODED))
+                    .count(),
+                1,
+                "{how}: {:?}",
+                out.warnings
+            );
+            assert!(near(&colors(&out.pdf), SAFE_COLOR), "{how}");
+            assert!(near(&colors(&out.pdf), MARK_COLOR), "{how}");
+        }
+    }
+    // The same images decoded, and an undecodable one that is not drawn, give none.
+    no_warning(&svg(&format!("{}{}", image(PIXEL), fe_image(PIXEL))));
+    no_warning(&svg(&format!(
+        "<g display='none'>{}</g><defs>{}</defs>",
+        image(&bad),
+        fe_image(&bad).replace("<rect", "<rect display='none'")
+    )));
+}
