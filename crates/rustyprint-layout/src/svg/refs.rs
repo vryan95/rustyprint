@@ -6,7 +6,8 @@ use std::collections::{HashMap, HashSet};
 
 use resvg::usvg::roxmltree;
 use rustyprint_css::svg_urls::{
-    CssRefKind, CssText, features, scan_declarations, scan_stylesheet, scan_value,
+    CssRefKind, CssText, PrintMedia, features, print_media_of, scan_declarations, scan_stylesheet,
+    scan_value,
 };
 
 use super::element::is_event_handler;
@@ -21,7 +22,8 @@ pub(crate) struct RefReport {
     pub expanded_segments: u64,
     pub effective_depth: usize,
     /// Sanitized XML with `<foreignObject>`, `<script>`, external `<a>`, cycle-closing `<use>`,
-    /// and `on*` event handlers removed, when any were present.
+    /// `on*` event handlers and the text of style sheets whose `media` print excludes removed,
+    /// when any were present.
     pub stripped_xml: Option<String>,
 }
 
@@ -100,6 +102,15 @@ fn scan_pass1<'a, 'input>(
             stripped_nodes.insert(node.id());
             skip_above_depth = Some(depth);
             continue;
+        }
+        // A style sheet whose `media` print output excludes is not applied, as in page CSS.
+        // Its text is left out and the element kept, so that selectors match as before.
+        if is_style_sheet(node)
+            && node
+                .attribute("media")
+                .is_some_and(|media| print_media_of(media) == PrintMedia::Excluded)
+        {
+            stripped_nodes.extend(node.children().filter(|c| c.is_text()).map(|c| c.id()));
         }
 
         let mut refs = ElementRefs::default();
@@ -448,7 +459,7 @@ pub(crate) fn check(
     })
 }
 
-/// Serializes `xml` back into clean XML while omitting every element subtree in
+/// Serializes `xml` back into clean XML while omitting every element subtree and text in
 /// `stripped_nodes` and every `on*` event-handler attribute when `strip_event_handlers` is set,
 /// and, when `recolor` is set, with each `rebeccapurple` colour written as the SVG library
 /// reads it ([`recolored`]).
@@ -479,6 +490,9 @@ fn strip_xml(
                 out.push('>');
             }
             Step::Enter(node) => {
+                if node.is_text() && stripped_nodes.contains(&node.id()) {
+                    continue;
+                }
                 if node.is_text() {
                     if let Some(text) = node.text() {
                         let in_style = node
@@ -745,11 +759,7 @@ const SELECTOR_MATCH_STEP_CAP: usize = 256;
 /// content of every `<style>` element with no `type`, empty `type`, or `text/css`.
 pub(super) fn style_texts(xml: &roxmltree::Document) -> Vec<String> {
     xml.descendants()
-        .filter(|n| n.has_tag_name("style"))
-        .filter(|n| {
-            n.attribute("type")
-                .is_none_or(|t| t.is_empty() || t.eq_ignore_ascii_case("text/css"))
-        })
+        .filter(|n| is_style_sheet(*n))
         .map(|n| {
             n.children()
                 .filter(roxmltree::Node::is_text)
@@ -757,6 +767,15 @@ pub(super) fn style_texts(xml: &roxmltree::Document) -> Vec<String> {
                 .collect()
         })
         .collect()
+}
+
+/// Whether `node` is a `<style>` element whose text `usvg` reads as CSS: with no `type`, an
+/// empty `type`, or `text/css`.
+pub(super) fn is_style_sheet(node: roxmltree::Node) -> bool {
+    node.has_tag_name("style")
+        && node
+            .attribute("type")
+            .is_none_or(|t| t.is_empty() || t.eq_ignore_ascii_case("text/css"))
 }
 
 /// Mirrors `usvg`'s `resolve_css` (`src/parser/svgtree/parse.rs`).
@@ -3992,6 +4011,55 @@ mod tests {
             failures.is_empty(),
             "rewritten SVG estimates undercounted usvg:\n{}",
             failures.join("\n")
+        );
+    }
+
+    #[test]
+    fn a_style_sheet_print_excludes_is_emptied_in_what_is_checked_and_converted() {
+        let svg = "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='55'>\
+                     <defs><marker id='arrow' markerWidth='5' markerHeight='5' viewBox='0 0 5 5' refX='4' refY='2'>\
+                       <path d='M0 0 L4 2 L0 4 Z' fill='red'/>\
+                     </marker></defs>\
+                     <style media='screen'>path {marker-start:url(#arrow)}</style>\
+                     <style media='print and (min-width: 1px)'>.k {stroke:blue}</style>\
+                     <style media='print'>style + path {marker-end:url(#arrow)}</style>\
+                     <g><style media='not print'>.k {stroke:red}</style>\
+                       <path class='k' d='M10 10 H75' stroke='blue'/></g>\
+                     <style media='screen'/>\
+                   </svg>";
+        let (est, actual, stripped) = checked_and_actual_segments(svg);
+        let stripped = stripped.expect("a sheet print excludes is left out");
+        assert!(est >= actual, "estimate {est} < usvg actual {actual}");
+        let xml = roxmltree::Document::parse(&stripped).unwrap();
+        let sheets: Vec<(Option<&str>, String)> = xml
+            .descendants()
+            .filter(|n| n.has_tag_name("style"))
+            .map(|n| {
+                let text = n.children().filter_map(|c| c.text()).collect();
+                (n.attribute("media"), text)
+            })
+            .collect();
+        // The elements stay, so `style + path` still matches as it did.
+        assert_eq!(
+            sheets,
+            [
+                (Some("screen"), String::new()),
+                (
+                    Some("print and (min-width: 1px)"),
+                    ".k {stroke:blue}".into()
+                ),
+                (
+                    Some("print"),
+                    "style + path {marker-end:url(#arrow)}".into()
+                ),
+                (Some("not print"), String::new()),
+                (Some("screen"), String::new()),
+            ]
+        );
+        // What the library converts has the end marker only.
+        assert_eq!(
+            actual,
+            usvg_segments(&svg.replace("marker-start", "marker-x"))
         );
     }
 

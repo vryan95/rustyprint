@@ -15,7 +15,8 @@ use std::str::FromStr;
 
 use resvg::usvg::roxmltree::{self, Node, NodeId};
 use rustyprint_css::svg_urls::{
-    CssText, SvgValueKind, css_reads, features, scan_value, skips_rule_for_print, top_level_rules,
+    CssText, PrintMedia, SvgValueKind, css_reads, features, print_media_of, scan_value,
+    skips_rule_for_print, top_level_rules,
 };
 
 use super::error::SvgWarning;
@@ -216,6 +217,9 @@ pub(crate) fn scan(xml: &roxmltree::Document) -> Vec<SvgWarning> {
         steps: 0,
     };
     scan.style_sheets(&texts);
+    if !texts.is_empty() {
+        scan.style_media(xml);
+    }
     scan.index(xml);
     scan.walk(xml);
     scan.warnings
@@ -398,6 +402,33 @@ impl<'s, 'a, 'input> Scan<'s, 'a, 'input> {
                         self.warn(SvgWarning::StyleRuleIgnored);
                     }
                 }
+            }
+        }
+    }
+
+    /// Style sheets whose `media` is on a size: the SVG library applies them whatever it is,
+    /// and whether print output matches cannot be told here. Those print excludes were left
+    /// out before the SVG library reads the XML (`refs.rs`, `scan_pass1`).
+    fn style_media(&mut self, xml: &'a roxmltree::Document<'input>) {
+        for node in xml.descendants() {
+            self.step();
+            if !refs::is_style_sheet(node)
+                || node
+                    .attribute("media")
+                    .is_none_or(|media| print_media_of(media) != PrintMedia::CannotTell)
+            {
+                continue;
+            }
+            let text: String = node
+                .children()
+                .filter(Node::is_text)
+                .filter_map(|c| c.text())
+                .collect();
+            let applies = top_level_rules(&text).iter().any(|rule| {
+                rule.has_effect && rule.selectors.iter().any(|selector| !selector.dynamic)
+            });
+            if applies {
+                self.warn(SvgWarning::StyleRuleIgnored);
             }
         }
     }
