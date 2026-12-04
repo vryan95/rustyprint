@@ -1128,6 +1128,10 @@ const USVG_ELEMENTS: [&str; 52] = [
     "use",
 ];
 
+/// The segments of one rectangle as usvg builds it for a clip path or background of its own
+/// (`tiny_skia_path::PathBuilder::from_rect`: a move, three lines and a close).
+const RECT_SEGMENTS: u64 = 5;
+
 /// Whether usvg keeps any child of `node` in its tree. A `<pattern>` or `<filter>` without such
 /// a child takes the content of the one its `href` names (`paint_server.rs`
 /// `find_pattern_with_children`, `filter.rs` `find_filter_with_primitives`).
@@ -1965,19 +1969,30 @@ fn check_expanded_segments<'a, 'input>(
     stripped_nodes: &HashSet<roxmltree::NodeId>,
     limits: &SvgLimits,
 ) -> Result<u64, SvgError> {
-    let texts = if has_resources {
-        style_texts(xml)
+    // The style sheet is read even without resources: `overflow` and `background-color` decide
+    // whether usvg adds rectangles of its own (see `own_rectangles`).
+    let texts = style_texts(xml);
+    let sheet = resolve_css(&texts);
+    let relevant_rules: Vec<&simplecss::Rule<'_>> = if has_resources {
+        sheet
+            .rules
+            .iter()
+            .filter(|rule| {
+                rule.declarations
+                    .iter()
+                    .any(|d| is_relevant_css_prop(d.name))
+            })
+            .collect()
     } else {
         Vec::new()
     };
-    let sheet = resolve_css(&texts);
-    let relevant_rules: Vec<&simplecss::Rule<'_>> = sheet
+    let viewport_rules: Vec<&simplecss::Rule<'_>> = sheet
         .rules
         .iter()
         .filter(|rule| {
             rule.declarations
                 .iter()
-                .any(|d| is_relevant_css_prop(d.name))
+                .any(|d| matches!(d.name, "overflow" | "background-color"))
         })
         .collect();
 
@@ -2015,6 +2030,8 @@ fn check_expanded_segments<'a, 'input>(
         node_refs: &'a HashMap<roxmltree::NodeId, ElementRefs>,
         has_resources: bool,
         relevant_rules: &'m [&'css simplecss::Rule<'css>],
+        /// The style-sheet rules that set `overflow` or `background-color`.
+        viewport_rules: &'m [&'css simplecss::Rule<'css>],
         stripped_nodes: &'m HashSet<roxmltree::NodeId>,
         limits: &'m SvgLimits,
         unfollowed: Unfollowed,
@@ -2821,6 +2838,91 @@ fn check_expanded_segments<'a, 'input>(
             Ok((effective_paint, effective_effects))
         }
 
+        /// The value of `name` usvg stores for `node`: its presentation attribute, then
+        /// matching style-sheet rules, then its inline style, with `!important` kept. `None`
+        /// when it cannot be told: a rule whose match ran out of steps, or `inherit`;
+        /// `Some(None)` when nothing sets it.
+        fn own_value(
+            &self,
+            node: roxmltree::Node<'a, 'input>,
+            name: &str,
+        ) -> Option<Option<String>> {
+            let mut value: Option<(String, bool)> = node
+                .attributes()
+                .find(|a| a.name() == name && is_usvg_attr_ns(a.namespace()))
+                .map(|a| (a.value().to_owned(), false));
+            let mut set = |v: &str, important: bool| {
+                if !value.as_ref().is_some_and(|(_, held)| *held) {
+                    value = Some((v.to_owned(), important));
+                }
+            };
+            for rule in self.viewport_rules {
+                let declares = rule.declarations.iter().any(|d| d.name == name);
+                if !declares {
+                    continue;
+                }
+                match selector_matches(node, &rule.selector) {
+                    MatchResult::NotMatched => {}
+                    MatchResult::Exhausted => return None,
+                    MatchResult::Matched => {
+                        for decl in rule.declarations.iter().filter(|d| d.name == name) {
+                            set(decl.value, decl.important);
+                        }
+                    }
+                }
+            }
+            if let Some(style) = node.attribute("style") {
+                for decl in simplecss::DeclarationTokenizer::from(style) {
+                    if decl.name == name {
+                        set(decl.value, decl.important);
+                    }
+                }
+            }
+            match value {
+                Some((v, _)) if v.trim() == "inherit" => None,
+                Some((v, _)) => Some(Some(v)),
+                None => Some(None),
+            }
+        }
+
+        /// The segments of the rectangles usvg adds of its own for `node`, as one more drawing
+        /// of it: a clip path to the viewport of each marker drawing (`marker.rs`), unless the
+        /// marker's `overflow` is other than `hidden` or `scroll`; a clip path to the viewport of
+        /// a nested `<svg>` (`use_node.rs` `convert_svg`), unless its `overflow` is `visible`
+        /// or `auto`; a clip path to a sliced `<image>` (`image.rs`); and the background of the
+        /// root `<svg>` (`converter.rs`). Each is one rectangle of [`RECT_SEGMENTS`] segments.
+        /// Where usvg leaves one out for a reason the estimate does not follow (a nested `<svg>`
+        /// without a size, a viewport that is not a valid rectangle, a marker or image that
+        /// draws nothing), it is still charged.
+        fn own_rectangles(&self, node: roxmltree::Node<'a, 'input>, reached: Reached) -> u64 {
+            let tag = node.tag_name().name();
+            let clips = match tag {
+                "marker" if reached == Reached::Reference => {
+                    match self.own_value(node, "overflow") {
+                        Some(Some(v)) => matches!(v.as_str(), "hidden" | "scroll"),
+                        Some(None) | None => true,
+                    }
+                }
+                "svg" if node.parent_element().is_some() => self.viewport_clips(node),
+                "svg" => !matches!(self.own_value(node, "background-color"), Some(None)),
+                "image" => node
+                    .attribute("preserveAspectRatio")
+                    .is_some_and(|v| v.contains("slice")),
+                _ => false,
+            };
+            if clips { RECT_SEGMENTS } else { 0 }
+        }
+
+        /// Whether usvg clips the viewport of a nested `<svg>` or a `<symbol>` drawn by
+        /// `<use>`: unless its `overflow` is `visible` or `auto` (`use_node.rs`
+        /// `get_clip_rect`).
+        fn viewport_clips(&self, node: roxmltree::Node<'a, 'input>) -> bool {
+            !matches!(
+                self.own_value(node, "overflow"),
+                Some(Some(v)) if matches!(v.as_str(), "visible" | "auto")
+            )
+        }
+
         /// What the target of a `<use>` whose own values are `costs` is charged for the counts
         /// `counts` it gives, and the counts that pass further out because those values are
         /// themselves placeholders. usvg resolves a keyword in the target, set there or
@@ -3057,7 +3159,11 @@ fn check_expanded_segments<'a, 'input>(
             let (costs, effects) = self.resolve_element_props(node, inherited, parent_effects)?;
 
             let own = segments::of_element(node, self.bounds);
-            let mut total = if self.unfollowed.count_own { own } else { 0 };
+            let mut total = if self.unfollowed.count_own {
+                own.saturating_add(self.own_rectangles(node, reached))
+            } else {
+                0
+            };
             let mut outer = OuterCounts::default();
             let is_markable = matches!(
                 tag,
@@ -3110,6 +3216,13 @@ fn check_expanded_segments<'a, 'input>(
                     let (charged, passed) = self.use_charges(&tm.outer, &costs);
                     total = total.saturating_add(tm.segments).saturating_add(charged);
                     outer.add(&passed);
+                    // usvg clips a `<symbol>` it draws to its viewport (`use_node.rs`).
+                    if self.unfollowed.count_own
+                        && target.tag_name().name() == "symbol"
+                        && self.viewport_clips(target)
+                    {
+                        total = total.saturating_add(RECT_SEGMENTS);
+                    }
                 }
             }
 
@@ -3149,6 +3262,7 @@ fn check_expanded_segments<'a, 'input>(
         node_refs,
         has_resources,
         relevant_rules: &relevant_rules,
+        viewport_rules: &viewport_rules,
         stripped_nodes,
         limits,
         unfollowed,
@@ -5097,8 +5211,10 @@ mod tests {
         assert_eq!(estimated_segments(&svg), UNIQUE_IDS_ESTIMATE);
     }
 
-    /// The estimate of [`unique_ids_estimate_unchanged`]'s document before this change.
-    const UNIQUE_IDS_ESTIMATE: u64 = 159;
+    /// The estimate of [`unique_ids_estimate_unchanged`]'s document before this change: 159,
+    /// and 20 more since usvg's own clip rectangle is charged for each of its four marker
+    /// drawings.
+    const UNIQUE_IDS_ESTIMATE: u64 = 179;
 
     /// The linked effect chain depth takes the deepest chain among elements sharing an `id`:
     /// usvg may follow either one.
@@ -5759,7 +5875,8 @@ mod tests {
                      <use href='#t' stroke='url(#p)' style='marker: url(#m)'/>\
                      <g fill='url(#p)'><use href='#t'/></g></svg>"
                 ),
-                280u64,
+                // 280 before usvg's own clip rectangles were charged: 18 of them.
+                370u64,
             ),
             (
                 "style sheet classes with importance",
@@ -5781,7 +5898,8 @@ mod tests {
                        <use href='#s' style='fill: url(#p) !important'/>\
                        <g class='a'><use href='#s'/><use href='#s' fill='inherit'/></g></svg>"
                 ),
-                556,
+                // 556 before: 29 rectangles, for markers and `<symbol>` viewports.
+                701,
             ),
             (
                 "resources referring to resources",
@@ -5820,7 +5938,8 @@ mod tests {
                      <path d='M0 0 L5 5 L9 9' fill='url(#p)' marker-mid='url(#m)' mask='url(#k)'/>\
                      <text x='1' y='9' fill='url(#p)'>Ab</text></svg>"
                 ),
-                93,
+                // 93 before: 3 marker rectangles.
+                108,
             ),
             (
                 "polyline markers and symbol targets",
@@ -5835,7 +5954,8 @@ mod tests {
                      <use href='#s' stroke='url(#p)'/><use href='#s'/>\
                      <polygon points='0,0 5,5 9,0' marker-start='url(#m)' stroke='url(#p)'/></svg>"
                 ),
-                326,
+                // 326 before: 15 rectangles, for markers and `<symbol>` viewports.
+                401,
             ),
         ];
         let mut failures = Vec::new();
@@ -5877,10 +5997,11 @@ mod tests {
             estimated_segments(&chart("#1d4ed8", 3, 8))
         );
         assert!(estimated_segments(&small) >= usvg_segments_with_patterns(&small));
-        // About 1.5 million segments with solid arrowheads: charging each keyword more than
-        // nothing (say the arrow's own cost) would put it past `max_svg_path_segments`.
-        let large = chart("context-stroke", 1_000, 300);
-        let solid = estimated_segments(&chart("#1d4ed8", 1_000, 300));
+        // About 1.5 million segments with solid arrowheads, counting usvg's clip rectangle on
+        // each arrowhead: charging each keyword more than nothing (say the arrow's own cost)
+        // would put it past `max_svg_path_segments`.
+        let large = chart("context-stroke", 500, 300);
+        let solid = estimated_segments(&chart("#1d4ed8", 500, 300));
         assert!(solid > 1_000_000, "control estimate {solid}");
         assert_eq!(
             check_svg(&large).map(|r| r.expanded_segments).ok(),
@@ -6957,7 +7078,8 @@ mod tests {
 
     /// Documents with unique ids, no cycles, no `context-fill` / `context-stroke`, no pattern or
     /// filter whose only children usvg drops, and no `inherit` on `mask`, `clip-path` or
-    /// `filter`, estimated exactly as at the start of this change.
+    /// `filter`, estimated exactly as at the start of this change; those with markers more by
+    /// usvg's own clip rectangles, charged since.
     #[test]
     fn ordinary_documents_estimate_as_before_round_seven() {
         let l = " L1 1".repeat(9);
@@ -7014,7 +7136,8 @@ mod tests {
                      <rect width='20' height='20' fill='url(#p)'/>\
                      <path d='M0 0 L5 5 L9 0' class='mk' stroke='url(#p)'/></svg>"
                 ),
-                192,
+                // 192 at `bc79a46`; 4 marker clip rectangles since.
+                212,
             ),
             (
                 "markers with solid content on many shapes",
@@ -7028,12 +7151,14 @@ mod tests {
                      <path d='M0 0 L9 9 L18 0' fill='url(#p)' marker-start='url(#m)'/></svg>",
                     "<polyline points='0,0 5,5 9,0' fill='none' stroke='#1d4ed8'/>".repeat(30)
                 ),
-                601,
+                // 601 at `bc79a46`; 121 marker clip rectangles since.
+                1_206,
             ),
             (
                 "the reviewed chart with solid arrowheads",
                 vector_field(57, 48, "#236192", "url(#texture)", None),
-                19_327,
+                // 19,327 at `bc79a46`; one marker clip rectangle per arrow since.
+                33_007,
             ),
         ];
         let mut failures = Vec::new();
@@ -7042,15 +7167,256 @@ mod tests {
             if est != *expected {
                 failures.push(format!("{label}: estimate {est}, before {expected}"));
             }
-            // usvg clips each marker drawing to its viewport with a clip path of its own,
-            // which the estimate does not count; the marker documents are compared without it.
-            let actual = if svg.contains("<marker") {
-                usvg_segments_with_patterns(svg)
-            } else {
-                usvg_segments_with_effects(svg)
-            };
+            // usvg's own clip path on each marker drawing is counted too.
+            let actual = usvg_segments_with_effects(svg);
             if est < actual {
                 failures.push(format!("{label}: estimate {est} < usvg actual {actual}"));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    /// Documents in which usvg makes clip paths of its own, each with the number of them, and
+    /// controls in which it makes none: markers by `overflow` and by viewport attributes, nested
+    /// `<svg>` by size and `overflow`, `<symbol>` through `<use>`, sliced images and the root's
+    /// background colour. The estimate is never lower than usvg's count with them.
+    fn synthesised_clip_cases() -> Vec<(String, String, u64)> {
+        let mut cases = Vec::new();
+        let doc = |defs: &str, body: &str| {
+            format!(
+                "<svg xmlns='http://www.w3.org/2000/svg' width='200' height='200'>\
+                   <defs>{defs}</defs>{body}</svg>"
+            )
+        };
+        // Markers: ten polylines of four vertices, each with start, mid and end markers: 40
+        // drawings.
+        let lines = "<polyline points='0,0 10,5 20,0 30,8' fill='none' stroke='#123' \
+                     marker-start='url(#m)' marker-mid='url(#m)' marker-end='url(#m)'/>"
+            .repeat(10);
+        for (label, attrs, style, clipped) in [
+            (
+                "marker, no overflow",
+                " markerWidth='4' markerHeight='4'",
+                "",
+                true,
+            ),
+            ("marker, overflow hidden", " overflow='hidden'", "", true),
+            ("marker, overflow scroll", " overflow='scroll'", "", true),
+            ("marker, overflow visible", " overflow='visible'", "", false),
+            ("marker, overflow auto", " overflow='auto'", "", false),
+            (
+                "marker, inline overflow visible",
+                " style='overflow: visible'",
+                "",
+                false,
+            ),
+            (
+                "marker, style-sheet overflow visible",
+                " class='v'",
+                ".v { overflow: visible }",
+                false,
+            ),
+            (
+                "marker, style sheet over a visible attribute",
+                " class='h' overflow='visible'",
+                ".h { overflow: hidden }",
+                true,
+            ),
+            (
+                "marker, viewBox and size",
+                " viewBox='0 0 4 4' markerWidth='8' markerHeight='2'",
+                "",
+                true,
+            ),
+            (
+                "marker, userSpaceOnUse",
+                " markerUnits='userSpaceOnUse' markerWidth='3' markerHeight='3'",
+                "",
+                true,
+            ),
+        ] {
+            cases.push((
+                label.to_string(),
+                doc(
+                    &format!(
+                        "<style>{style}</style><marker id='m' \
+                           refX='2' refY='2'{attrs}><circle cx='2' cy='2' r='2' fill='#123'/>\
+                         </marker>"
+                    ),
+                    &lines,
+                ),
+                if clipped { 40 } else { 0 },
+            ));
+        }
+        // Nested `<svg>`, twenty times.
+        for (label, attrs, clipped) in [
+            (
+                "nested svg with size",
+                " x='5' y='5' width='20' height='20'",
+                true,
+            ),
+            (
+                "nested svg with size and viewBox",
+                " width='20' height='20' viewBox='0 0 10 10'",
+                true,
+            ),
+            (
+                "nested svg, overflow visible",
+                " width='20' height='20' overflow='visible'",
+                false,
+            ),
+            (
+                "nested svg, overflow auto",
+                " width='20' height='20' overflow='auto'",
+                false,
+            ),
+            (
+                "nested svg without a height",
+                " width='20' viewBox='0 0 10 10'",
+                false,
+            ),
+            ("nested svg without a size", " viewBox='0 0 10 10'", false),
+        ] {
+            cases.push((
+                label.to_string(),
+                doc(
+                    "",
+                    &format!("<svg{attrs}><rect width='9' height='9' fill='#123'/></svg>")
+                        .repeat(20),
+                ),
+                if clipped { 20 } else { 0 },
+            ));
+        }
+        // `<use>` of a nested `<svg>` and of a `<symbol>`, twenty times.
+        for (label, defs, use_attrs, clipped) in [
+            (
+                "use of a sized svg",
+                "<svg id='t' width='20' height='20'><rect width='9' height='9'/></svg>",
+                "",
+                true,
+            ),
+            (
+                "use with a size, of an svg without one",
+                "<svg id='t' viewBox='0 0 10 10'><rect width='9' height='9'/></svg>",
+                " width='20' height='20'",
+                true,
+            ),
+            (
+                "use of an svg without a size",
+                "<svg id='t' viewBox='0 0 10 10'><rect width='9' height='9'/></svg>",
+                "",
+                false,
+            ),
+            (
+                "use of a symbol",
+                "<symbol id='t' viewBox='0 0 10 10'><rect width='9' height='9'/></symbol>",
+                "",
+                true,
+            ),
+            (
+                "use of a symbol with a size",
+                "<symbol id='t'><rect width='9' height='9'/></symbol>",
+                " width='20' height='20'",
+                true,
+            ),
+            (
+                "use of a symbol, overflow visible",
+                "<symbol id='t' overflow='visible'><rect width='9' height='9'/></symbol>",
+                "",
+                false,
+            ),
+            (
+                "use of a group",
+                "<g id='t'><rect width='9' height='9'/></g>",
+                "",
+                false,
+            ),
+        ] {
+            cases.push((
+                label.to_string(),
+                doc(defs, &format!("<use href='#t'{use_attrs}/>").repeat(20)),
+                if clipped { 20 } else { 0 },
+            ));
+        }
+        // Images, twenty times: only `slice` clips.
+        let png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYPgPAAEDAQAIicLsAAAAAElFTkSuQmCC";
+        for (label, aspect, clipped) in [
+            ("image, slice", "xMidYMid slice", true),
+            ("image, meet", "xMidYMid meet", false),
+            ("image, none", "none", false),
+        ] {
+            cases.push((
+                label.to_string(),
+                doc(
+                    "",
+                    &format!(
+                        "<image href='{png}' width='20' height='10' preserveAspectRatio='{aspect}'/>"
+                    )
+                    .repeat(20),
+                ),
+                if clipped { 20 } else { 0 },
+            ));
+        }
+        // The root's background colour: one rectangle drawn, not a clip.
+        cases.push((
+            "root background colour".to_string(),
+            "<svg xmlns='http://www.w3.org/2000/svg' width='200' height='200' \
+               background-color='#eee'><rect width='9' height='9'/></svg>"
+                .to_string(),
+            1,
+        ));
+        cases
+    }
+
+    /// usvg clips each marker drawing, nested `<svg>`, `<symbol>` through `<use>` and sliced
+    /// image to its viewport with a rectangle of its own, and draws the root's background colour
+    /// as one: the estimate counts each such rectangle, at the five segments usvg gives it, never
+    /// lower than usvg's count with them. A control in which usvg makes none is estimated as
+    /// before.
+    #[test]
+    fn synthesised_clip_paths_never_undercount_usvg() {
+        let mut failures = Vec::new();
+        for (label, svg, made) in synthesised_clip_cases() {
+            let report = match check_svg(&svg) {
+                Ok(report) => report,
+                Err(e) => {
+                    failures.push(format!("{label}: declined: {e}"));
+                    continue;
+                }
+            };
+            let est = report.expanded_segments;
+            let actual = usvg_segments_with_effects(&svg);
+            let without = usvg_segments_with_patterns(&svg);
+            let own = if label.starts_with("root background") {
+                // Drawn as a path, so already in both counts; checked against the same document
+                // without the colour.
+                without.saturating_sub(usvg_segments_with_patterns(
+                    &svg.replace(" background-color='#eee'", ""),
+                ))
+            } else {
+                actual.saturating_sub(without)
+            };
+            if own != made * RECT_SEGMENTS {
+                failures.push(format!(
+                    "{label}: usvg made {own} segments of its own, expected {}",
+                    made * RECT_SEGMENTS
+                ));
+            }
+            if est < actual {
+                failures.push(format!("{label}: estimate {est} < usvg actual {actual}"));
+            }
+            // For markers the estimate's other charges could hide a missing clip: its rise over
+            // the same document with `overflow='visible'` must cover usvg's rectangles.
+            if made > 0 && label.starts_with("marker") && !svg.contains("overflow") {
+                let control =
+                    svg.replacen("<marker id='m'", "<marker id='m' overflow='visible'", 1);
+                let rise = est.saturating_sub(estimated_segments(&control));
+                if rise < made * RECT_SEGMENTS {
+                    failures.push(format!(
+                        "{label}: clips charged {rise}, usvg made {}",
+                        made * RECT_SEGMENTS
+                    ));
+                }
             }
         }
         assert!(failures.is_empty(), "{}", failures.join("\n"));
