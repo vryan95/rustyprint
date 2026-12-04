@@ -126,26 +126,68 @@ pub(crate) fn items(tree: &usvg::Tree, context: &Context) -> Result<Drawing, Ref
 }
 
 /// Counts glyphs across all `<text>` nodes in `group`, for enforcing `max_svg_glyphs` on
-/// trees drawn to pixels.
+/// trees drawn to pixels: those of its children, and those of every subtree that drawing it
+/// draws besides: its clip paths, masks and the images of its filters, each with the clip
+/// paths and masks applied to them in turn, and the patterns its shapes are painted with.
+/// Markers are already among the children, where the SVG library puts them.
 pub(crate) fn count_tree_glyphs(group: &usvg::Group) -> u64 {
-    let mut count = 0u64;
+    let mut count = effect_glyphs(group);
     for child in group.children() {
-        match child {
-            usvg::Node::Group(inner) => {
-                count = count.saturating_add(count_tree_glyphs(inner));
-            }
-            usvg::Node::Path(_) => {}
-            usvg::Node::Image(image) => {
-                if let usvg::ImageKind::SVG(tree) = image.kind() {
-                    count = count.saturating_add(count_tree_glyphs(tree.root()));
-                }
-            }
+        let glyphs = match child {
+            usvg::Node::Group(inner) => count_tree_glyphs(inner),
+            usvg::Node::Path(path) => paint_glyphs(path.fill().map(usvg::Fill::paint))
+                .saturating_add(paint_glyphs(path.stroke().map(usvg::Stroke::paint))),
+            usvg::Node::Image(image) => match image.kind() {
+                usvg::ImageKind::SVG(tree) => count_tree_glyphs(tree.root()),
+                usvg::ImageKind::JPEG(_)
+                | usvg::ImageKind::PNG(_)
+                | usvg::ImageKind::GIF(_)
+                | usvg::ImageKind::WEBP(_) => 0,
+            },
+            // The outlines of the text, which its paints, patterns among them, are drawn on.
             usvg::Node::Text(text) => {
-                count = count.saturating_add(count_text_glyphs(text));
+                count_text_glyphs(text).saturating_add(count_tree_glyphs(text.flattened()))
+            }
+        };
+        count = count.saturating_add(glyphs);
+    }
+    count
+}
+
+/// The glyphs in the subtrees drawn for the effects on `group`: its clip path and the clip
+/// paths that clip that in turn, its mask and the masks on that, and the images its
+/// filters draw.
+fn effect_glyphs(group: &usvg::Group) -> u64 {
+    let mut count = 0u64;
+    let mut clip = group.clip_path();
+    while let Some(path) = clip {
+        count = count.saturating_add(count_tree_glyphs(path.root()));
+        clip = path.clip_path();
+    }
+    let mut mask = group.mask();
+    while let Some(layer) = mask {
+        count = count.saturating_add(count_tree_glyphs(layer.root()));
+        mask = layer.mask();
+    }
+    for filter in group.filters() {
+        for primitive in filter.primitives() {
+            if let usvg::filter::Kind::Image(image) = primitive.kind() {
+                count = count.saturating_add(count_tree_glyphs(image.root()));
             }
         }
     }
     count
+}
+
+/// The glyphs in the pattern a shape is painted with, if it is.
+fn paint_glyphs(paint: Option<&usvg::Paint>) -> u64 {
+    match paint {
+        Some(usvg::Paint::Pattern(pattern)) => count_tree_glyphs(pattern.root()),
+        Some(
+            usvg::Paint::Color(_) | usvg::Paint::LinearGradient(_) | usvg::Paint::RadialGradient(_),
+        )
+        | None => 0,
+    }
 }
 
 /// Counts visible glyphs in a `usvg::Text` node whose runs are outlined or rasterised.
@@ -275,7 +317,11 @@ impl Painter<'_> {
         }
         if let Some(clip) = group.clip_path() {
             let mut clips = Vec::new();
-            if !clip_paths(clip, &mut clips)? {
+            let mut glyphs = 0;
+            let found = clip_paths(clip, &mut clips, &mut glyphs)?;
+            // Text in a clip path is laid out and outlined as other text is.
+            self.take_glyphs(glyphs)?;
+            if !found {
                 // Clipped to nothing.
                 self.items.truncate(start);
                 return Ok(());
@@ -662,15 +708,20 @@ fn right_to_left(c: char) -> bool {
 }
 
 /// The shapes a clip path clips to, each to be applied in turn, in the coordinates of the
-/// clipped group. `false` if it has no shape, and so clips everything away.
-fn clip_paths(clip: &usvg::ClipPath, out: &mut Vec<(Path, FillRule)>) -> Result<bool, Unsupported> {
+/// clipped group, with the glyphs of its text added to `glyphs`. `false` if it has no shape,
+/// and so clips everything away.
+fn clip_paths(
+    clip: &usvg::ClipPath,
+    out: &mut Vec<(Path, FillRule)>,
+    glyphs: &mut u64,
+) -> Result<bool, Unsupported> {
     if let Some(outer) = clip.clip_path()
-        && !clip_paths(outer, out)?
+        && !clip_paths(outer, out, glyphs)?
     {
         return Ok(false);
     }
     let mut shapes = Vec::new();
-    clip_shapes(clip.root(), matrix(clip.transform()), &mut shapes)?;
+    clip_shapes(clip.root(), matrix(clip.transform()), &mut shapes, glyphs)?;
     // Several shapes clip to all of them together, which one path cannot say where they
     // overlap.
     if shapes.len() > 1 {
@@ -681,11 +732,13 @@ fn clip_paths(clip: &usvg::ClipPath, out: &mut Vec<(Path, FillRule)>) -> Result<
     Ok(found)
 }
 
-/// The shapes of a clip path's `group`, moved by `transform`.
+/// The shapes of a clip path's `group`, moved by `transform`, with the glyphs of its text
+/// added to `glyphs`.
 fn clip_shapes(
     group: &usvg::Group,
     transform: Matrix,
     out: &mut Vec<(Path, FillRule)>,
+    glyphs: &mut u64,
 ) -> Result<(), Unsupported> {
     if group.clip_path().is_some() || group.mask().is_some() || !group.filters().is_empty() {
         return Err(Unsupported::ClippedClipPath);
@@ -699,8 +752,11 @@ fn clip_shapes(
                     .map_or(usvg::FillRule::NonZero, usvg::Fill::rule);
                 out.push((outline(path.data()).transformed(transform), fill_rule(rule)));
             }
-            usvg::Node::Group(group) => clip_shapes(group, transform, out)?,
-            usvg::Node::Text(text) => clip_shapes(text.flattened(), transform, out)?,
+            usvg::Node::Group(group) => clip_shapes(group, transform, out, glyphs)?,
+            usvg::Node::Text(text) => {
+                *glyphs = glyphs.saturating_add(count_text_glyphs(text));
+                clip_shapes(text.flattened(), transform, out, glyphs)?;
+            }
             usvg::Node::Path(_) | usvg::Node::Image(_) => {}
         }
     }

@@ -1176,3 +1176,137 @@ fn schema_documents_all_svg_options_and_types() {
     let default = Limits::default();
     assert_eq!(default.max_svg_bytes, 8_388_608);
 }
+
+// ---------------------------------------------------------------------------
+// 11. Glyphs in effect subtrees (clip paths, masks, patterns, filter images, markers)
+// ---------------------------------------------------------------------------
+
+/// An SVG of a solid `COLOR_B` rectangle whose effect, set up by `defs` and `effect` (an
+/// attribute on the rectangle's group), holds the five glyphs of "Hello" and no others.
+fn effect_glyph_svg(defs: &str, effect: &str) -> String {
+    format!(
+        "<svg xmlns='http://www.w3.org/2000/svg' width='80' height='20'><defs>{defs}</defs>\
+         <g {effect}><rect width='80' height='20' fill='#20A030'/></g></svg>"
+    )
+}
+
+const HELLO: &str = "<text x='2' y='15' font-size='12' fill='white'>Hello</text>";
+
+/// Renders `svg` with `max_svg_glyphs` at 5 and at 4. At 5 it draws, as `drawn` says, with
+/// no warning; at 4 it is skipped as a whole, with one warning naming the limit, and the
+/// HTML marker still drawn.
+fn assert_effect_glyphs_counted(name: &str, svg: &str, drawn: impl Fn(&[u8]) -> bool) {
+    let mut opts = RenderOptions::default();
+    opts.assets
+        .files
+        .insert("effect.svg".into(), svg.as_bytes().to_vec());
+    let html = format!("<img src='effect.svg'>{MARK}");
+
+    opts.limits.max_svg_glyphs = 5;
+    let fits = render(&html, &opts).unwrap();
+    assert!(fits.warnings.is_empty(), "{name}: {:?}", fits.warnings);
+    assert!(drawn(&fits.pdf), "{name}: drawn when its glyphs fit");
+
+    opts.limits.max_svg_glyphs = 4;
+    let over = render(&html, &opts).unwrap();
+    assert_eq!(over.warnings.len(), 1, "{name}: {:?}", over.warnings);
+    assert!(
+        over.warnings[0].contains("max_svg_glyphs"),
+        "{name}: {:?}",
+        over.warnings
+    );
+    assert!(!drawn(&over.pdf), "{name}: nothing of it drawn");
+    assert_eq!(image_count(&over.pdf), 0, "{name}");
+    assert_eq!(count_color(&over.pdf, COLOR_B), 0, "{name}");
+    assert_eq!(count_color(&over.pdf, MARK_COLOR), 1, "{name}");
+
+    opts.limits.max_svg_glyphs = 0;
+    let none = render(&html, &opts).unwrap();
+    assert_eq!(none.warnings.len(), 1, "{name}: {:?}", none.warnings);
+    assert!(none.warnings[0].contains("max_svg_glyphs"), "{name}");
+    assert!(!drawn(&none.pdf), "{name}: nothing of it drawn at 0");
+}
+
+#[test]
+fn max_svg_glyphs_counts_text_in_clip_paths_drawn_as_shapes() {
+    let svg = effect_glyph_svg(
+        &format!("<clipPath id='c'>{HELLO}</clipPath>"),
+        "clip-path='url(#c)'",
+    );
+    assert_effect_glyphs_counted("clip path", &svg, |pdf| {
+        count_color(pdf, COLOR_B) == 1 && image_count(pdf) == 0
+    });
+}
+
+#[test]
+fn max_svg_glyphs_counts_text_in_a_clip_path_s_own_clip_path() {
+    // The text is in the clip path that clips the clip path.
+    let svg = effect_glyph_svg(
+        &format!(
+            "<clipPath id='inner'>{HELLO}</clipPath>\
+             <clipPath id='c' clip-path='url(#inner)'><rect width='80' height='20'/></clipPath>"
+        ),
+        "clip-path='url(#c)'",
+    );
+    assert_effect_glyphs_counted("clip path of a clip path", &svg, |pdf| {
+        count_color(pdf, COLOR_B) == 1
+    });
+}
+
+#[test]
+fn max_svg_glyphs_counts_text_in_masks_drawn_to_pixels() {
+    let svg = effect_glyph_svg(
+        &format!(
+            "<mask id='m' maskUnits='userSpaceOnUse' x='0' y='0' width='80' height='20'>\
+             {HELLO}</mask>"
+        ),
+        "mask='url(#m)'",
+    );
+    assert_effect_glyphs_counted("mask", &svg, |pdf| image_count(pdf) > 0);
+}
+
+#[test]
+fn max_svg_glyphs_counts_text_in_a_mask_s_own_mask() {
+    let svg = effect_glyph_svg(
+        &format!(
+            "<mask id='inner' maskUnits='userSpaceOnUse' x='0' y='0' width='80' height='20'>\
+             {HELLO}</mask>\
+             <mask id='m' maskUnits='userSpaceOnUse' x='0' y='0' width='80' height='20' \
+             mask='url(#inner)'><rect width='80' height='20' fill='white'/></mask>"
+        ),
+        "mask='url(#m)'",
+    );
+    assert_effect_glyphs_counted("mask of a mask", &svg, |pdf| image_count(pdf) > 0);
+}
+
+#[test]
+fn max_svg_glyphs_counts_text_in_patterns() {
+    let svg = "<svg xmlns='http://www.w3.org/2000/svg' width='80' height='20'><defs>\
+               <pattern id='p' patternUnits='userSpaceOnUse' width='80' height='20'>\
+               <rect width='80' height='20' fill='#20A030'/>\
+               <text x='2' y='15' font-size='12' fill='white'>Hello</text></pattern></defs>\
+               <rect width='80' height='20' fill='url(#p)'/></svg>";
+    assert_effect_glyphs_counted("pattern", svg, |pdf| image_count(pdf) > 0);
+}
+
+#[test]
+fn max_svg_glyphs_counts_text_in_filter_images() {
+    // `feImage` drawing an element of the document.
+    let svg = effect_glyph_svg(
+        "<text id='t' x='2' y='15' font-size='12' fill='white'>Hello</text>\
+         <filter id='f' x='0' y='0' width='1' height='1'><feImage href='#t'/></filter>",
+        "filter='url(#f)'",
+    );
+    assert_effect_glyphs_counted("filter image", &svg, |pdf| image_count(pdf) > 0);
+}
+
+#[test]
+fn max_svg_glyphs_counts_text_in_markers() {
+    let svg = "<svg xmlns='http://www.w3.org/2000/svg' width='80' height='20'><defs>\
+               <marker id='k' markerUnits='userSpaceOnUse' markerWidth='80' markerHeight='20' \
+               refX='0' refY='0' overflow='visible'>\
+               <text x='2' y='15' font-size='12' fill='#000'>Hello</text></marker></defs>\
+               <rect width='80' height='20' fill='#20A030'/>\
+               <path d='M0 0 L1 0' stroke='#20A030' marker-start='url(#k)'/></svg>";
+    assert_effect_glyphs_counted("marker", svg, |pdf| count_color(pdf, COLOR_B) >= 1);
+}
