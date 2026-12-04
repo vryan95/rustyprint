@@ -428,6 +428,13 @@ impl PixelBudget {
         }
         taken
     }
+
+    /// Returns previously reserved `pixels` when a rasterisation is rolled back before commit.
+    pub(crate) fn release(&self, pixels: u64) {
+        if pixels > 0 {
+            self.used.fetch_sub(pixels, Ordering::AcqRel);
+        }
+    }
 }
 
 #[cfg(test)]

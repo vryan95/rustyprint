@@ -98,7 +98,7 @@ impl Image {
                     checked, max_pixels, &limits, &limits, resources, &unlimited,
                 )
                 .and_then(|drawn| drawn.ok_or(crate::svg::SvgError::NoPixels))
-                .map(|(image, _, _)| image)
+                .map(|(image, _, _, _)| image)
                 .map_err(|error| error.to_string())
             }
         }
@@ -514,6 +514,9 @@ pub struct Images<'a> {
     /// The pictures of SVG files by their exact bytes: the same file at two URLs is one
     /// picture, with no hash-collision risk. Total key bytes are bounded by `max_svg_bytes`.
     svg_file_pictures: RefCell<HashMap<Vec<u8>, Arc<SvgPicture>>>,
+    /// Rasterised SVG images (e.g. CSS media fragments) by their exact bytes: identical SVG
+    /// bytes under different URLs reuse one decoded raster without re-charging budgets.
+    svg_raster_images: RefCell<HashMap<Vec<u8>, Arc<Image>>>,
     /// The pictures of `<svg>` elements, by their markup.
     svgs: RefCell<HashMap<String, Option<Arc<SvgPicture>>>>,
     /// The images inside `<svg>` elements, decoded once for each file.
@@ -553,6 +556,7 @@ impl<'a> Images<'a> {
             cache: RefCell::new(HashMap::new()),
             svg_file_urls: RefCell::new(HashMap::new()),
             svg_file_pictures: RefCell::new(HashMap::new()),
+            svg_raster_images: RefCell::new(HashMap::new()),
             svgs: RefCell::new(HashMap::new()),
             svg_images: RefCell::new(HashMap::new()),
             svg_fonts: crate::svg::Fonts::default(),
@@ -577,8 +581,11 @@ impl<'a> Images<'a> {
 
     /// Sets the document-wide SVG resource limits.
     pub fn with_svg_limits(self, limits: SvgLimits) -> Self {
+        let shape_cap =
+            crate::svg::MAX_SHAPES.max(limits.path_segments.saturating_add(limits.glyphs));
         Self {
             svg_budget: Arc::new(SvgBudget::new(limits)),
+            svg_shapes: Cell::new(shape_cap),
             ..self
         }
     }
@@ -786,8 +793,12 @@ impl<'a> Images<'a> {
             self.svg_vector_only,
         ) {
             Ok(prepared) => prepared,
-            Err(error) => {
+            Err(crate::svg::BuildError::Limit(error)) => {
                 self.warn(format!("could not decode image `{url}`: {error}"));
+                return None;
+            }
+            Err(crate::svg::BuildError::VectorOnly(feature)) => {
+                self.warn(SvgWarning::VectorOnlyFallback { feature }.to_string());
                 return None;
             }
         };
@@ -809,9 +820,24 @@ impl<'a> Images<'a> {
                 None
             }
             Some(bytes) => {
-                let remaining = self.svg_budget.remaining();
+                if let Some(cached) = self.svg_raster_images.borrow().get(bytes.as_slice()) {
+                    let cached = cached.clone();
+                    self.cache
+                        .borrow_mut()
+                        .insert(url.to_owned(), Some(cached.clone()));
+                    return Some(cached);
+                }
+                let already_prepared = self
+                    .svg_file_pictures
+                    .borrow()
+                    .contains_key(bytes.as_slice());
                 let configured = self.svg_budget.configured();
-                let sniffed = if known_svg {
+                let remaining = if already_prepared {
+                    configured
+                } else {
+                    self.svg_budget.remaining()
+                };
+                let sniffed = if known_svg || already_prepared {
                     crate::svg::classify_candidate(&bytes, &remaining)
                 } else {
                     crate::svg::classify_within(&bytes, &remaining)
@@ -847,8 +873,14 @@ impl<'a> Images<'a> {
                             ) {
                                 // Left blank, which the limit on pixels warns of.
                                 Ok(None) => None,
-                                Ok(Some((image, warnings, usage))) => {
-                                    if let Err(error) = self.svg_budget.commit(&usage) {
+                                Ok(Some((image, warnings, usage, pixels))) => {
+                                    let committed = if already_prepared {
+                                        Ok(())
+                                    } else {
+                                        self.svg_budget.commit(&usage)
+                                    };
+                                    if let Err(error) = committed {
+                                        self.svg_pixels.release(pixels);
                                         self.warn(format!(
                                             "could not decode image `{url}`: {error}"
                                         ));
@@ -857,7 +889,13 @@ impl<'a> Images<'a> {
                                         for warning in warnings {
                                             self.warn(warning.to_string());
                                         }
-                                        Some(Arc::new(image))
+                                        let image = Arc::new(image);
+                                        self.max_cached_file_bytes
+                                            .set(self.max_cached_file_bytes.get().max(bytes.len()));
+                                        self.svg_raster_images
+                                            .borrow_mut()
+                                            .insert(bytes, image.clone());
+                                        Some(image)
                                     }
                                 }
                                 Err(error) => {
@@ -963,8 +1001,12 @@ impl<'a> Images<'a> {
                         None
                     }
                 },
-                Err(error) => {
+                Err(crate::svg::BuildError::Limit(error)) => {
                     self.warn(format!("could not draw an `<svg>` element: {error}"));
+                    None
+                }
+                Err(crate::svg::BuildError::VectorOnly(feature)) => {
+                    self.warn(SvgWarning::VectorOnlyFallback { feature }.to_string());
                     None
                 }
             },

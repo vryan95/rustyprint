@@ -369,6 +369,14 @@ fn held_svg(
     let Ok(mut nest) = nest.lock() else {
         return Ok(None);
     };
+    let tree = match tree {
+        Ok(tree) => tree,
+        Err(error) => {
+            nest.used = used;
+            nest.reached = reached;
+            return Err(error);
+        }
+    };
     let reach = nest.reached.saturating_sub(at);
     let cut = nest.too_deep != too_deep_before;
     nest.reached = nest.reached.max(reached);
@@ -379,7 +387,7 @@ fn held_svg(
     let total_path_segments = nest.used.path_segments.saturating_sub(used.path_segments);
     nest.used.depth = used.depth;
     let read = HeldSvg {
-        kind: usvg::ImageKind::SVG(tree?),
+        kind: usvg::ImageKind::SVG(tree),
         reach,
         at,
         cut,
@@ -520,8 +528,10 @@ pub(crate) fn parse_document_within(
     let effective_xml = clean_xml.as_ref().unwrap_or(&xml);
     // One that would be read into more shapes than a document may draw is not read at
     // all, since reading is what takes the time and the memory: `<use>` can repeat a
-    // large path ten thousand times. It keeps its size, and is blank.
-    let too_many = expanded_shapes(effective_xml) > MAX_SHAPES;
+    // large path ten thousand times. It keeps its size, and is blank. Honour any caller
+    // limit raised above `MAX_SHAPES`.
+    let shape_cap = MAX_SHAPES.max(configured.path_segments.saturating_add(configured.glyphs));
+    let too_many = expanded_shapes(effective_xml) > shape_cap;
     let (tree, shape_only, fit) = if too_many {
         let blank = root_alone(text, &xml)?;
         let blank_xml = parse_xml(&blank)?;
@@ -687,7 +697,7 @@ pub(crate) fn rasterize_document(
     configured: &SvgLimits,
     resources: Resources,
     budget: &PixelBudget,
-) -> Result<Option<(Image, Vec<SvgWarning>, SvgUsage)>, SvgError> {
+) -> Result<Option<(Image, Vec<SvgWarning>, SvgUsage, u64)>, SvgError> {
     let mut parsed = parse_document_within(checked, max_pixels, remaining, configured, resources)?;
     let glyphs = draw::count_tree_glyphs(parsed.tree.root());
     if glyphs > remaining.glyphs {
@@ -701,26 +711,29 @@ pub(crate) fn rasterize_document(
     let long = width.max(height);
     let scale = SCALE.max(MIN_LONG_SIDE / long).min(MAX_LONG_SIDE / long);
     let (pixel_width, pixel_height) = pixel_size(width, height, scale, max_pixels);
+    let pixels = u64::from(pixel_width) * u64::from(pixel_height);
     // At least one pixel on each side may still be more than the limit.
-    if u64::from(pixel_width) * u64::from(pixel_height) > max_pixels {
+    if pixels > max_pixels {
         return Err(SvgError::TooManyPixels {
             width,
             height,
             max_pixels,
         });
     }
-    if !budget.take(u64::from(pixel_width) * u64::from(pixel_height)) {
+    if !budget.take(pixels) {
         return Ok(None);
     }
     rustyprint_dom::budget::check_deadline();
     let transform =
         tiny_skia::Transform::from_scale(pixel_width as f32 / width, pixel_height as f32 / height);
-    let mut image = draw(&parsed.tree, pixel_width, pixel_height, transform)
-        .ok_or(SvgError::NotDrawable { width, height })?;
+    let Some(mut image) = draw(&parsed.tree, pixel_width, pixel_height, transform) else {
+        budget.release(pixels);
+        return Err(SvgError::NotDrawable { width, height });
+    };
     image.natural = Some((width, height));
     image.shape_only = parsed.shape_only;
     image.fit = parsed.fit;
-    Ok(Some((image, parsed.warnings, parsed.usage)))
+    Ok(Some((image, parsed.warnings, parsed.usage, pixels)))
 }
 
 /// The pixels a drawing `width` by `height` CSS pixels has at `scale` pixels for each, or
@@ -798,12 +811,20 @@ pub(crate) struct PreparedPicture {
     pub warnings: Vec<SvgWarning>,
 }
 
+/// Why building an [`SvgPicture`] refused the whole SVG without committing resource usage.
+pub(crate) enum BuildError {
+    /// A caller-configured resource limit was exceeded.
+    Limit(SvgError),
+    /// A feature required rasterisation while `svg_vector_only` was set.
+    VectorOnly(&'static str),
+}
+
 impl SvgPicture {
     /// Builds the picture of a parsed `<svg>` element whose style is `style`.
     ///
-    /// Returns `Err(SvgError::LimitExceeded { .. })` for whole-SVG refusal if emitting the
-    /// picture exceeds `remaining` path segments or glyphs, discarding all staged items and
-    /// warnings so nothing partial is drawn.
+    /// Returns `Err(BuildError::Limit(..))` or `Err(BuildError::VectorOnly(..))` for
+    /// whole-SVG refusal, discarding all staged items and warnings so nothing partial is
+    /// drawn and no cumulative counters are inflated.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn build(
         parsed: Parsed,
@@ -814,7 +835,7 @@ impl SvgPicture {
         svg_budget: &Arc<SvgBudget>,
         shapes: &Cell<u64>,
         vector_only: bool,
-    ) -> Result<PreparedPicture, SvgError> {
+    ) -> Result<PreparedPicture, BuildError> {
         use draw::Refused;
         let remaining = svg_budget.remaining();
         let configured = svg_budget.configured();
@@ -850,10 +871,10 @@ impl SvgPicture {
                 }
             }
             Err(Refused::LimitExceeded(limit)) => {
-                return Err(SvgError::LimitExceeded {
+                return Err(BuildError::Limit(SvgError::LimitExceeded {
                     limit,
                     max: configured.max_of(limit).unwrap_or(u64::MAX),
-                });
+                }));
             }
             Err(Refused::TooLarge) => {
                 warnings.push(SvgWarning::TooManyShapes);
@@ -863,18 +884,15 @@ impl SvgPicture {
             // there is nothing to draw to pixels.
             Err(Refused::Unsupported(_)) if !shows(parsed.tree.root()) => empty_items(),
             Err(Refused::Unsupported(feature)) if vector_only => {
-                warnings.push(SvgWarning::VectorOnlyFallback {
-                    feature: feature.describe(),
-                });
-                empty_items()
+                return Err(BuildError::VectorOnly(feature.describe()));
             }
             Err(Refused::Unsupported(_)) => {
                 let glyphs = draw::count_tree_glyphs(parsed.tree.root());
                 if glyphs > remaining.glyphs {
-                    return Err(SvgError::LimitExceeded {
+                    return Err(BuildError::Limit(SvgError::LimitExceeded {
                         limit: SvgLimit::Glyphs,
                         max: configured.glyphs,
-                    });
+                    }));
                 }
                 usage.glyphs = glyphs;
                 Content::Pixels {
@@ -1002,22 +1020,28 @@ impl SvgPicture {
         if let Some((_, image)) = drawn.iter().find(|(known, _)| *known == size) {
             return image.clone();
         }
-        let image = budget
-            .take(u64::from(size.0) * u64::from(size.1))
-            .then(|| {
-                rustyprint_dom::budget::check_deadline();
-                let (sx, sy) = (size.0 as f32 / rect.width, size.1 as f32 / rect.height);
-                let transform = tiny_skia::Transform::from_row(
-                    sx * placed.width / self.size.0,
-                    0.0,
-                    0.0,
-                    sy * placed.height / self.size.1,
-                    sx * (placed.x - rect.x),
-                    sy * (placed.y - rect.y),
-                );
-                draw(tree, size.0, size.1, transform).map(Arc::new)
-            })
-            .flatten();
+        let pixels = u64::from(size.0) * u64::from(size.1);
+        let image = if budget.take(pixels) {
+            rustyprint_dom::budget::check_deadline();
+            let (sx, sy) = (size.0 as f32 / rect.width, size.1 as f32 / rect.height);
+            let transform = tiny_skia::Transform::from_row(
+                sx * placed.width / self.size.0,
+                0.0,
+                0.0,
+                sy * placed.height / self.size.1,
+                sx * (placed.x - rect.x),
+                sy * (placed.y - rect.y),
+            );
+            match draw(tree, size.0, size.1, transform) {
+                Some(image) => Some(Arc::new(image)),
+                None => {
+                    budget.release(pixels);
+                    None
+                }
+            }
+        } else {
+            None
+        };
         drawn.push((size, image.clone()));
         image
     }
