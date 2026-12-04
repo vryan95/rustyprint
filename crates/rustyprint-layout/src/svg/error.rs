@@ -290,6 +290,9 @@ pub(crate) enum SvgWarning {
     FilterInputNotDrawn,
     /// An image the SVG holds is in a format the SVG library does not draw, such as BMP.
     ImageFormatNotDrawn,
+    /// A style rule the engine's CSS reads was skipped by the SVG library's: one inside a
+    /// grouping at-rule such as `@media`, or one whose selector it cannot read.
+    StyleRuleIgnored,
 }
 
 /// Which SVG a warning is about, as it is named in the warning.
@@ -330,7 +333,8 @@ impl SvgWarning {
             | Self::BrokenReference
             | Self::UnreadableValue
             | Self::FilterInputNotDrawn
-            | Self::ImageFormatNotDrawn => false,
+            | Self::ImageFormatNotDrawn
+            | Self::StyleRuleIgnored => false,
         }
     }
 
@@ -346,7 +350,8 @@ impl SvgWarning {
             | Self::BrokenReference
             | Self::UnreadableValue
             | Self::FilterInputNotDrawn
-            | Self::ImageFormatNotDrawn => true,
+            | Self::ImageFormatNotDrawn
+            | Self::StyleRuleIgnored => true,
             Self::TooManyShapes
             | Self::PixelsUsedUp { .. }
             | Self::PathSegmentsUsedUp { .. }
@@ -492,6 +497,10 @@ impl fmt::Display for SvgWarning {
             Self::ImageFormatNotDrawn => f.write_str(
                 "an image in an SVG is in a format that is not drawn in SVG images (only PNG, \
                  JPEG, GIF and WebP are), and was left out",
+            ),
+            Self::StyleRuleIgnored => f.write_str(
+                "a style rule in an SVG was ignored: its selector, or the at-rule it is in, is \
+                 not read in SVG images",
             ),
         }
     }
