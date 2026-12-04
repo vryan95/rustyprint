@@ -321,6 +321,43 @@ impl Picture {
         self.paint_faded(style, rect, 1.0, false, items);
     }
 
+    /// Paints an inline `<svg>` element directly into its used content box `rect`. A
+    /// viewBox-less inline `<svg>` is converted against `(rect.width, rect.height)` so
+    /// percentage lengths resolve against its used viewport while user units stay 1:1.
+    pub(crate) fn paint_inline_svg(
+        &self,
+        style: &ComputedValues,
+        rect: Rect,
+        images: &Images,
+        items: &mut Vec<DisplayItem>,
+    ) {
+        let Picture::Svg(svg) = self else {
+            return;
+        };
+        let clip = style.overflow_x != Overflow::Visible || style.overflow_y != Overflow::Visible;
+        if let Some((markup, elem_style, warnings)) = svg.deferred_parts() {
+            if rect.width <= 0.0 || rect.height <= 0.0 {
+                for warning in warnings {
+                    images.warn(warning.text_in(crate::svg::Source::Element));
+                }
+                return;
+            }
+            if let Some(resolved) = images.svg_element_in_viewport(
+                markup,
+                (rect.width, rect.height),
+                elem_style,
+                warnings,
+            ) {
+                resolved.paint(rect, true, clip, style.image_rendering.smooth(), items);
+            }
+            return;
+        }
+        if rect.width <= 0.0 || rect.height <= 0.0 {
+            return;
+        }
+        svg.paint(rect, true, clip, style.image_rendering.smooth(), items);
+    }
+
     fn paint_faded(
         &self,
         style: &ComputedValues,

@@ -67,6 +67,9 @@ pub(crate) struct Resources {
     /// Whether this SVG came from an inline `<svg>` element whose `<style>` sheets already
     /// participated in the host CSS cascade.
     pub inline: bool,
+    /// Used CSS viewport `(width, height)` for a viewBox-less inline `<svg>`, injected on the
+    /// root tag before `usvg` conversion so percentage lengths resolve against the used box.
+    pub viewport: Option<(f32, f32)>,
 }
 
 /// An SVG read into shapes.
@@ -490,6 +493,7 @@ pub(crate) fn parse_document_within(
         style,
         fonts,
         inline,
+        viewport,
     } = resources;
     let warnings: Arc<Mutex<Vec<SvgWarning>>> = Arc::new(Mutex::new(checked_warnings));
     let nest = Arc::new(Mutex::new(Nest {
@@ -583,6 +587,7 @@ pub(crate) fn parse_document_within(
             effective_xml,
             sizing.strip_root_size,
             inline,
+            viewport,
         );
         let tree = match rewritten.as_deref() {
             Some(stripped) => {
@@ -670,11 +675,25 @@ fn rewrite_for_usvg(
     xml: &usvg::roxmltree::Document,
     strip_root_size: bool,
     inline: bool,
+    viewport: Option<(f32, f32)>,
 ) -> Option<String> {
     let mut current: Option<String> = None;
     if strip_root_size && let Some(stripped) = size::strip_root_size_attrs(text, xml.root_element())
     {
         current = Some(stripped);
+    }
+    if let Some((vw, vh)) = viewport {
+        let base_doc;
+        let (base_text, base_xml) = match current.as_deref() {
+            Some(s) => {
+                base_doc = parse_xml(s).ok()?;
+                (s, &base_doc)
+            }
+            None => (text, xml),
+        };
+        if let Some(sized) = size::set_root_viewport(base_text, base_xml.root_element(), vw, vh) {
+            current = Some(sized);
+        }
     }
     if inline && xml.descendants().any(refs::is_style_sheet) {
         let base_doc;
@@ -1012,6 +1031,13 @@ enum Content {
         /// left blank for want of pixels before it is drawn.
         charge: Arc<FallbackCharge>,
     },
+    /// A viewBox-less inline `<svg>` whose `usvg` conversion waits until layout resolves its
+    /// used viewport `(width, height)` so percentage lengths on shapes resolve against it.
+    Deferred {
+        markup: Arc<str>,
+        style: Arc<ComputedValues>,
+        writer_warnings: Mutex<Vec<SvgWarning>>,
+    },
 }
 
 /// What the warnings about what an SVG holds wait on: its content being painted somewhere
@@ -1029,6 +1055,7 @@ impl Hold {
                 ..
             } => first_paint_charged.load(Ordering::Acquire),
             Content::Pixels { charge, .. } => charge.drawn(),
+            Content::Deferred { .. } => false,
         }
     }
 
@@ -1166,6 +1193,50 @@ impl SvgPicture {
         })
     }
 
+    /// A viewBox-less inline `<svg>` deferred until layout establishes its used viewport.
+    pub(crate) fn deferred(
+        markup: String,
+        style: Arc<ComputedValues>,
+        writer_warnings: Vec<SvgWarning>,
+    ) -> Self {
+        Self {
+            intrinsic: IntrinsicSize {
+                width: None,
+                height: None,
+                ratio: None,
+            },
+            content_space: ContentSpace::Unscaled,
+            fit: None,
+            content: Arc::new(Content::Deferred {
+                markup: Arc::from(markup),
+                style,
+                writer_warnings: Mutex::new(writer_warnings),
+            }),
+            element: true,
+            url: None,
+            painted_at: Arc::new(OnceLock::new()),
+        }
+    }
+
+    /// If this picture is a deferred viewBox-less inline `<svg>`, returns its markup, element
+    /// style, and any remaining writer warnings (drained once).
+    pub(crate) fn deferred_parts(&self) -> Option<(&str, &Arc<ComputedValues>, Vec<SvgWarning>)> {
+        match &*self.content {
+            Content::Deferred {
+                markup,
+                style,
+                writer_warnings,
+            } => {
+                let warnings = writer_warnings
+                    .lock()
+                    .map(|mut w| std::mem::take(&mut *w))
+                    .unwrap_or_default();
+                Some((markup, style, warnings))
+            }
+            Content::Items { .. } | Content::Pixels { .. } => None,
+        }
+    }
+
     /// What the warnings about what the picture holds wait on: its being painted.
     pub(crate) fn hold(&self) -> Hold {
         Hold(self.content.clone(), self.painted_at.clone())
@@ -1176,7 +1247,7 @@ impl SvgPicture {
     pub(crate) fn fallback_charge(&self) -> Option<&Arc<FallbackCharge>> {
         match &*self.content {
             Content::Pixels { charge, .. } => Some(charge),
-            Content::Items { .. } => None,
+            Content::Items { .. } | Content::Deferred { .. } => None,
         }
     }
 
@@ -1338,6 +1409,7 @@ impl SvgPicture {
                     }
                 }
             }
+            Content::Deferred { .. } => {}
         }
     }
 
@@ -1354,7 +1426,7 @@ impl SvgPicture {
                 drawn,
                 charge,
             } => (tree, max_pixels, budget, drawn, charge),
-            Content::Items { .. } => return None,
+            Content::Items { .. } | Content::Deferred { .. } => return None,
         };
         let scale = SCALE.min(MAX_LONG_SIDE / rect.width.max(rect.height));
         let size = pixel_size(rect.width, rect.height, scale, *max_pixels);

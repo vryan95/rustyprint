@@ -607,6 +607,13 @@ fn paint_replaced(
         }
         return;
     }
+    // An inline `<svg>` element's content box is its SVG viewport; CSS `object-fit` and
+    // `object-position` do not apply to it (`viewBox`/`preserveAspectRatio` or 1:1 user units
+    // place its content directly inside `content`).
+    if picture.is_svg_element() {
+        picture.paint_inline_svg(style, content, images, items);
+        return;
+    }
     // An image with a shape and no size of its own is fitted as the largest of its shape
     // that fits the content box (CSS Images 3 § 5.3.1); without either, it fills the box.
     let natural = replaced.size.or_else(|| {

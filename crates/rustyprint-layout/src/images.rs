@@ -517,6 +517,10 @@ pub(crate) enum FilePicture {
     Svg(Arc<SvgPicture>),
 }
 
+/// Cache key for an inline `<svg>` picture: its serialized markup and optional resolved
+/// viewport `(width_bits, height_bits)` when converted without a `viewBox`.
+type SvgElementKey = (String, Option<(u32, u32)>);
+
 /// Loads and decodes the images a document refers to, each once.
 pub struct Images<'a> {
     load: LoadFile<'a>,
@@ -542,8 +546,8 @@ pub struct Images<'a> {
     /// Rasterised SVG images (e.g. CSS media fragments) by their exact bytes: identical SVG
     /// bytes under different URLs reuse one decoded raster without re-charging budgets.
     svg_raster_images: RefCell<HashMap<Vec<u8>, Arc<Image>>>,
-    /// The pictures of `<svg>` elements, by their markup.
-    svgs: RefCell<HashMap<String, Option<Arc<SvgPicture>>>>,
+    /// The pictures of `<svg>` elements, by their markup and optional resolved viewport bits.
+    svgs: RefCell<HashMap<SvgElementKey, Option<Arc<SvgPicture>>>>,
     /// The images inside `<svg>` elements, decoded once for each file.
     svg_images: RefCell<HashMap<FileKey, Option<Arc<Image>>>>,
     /// The fonts given to SVGs so far.
@@ -1068,7 +1072,33 @@ impl<'a> Images<'a> {
         style: &Arc<ComputedValues>,
         writer_warnings: Vec<SvgWarning>,
     ) -> Option<Arc<SvgPicture>> {
-        if let Some(drawn) = self.svgs.borrow().get(markup) {
+        self.svg_element_resolved(markup, None, style, writer_warnings)
+    }
+
+    /// The picture of a viewBox-less inline `<svg>` element converted against its used CSS
+    /// viewport `viewport`.
+    pub(crate) fn svg_element_in_viewport(
+        &self,
+        markup: &str,
+        viewport: (f32, f32),
+        style: &Arc<ComputedValues>,
+        writer_warnings: Vec<SvgWarning>,
+    ) -> Option<Arc<SvgPicture>> {
+        self.svg_element_resolved(markup, Some(viewport), style, writer_warnings)
+    }
+
+    fn svg_element_resolved(
+        &self,
+        markup: &str,
+        viewport: Option<(f32, f32)>,
+        style: &Arc<ComputedValues>,
+        writer_warnings: Vec<SvgWarning>,
+    ) -> Option<Arc<SvgPicture>> {
+        let key = (
+            markup.to_owned(),
+            viewport.map(|(w, h)| ((w + 0.0).to_bits(), (h + 0.0).to_bits())),
+        );
+        if let Some(drawn) = self.svgs.borrow().get(&key) {
             if let Some(picture) = drawn {
                 for warning in writer_warnings {
                     self.warn_for(&warning, Source::Element, picture);
@@ -1083,6 +1113,7 @@ impl<'a> Images<'a> {
             style: Some(style.clone()),
             fonts: self.svg_fonts.clone(),
             inline: true,
+            viewport,
         };
         let picture = match crate::svg::parse_within_budget(
             markup.as_bytes(),
@@ -1129,9 +1160,7 @@ impl<'a> Images<'a> {
                 None
             }
         };
-        self.svgs
-            .borrow_mut()
-            .insert(markup.to_owned(), picture.clone());
+        self.svgs.borrow_mut().insert(key, picture.clone());
         picture
     }
 

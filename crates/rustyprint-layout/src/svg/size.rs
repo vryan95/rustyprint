@@ -407,3 +407,24 @@ pub(crate) fn strip_root_size_attrs(
     out.push_str(tail);
     Some(out)
 }
+
+/// Inserts explicit root `width` and `height` attributes on the root `<svg>` start tag of
+/// `xml_text` so `usvg` resolves percentage lengths on child shapes against `(width, height)`.
+/// Assumes `root` has no `width` or `height` attributes already.
+pub(crate) fn set_root_viewport(
+    xml_text: &str,
+    root: roxmltree::Node<'_, '_>,
+    width: f32,
+    height: f32,
+) -> Option<String> {
+    if !(width > 0.0 && height > 0.0 && width.is_finite() && height.is_finite()) {
+        return None;
+    }
+    let start = root.range().start;
+    let tail = xml_text.get(start..)?;
+    let name_end = tail.find(|c: char| c.is_ascii_whitespace() || matches!(c, '>' | '/'))?;
+    let insert_at = start.checked_add(name_end)?;
+    let head = xml_text.get(..insert_at)?;
+    let rest = xml_text.get(insert_at..)?;
+    Some(format!(r#"{head} width="{width}" height="{height}"{rest}"#))
+}

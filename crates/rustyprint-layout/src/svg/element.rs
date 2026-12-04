@@ -9,10 +9,8 @@
 use std::sync::Arc;
 
 use rustyprint_css::cascade::Styles;
-use rustyprint_css::properties::types::{
-    Display, FontStyle, LengthPercentage, Overflow, Paint, Size, SizeValue,
-};
-use rustyprint_css::properties::{ComputedValues, LonghandId, Property};
+use rustyprint_css::properties::types::{Display, FontStyle, Overflow, Paint};
+use rustyprint_css::properties::{ComputedValues, LonghandId};
 use rustyprint_dom::{Document, Element, NodeData, NodeId, local_name, ns};
 
 use crate::images::Images;
@@ -100,12 +98,21 @@ pub(crate) fn picture(
         images.warn(format!("could not draw an `<svg>` element: {error}"));
         return None;
     }
-    // An element without a size, as one that only holds definitions has, draws nothing.
     if writer.empty {
         for warning in writer.warnings {
             images.warn(warning.text_in(crate::svg::Source::Element));
         }
         return None;
+    }
+    let has_view_box = document
+        .element(node)
+        .is_some_and(|el| el.has_attr("viewBox"));
+    if !has_view_box {
+        return Some(Arc::new(SvgPicture::deferred(
+            writer.out,
+            style.clone(),
+            writer.warnings,
+        )));
     }
     images.svg_element(&writer.out, style, writer.warnings)
 }
@@ -310,32 +317,13 @@ impl Writer<'_> {
         !self.over
     }
 
-    /// Writes the size of the outermost element. One with a `viewBox` is written without a
-    /// size: it is drawn as that shape and placed in its box as `preserveAspectRatio`
-    /// says. Without a `viewBox`, definite lengths are written so percentage child geometry
-    /// resolves against them, while omitted or percentage axes are left unset so the drawing
-    /// stays in 1:1 CSS pixels.
+    /// Validates the root `width`/`height` attributes of the outermost `<svg>` for degenerate
+    /// values without writing root `width`/`height` into the serialized markup: a `viewBox`
+    /// SVG stays in `viewBox` space, and a viewBox-less inline `<svg>` receives its resolved
+    /// CSS viewport `(width, height)` at paint time so percentage geometry resolves against
+    /// its used box with 1:1 CSS pixel user units.
     fn size(&mut self, element: &Element, style: Option<&ComputedValues>) {
         let font_size = style.map_or(crate::svg::fonts::MEDIUM_FONT_SIZE, |s| s.font_size);
-        let zoom = style.map_or(1.0, |style| style.effective_zoom);
-        let css_length = |size: Option<&SizeValueOf>| -> Option<f32> {
-            match size {
-                Some(Size::Value(LengthPercentage::Length(px))) => Some(px / zoom),
-                None
-                | Some(
-                    Size::Value(LengthPercentage::Percentage(_) | LengthPercentage::Calc(_))
-                    | Size::Auto
-                    | Size::None
-                    | Size::MinContent
-                    | Size::MaxContent
-                    | Size::FitContent(_)
-                    | Size::Stretch
-                    | Size::CalcSize(_),
-                ) => None,
-            }
-        };
-        let css_w = css_length(style.map(|s| &s.width));
-        let css_h = css_length(style.map(|s| &s.height));
         for attr in ["width", "height"] {
             match read_root_length(element.attr(attr), font_size) {
                 // Zero dimensions do not disable rendering here: CSS percentages or `min-*`
@@ -353,27 +341,6 @@ impl Writer<'_> {
                 | LengthReading::Percent(_)
                 | LengthReading::Zero => {}
             }
-        }
-        if element.has_attr("viewBox") {
-            return;
-        }
-        let length = |css_px: Option<f32>, attribute: &str| -> Option<f32> {
-            css_px.filter(|px| *px > 0.0).or_else(|| {
-                match read_root_length(element.attr(attribute), font_size) {
-                    LengthReading::Definite(px) => Some(px),
-                    LengthReading::Absent
-                    | LengthReading::Percent(_)
-                    | LengthReading::Zero
-                    | LengthReading::Huge
-                    | LengthReading::Invalid => None,
-                }
-            })
-        };
-        if let Some(w) = length(css_w, "width") {
-            self.attribute("width", &w.to_string());
-        }
-        if let Some(h) = length(css_h, "height") {
-            self.attribute("height", &h.to_string());
         }
     }
 
@@ -399,9 +366,6 @@ pub(super) fn is_event_handler(name: &str) -> bool {
             .get(2..)
             .is_some_and(|rest| rest.bytes().all(|b| b.is_ascii_alphabetic()))
 }
-
-/// The computed value of `width` and `height`.
-type SizeValueOf = <SizeValue as Property>::Computed;
 
 /// Whether the lowercased property `name` is carried from the host CSS cascade onto inline
 /// `<svg>` elements.
