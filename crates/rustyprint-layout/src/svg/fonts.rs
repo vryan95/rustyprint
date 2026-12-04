@@ -133,3 +133,46 @@ fn family_name(family: &usvg::FontFamily) -> FamilyName {
         },
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::svg::{Resources, parse};
+
+    #[test]
+    fn fontdb_holds_only_binary_engine_fonts_never_system_fonts() {
+        let svg = b"<svg xmlns='http://www.w3.org/2000/svg' width='120' height='40'>\
+            <text x='5' y='25' font-family='Arial, Helvetica, Times New Roman, DejaVu Sans, Liberation Sans' font-size='16'>Hello</text>\
+            </svg>";
+        let fonts = Fonts::default();
+        let parsed = parse(
+            svg,
+            1_000_000,
+            Resources {
+                fonts: fonts.clone(),
+                ..Default::default()
+            },
+        )
+        .expect("parses");
+        assert!(parsed.tree.is_some());
+        let db = fonts.database();
+        assert!(
+            !db.is_empty(),
+            "expected bundled fallback font to be loaded"
+        );
+        for face in db.faces() {
+            assert!(
+                matches!(face.source, fontdb::Source::Binary(_)),
+                "fontdb loaded a non-binary font source: {:?}",
+                face.source
+            );
+            assert!(
+                face.families
+                    .iter()
+                    .any(|(name, _)| name.starts_with("Noto")),
+                "unexpected non-bundled font in fontdb: {:?}",
+                face.families
+            );
+        }
+    }
+}
