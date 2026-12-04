@@ -2333,3 +2333,72 @@ fn degenerate_transform_huge() {
         }
     }
 }
+
+#[test]
+fn inline_svg_zero_attribute_or_width_overridden_by_percentage_or_min_width_draws() {
+    // CSS percentage width overriding `width="0"` presentation attribute on a 300px page -> 150×40.
+    let percent_html = "<!doctype html><style>@page { size: 300px 200px; margin: 0; } \
+         body { margin: 0; } svg { display: block; width: 50%; height: 40px; }</style>\
+         <svg width='0' height='40' viewBox='0 0 150 40'>\
+         <rect width='150' height='40' fill='#ff0000'/></svg>\
+         <div style='width:12px;height:12px;background:#0000ff'></div>";
+    let out = render_with_files(percent_html, &[]);
+    assert!(out.warnings.is_empty(), "percent: {:?}", out.warnings);
+    let geom = page_geometry(&out.pdf, 1);
+    let red = geom
+        .union_fill(RED)
+        .expect("percent: inline svg must paint");
+    assert_bbox_near(red, BBox::from_xywh(0.0, 0.0, 150.0, 40.0), "percent red");
+    let blue = geom.union_fill(BLUE).expect("percent: marker must paint");
+    assert_bbox_near(
+        blue,
+        BBox::from_xywh(0.0, 40.0, 12.0, 12.0),
+        "percent marker",
+    );
+
+    // `width: 0; min-width: 30px` raises the used box to 30×40, matching an 80×40 raster control.
+    let png = solid_png(80, 40, RED);
+    let raster_html = "<!doctype html><style>@page { size: 300px 200px; margin: 0; } \
+         body { margin: 0; } img { display: block; }</style>\
+         <img style='width:0;height:40px;min-width:30px' src='min.png'>";
+    let raster_out = render_with_files(raster_html, &[("min.png", png)]);
+    let raster_box = page_geometry(&raster_out.pdf, 1)
+        .union_images()
+        .expect("raster min-width control");
+    assert_bbox_near(
+        raster_box,
+        BBox::from_xywh(0.0, 0.0, 30.0, 40.0),
+        "raster min-width",
+    );
+
+    let svg_html = "<!doctype html><style>@page { size: 300px 200px; margin: 0; } \
+         body { margin: 0; } svg { display: block; }</style>\
+         <svg style='width:0;height:40px;min-width:30px' xmlns='http://www.w3.org/2000/svg' \
+         width='80' height='40'><rect width='80' height='40' fill='#ff0000'/></svg>";
+    let svg_out = render_with_files(svg_html, &[]);
+    assert!(
+        svg_out.warnings.is_empty(),
+        "min-width: {:?}",
+        svg_out.warnings
+    );
+    let svg_red = page_geometry(&svg_out.pdf, 1)
+        .union_fill(RED)
+        .expect("min-width: inline svg must paint");
+    assert_bbox_near(svg_red, raster_box, "inline svg min-width matches raster");
+
+    // When the used box is genuinely zero (no CSS override and no min-width), nothing paints.
+    let empty_html = "<!doctype html><style>@page { size: 300px 200px; margin: 0; } \
+         body { margin: 0; }</style>\
+         <svg width='0' height='40' viewBox='0 0 150 40'>\
+         <rect width='150' height='40' fill='#ff0000'/></svg>";
+    let empty_out = render_with_files(empty_html, &[]);
+    assert!(
+        empty_out.warnings.is_empty(),
+        "used-zero: {:?}",
+        empty_out.warnings
+    );
+    assert!(
+        page_geometry(&empty_out.pdf, 1).union_fill(RED).is_none(),
+        "used-zero inline svg must not paint"
+    );
+}
