@@ -6,7 +6,7 @@
 
 use std::cell::Cell;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use resvg::usvg;
 use rustyprint_css::ComputedValues;
@@ -27,6 +27,9 @@ use super::limits::SvgLimit;
 pub(crate) struct Context<'a> {
     /// The style of the SVG, whose fonts its text is drawn in.
     pub style: &'a ComputedValues,
+    /// Effective styles of nested `<image href="data:image/svg+xml,...">` SVGs that declared
+    /// local `@font-face` rules, keyed by their `usvg::Tree::fontdb()` `Arc` identity.
+    pub nested_styles: &'a [(Arc<usvg::fontdb::Database>, Arc<ComputedValues>)],
     /// Decodes an image file the SVG holds, or gives `None` for one that cannot be shown.
     pub decode: &'a dyn Fn(&[u8]) -> Option<Arc<Image>>,
     /// How many more path segments and glyphs the document may draw. A drawing takes what
@@ -99,10 +102,16 @@ pub(crate) struct Drawing {
     pub glyphs: u64,
 }
 
+fn initial_style() -> &'static ComputedValues {
+    static INITIAL: OnceLock<ComputedValues> = OnceLock::new();
+    INITIAL.get_or_init(ComputedValues::initial)
+}
+
 /// The display items of `tree`.
 pub(crate) fn items(tree: &usvg::Tree, context: &Context) -> Result<Drawing, Refused> {
     let mut painter = Painter {
         context,
+        style: context.style,
         items: Vec::new(),
         left_out: false,
         warnings: Vec::new(),
@@ -232,6 +241,8 @@ fn count_flattened_paths(group: &usvg::Group) -> u64 {
 
 struct Painter<'a> {
     context: &'a Context<'a>,
+    /// Active style for the SVG currently being painted (swapped for nested `<image>` SVGs).
+    style: &'a ComputedValues,
     items: Vec<DisplayItem>,
     /// Whether something was left out for a number that cannot be drawn.
     left_out: bool,
@@ -498,8 +509,22 @@ impl Painter<'_> {
                     self.left_out = true;
                     return Ok(());
                 }
+                let nested_style = match self
+                    .context
+                    .nested_styles
+                    .iter()
+                    .find(|(db, _)| Arc::ptr_eq(db, tree.fontdb()))
+                {
+                    Some((_, style)) => style.as_ref(),
+                    None => initial_style(),
+                };
+                let outer_style = std::mem::replace(&mut self.style, nested_style);
+                let outer_fonts = std::mem::take(&mut self.fonts);
                 self.items.push(DisplayItem::PushClip(rect));
-                self.group(tree.root())?;
+                let result = self.group(tree.root());
+                self.style = outer_style;
+                self.fonts = outer_fonts;
+                result?;
                 self.items.push(DisplayItem::PopClip);
             }
         }
@@ -624,13 +649,14 @@ impl Painter<'_> {
             )) => return None,
             None => Color::rgba(0, 0, 0, 0),
         };
-        let style = self.context.style;
+        let style = self.style;
         let choice = self
             .fonts
             .entry(span.font().clone())
             .or_insert_with(|| fonts::select(&crate::svg::font_style(style, span.font())));
         // Pick the first available font (honouring `unicode-range` and family fallback order)
-        // for each non-whitespace character, keeping whitespace with the surrounding run.
+        // for each character, keeping whitespace in the surrounding run when that font covers
+        // it and falling back otherwise so subsetted faces do not draw `.notdef` for spaces.
         let pick_font = |c: char| -> Option<&Font> {
             std::iter::once(&choice.font)
                 .chain(&choice.fallbacks)
@@ -641,6 +667,21 @@ impl Painter<'_> {
         for (idx, c) in part.char_indices() {
             let end = idx + c.len_utf8();
             if c.is_whitespace() {
+                if let Some(last) = segments.last_mut()
+                    && last.2.covers(c)
+                {
+                    last.1 = end;
+                    continue;
+                }
+                if let Some(chosen) = pick_font(c) {
+                    let chosen = chosen.clone();
+                    let start = pending_ws_start.take().unwrap_or(idx);
+                    match segments.last_mut() {
+                        Some(last) if last.2 == chosen => last.1 = end,
+                        Some(_) | None => segments.push((start, end, chosen)),
+                    }
+                    continue;
+                }
                 if let Some(last) = segments.last_mut() {
                     last.1 = end;
                 } else if pending_ws_start.is_none() {

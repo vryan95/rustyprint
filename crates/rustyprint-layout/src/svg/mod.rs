@@ -84,6 +84,9 @@ pub(crate) struct Parsed {
     /// Effective style for drawing text (host style when inline, plus any `@font-face` rules
     /// loaded from this SVG's `<style>` sheets).
     pub style: Arc<ComputedValues>,
+    /// Styles of nested `<image href="data:image/svg+xml,...">` SVGs that declared their own
+    /// `@font-face` rules, keyed by their `usvg::Tree::fontdb()` `Arc` identity.
+    pub nested_styles: Vec<(Arc<usvg::fontdb::Database>, Arc<ComputedValues>)>,
     /// What was left out of it, such as an image over the limit.
     pub warnings: Vec<SvgWarning>,
     /// Total cumulative resource usage of this SVG and any nested SVGs it accepted.
@@ -163,6 +166,11 @@ struct Nest {
     used: limits::SvgUsage,
     max_pixels: u64,
     known: HashMap<Vec<u8>, Held>,
+    /// Document-level shared `Fonts` (without the outer SVG's local `@font-face` rules) for
+    /// isolated nested `<image>` SVG conversion.
+    base_fonts: Fonts,
+    /// Effective styles of nested `<image>` SVGs that declared local `@font-face` rules.
+    nested_styles: Vec<(Arc<usvg::fontdb::Database>, Arc<ComputedValues>)>,
     /// How deep the deepest SVG read so far reaches, counting the depth of the SVGs holding
     /// it, while an SVG that holds it is being read.
     reached: usize,
@@ -212,15 +220,57 @@ impl HeldSvg {
     }
 }
 
+/// Builds `usvg::Options` bound to `style`, `fonts`, and the shared nested-image resolver.
+fn make_usvg_options(
+    nest: &Arc<Mutex<Nest>>,
+    warnings: &Arc<Mutex<Vec<SvgWarning>>>,
+    remaining: &SvgLimits,
+    style: Arc<ComputedValues>,
+    fonts: Fonts,
+) -> usvg::Options<'static> {
+    let data = {
+        let warnings = warnings.clone();
+        let nest = nest.clone();
+        move |mime: &str, bytes: Arc<Vec<u8>>, _options: &usvg::Options| {
+            held_image(&nest, &warnings, mime, bytes)
+        }
+    };
+    let mut options = usvg::Options {
+        image_href_resolver: usvg::ImageHrefResolver {
+            // An image held in the SVG, or in an SVG it holds, is under the limit on any
+            // image, and an SVG it holds under the same limits as the SVG itself.
+            resolve_data: Box::new(data),
+            // References inside SVG resolve only to same-document fragments and `data:` URIs.
+            resolve_string: Box::new(|_, _| None),
+        },
+        fontdb: fonts.database(),
+        font_resolver: font_resolver(style, fonts),
+        // The font of text that names none, as for page text.
+        font_family: "serif".into(),
+        font_size: MEDIUM_FONT_SIZE,
+        max_depth: u32::try_from(
+            remaining
+                .effective_depth()
+                .saturating_mul(2)
+                .saturating_add(4),
+        )
+        .unwrap_or(u32::MAX),
+        ..usvg::Options::default()
+    };
+    if let Some(default_size) = usvg::Size::from_wh(size::DEFAULT_SIZE.0, size::DEFAULT_SIZE.1) {
+        options.default_size = default_size;
+    }
+    options
+}
+
 /// What an image held in an SVG is read into, if anything, with what was left out of it
 /// told to `refused`. An SVG is checked as the SVG holding it was, against what is left of
 /// the limits; a raster image is decoded once to check it, within the limit on pixels.
 fn held_image(
-    nest: &Mutex<Nest>,
-    refused: &Mutex<Vec<SvgWarning>>,
+    nest: &Arc<Mutex<Nest>>,
+    refused: &Arc<Mutex<Vec<SvgWarning>>>,
     mime: &str,
     bytes: Arc<Vec<u8>>,
-    options: &usvg::Options,
 ) -> Option<usvg::ImageKind> {
     let warn = |warning: SvgWarning| {
         if let Ok(mut refused) = refused.lock() {
@@ -280,7 +330,7 @@ fn held_image(
         }
     }
     if mime == "image/svg+xml" || is_svg_candidate(&bytes) {
-        held_svg(nest, &bytes, options, &warn).unwrap_or_else(|error| {
+        held_svg(nest, refused, &bytes, &warn).unwrap_or_else(|error| {
             warn(SvgWarning::NestedSvgNotDrawn {
                 reason: error.to_string(),
             });
@@ -319,17 +369,18 @@ fn too_deep(max_depth: usize) -> SvgWarning {
 /// added to that of the SVG holding it while it is read. What it comes to is kept by its
 /// bytes, with its own depth, for the next time it is met.
 fn held_svg(
-    nest: &Mutex<Nest>,
+    nest: &Arc<Mutex<Nest>>,
+    refused: &Arc<Mutex<Vec<SvgWarning>>>,
     bytes: &[u8],
-    options: &usvg::Options,
     warn: &dyn Fn(SvgWarning),
 ) -> Result<Option<usvg::ImageKind>, SvgError> {
-    let Some((limits, configured, left, used)) = nest.lock().ok().map(|nest| {
+    let Some((limits, configured, left, used, base_fonts)) = nest.lock().ok().map(|nest| {
         (
             nest.limits,
             nest.configured,
             nest.limits.after(&nest.used),
             nest.used,
+            nest.base_fonts.clone(),
         )
     }) else {
         return Ok(None);
@@ -379,15 +430,17 @@ fn held_svg(
         report.stripped_xml.as_deref(),
         &limits,
         &configured,
-        options,
+        nest,
+        refused,
+        &base_fonts,
     );
     let Ok(mut nest) = nest.lock() else {
         return Ok(None);
     };
-    let tree = match tree {
-        Ok((tree, left_out)) => {
+    let (tree, style_entry) = match tree {
+        Ok((tree, left_out, style_entry)) => {
             left_out.into_iter().for_each(warn);
-            tree
+            (tree, style_entry)
         }
         Err(error) => {
             nest.used = used;
@@ -395,6 +448,9 @@ fn held_svg(
             return Err(error);
         }
     };
+    if let Some(entry) = style_entry {
+        nest.nested_styles.push(entry);
+    }
     let reach = nest.reached.saturating_sub(at);
     let cut = nest.too_deep != too_deep_before;
     nest.reached = nest.reached.max(reached);
@@ -506,16 +562,11 @@ pub(crate) fn parse_document_within(
         used: usage,
         max_pixels,
         known: HashMap::new(),
+        base_fonts: fonts.clone(),
+        nested_styles: Vec::new(),
         reached: usage.depth,
         too_deep: 0,
     }));
-    let data = {
-        let warnings = warnings.clone();
-        let nest = nest.clone();
-        move |mime: &str, bytes: Arc<Vec<u8>>, options: &usvg::Options| {
-            held_image(&nest, &warnings, mime, bytes, options)
-        }
-    };
     let font_size = style.as_ref().map_or(MEDIUM_FONT_SIZE, |s| s.font_size);
     let base_style = style.unwrap_or_else(|| Arc::new(ComputedValues::initial()));
     let clean_xml = match report.stripped_xml.as_deref() {
@@ -551,31 +602,13 @@ pub(crate) fn parse_document_within(
     } else {
         (base_style, false, fonts)
     };
-    let mut options = usvg::Options {
-        image_href_resolver: usvg::ImageHrefResolver {
-            // An image held in the SVG, or in an SVG it holds, is under the limit on any
-            // image, and an SVG it holds under the same limits as the SVG itself.
-            resolve_data: Box::new(data),
-            // References inside SVG resolve only to same-document fragments and `data:` URIs.
-            resolve_string: Box::new(|_, _| None),
-        },
-        fontdb: parse_fonts.database(),
-        font_resolver: font_resolver(effective_style.clone(), parse_fonts),
-        // The font of text that names none, as for page text.
-        font_family: "serif".into(),
-        font_size: MEDIUM_FONT_SIZE,
-        max_depth: u32::try_from(
-            remaining
-                .effective_depth()
-                .saturating_mul(2)
-                .saturating_add(4),
-        )
-        .unwrap_or(u32::MAX),
-        ..usvg::Options::default()
-    };
-    if let Some(default_size) = usvg::Size::from_wh(size::DEFAULT_SIZE.0, size::DEFAULT_SIZE.1) {
-        options.default_size = default_size;
-    }
+    let options = make_usvg_options(
+        &nest,
+        &warnings,
+        remaining,
+        effective_style.clone(),
+        parse_fonts,
+    );
     let (tree, content_space, left_out) = if too_many {
         let tree = if sizing.empty {
             None
@@ -626,7 +659,10 @@ pub(crate) fn parse_document_within(
         (Some(tree), space, left_out)
     };
     drop(options);
-    let total_usage = nest.lock().map(|n| n.used).unwrap_or(usage);
+    let (total_usage, nested_styles) = nest
+        .lock()
+        .map(|mut n| (n.used, std::mem::take(&mut n.nested_styles)))
+        .unwrap_or((usage, Vec::new()));
     let mut warnings = warnings
         .lock()
         .map(|mut warnings| std::mem::take(&mut *warnings))
@@ -651,27 +687,51 @@ pub(crate) fn parse_document_within(
         content_space,
         fit: sizing.fit,
         style: effective_style,
+        nested_styles,
         warnings,
         usage: total_usage,
     })
 }
 
-/// Converts `xml` (or its sanitized replacement `stripped`, when present) with `usvg`, with
-/// what the conversion leaves out of it ([`loss::scan`]).
+/// Converts a nested `<image>` SVG (`xml` or its sanitized replacement `stripped`) with
+/// isolated fonts and its own `data:` `@font-face` rules, returning the converted tree,
+/// loss warnings, and any local font style entry keyed by `tree.fontdb()`.
+#[allow(clippy::type_complexity)]
 fn convert_xml(
     xml: &usvg::roxmltree::Document,
     stripped: Option<&str>,
     limits: &SvgLimits,
     configured: &SvgLimits,
-    options: &usvg::Options,
-) -> Result<(usvg::Tree, Vec<SvgWarning>), SvgError> {
-    let check_fonts = |doc: &usvg::roxmltree::Document, left_out: &mut Vec<SvgWarning>| {
+    nest: &Arc<Mutex<Nest>>,
+    refused: &Arc<Mutex<Vec<SvgWarning>>>,
+    base_fonts: &Fonts,
+) -> Result<
+    (
+        usvg::Tree,
+        Vec<SvgWarning>,
+        Option<(Arc<usvg::fontdb::Database>, Arc<ComputedValues>)>,
+    ),
+    SvgError,
+> {
+    let convert_doc = |doc: &usvg::roxmltree::Document| {
+        let mut left_out = loss::scan(doc, false);
         let sheets = refs::style_texts(doc);
         let loaded =
             fonts::load_svg_font_faces(&sheets, fonts::max_decoded_bytes(configured.bytes));
         if loaded.ignored && !left_out.contains(&SvgWarning::FontFaceIgnored) {
             left_out.push(SvgWarning::FontFaceIgnored);
         }
+        let has_local_faces = !loaded.faces.is_empty();
+        let nested_style = fonts::with_svg_faces(Arc::new(ComputedValues::initial()), loaded.faces);
+        let nested_fonts = if has_local_faces {
+            base_fonts.fork()
+        } else {
+            base_fonts.clone()
+        };
+        let options = make_usvg_options(nest, refused, limits, nested_style.clone(), nested_fonts);
+        let tree = usvg::Tree::from_xmltree(doc, &options)?;
+        let style_entry = has_local_faces.then(|| (tree.fontdb().clone(), nested_style));
+        Ok((tree, left_out, style_entry))
     };
     match stripped {
         Some(clean) => {
@@ -681,15 +741,9 @@ fn convert_xml(
                 entity_resolver: None,
             };
             let clean_xml = usvg::roxmltree::Document::parse_with_options(clean, parse_opts)?;
-            let mut left_out = loss::scan(&clean_xml, false);
-            check_fonts(&clean_xml, &mut left_out);
-            Ok((usvg::Tree::from_xmltree(&clean_xml, options)?, left_out))
+            convert_doc(&clean_xml)
         }
-        None => {
-            let mut left_out = loss::scan(xml, false);
-            check_fonts(xml, &mut left_out);
-            Ok((usvg::Tree::from_xmltree(xml, options)?, left_out))
-        }
+        None => convert_doc(xml),
     }
 }
 
@@ -1233,6 +1287,7 @@ impl SvgPicture {
         let mut warnings = parsed.warnings;
         let context = draw::Context {
             style: &parsed.style,
+            nested_styles: &parsed.nested_styles,
             decode,
             shapes,
             remaining_segments: remaining.path_segments,

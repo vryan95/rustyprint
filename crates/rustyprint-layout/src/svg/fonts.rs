@@ -11,8 +11,8 @@ use rustyprint_css::font_rules::{
     FaceDescriptors, FontFace, FontRules, FontRulesRef, FontSource, SourceSpec, looks_like_font,
 };
 use rustyprint_css::properties::types::{FamilyName, FontStyle, GenericFamily};
-use skrifa::FontRef;
 use skrifa::raw::{FileRef, TableProvider};
+use skrifa::{FontRef, MetadataProvider};
 use usvg::fontdb;
 
 use crate::Font;
@@ -29,6 +29,10 @@ const MAX_SVG_FONT_DECODED_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum number of faces allowed in a TrueType/OpenType collection (`ttcf`) from an SVG
 /// `@font-face` source before handing the bytes to `fontdb`.
 const MAX_COLLECTION_FACES: u32 = 32;
+
+/// Maximum number of SFNT/WOFF tables accepted from an untrusted SVG `@font-face` source.
+/// Well above any real OpenType font and far below `wuff`'s `u16` `searchRange` overflow at 4096.
+const MAX_FONT_TABLES: u16 = 256;
 
 /// Decoded-font byte ceiling for one SVG, scaled from `max_svg_bytes` and hard-capped at
 /// [`MAX_SVG_FONT_DECODED_BYTES`].
@@ -53,7 +57,7 @@ pub(super) fn load_svg_font_faces(sheets: &[String], max_decoded_bytes: usize) -
     let mut faces = Vec::new();
     let mut ignored = false;
     let mut remaining_bytes = max_decoded_bytes;
-    let mut loaded_files = 0usize;
+    let mut attempted_files = 0usize;
 
     for sheet in sheets {
         rustyprint_dom::budget::check_deadline();
@@ -78,16 +82,16 @@ pub(super) fn load_svg_font_faces(sheets: &[String], max_decoded_bytes: usize) -
                     // Only `data:` URI sources are honoured inside SVG `@font-face` rules (F2).
                     SourceSpec::Local(_) => {}
                     SourceSpec::Url(url) => {
-                        if loaded_files >= MAX_SVG_FONT_FILES {
+                        if attempted_files >= MAX_SVG_FONT_FILES {
                             break;
                         }
                         let trimmed = url.trim();
                         if !is_data_uri(trimmed) {
                             continue;
                         }
+                        attempted_files = attempted_files.saturating_add(1);
                         if let Some(sfnt) = load_data_font(trimmed, remaining_bytes) {
                             remaining_bytes = remaining_bytes.saturating_sub(sfnt.len());
-                            loaded_files = loaded_files.saturating_add(1);
                             face.sources.push(FontSource::Data(sfnt));
                             break;
                         }
@@ -204,8 +208,12 @@ fn decompress_within(data: &[u8], max_bytes: usize) -> Option<Vec<u8>> {
 /// Checks WOFF1 header and table directory sizes before `wuff::decompress_woff1` allocates
 /// per-table buffers or concatenates uncompressed slices.
 fn check_woff1_bounds(data: &[u8], max_bytes: usize) -> Option<()> {
+    let header_len = usize::try_from(read_be_u32(data, 8)?).ok()?;
+    if header_len != data.len() {
+        return None;
+    }
     let num_tables = read_be_u16(data, 12)?;
-    if num_tables == 0 {
+    if num_tables == 0 || num_tables > MAX_FONT_TABLES {
         return None;
     }
     let total_sfnt = usize::try_from(read_be_u32(data, 16)?).ok()?;
@@ -217,6 +225,7 @@ fn check_woff1_bounds(data: &[u8], max_bytes: usize) -> Option<()> {
     let dir = data.get(44..dir_end)?;
     let mut expected = 12usize.checked_add(usize::from(num_tables).checked_mul(16)?)?;
     for entry in dir.as_chunks::<20>().0 {
+        rustyprint_dom::budget::check_deadline();
         let offset = usize::try_from(read_be_u32(entry, 4)?).ok()?;
         let comp_len = usize::try_from(read_be_u32(entry, 8)?).ok()?;
         let orig_len = usize::try_from(read_be_u32(entry, 12)?).ok()?;
@@ -239,9 +248,19 @@ fn check_woff1_bounds(data: &[u8], max_bytes: usize) -> Option<()> {
 }
 
 /// Probes a WOFF2 file's uncompressed table size using `wuff`'s own parser before letting
-/// `wuff::decompress_woff2` allocate the brotli output buffer.
+/// `wuff::decompress_woff2` allocate the brotli output buffer or output SFNT buffer.
 fn check_woff2_bounds(data: &[u8], max_bytes: usize) -> Option<()> {
     if data.len() < 48 {
+        return None;
+    }
+    // WOFF2 collections (`ttcf`) can declare arbitrary per-face table counts inside the
+    // variable-length collection directory that `wuff` reconstructs before returning; raw
+    // `ttcf` collections are accepted directly and bounded by `MAX_COLLECTION_FACES`.
+    if data.get(4..8) == Some(b"ttcf") {
+        return None;
+    }
+    let num_tables = read_be_u16(data, 12)?;
+    if num_tables == 0 || num_tables > MAX_FONT_TABLES {
         return None;
     }
     let total_sfnt = usize::try_from(read_be_u32(data, 16)?).ok()?;
@@ -254,11 +273,14 @@ fn check_woff2_bounds(data: &[u8], max_bytes: usize) -> Option<()> {
         Err(Box::new(ProbeStop))
     });
     let uncompressed = probed?;
-    (uncompressed <= max_bytes).then_some(())
+    // Requiring `uncompressed <= total_sfnt <= max_bytes` also bounds `wuff`'s output buffer
+    // `capacity_hint` to at most `max_bytes` regardless of untrusted `origLength` entries.
+    (uncompressed <= max_bytes && uncompressed <= total_sfnt).then_some(())
 }
 
-/// Validates SFNT/TTC structure using `skrifa::raw` so truncated tables and oversized
-/// collections are rejected before reaching `fontdb` or PDF subsetting.
+/// Validates SFNT/TTC structure using `skrifa::raw` so truncated tables, out-of-bounds
+/// `loca` offsets, corrupt CFF indices, and oversized collections are rejected before
+/// reaching `fontdb` or PDF subsetting.
 fn validate_sfnt(sfnt: &[u8]) -> Option<()> {
     let font_ref = match FileRef::new(sfnt).ok()? {
         FileRef::Collection(collection) => {
@@ -269,7 +291,11 @@ fn validate_sfnt(sfnt: &[u8]) -> Option<()> {
         }
         FileRef::Font(font_ref) => font_ref,
     };
-    let tables_fit = font_ref.table_directory.table_records().iter().all(|rec| {
+    let records = font_ref.table_directory.table_records();
+    if records.is_empty() || records.len() > usize::from(MAX_FONT_TABLES) {
+        return None;
+    }
+    let tables_fit = records.iter().all(|rec| {
         usize::try_from(rec.offset())
             .ok()
             .zip(usize::try_from(rec.length()).ok())
@@ -279,19 +305,41 @@ fn validate_sfnt(sfnt: &[u8]) -> Option<()> {
     if !tables_fit {
         return None;
     }
+    let maxp = font_ref.maxp().ok()?;
     if font_ref
         .head()
         .ok()
         .is_none_or(|head| head.units_per_em() == 0)
+        || font_ref.hhea().is_err()
         || font_ref.cmap().is_err()
         || font_ref.hmtx().is_err()
+        || font_ref.post().is_err()
     {
         return None;
     }
-    let has_outlines = (font_ref.glyf().is_ok() && font_ref.loca(None).is_ok())
-        || font_ref.cff().is_ok()
-        || font_ref.cff2().is_ok();
-    has_outlines.then_some(())
+    if let (Ok(glyf), Ok(loca)) = (font_ref.glyf(), font_ref.loca(None)) {
+        let num_glyphs = usize::from(maxp.num_glyphs());
+        if loca.len() < num_glyphs {
+            return None;
+        }
+        let glyf_len = glyf.offset_data().len();
+        let mut prev = 0usize;
+        for idx in 0..=num_glyphs {
+            if idx.is_multiple_of(4096) {
+                rustyprint_dom::budget::check_deadline();
+            }
+            let off = usize::try_from(loca.get_raw(idx)?).ok()?;
+            if off < prev || off > glyf_len {
+                return None;
+            }
+            prev = off;
+        }
+        Some(())
+    } else if font_ref.cff().is_ok() || font_ref.cff2().is_ok() {
+        font_ref.outline_glyphs().format().map(|_| ())
+    } else {
+        None
+    }
 }
 
 /// The fonts given to the SVGs of one document. Each font is given once, without copying
@@ -325,10 +373,13 @@ impl Fonts {
             .unwrap_or_default()
     }
 
-    /// Creates an isolated snapshot of the current font set so SVG-local `@font-face` faces
-    /// loaded during one SVG's conversion do not stay in the document's shared `fontdb`.
+    /// Creates an isolated snapshot of the current font set with its own `Arc<fontdb::Database>`
+    /// so SVG-local `@font-face` faces loaded during one SVG's conversion do not stay in the
+    /// document's shared `fontdb`, and so the resulting `usvg::Tree::fontdb()` has a distinct
+    /// identity.
     pub(super) fn fork(&self) -> Self {
-        let snapshot = self.0.lock().map(|set| set.clone()).unwrap_or_default();
+        let mut snapshot = self.0.lock().map(|set| set.clone()).unwrap_or_default();
+        snapshot.database = Arc::new((*snapshot.database).clone());
         Self(Arc::new(Mutex::new(snapshot)))
     }
 
@@ -372,6 +423,17 @@ pub(crate) fn font_style(style: &ComputedValues, font: &usvg::Font) -> ComputedV
     let mut wanted = style.clone();
     wanted.font_family = font.families().iter().map(family_name).collect();
     wanted.font_weight = f32::from(font.weight());
+    wanted.font_width = match font.stretch() {
+        usvg::FontStretch::UltraCondensed => 50.0,
+        usvg::FontStretch::ExtraCondensed => 62.5,
+        usvg::FontStretch::Condensed => 75.0,
+        usvg::FontStretch::SemiCondensed => 87.5,
+        usvg::FontStretch::Normal => 100.0,
+        usvg::FontStretch::SemiExpanded => 112.5,
+        usvg::FontStretch::Expanded => 125.0,
+        usvg::FontStretch::ExtraExpanded => 150.0,
+        usvg::FontStretch::UltraExpanded => 200.0,
+    };
     wanted.font_style = match font.style() {
         usvg::FontStyle::Normal => FontStyle::Normal,
         usvg::FontStyle::Italic => FontStyle::Italic,

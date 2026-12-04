@@ -382,8 +382,8 @@ impl<'s, 'a, 'input> Scan<'s, 'a, 'input> {
         }
     }
 
-    /// Animations, transitions, `@keyframes` and `@font-face` in the style sheets the SVG
-    /// library reads.
+    /// Animations, transitions, `@keyframes`, and skipped style rules in the style sheets the
+    /// SVG library reads.
     fn style_sheets(&mut self, texts: &[String]) {
         for text in texts {
             let found = features(text, CssText::Sheet);
