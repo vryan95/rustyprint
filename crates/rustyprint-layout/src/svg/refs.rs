@@ -4281,27 +4281,26 @@ mod tests {
     /// that gets there first has a solid or a pattern stroke.
     #[test]
     fn context_paint_inside_patterns_is_charged() {
-        let svg_with = |use_fill: &str| {
+        let zig = " L2 1 L4 4".repeat(10);
+        let svg_with = |use_stroke: &str, line_stroke: &str| {
             format!(
                 "<svg xmlns='http://www.w3.org/2000/svg' width='60' height='60'>\
                    <defs>\
                      <pattern id='hatch' width='6' height='6' patternUnits='userSpaceOnUse'>\
-                       <path d='M0 6 L6 0' fill='none' stroke='context-stroke'/>\
+                       <path d='M0 6 L6 0' fill='none' stroke='{line_stroke}'/>\
                      </pattern>\
                      <pattern id='zig' width='8' height='8' patternUnits='userSpaceOnUse'>\
-                       <path d='M0 4 L2 1 L4 4 L6 1 L8 4 Z' fill='#369'/>\
+                       <path d='M0 4{zig} Z' fill='#369'/>\
                      </pattern>\
                      <g id='t'><rect width='10' height='10' fill='url(#hatch)'/></g>\
                    </defs>\
-                   <use href='#t' stroke='{use_fill}'/>\
-                   <rect x='20' width='10' height='10' fill='url(#hatch)' stroke='#123'/>\
-                 </svg>"
+                   <use href='#t' stroke='{use_stroke}'/>{}\
+                 </svg>",
+                "<rect x='20' width='10' height='10' fill='url(#hatch)' stroke='#123'/>".repeat(20)
             )
         };
-        for (label, svg) in [
-            ("solid", svg_with("#123456")),
-            ("pattern", svg_with("url(#zig)")),
-        ] {
+        for (label, use_stroke) in [("solid", "#123456"), ("pattern", "url(#zig)")] {
+            let svg = svg_with(use_stroke, "context-stroke");
             let report = check_svg(&svg).unwrap_or_else(|e| panic!("{label}: refused: {e}"));
             let actual = usvg_segments_with_patterns(&svg);
             assert!(
@@ -4309,6 +4308,24 @@ mod tests {
                 "{label}: estimate {} < usvg actual {actual}",
                 report.expanded_segments
             );
+            // Against the same document with a colour in place of the keyword: usvg converts the
+            // hatch once, in the context of the `<use>`, and every rect then draws the zigzag
+            // inside it; the keyword's charge must cover that.
+            let control = svg_with(use_stroke, "#123");
+            let rise = actual.saturating_sub(usvg_segments_with_patterns(&control));
+            let charged = report
+                .expanded_segments
+                .saturating_sub(estimated_segments(&control));
+            assert!(
+                charged >= rise,
+                "{label}: keyword charged {charged} below usvg's rise {rise}"
+            );
+            if label == "pattern" {
+                assert!(
+                    rise >= 20 * 22,
+                    "{label}: usvg draws the zigzag in every rect"
+                );
+            }
         }
     }
 
@@ -5319,5 +5336,165 @@ mod tests {
             unfollowed_bounds(&[held(true, 9, 0, 0), held(true, 1, 1, 0)], limit),
             (10, 0)
         );
+    }
+
+    /// The 144-dot texture of the reviewed vector-field chart.
+    fn texture_pattern() -> String {
+        let dots: String = (0..12)
+            .flat_map(|y| (0..12).map(move |x| (x, y)))
+            .map(|(x, y)| {
+                format!(
+                    "<circle cx='{}' cy='{}' r='.55' fill='{}'/>",
+                    2 + x * 2,
+                    2 + y * 2,
+                    ["#5b7989", "#91a7b0"][(x + y) % 2]
+                )
+            })
+            .collect();
+        format!(
+            "<pattern id='texture' width='26' height='26' patternUnits='userSpaceOnUse'>\
+               <rect width='26' height='26' fill='#e9eff2'/>{dots}</pattern>"
+        )
+    }
+
+    /// The reviewed vector-field chart: `cols × rows` arrows with solid strokes (or
+    /// `arrow_stroke`), one arrowhead filled with `tip_fill`, and a legend swatch filled with
+    /// `legend_fill`.
+    fn vector_field(
+        cols: usize,
+        rows: usize,
+        tip_fill: &str,
+        legend_fill: &str,
+        arrow_stroke: Option<&str>,
+    ) -> String {
+        let colours = ["#4186b2", "#236192", "#327a6a", "#594f86"];
+        let mut arrows = String::new();
+        for y in 0..rows {
+            for x in 0..cols {
+                let dy = ((x / 4 + y / 6) % 7) as i64 - 3;
+                let stroke = arrow_stroke.unwrap_or(colours[(x / 10 + y / 8) % 4]);
+                arrows.push_str(&format!(
+                    "<path d='M{} {}l{} {dy}' stroke='{stroke}'/>\n",
+                    35 + 11 * x,
+                    47 + 8 * y,
+                    3 + (x + y) % 4
+                ));
+            }
+        }
+        format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='865' height='480'>\
+               <rect width='865' height='480' fill='white'/>\
+               <defs>{}\
+                 <marker id='tip' viewBox='0 0 6 6' markerWidth='4' markerHeight='4' refX='5' \
+                   refY='3' orient='auto'><path d='M0 0L6 3L0 6Z' fill='{tip_fill}'/></marker>\
+               </defs>\
+               <path d='M27 41V440H680' fill='none' stroke='#8599a4'/>\
+               <text x='35' y='27' font-family='sans-serif' font-size='17'>Vector field</text>\
+               <rect x='703' y='53' width='32' height='21' fill='{legend_fill}'/>\
+               <text x='743' y='68' font-family='sans-serif' font-size='13'>Reference area</text>\
+               <g fill='none' marker-end='url(#tip)'>{arrows}</g></svg>",
+            texture_pattern()
+        )
+    }
+
+    /// Documents with unique ids, no cycles, no `context-fill` / `context-stroke`, no pattern or
+    /// filter whose only children usvg drops, and no `inherit` on `mask`, `clip-path` or
+    /// `filter`, estimated exactly as at the start of this change.
+    #[test]
+    fn ordinary_documents_estimate_as_before_round_seven() {
+        let l = " L1 1".repeat(9);
+        let docs = [
+            (
+                "effects on uses and their targets",
+                format!(
+                    "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='100'><defs>\
+                       <mask id='k'><path d='M0 0{l}' fill='white'/></mask>\
+                       <clipPath id='c'><path d='M0 0{l}'/></clipPath>\
+                       <filter id='f'><feImage href='#leaf'/></filter>\
+                       <path id='leaf' d='M0 0{l}'/>\
+                       <g id='t' mask='url(#k)'><rect width='5' height='5' clip-path='url(#c)'/>\
+                         <path d='M0 0{l}' filter='url(#f)'/></g>\
+                     </defs>\
+                     <use href='#t' mask='url(#k)'/><use href='#t' clip-path='url(#c)'/>\
+                     <g filter='url(#f)'><use href='#t'/></g>\
+                     <rect width='9' height='9' filter='url(#f)' mask='url(#k)'/></svg>"
+                ),
+                280u64,
+            ),
+            (
+                "templates with drawing children and empty templates",
+                format!(
+                    "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='100'><defs>\
+                       <pattern id='p1' width='8' height='8' patternUnits='userSpaceOnUse'>\
+                         <path d='M0 0{l}' fill='none' stroke='red'/></pattern>\
+                       <pattern id='p2' href='#p1'><rect width='2' height='2'/></pattern>\
+                       <pattern id='p3' href='#p1'/>\
+                       <filter id='f1'><feImage href='#leaf'/></filter>\
+                       <filter id='f2' href='#f1'/>\
+                       <path id='leaf' d='M0 0{l}'/>\
+                     </defs>\
+                     <rect width='9' height='9' fill='url(#p2)'/>\
+                     <rect width='9' height='9' fill='url(#p3)' filter='url(#f2)'/>\
+                     <rect width='9' height='9' stroke='url(#p3)' filter='url(#f1)'/></svg>"
+                ),
+                120,
+            ),
+            (
+                "style sheet rules inside resources",
+                format!(
+                    "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='100'>\
+                       <style>.hp {{ fill: url(#q) }} .mk {{ marker-end: url(#m) }} \
+                              .km {{ mask: url(#k) }}</style><defs>\
+                       <pattern id='q' width='4' height='4' patternUnits='userSpaceOnUse'>\
+                         <path d='M0 0{l}' fill='none' stroke='red'/></pattern>\
+                       <marker id='m' markerWidth='4' markerHeight='4'>\
+                         <path d='M0 0{l}' class='hp'/></marker>\
+                       <mask id='k'><rect width='9' height='9' fill='white' class='hp'/></mask>\
+                       <pattern id='p' width='8' height='8' patternUnits='userSpaceOnUse'>\
+                         <path d='M0 0 L4 4 L8 0' class='mk km'/></pattern>\
+                     </defs>\
+                     <rect width='20' height='20' fill='url(#p)'/>\
+                     <path d='M0 0 L5 5 L9 0' class='mk' stroke='url(#p)'/></svg>"
+                ),
+                192,
+            ),
+            (
+                "markers with solid content on many shapes",
+                format!(
+                    "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='100'><defs>\
+                       <pattern id='p' width='8' height='8' patternUnits='userSpaceOnUse'>\
+                         <path d='M0 0{l}' fill='none' stroke='red'/></pattern>\
+                       <marker id='m' markerWidth='4' markerHeight='4'>\
+                         <path d='M0 0L4 2L0 4Z' fill='#123' stroke='#456'/></marker>\
+                     </defs><g marker-end='url(#m)' marker-mid='url(#m)'>{}</g>\
+                     <path d='M0 0 L9 9 L18 0' fill='url(#p)' marker-start='url(#m)'/></svg>",
+                    "<polyline points='0,0 5,5 9,0' fill='none' stroke='#1d4ed8'/>".repeat(30)
+                ),
+                601,
+            ),
+            (
+                "the reviewed chart with solid arrowheads",
+                vector_field(57, 48, "#236192", "url(#texture)", None),
+                19_327,
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, svg, expected) in &docs {
+            let est = estimated_segments(svg);
+            if est != *expected {
+                failures.push(format!("{label}: estimate {est}, before {expected}"));
+            }
+            // usvg clips each marker drawing to its viewport with a clip path of its own,
+            // which the estimate does not count; the marker documents are compared without it.
+            let actual = if svg.contains("<marker") {
+                usvg_segments_with_patterns(svg)
+            } else {
+                usvg_segments_with_effects(svg)
+            };
+            if est < actual {
+                failures.push(format!("{label}: estimate {est} < usvg actual {actual}"));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 }
