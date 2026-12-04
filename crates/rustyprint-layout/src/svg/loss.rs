@@ -385,12 +385,15 @@ impl<'s, 'a, 'input> Scan<'s, 'a, 'input> {
                 self.warn(SvgWarning::StyleRuleIgnored);
             }
             // It also skips a rule's selector it cannot read, and every selector after it in
-            // the list (`simplecss` `lib.rs`, `consume_rule_set`, with `Selector::parse`).
+            // the list (`simplecss` `lib.rs`, `consume_rule_set`, with `Selector::parse`). A
+            // selector it reads with `:lang()` or `:link` it never matches (usvg
+            // `svgtree/parse.rs`, `pseudo_class_matches`), and the rest of the list stays read.
             for rule in top_level_rules(text) {
                 let mut read = true;
-                for (selector, dynamic) in &rule.selectors {
-                    read = read && simplecss::Selector::parse(selector).is_some();
-                    if !read && !dynamic && rule.has_effect {
+                for selector in &rule.selectors {
+                    read = read && simplecss::Selector::parse(&selector.text).is_some();
+                    let applied = read && !selector.language_or_link;
+                    if !applied && !selector.dynamic && rule.has_effect {
                         self.warn(SvgWarning::StyleRuleIgnored);
                     }
                 }

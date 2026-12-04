@@ -292,7 +292,8 @@ pub(crate) enum SvgWarning {
     ImageFormatNotDrawn,
     /// A style rule in the SVG's style sheets that applies to a static print rendering, or
     /// may, was not applied: one inside an at-rule such as `@media print`, or one whose
-    /// selector the SVG library's CSS reader cannot read, both of which it skips.
+    /// selector the SVG library's CSS reader cannot read, both of which it skips, or whose
+    /// selector holds `:lang()` or `:link`, which it reads but never matches.
     StyleRuleIgnored,
 }
 

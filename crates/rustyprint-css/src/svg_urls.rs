@@ -451,11 +451,23 @@ fn read_features(
 /// A style rule at the top level of an SVG style sheet, whose selectors the engine reads.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TopLevelRule {
-    /// Each selector of its list, as written, in order, and whether it matches only in a
-    /// state no static rendering has (`:hover`, `::selection` and the like).
-    pub selectors: Vec<(String, bool)>,
+    /// Each selector of its list, in order.
+    pub selectors: Vec<RuleSelector>,
     /// Whether it sets a property that can change a static drawing.
     pub has_effect: bool,
+}
+
+/// A selector of a [`TopLevelRule`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuleSelector {
+    /// The selector as written.
+    pub text: String,
+    /// Whether it matches only in a state no static rendering has (`:hover`, `::selection`
+    /// and the like).
+    pub dynamic: bool,
+    /// Whether one of its compounds holds `:lang()` or `:link`, outside any selector-list
+    /// function: pseudo-classes that can hold in a static rendering.
+    pub language_or_link: bool,
 }
 
 /// The style rules at the top level of the SVG style sheet `css`, outside at-rules, whose
@@ -548,9 +560,18 @@ pub fn top_level_rules(css: &str) -> Vec<TopLevelRule> {
         let selectors = split_selectors(&prelude)
             .into_iter()
             .map(|text| {
-                let dynamic = SelectorList::parse(&text, &Namespaces::default())
+                let list = SelectorList::parse(&text, &Namespaces::default());
+                let dynamic = list
+                    .as_ref()
                     .is_ok_and(|list| list.0.iter().all(needs_dynamic_state));
-                (text, dynamic)
+                let language_or_link = list
+                    .as_ref()
+                    .is_ok_and(|list| list.0.iter().any(holds_language_or_link));
+                RuleSelector {
+                    text,
+                    dynamic,
+                    language_or_link,
+                }
             })
             .collect();
         let (declarations, _) = crate::stylesheet::Stylesheet::parse_style_attribute(&body);
@@ -661,6 +682,22 @@ fn needs_dynamic_state(selector: &crate::selector::Selector) -> bool {
             .iter()
             .flat_map(|compound| &compound.0)
             .any(|simple| matches!(simple, Simple::PseudoClass(PseudoClass::Never(_))))
+}
+
+/// Whether a compound of `selector` holds `:lang()` or `:link` (which the engine reads as
+/// `:any-link`), outside any selector-list function.
+fn holds_language_or_link(selector: &crate::selector::Selector) -> bool {
+    use crate::selector::{PseudoClass, Simple};
+    selector
+        .compounds
+        .iter()
+        .flat_map(|compound| &compound.0)
+        .any(|simple| {
+            matches!(
+                simple,
+                Simple::PseudoClass(PseudoClass::Lang(_) | PseudoClass::AnyLink)
+            )
+        })
 }
 
 /// Whether the property `name` can change a static drawing: not the pointer, selection,
@@ -848,22 +885,33 @@ mod tests {
         assert_eq!(top_level_rules("<!-- .a { fill: red }").len(), 1, "cdo");
         let css = "<!-- /* c */ .a, rect:not(.b) /* d */ { fill: red }\
                    @media print { .x { fill: red } } @import 'y.css';\
-                   .h:hover { cursor: pointer } :bogus(1) { fill: red } g ~ .c { stroke: red } -->";
+                   .h:hover { cursor: pointer } :bogus(1) { fill: red } g ~ .c { stroke: red }\
+                   g:lang(en) .l, a:link:hover, :not(:lang(en)) { fill: red } -->";
         let rules = top_level_rules(css);
-        let selectors: Vec<Vec<(&str, bool)>> = rules
+        let selectors: Vec<Vec<(&str, bool, bool)>> = rules
             .iter()
-            .map(|r| r.selectors.iter().map(|(t, d)| (t.as_str(), *d)).collect())
+            .map(|r| {
+                r.selectors
+                    .iter()
+                    .map(|s| (s.text.as_str(), s.dynamic, s.language_or_link))
+                    .collect()
+            })
             .collect();
         assert_eq!(
             selectors,
             [
-                vec![(".a", false), ("rect:not(.b) /* d */", false)],
-                vec![(".h:hover", true)],
-                vec![("g ~ .c", false)],
+                vec![(".a", false, false), ("rect:not(.b) /* d */", false, false)],
+                vec![(".h:hover", true, false)],
+                vec![("g ~ .c", false, false)],
+                vec![
+                    ("g:lang(en) .l", false, true),
+                    ("a:link:hover", true, true),
+                    (":not(:lang(en))", false, false),
+                ],
             ]
         );
         let effects: Vec<bool> = rules.iter().map(|r| r.has_effect).collect();
-        assert_eq!(effects, [true, false, true]);
+        assert_eq!(effects, [true, false, true, true]);
     }
 
     #[test]
