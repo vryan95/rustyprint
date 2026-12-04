@@ -1794,6 +1794,29 @@ fn a_fallback_refused_when_drawn_is_reported_for_each_url_it_was_refused_at() {
     assert_eq!(refused(&out.warnings, "a.svg"), 0, "{:?}", out.warnings);
     assert_eq!(image_count(&out.pdf), 0);
     assert_eq!(count_color(&out.pdf, COLOR_B), 2);
+
+    // The refused drawing gives its pixels back: another fallback, with room for its
+    // preparation, then takes them all for its own drawing.
+    opts.limits.max_svg_path_segments = 18;
+    opts.assets
+        .files
+        .insert("other.svg".into(), gradient_svg("#2040D0", "o"));
+    let out = render(
+        &format!(
+            "<img src='a.svg' width='400' height='100'>{greens}\
+             <img src='a.svg'><img src='other.svg'>{MARK}"
+        ),
+        &opts,
+    )
+    .unwrap();
+    assert_eq!(out.warnings.len(), 2, "{:?}", out.warnings);
+    assert_eq!(refused(&out.warnings, "a.svg"), 1, "{:?}", out.warnings);
+    assert_eq!(
+        image_count(&out.pdf),
+        1,
+        "other.svg drawn with the pixels given back"
+    );
+    assert_eq!(count_color(&out.pdf, COLOR_B), 2);
 }
 
 #[test]
