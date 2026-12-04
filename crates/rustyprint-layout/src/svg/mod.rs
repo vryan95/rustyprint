@@ -106,6 +106,7 @@ pub(crate) fn restate_limit(error: SvgError, configured: &SvgLimits) -> SvgError
         | SvgError::NotDrawable { .. }
         | SvgError::FallbackRefused(_)
         | SvgError::ImageOverLimit { .. }
+        | SvgError::PixelsUsedUp
         | SvgError::SourceSpan
         | SvgError::UnsupportedEncoding(_)
         | SvgError::ExternalEntity { .. }
@@ -144,6 +145,7 @@ pub(crate) fn parse_within(
 
 /// Reads an SVG file against `remaining` limits while reporting `configured` limits in any
 /// refusal warning.
+#[cfg(test)]
 pub(crate) fn parse_within_budget(
     bytes: &[u8],
     max_pixels: u64,
@@ -179,6 +181,14 @@ struct Nest {
     too_deep: u64,
     /// First embedded raster refusal for `max_image_pixels`, which refuses the whole SVG.
     image_over_limit: Option<(u32, u32, u64)>,
+    /// Document `max_svg_pixels` budget for reserving embedded rasters before validation decode.
+    pixel_budget: Option<Arc<PixelBudget>>,
+    /// Embedded raster byte keys already reserved or previously charged in this document.
+    charged_rasters: std::collections::HashSet<crate::images::FileKey>,
+    /// Total pixels temporarily reserved in `pixel_budget` during conversion (released on exit).
+    staged_pixels: u64,
+    /// Whether an embedded raster reservation exceeded `max_svg_pixels`.
+    pixels_used_up: bool,
 }
 
 /// What an image held in an SVG came to, kept by its bytes. Whether a held SVG fits the
@@ -360,31 +370,48 @@ fn held_image(
             None
         })
     } else {
-        let max_pixels = {
+        let key = crate::images::FileKey::of(&bytes);
+        let (max_pixels, pixel_budget, already_charged) = {
             let nest = nest.lock().ok()?;
-            if nest.image_over_limit.is_some() {
+            if nest.image_over_limit.is_some() || nest.pixels_used_up {
                 return None;
             }
-            nest.max_pixels
+            (
+                nest.max_pixels,
+                nest.pixel_budget.clone(),
+                nest.charged_rasters.contains(&key),
+            )
         };
-        let kind = match held_raster(max_pixels, bytes.clone(), &warn) {
-            HeldRaster::Ready(kind) => kind.map(|k| *k),
-            HeldRaster::OverLimit {
-                width,
-                height,
-                max_pixels,
-            } => {
-                if let Ok(mut nest) = nest.lock() {
-                    nest.image_over_limit
-                        .get_or_insert((width, height, max_pixels));
+        let budget = (!already_charged).then_some(pixel_budget).flatten();
+        let (kind, reserved) =
+            match held_raster(max_pixels, budget.as_deref(), bytes.clone(), &warn) {
+                HeldRaster::Ready { kind, reserved } => (kind.map(|k| *k), reserved),
+                HeldRaster::OverLimit {
+                    width,
+                    height,
+                    max_pixels,
+                } => {
+                    if let Ok(mut nest) = nest.lock() {
+                        nest.image_over_limit
+                            .get_or_insert((width, height, max_pixels));
+                    }
+                    return None;
                 }
-                return None;
+                HeldRaster::PixelsUsedUp => {
+                    if let Ok(mut nest) = nest.lock() {
+                        nest.pixels_used_up = true;
+                    }
+                    return None;
+                }
+            };
+        if let Ok(mut nest) = nest.lock() {
+            if reserved > 0 {
+                nest.staged_pixels = nest.staged_pixels.saturating_add(reserved);
+                nest.charged_rasters.insert(key);
             }
-        };
-        nest.lock()
-            .ok()?
-            .known
-            .insert(bytes.as_ref().clone(), Held::Fixed(kind.clone()));
+            nest.known
+                .insert(bytes.as_ref().clone(), Held::Fixed(kind.clone()));
+        }
         kind
     }
 }
@@ -526,21 +553,33 @@ fn held_svg(
 
 /// Result of checking a raster image held inside an SVG.
 enum HeldRaster {
-    /// Allowed (or skipped for non-limit decode/format reasons, already warned).
-    Ready(Option<Box<usvg::ImageKind>>),
+    /// Allowed (or skipped for non-limit decode/format reasons, already warned), with the pixel
+    /// reservation still held in `pixel_budget` (0 if skipped or no budget).
+    Ready {
+        kind: Option<Box<usvg::ImageKind>>,
+        reserved: u64,
+    },
     /// Exceeded `max_image_pixels` (whole SVG must be refused).
     OverLimit {
         width: u32,
         height: u32,
         max_pixels: u64,
     },
+    /// Exceeded cumulative `max_svg_pixels` before decoding (whole SVG must be refused).
+    PixelsUsedUp,
 }
 
 /// A raster image held in an SVG: refused if its header says it has more than
-/// `max_pixels` pixels, or for a GIF, if its first frame does, and decoded once, within that
-/// limit, to check that it can be.
-fn held_raster(max_pixels: u64, bytes: Arc<Vec<u8>>, warn: &dyn Fn(SvgWarning)) -> HeldRaster {
-    if let Some((width, height)) = crate::images::dimensions(&bytes)
+/// `max_pixels` pixels, or for a GIF, if its first frame does; reserves from `pixel_budget`
+/// using header dimensions before decoding, and releases unused capacity on refusal or error.
+fn held_raster(
+    max_pixels: u64,
+    pixel_budget: Option<&PixelBudget>,
+    bytes: Arc<Vec<u8>>,
+    warn: &dyn Fn(SvgWarning),
+) -> HeldRaster {
+    let header_dims = crate::images::dimensions(&bytes);
+    if let Some((width, height)) = header_dims
         && u64::from(width) * u64::from(height) > max_pixels
     {
         return HeldRaster::OverLimit {
@@ -550,7 +589,7 @@ fn held_raster(max_pixels: u64, bytes: Arc<Vec<u8>>, warn: &dyn Fn(SvgWarning)) 
         };
     }
     // A GIF's decoders allocate for its first frame, which may be larger than its screen.
-    if bytes.starts_with(b"GIF") {
+    let gif_frame = if bytes.starts_with(b"GIF") {
         match crate::images::gif_first_frame(&bytes) {
             Some((width, height)) if u64::from(width) * u64::from(height) > max_pixels => {
                 return HeldRaster::OverLimit {
@@ -559,35 +598,93 @@ fn held_raster(max_pixels: u64, bytes: Arc<Vec<u8>>, warn: &dyn Fn(SvgWarning)) 
                     max_pixels,
                 };
             }
-            Some(_) => {}
+            Some(frame) => Some(frame),
             None => {
                 warn(SvgWarning::InvalidImage {
                     reason: "the GIF has no image that can be found".into(),
                 });
-                return HeldRaster::Ready(None);
+                return HeldRaster::Ready {
+                    kind: None,
+                    reserved: 0,
+                };
             }
         }
-    }
+    } else {
+        None
+    };
+    let reserved = match (pixel_budget, gif_frame.or(header_dims)) {
+        (Some(budget), Some((w, h))) => {
+            let px = u64::from(w).saturating_mul(u64::from(h));
+            if !budget.take(px) {
+                return HeldRaster::PixelsUsedUp;
+            }
+            px
+        }
+        _ => 0,
+    };
     match crate::images::check_decodes(&bytes, max_pixels) {
-        Ok(format) => {
+        Ok((format, width, height)) => {
+            let actual = u64::from(width).saturating_mul(u64::from(height));
+            let final_reserved = if let Some(budget) = pixel_budget {
+                if actual > reserved {
+                    if !budget.take(actual - reserved) {
+                        if reserved > 0 {
+                            budget.release(reserved);
+                        }
+                        return HeldRaster::PixelsUsedUp;
+                    }
+                } else if reserved > actual {
+                    budget.release(reserved - actual);
+                }
+                actual
+            } else {
+                0
+            };
             let kind = crate::images::held_image_kind(format, bytes).map(Box::new);
             if kind.is_none() {
+                if final_reserved > 0
+                    && let Some(budget) = pixel_budget
+                {
+                    budget.release(final_reserved);
+                }
                 warn(SvgWarning::ImageFormatNotDrawn);
+                return HeldRaster::Ready {
+                    kind: None,
+                    reserved: 0,
+                };
             }
-            HeldRaster::Ready(kind)
+            HeldRaster::Ready {
+                kind,
+                reserved: final_reserved,
+            }
         }
         Err(crate::images::CheckDecodeError::OverLimit {
             width,
             height,
             max_pixels,
-        }) => HeldRaster::OverLimit {
-            width,
-            height,
-            max_pixels,
-        },
+        }) => {
+            if reserved > 0
+                && let Some(budget) = pixel_budget
+            {
+                budget.release(reserved);
+            }
+            HeldRaster::OverLimit {
+                width,
+                height,
+                max_pixels,
+            }
+        }
         Err(crate::images::CheckDecodeError::Invalid(reason)) => {
+            if reserved > 0
+                && let Some(budget) = pixel_budget
+            {
+                budget.release(reserved);
+            }
             warn(SvgWarning::InvalidImage { reason });
-            HeldRaster::Ready(None)
+            HeldRaster::Ready {
+                kind: None,
+                reserved: 0,
+            }
         }
     }
 }
@@ -600,6 +697,67 @@ pub(crate) fn parse_document_within(
     remaining: &SvgLimits,
     configured: &SvgLimits,
     resources: Resources,
+) -> Result<Parsed, SvgError> {
+    parse_document_inner(checked, max_pixels, remaining, configured, resources, None)
+}
+
+/// Like [`parse_document_within`], also reserving embedded raster pixels against `pixel_budget`
+/// before validation decoding (skipping rasters already present in `charged_rasters`).
+pub(crate) fn parse_document_with_pixels(
+    checked: Checked<'_>,
+    max_pixels: u64,
+    remaining: &SvgLimits,
+    configured: &SvgLimits,
+    resources: Resources,
+    pixel_budget: Option<(
+        Arc<PixelBudget>,
+        std::collections::HashSet<crate::images::FileKey>,
+    )>,
+) -> Result<Parsed, SvgError> {
+    parse_document_inner(
+        checked,
+        max_pixels,
+        remaining,
+        configured,
+        resources,
+        pixel_budget,
+    )
+}
+
+/// Reads an SVG file against `remaining` limits while reserving embedded raster pixels against
+/// `pixel_budget` before validation decoding.
+pub(crate) fn parse_within_budget_and_pixels(
+    bytes: &[u8],
+    max_pixels: u64,
+    remaining: &SvgLimits,
+    configured: &SvgLimits,
+    resources: Resources,
+    pixel_budget: Option<(
+        Arc<PixelBudget>,
+        std::collections::HashSet<crate::images::FileKey>,
+    )>,
+) -> Result<Parsed, SvgError> {
+    let checked = guard::read(bytes, remaining).map_err(|e| restate_limit(e, configured))?;
+    parse_document_inner(
+        checked,
+        max_pixels,
+        remaining,
+        configured,
+        resources,
+        pixel_budget,
+    )
+}
+
+fn parse_document_inner(
+    checked: Checked<'_>,
+    max_pixels: u64,
+    remaining: &SvgLimits,
+    configured: &SvgLimits,
+    resources: Resources,
+    pixel_reservation: Option<(
+        Arc<PixelBudget>,
+        std::collections::HashSet<crate::images::FileKey>,
+    )>,
 ) -> Result<Parsed, SvgError> {
     let Checked {
         text,
@@ -617,6 +775,10 @@ pub(crate) fn parse_document_within(
         inline,
         viewport,
     } = resources;
+    let (pixel_budget, charged_rasters) = match pixel_reservation {
+        Some((budget, charged)) => (Some(budget), charged),
+        None => (None, std::collections::HashSet::new()),
+    };
     let warnings: Arc<Mutex<Vec<SvgWarning>>> = Arc::new(Mutex::new(checked_warnings));
     let nest = Arc::new(Mutex::new(Nest {
         limits: *remaining,
@@ -630,6 +792,10 @@ pub(crate) fn parse_document_within(
         reached: usage.depth,
         too_deep: 0,
         image_over_limit: None,
+        pixel_budget: pixel_budget.clone(),
+        charged_rasters,
+        staged_pixels: 0,
+        pixels_used_up: false,
     }));
     let font_size = style.as_ref().map_or(MEDIUM_FONT_SIZE, |s| s.font_size);
     let base_style = style.unwrap_or_else(|| Arc::new(ComputedValues::initial()));
@@ -679,7 +845,16 @@ pub(crate) fn parse_document_within(
         effective_style.clone(),
         parse_fonts.clone(),
     );
-    let (tree, content_space, left_out, text_meta) = if too_many {
+    #[allow(clippy::type_complexity)]
+    let converted: Result<
+        (
+            Option<usvg::Tree>,
+            ContentSpace,
+            Vec<SvgWarning>,
+            text::DocumentTextMeta,
+        ),
+        SvgError,
+    > = if too_many {
         let tree = if sizing.empty {
             None
         } else {
@@ -691,14 +866,14 @@ pub(crate) fn parse_document_within(
             (Some(t), false) => ContentSpace::Scaled(t.size().width(), t.size().height()),
             (Some(_), true) | (None, _) => ContentSpace::Unscaled,
         };
-        (tree, space, Vec::new(), text::DocumentTextMeta::default())
+        Ok((tree, space, Vec::new(), text::DocumentTextMeta::default()))
     } else if sizing.empty {
-        (
+        Ok((
             None,
             ContentSpace::Unscaled,
             Vec::new(),
             text::DocumentTextMeta::default(),
-        )
+        ))
     } else {
         text::precheck_text_glyphs(
             effective_xml,
@@ -729,22 +904,33 @@ pub(crate) fn parse_document_within(
                     nodes_limit: u32::try_from(remaining.nodes()).unwrap_or(u32::MAX),
                     entity_resolver: None,
                 };
-                let stripped_doc =
-                    usvg::roxmltree::Document::parse_with_options(stripped, parse_opts)?;
-                usvg::Tree::from_xmltree(&stripped_doc, &options)?
+                usvg::roxmltree::Document::parse_with_options(stripped, parse_opts)
+                    .map_err(SvgError::from)
+                    .and_then(|doc| {
+                        usvg::Tree::from_xmltree(&doc, &options).map_err(SvgError::from)
+                    })
             }
-            None => usvg::Tree::from_xmltree(effective_xml, &options)?,
+            None => usvg::Tree::from_xmltree(effective_xml, &options).map_err(SvgError::from),
         };
-        text_meta.bind_tree(&tree);
-        let space = if sizing.unscaled {
-            ContentSpace::Unscaled
-        } else {
-            ContentSpace::Scaled(tree.size().width(), tree.size().height())
-        };
-        (Some(tree), space, left_out, text_meta)
+        tree.map(|tree| {
+            text_meta.bind_tree(&tree);
+            let space = if sizing.unscaled {
+                ContentSpace::Unscaled
+            } else {
+                ContentSpace::Scaled(tree.size().width(), tree.size().height())
+            };
+            (Some(tree), space, left_out, text_meta)
+        })
     };
     drop(options);
-    let (total_usage, nested_styles, nested_text_meta, image_over_limit) = nest
+    let (
+        total_usage,
+        nested_styles,
+        nested_text_meta,
+        image_over_limit,
+        pixels_used_up,
+        staged_pixels,
+    ) = nest
         .lock()
         .map(|mut n| {
             (
@@ -752,9 +938,18 @@ pub(crate) fn parse_document_within(
                 std::mem::take(&mut n.nested_styles),
                 std::mem::take(&mut n.nested_text_meta),
                 n.image_over_limit,
+                n.pixels_used_up,
+                n.staged_pixels,
             )
         })
-        .unwrap_or((usage, Vec::new(), Vec::new(), None));
+        .unwrap_or((usage, Vec::new(), Vec::new(), None, false, 0));
+    // Always release the temporary validation reservation so later draw/fallback accounting
+    // reserves once and refusals leave nothing charged.
+    if staged_pixels > 0
+        && let Some(budget) = &pixel_budget
+    {
+        budget.release(staged_pixels);
+    }
     if let Some((width, height, max_pixels)) = image_over_limit {
         return Err(SvgError::ImageOverLimit {
             width,
@@ -762,6 +957,10 @@ pub(crate) fn parse_document_within(
             max_pixels,
         });
     }
+    if pixels_used_up {
+        return Err(SvgError::PixelsUsedUp);
+    }
+    let (tree, content_space, left_out, text_meta) = converted?;
     let mut warnings = warnings
         .lock()
         .map(|mut warnings| std::mem::take(&mut *warnings))

@@ -274,7 +274,7 @@ pub(crate) enum CheckDecodeError {
 pub(crate) fn check_decodes(
     bytes: &[u8],
     max_pixels: u64,
-) -> Result<image::ImageFormat, CheckDecodeError> {
+) -> Result<(image::ImageFormat, u32, u32), CheckDecodeError> {
     let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()
         .map_err(|error| CheckDecodeError::Invalid(error.to_string()))?;
@@ -291,17 +291,20 @@ pub(crate) fn check_decodes(
     let decoded = reader
         .decode()
         .map_err(|error| CheckDecodeError::Invalid(error.to_string()))?;
-    let pixels = u64::from(decoded.width()).checked_mul(u64::from(decoded.height()));
+    let width = decoded.width();
+    let height = decoded.height();
+    let pixels = u64::from(width).checked_mul(u64::from(height));
     if pixels.is_none_or(|p| p > max_pixels) {
         return Err(CheckDecodeError::OverLimit {
-            width: decoded.width(),
-            height: decoded.height(),
+            width,
+            height,
             max_pixels,
         });
     }
-    format.ok_or_else(|| {
+    let format = format.ok_or_else(|| {
         CheckDecodeError::Invalid("The image format could not be determined".to_owned())
-    })
+    })?;
+    Ok((format, width, height))
 }
 
 /// The kind of image the SVG library draws a checked image of `format` as, or `None` for a
@@ -479,13 +482,13 @@ pub fn read_image(
 /// What tells two image files apart without keeping them: their length and two fixed-algorithm
 /// 64-bit hashes of their bytes, seeded differently.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-struct FileKey {
+pub(crate) struct FileKey {
     length: usize,
     hashes: [u64; 2],
 }
 
 impl FileKey {
-    fn of(bytes: &[u8]) -> Self {
+    pub(crate) fn of(bytes: &[u8]) -> Self {
         fn fnv1a_mix(seed: u64, bytes: &[u8]) -> u64 {
             let mut h = seed;
             for &b in bytes {
@@ -1060,12 +1063,19 @@ impl<'a> Images<'a> {
             viewport,
             ..Default::default()
         };
-        let parsed = match crate::svg::parse_document_within(
+        let pixel_reservation = (!self.svg_vector_only).then(|| {
+            (
+                self.svg_pixels.clone(),
+                self.svg_image_pixels_charged.borrow().clone(),
+            )
+        });
+        let parsed = match crate::svg::parse_document_with_pixels(
             checked,
             self.max_pixels,
             remaining,
             &configured,
             resources,
+            pixel_reservation,
         ) {
             Ok(parsed) => parsed,
             Err(crate::svg::SvgError::ImageOverLimit {
@@ -1081,6 +1091,10 @@ impl<'a> Images<'a> {
                     }
                     .to_string(),
                 );
+                return None;
+            }
+            Err(crate::svg::SvgError::PixelsUsedUp) => {
+                self.svg_pixels.note_refused_at(Some(Arc::from(url)));
                 return None;
             }
             Err(error) => {
@@ -1218,13 +1232,20 @@ impl<'a> Images<'a> {
             inline: true,
             viewport,
         };
+        let pixel_reservation = (!self.svg_vector_only).then(|| {
+            (
+                self.svg_pixels.clone(),
+                self.svg_image_pixels_charged.borrow().clone(),
+            )
+        });
         let staged = RefCell::new(Vec::new());
-        let picture = match crate::svg::parse_within_budget(
+        let picture = match crate::svg::parse_within_budget_and_pixels(
             markup.as_bytes(),
             self.max_pixels,
             &remaining,
             &configured,
             resources,
+            pixel_reservation,
         ) {
             Ok(parsed) => match SvgPicture::build(
                 parsed,
@@ -1289,6 +1310,10 @@ impl<'a> Images<'a> {
                     }
                     .to_string(),
                 );
+                None
+            }
+            Err(crate::svg::SvgError::PixelsUsedUp) => {
+                self.svg_pixels.note_refused_at(None);
                 None
             }
             Err(error) => {

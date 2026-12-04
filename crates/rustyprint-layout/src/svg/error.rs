@@ -46,6 +46,9 @@ pub(crate) enum SvgError {
         height: u32,
         max_pixels: u64,
     },
+    /// An embedded raster image inside the SVG exceeded cumulative `max_svg_pixels`.
+    #[error("the document pixel budget for SVGs is used up")]
+    PixelsUsedUp,
     /// The positions the XML parser gives for the outermost element and its first child do
     /// not mark out that element's start tag in the text, as for a child that an entity
     /// declared before it expands to.
