@@ -25,10 +25,10 @@ impl SpecifiedStrokeLength {
 
     /// The length in CSS pixels. A percentage is of the SVG's diagonal, which is not known
     /// to the cascade, so it is taken of 100 pixels.
-    fn compute(&self, ctx: &ComputeContext) -> f32 {
+    fn compute(&self, ctx: &ComputeContext, non_negative: bool) -> f32 {
         match self {
             Self::Number(number) => *number,
-            Self::Length(length) => match length.compute(ctx, true) {
+            Self::Length(length) => match length.compute(ctx, non_negative) {
                 LengthPercentage::Length(px) => px,
                 other => other.resolve(100.0),
             },
@@ -52,7 +52,7 @@ impl Property for StrokeWidth {
     }
 
     fn compute(specified: &Self::Specified, ctx: &ComputeContext) -> f32 {
-        specified.compute(ctx)
+        specified.compute(ctx, true)
     }
 }
 
@@ -75,11 +75,11 @@ impl Property for StrokeDashoffset {
                 fail()
             };
         }
-        parse_length_percentage(input, false, true).map(SpecifiedStrokeLength::Length)
+        parse_length_percentage(input, false, false).map(SpecifiedStrokeLength::Length)
     }
 
     fn compute(specified: &Self::Specified, ctx: &ComputeContext) -> f32 {
-        specified.compute(ctx)
+        specified.compute(ctx, false)
     }
 }
 
@@ -140,7 +140,10 @@ impl Property for StrokeDasharray {
     }
 
     fn compute(specified: &Self::Specified, ctx: &ComputeContext) -> Self::Computed {
-        specified.iter().map(|length| length.compute(ctx)).collect()
+        specified
+            .iter()
+            .map(|length| length.compute(ctx, true))
+            .collect()
     }
 }
 
