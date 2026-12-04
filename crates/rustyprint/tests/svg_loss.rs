@@ -1018,3 +1018,40 @@ fn an_embedded_image_whose_data_uri_cannot_be_decoded_names_the_svg() {
         one_warning(&svg(&body), UNDECODED, ALL);
     }
 }
+
+#[test]
+fn a_style_sheet_whose_media_excludes_print_is_not_applied() {
+    const GREEN: [u8; 3] = [0x2E, 0x8B, 0x57];
+    const RED: [u8; 3] = [0xAA, 0x22, 0x22];
+    let body = |media: &str| {
+        svg(&format!(
+            "<style{media}>.s {{ fill: #2E8B57 }}</style>\
+             <rect class='s' x='20' width='5' height='5' fill='#AA2222'/>"
+        ))
+    };
+    for (media, applied) in [
+        (" media='screen'", false),
+        (" media='not print'", false),
+        (" media='(prefers-color-scheme: dark)'", false),
+        (" media='print'", true),
+        (" media='screen, print'", true),
+        (" media=''", true),
+        ("", true),
+    ] {
+        for (how, _, out) in three_ways(&body(media)) {
+            assert!(out.warnings.is_empty(), "{media} {how}: {:?}", out.warnings);
+            let colors = colors(&out.pdf);
+            assert_eq!(near(&colors, GREEN), applied, "{media} {how}");
+            assert_eq!(near(&colors, RED), !applied, "{media} {how}");
+        }
+    }
+    // Whether a media attribute on a size holds cannot be told: the sheet is applied, as the
+    // SVG library applies it, with a warning.
+    let sized = body(" media='print and (min-width: 1px)'");
+    one_warning(&sized, STYLE_RULE, &["file", "data"]);
+    for (how, _, out) in three_ways(&sized) {
+        if how != "inline" {
+            assert!(near(&colors(&out.pdf), GREEN), "{how}");
+        }
+    }
+}
