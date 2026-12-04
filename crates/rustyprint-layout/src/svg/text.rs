@@ -1,0 +1,1480 @@
+//! Real, searchable PDF text layout for SVG `<text>` and `<tspan>` elements.
+//!
+//! Reuses the engine's font selection (`fonts::select` via `svg::fonts::select_guarded` and
+//! `fonts::script_fallback`), bidirectional level resolution (`unicode_bidi::BidiInfo`),
+//! grapheme segmentation (`unicode_segmentation`), and HarfBuzz shaping (`text::shape_range`).
+//!
+//! Because `usvg` discards `direction` and `unicode-bidi`, this module extracts expanded
+//! per-`<text>` and per-`<tspan>` bidi metadata directly from the checked `roxmltree::Document`
+//! (including `<use>` expansions without mutating XML `id` attributes), computes visual glyph
+//! positions with direction-dependent `text-anchor` and exhaustive 7-value `dominant-baseline`,
+//! meters shaped glyphs against `max_svg_glyphs` as they are produced, and emits `TextRun`s
+//! in logical reading order at their computed visual coordinates.
+
+use std::collections::HashMap;
+use std::ops::Range;
+use std::sync::Arc;
+
+use resvg::usvg::{self, roxmltree};
+use rustyprint_css::properties::types::{
+    Direction, FontStyle, FontSynthesisStyle, Synthesis, UnicodeBidi,
+};
+use unicode_bidi::{BidiClass, BidiInfo, Level, bidi_class};
+use unicode_segmentation::UnicodeSegmentation;
+
+use crate::Font;
+use crate::display::{Color, Point, TextRun};
+use crate::fonts::FontChoice;
+use crate::text::{Feature, ShapeOptions, shape_range};
+
+use super::error::{SvgError, SvgWarning};
+use super::fonts::{Fonts, SvgTextStyle, font_style, select_guarded};
+use super::limits::SvgLimit;
+use super::refs::{self, MatchResult};
+
+/// Maximum `<use>` / element recursion depth when extracting text metadata.
+const MAX_META_DEPTH: usize = 256;
+
+/// How many XML elements / steps between render deadline checks.
+const DEADLINE_STRIDE: usize = 4096;
+
+/// SVG elements whose subtrees are templates, drawn only when referenced.
+const TEMPLATE_TAGS: &[&str] = &[
+    "defs",
+    "clipPath",
+    "mask",
+    "pattern",
+    "marker",
+    "filter",
+    "linearGradient",
+    "radialGradient",
+    "symbol",
+    "style",
+    "title",
+    "desc",
+    "metadata",
+    "script",
+    "foreignObject",
+];
+
+/// An open or close boundary of a `<tspan>` or `<a>` element inside a `<text>` element,
+/// at a UTF-8 byte offset within the `<text>` element's normalized text.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct BidiEdge {
+    pub pos: usize,
+    pub start: bool,
+    pub direction: Direction,
+    pub unicode_bidi: UnicodeBidi,
+}
+
+/// Resolved bidirectional and positioning metadata for one `<text>` element in document
+/// order (including instances expanded through `<use>`).
+#[derive(Debug, Clone)]
+pub(crate) struct TextMeta {
+    /// Concatenated SVG-normalized text of the `<text>` element, used to verify alignment
+    /// with the corresponding `usvg::Text` node.
+    pub text: String,
+    /// Effective `direction` of the `<text>` element.
+    pub direction: Direction,
+    /// Effective `unicode-bidi` of the `<text>` element.
+    pub unicode_bidi: UnicodeBidi,
+    /// Start/end bidi edges for descendant `<tspan>`/`<a>` elements in tree order.
+    pub edges: Vec<BidiEdge>,
+    /// Effective `direction` of each text piece, keyed by normalized byte range.
+    pub span_directions: Vec<(Range<usize>, Direction)>,
+    /// Whether any element inside this `<text>` specified more than one value in `dx` or `dy`.
+    pub has_multi_shift: bool,
+}
+
+/// All `<text>` metadata extracted from one SVG document, in document pre-order.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct DocumentTextMeta {
+    pub entries: Vec<TextMeta>,
+}
+
+/// Pre-conversion check that expanded `<text>` character count (including `<use>` repeats)
+/// cannot enormously exceed `remaining_glyphs` before `usvg` lays out text.
+///
+/// Allows 4× headroom plus 256 characters so legitimate ligature compression (e.g. `ffi` -> 1
+/// glyph) is never falsely rejected while enormous text bombs stop before shaping.
+pub(crate) fn precheck_text_chars(
+    xml: &roxmltree::Document,
+    remaining_glyphs: u64,
+    configured_glyphs: u64,
+) -> Result<(), SvgError> {
+    let cap = remaining_glyphs.saturating_mul(4).saturating_add(256);
+    let mut by_id: HashMap<&str, roxmltree::Node<'_, '_>> = HashMap::new();
+    for node in xml.descendants() {
+        if node.is_element()
+            && let Some(id) = node.attribute("id")
+        {
+            by_id.entry(id).or_insert(node);
+        }
+    }
+    let mut memo: HashMap<roxmltree::NodeId, u64> = HashMap::new();
+    let mut open: Vec<roxmltree::NodeId> = Vec::new();
+    let mut steps = 0usize;
+
+    fn count_node<'a, 'input>(
+        node: roxmltree::Node<'a, 'input>,
+        by_id: &HashMap<&'a str, roxmltree::Node<'a, 'input>>,
+        memo: &mut HashMap<roxmltree::NodeId, u64>,
+        open: &mut Vec<roxmltree::NodeId>,
+        steps: &mut usize,
+        in_text: bool,
+        cap: u64,
+    ) -> Option<u64> {
+        *steps = steps.saturating_add(1);
+        if (*steps).is_multiple_of(DEADLINE_STRIDE) {
+            rustyprint_dom::budget::check_deadline();
+        }
+        if !in_text && let Some(&cached) = memo.get(&node.id()) {
+            return (cached <= cap).then_some(cached);
+        }
+        if open.contains(&node.id()) || open.len() > MAX_META_DEPTH {
+            return Some(0);
+        }
+        open.push(node.id());
+        let mut total = 0u64;
+        if node.is_text() {
+            if in_text {
+                let chars = node.text().map_or(0u64, |t| {
+                    u64::try_from(t.chars().count()).unwrap_or(u64::MAX)
+                });
+                total = total.saturating_add(chars);
+            }
+        } else if node.is_element() {
+            let tag = node.tag_name().name();
+            let now_in_text = in_text || tag == "text";
+            if tag == "use"
+                && let Some(href_id) =
+                    refs::usvg_attr(node, "href").and_then(|a| refs::href_id(a.value()))
+                && let Some(&target) = by_id.get(href_id)
+            {
+                let sub = count_node(target, by_id, memo, open, steps, false, cap)?;
+                total = total.saturating_add(sub);
+            }
+            if total > cap {
+                open.pop();
+                return None;
+            }
+            if !TEMPLATE_TAGS.contains(&tag) || !open.is_empty() && open.len() == 1 {
+                for child in node.children() {
+                    if !in_text
+                        && child.is_element()
+                        && TEMPLATE_TAGS.contains(&child.tag_name().name())
+                    {
+                        continue;
+                    }
+                    let sub = count_node(child, by_id, memo, open, steps, now_in_text, cap)?;
+                    total = total.saturating_add(sub);
+                    if total > cap {
+                        open.pop();
+                        return None;
+                    }
+                }
+            }
+        }
+        open.pop();
+        if !in_text {
+            memo.insert(node.id(), total);
+        }
+        Some(total)
+    }
+
+    if count_node(
+        xml.root_element(),
+        &by_id,
+        &mut memo,
+        &mut open,
+        &mut steps,
+        false,
+        cap,
+    )
+    .is_none()
+    {
+        return Err(SvgError::LimitExceeded {
+            limit: SvgLimit::Glyphs,
+            max: configured_glyphs,
+        });
+    }
+    Ok(())
+}
+
+/// Extracts expanded `<text>` bidirectional and positioning metadata from `xml` without
+/// mutating any XML attributes or `id` values.
+pub(crate) fn extract_metadata(
+    xml: &roxmltree::Document,
+    initial_direction: Direction,
+) -> DocumentTextMeta {
+    let texts = refs::style_texts(xml);
+    let sheet = refs::resolve_css(&texts);
+    let mut by_id: HashMap<&str, roxmltree::Node<'_, '_>> = HashMap::new();
+    for node in xml.descendants() {
+        if node.is_element()
+            && let Some(id) = node.attribute("id")
+        {
+            by_id.entry(id).or_insert(node);
+        }
+    }
+    let mut extractor = MetaExtractor {
+        sheet: &sheet,
+        by_id,
+        entries: Vec::new(),
+        open_uses: Vec::new(),
+        steps: 0,
+    };
+    extractor.walk_element(xml.root_element(), initial_direction, XmlSpace::Default, 0);
+    DocumentTextMeta {
+        entries: extractor.entries,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum XmlSpace {
+    Default,
+    Preserve,
+}
+
+struct MetaExtractor<'a, 'input> {
+    sheet: &'a simplecss::StyleSheet<'a>,
+    by_id: HashMap<&'a str, roxmltree::Node<'a, 'input>>,
+    entries: Vec<TextMeta>,
+    open_uses: Vec<roxmltree::NodeId>,
+    steps: usize,
+}
+
+impl<'a, 'input> MetaExtractor<'a, 'input> {
+    fn step(&mut self) {
+        self.steps = self.steps.saturating_add(1);
+        if self.steps.is_multiple_of(DEADLINE_STRIDE) {
+            rustyprint_dom::budget::check_deadline();
+        }
+    }
+
+    fn walk_element(
+        &mut self,
+        node: roxmltree::Node<'a, 'input>,
+        inherited_dir: Direction,
+        inherited_space: XmlSpace,
+        depth: usize,
+    ) {
+        self.step();
+        if depth > MAX_META_DEPTH || !node.is_element() || !in_svg_ns(node) {
+            return;
+        }
+        let tag = node.tag_name().name();
+        if TEMPLATE_TAGS.contains(&tag) && depth > 0 {
+            return;
+        }
+        let props = self.element_props(node);
+        if props.display_none {
+            return;
+        }
+        let dir = props.direction.unwrap_or(inherited_dir);
+        let space = props.xml_space.unwrap_or(inherited_space);
+
+        if tag == "text" {
+            let meta = self.collect_text(node, dir, props.unicode_bidi, space);
+            if !meta.text.is_empty() {
+                self.entries.push(meta);
+            }
+            return;
+        }
+        if tag == "switch" {
+            if let Some(chosen) = node
+                .children()
+                .find(|c| c.is_element() && in_svg_ns(*c) && switch_passes(*c))
+            {
+                self.walk_element(chosen, dir, space, depth + 1);
+            }
+            return;
+        }
+        if tag == "use" {
+            if let Some(href_id) =
+                refs::usvg_attr(node, "href").and_then(|a| refs::href_id(a.value()))
+                && let Some(&target) = self.by_id.get(href_id)
+                && !self.open_uses.contains(&target.id())
+            {
+                let target_tag = target.tag_name().name();
+                if target_tag == "symbol" || !TEMPLATE_TAGS.contains(&target_tag) {
+                    self.open_uses.push(target.id());
+                    if target_tag == "symbol" {
+                        let target_props = self.element_props(target);
+                        if !target_props.display_none {
+                            let target_dir = target_props.direction.unwrap_or(dir);
+                            let target_space = target_props.xml_space.unwrap_or(space);
+                            for child in target.children() {
+                                self.walk_element(child, target_dir, target_space, depth + 1);
+                            }
+                        }
+                    } else {
+                        self.walk_element(target, dir, space, depth + 1);
+                    }
+                    self.open_uses.pop();
+                }
+            }
+            return;
+        }
+
+        for child in node.children() {
+            self.walk_element(child, dir, space, depth + 1);
+        }
+    }
+
+    fn collect_text(
+        &mut self,
+        text_node: roxmltree::Node<'a, 'input>,
+        root_dir: Direction,
+        root_bidi: UnicodeBidi,
+        root_space: XmlSpace,
+    ) -> TextMeta {
+        struct RawPiece {
+            text: String,
+            space: XmlSpace,
+            depth: usize,
+            direction: Direction,
+            /// Ancestor span entries opened before this piece (not yet emitted) and closed after.
+            open_spans: Vec<(Direction, UnicodeBidi)>,
+            close_spans: Vec<(Direction, UnicodeBidi)>,
+        }
+
+        let mut pieces: Vec<RawPiece> = Vec::new();
+        let mut pending_opens: Vec<(Direction, UnicodeBidi)> = Vec::new();
+        let mut has_multi_shift = element_has_multi_shift(text_node);
+
+        #[allow(clippy::too_many_arguments)]
+        fn gather<'a, 'input>(
+            extractor: &mut MetaExtractor<'a, 'input>,
+            parent: roxmltree::Node<'a, 'input>,
+            parent_dir: Direction,
+            parent_space: XmlSpace,
+            depth: usize,
+            pieces: &mut Vec<RawPiece>,
+            pending_opens: &mut Vec<(Direction, UnicodeBidi)>,
+            has_multi_shift: &mut bool,
+        ) {
+            extractor.step();
+            if depth > MAX_META_DEPTH {
+                return;
+            }
+            for child in parent.children() {
+                if child.is_text() {
+                    if let Some(raw) = child.text() {
+                        let trimmed = trim_svg_text(raw, parent_space);
+                        let opens = std::mem::take(pending_opens);
+                        pieces.push(RawPiece {
+                            text: trimmed,
+                            space: parent_space,
+                            depth,
+                            direction: parent_dir,
+                            open_spans: opens,
+                            close_spans: Vec::new(),
+                        });
+                    }
+                    continue;
+                }
+                if !child.is_element() || !in_svg_ns(child) {
+                    continue;
+                }
+                let tag = child.tag_name().name();
+                if !matches!(tag, "tspan" | "a" | "tref" | "textPath") {
+                    continue;
+                }
+                if tag == "textPath" && parent.tag_name().name() != "text" {
+                    continue;
+                }
+                if element_has_multi_shift(child) {
+                    *has_multi_shift = true;
+                }
+                let props = extractor.element_props(child);
+                let child_dir = props.direction.unwrap_or(parent_dir);
+                let child_space = props.xml_space.unwrap_or(parent_space);
+                let child_bidi = props.unicode_bidi;
+
+                let before_opens = pending_opens.len();
+                let before_pieces = pieces.len();
+                if child_bidi != UnicodeBidi::Normal {
+                    pending_opens.push((child_dir, child_bidi));
+                }
+
+                if tag == "tref" {
+                    let href = child
+                        .attribute((XLINK_NS, "href"))
+                        .or_else(|| child.attribute("href"));
+                    if let Some(id) = href.and_then(refs::href_id)
+                        && let Some(&target) = extractor.by_id.get(id)
+                    {
+                        let raw: String = target
+                            .descendants()
+                            .filter(roxmltree::Node::is_text)
+                            .filter_map(|n| n.text())
+                            .collect();
+                        if !raw.is_empty() {
+                            let trimmed = trim_svg_text(&raw, child_space);
+                            let opens = std::mem::take(pending_opens);
+                            pieces.push(RawPiece {
+                                text: trimmed,
+                                space: child_space,
+                                depth: depth + 1,
+                                direction: child_dir,
+                                open_spans: opens,
+                                close_spans: Vec::new(),
+                            });
+                        }
+                    }
+                } else {
+                    gather(
+                        extractor,
+                        child,
+                        child_dir,
+                        child_space,
+                        depth + 1,
+                        pieces,
+                        pending_opens,
+                        has_multi_shift,
+                    );
+                }
+
+                if child_bidi != UnicodeBidi::Normal {
+                    if pieces.len() > before_pieces {
+                        if let Some(last) = pieces.last_mut() {
+                            last.close_spans.push((child_dir, child_bidi));
+                        }
+                    } else if pending_opens.len() > before_opens {
+                        pending_opens.pop();
+                    }
+                }
+            }
+        }
+
+        gather(
+            self,
+            text_node,
+            root_dir,
+            root_space,
+            0,
+            &mut pieces,
+            &mut pending_opens,
+            &mut has_multi_shift,
+        );
+
+        // Mirror `usvg/src/parser/svgtree/text.rs::trim_text_nodes` whitespace collapsing across pieces.
+        if pieces.len() == 1 {
+            if let Some(first) = pieces.first_mut()
+                && root_space == XmlSpace::Default
+            {
+                if first.text == " " {
+                    first.text.clear();
+                } else {
+                    if first.text.starts_with(' ') {
+                        first.text.drain(0..1);
+                    }
+                    if first.text.ends_with(' ') {
+                        first.text.pop();
+                    }
+                }
+            }
+        } else if pieces.len() > 1 {
+            let mut last_non_empty: Option<usize> = None;
+            let len = pieces.len();
+            for i in 0..len.saturating_sub(1) {
+                let idx1 = if pieces.get(i).is_some_and(|p| p.text.is_empty()) {
+                    last_non_empty.unwrap_or(i)
+                } else {
+                    i
+                };
+                let idx2 = i + 1;
+                let (space1, depth1, c1, c2) = match pieces.get(idx1) {
+                    Some(p) => (
+                        p.space,
+                        p.depth,
+                        p.text.as_bytes().first().copied(),
+                        p.text.as_bytes().last().copied(),
+                    ),
+                    None => continue,
+                };
+                let (space2, depth2, c3, c4) = match pieces.get(idx2) {
+                    Some(p) => (
+                        p.space,
+                        p.depth,
+                        p.text.as_bytes().first().copied(),
+                        p.text.as_bytes().last().copied(),
+                    ),
+                    None => continue,
+                };
+
+                if i == 0
+                    && space1 == XmlSpace::Default
+                    && c1 == Some(b' ')
+                    && let Some(p) = pieces.get_mut(idx1)
+                {
+                    p.text.drain(0..1);
+                }
+                if i + 1 == len - 1
+                    && space2 == XmlSpace::Default
+                    && c4 == Some(b' ')
+                    && let Some(p) = pieces.get_mut(idx2)
+                {
+                    p.text.pop();
+                }
+
+                // Re-read trailing/leading bytes after potential outer trim.
+                let c2_now = pieces
+                    .get(idx1)
+                    .and_then(|p| p.text.as_bytes().last().copied());
+                let c3_now = pieces
+                    .get(idx2)
+                    .and_then(|p| p.text.as_bytes().first().copied());
+                if c2_now == Some(b' ') && c3_now == Some(b' ') {
+                    if space1 == XmlSpace::Default && space2 == XmlSpace::Default {
+                        if depth1 <= depth2 {
+                            if let Some(p) = pieces.get_mut(idx2) {
+                                p.text.drain(0..1);
+                            }
+                        } else if let Some(p) = pieces.get_mut(idx1) {
+                            p.text.pop();
+                        }
+                    } else if space1 == XmlSpace::Default {
+                        if let Some(p) = pieces.get_mut(idx1) {
+                            p.text.pop();
+                        }
+                    } else if space2 == XmlSpace::Default
+                        && let Some(p) = pieces.get_mut(idx2)
+                    {
+                        p.text.drain(0..1);
+                    }
+                }
+                let _ = (c1, c2, c3, c4);
+                if pieces.get(idx1).is_some_and(|p| !p.text.is_empty()) {
+                    last_non_empty = Some(idx1);
+                }
+            }
+            // Also trim trailing space on the last non-empty piece if `root_space == Default`
+            // and trailing pieces became empty.
+            if root_space == XmlSpace::Default
+                && let Some(last) = pieces.iter_mut().rev().find(|p| !p.text.is_empty())
+                && last.space == XmlSpace::Default
+                && last.text.ends_with(' ')
+            {
+                last.text.pop();
+            }
+            if root_space == XmlSpace::Default
+                && let Some(first) = pieces.iter_mut().find(|p| !p.text.is_empty())
+                && first.space == XmlSpace::Default
+                && first.text.starts_with(' ')
+            {
+                first.text.drain(0..1);
+            }
+        }
+
+        let mut text = String::new();
+        let mut edges = Vec::new();
+        let mut span_directions = Vec::new();
+        for piece in pieces {
+            let start = text.len();
+            for (direction, unicode_bidi) in piece.open_spans {
+                edges.push(BidiEdge {
+                    pos: start,
+                    start: true,
+                    direction,
+                    unicode_bidi,
+                });
+            }
+            text.push_str(&piece.text);
+            let end = text.len();
+            if end > start {
+                span_directions.push((start..end, piece.direction));
+            }
+            for (direction, unicode_bidi) in piece.close_spans {
+                edges.push(BidiEdge {
+                    pos: end,
+                    start: false,
+                    direction,
+                    unicode_bidi,
+                });
+            }
+        }
+
+        TextMeta {
+            text,
+            direction: root_dir,
+            unicode_bidi: root_bidi,
+            edges,
+            span_directions,
+            has_multi_shift,
+        }
+    }
+
+    fn element_props(&self, node: roxmltree::Node<'a, 'input>) -> ElemProps {
+        let mut dir_val: Option<(String, bool)> = None;
+        let mut bidi_val: Option<(String, bool)> = None;
+        let mut display_val: Option<(String, bool)> = None;
+        let mut xml_space: Option<XmlSpace> = None;
+
+        // 1. Presentation attributes (lowest precedence).
+        for attr in node.attributes() {
+            match attr.namespace() {
+                None | Some(refs::SVG_NS) => match attr.name() {
+                    "direction" => set_prop(&mut dir_val, attr.value(), false, false),
+                    "unicode-bidi" => set_prop(&mut bidi_val, attr.value(), false, false),
+                    "display" => set_prop(&mut display_val, attr.value(), false, false),
+                    _ => {}
+                },
+                Some(XML_NS) if attr.name() == "space" => {
+                    xml_space = Some(match attr.value().trim() {
+                        "preserve" => XmlSpace::Preserve,
+                        _ => XmlSpace::Default,
+                    });
+                }
+                _ => {}
+            }
+        }
+
+        // 2. Stylesheet rules matching this element (in specificity + source order).
+        let mut matched: Vec<(&simplecss::Rule, usize)> = Vec::new();
+        for (idx, rule) in self.sheet.rules.iter().enumerate() {
+            if let MatchResult::Matched = refs::selector_matches(node, &rule.selector) {
+                matched.push((rule, idx));
+            }
+        }
+        matched.sort_by_key(|(rule, idx)| (rule.selector.specificity(), *idx));
+        for (rule, _) in matched {
+            for decl in &rule.declarations {
+                match decl.name {
+                    "direction" => set_prop(&mut dir_val, decl.value, decl.important, true),
+                    "unicode-bidi" => set_prop(&mut bidi_val, decl.value, decl.important, true),
+                    "display" => set_prop(&mut display_val, decl.value, decl.important, true),
+                    _ => {}
+                }
+            }
+        }
+
+        // 3. Inline `style="..."` attribute (highest precedence).
+        if let Some(style_attr) = refs::usvg_attr(node, "style") {
+            for decl in simplecss::DeclarationTokenizer::from(style_attr.value()) {
+                match decl.name {
+                    "direction" => set_prop(&mut dir_val, decl.value, decl.important, true),
+                    "unicode-bidi" => set_prop(&mut bidi_val, decl.value, decl.important, true),
+                    "display" => set_prop(&mut display_val, decl.value, decl.important, true),
+                    _ => {}
+                }
+            }
+        }
+
+        let direction = dir_val.as_ref().and_then(|(v, _)| parse_direction(v));
+        let unicode_bidi = bidi_val
+            .as_ref()
+            .and_then(|(v, _)| parse_unicode_bidi(v))
+            .unwrap_or(UnicodeBidi::Normal);
+        let display_none = display_val
+            .as_ref()
+            .is_some_and(|(v, _)| v.trim().eq_ignore_ascii_case("none"));
+
+        ElemProps {
+            direction,
+            unicode_bidi,
+            display_none,
+            xml_space,
+        }
+    }
+}
+
+struct ElemProps {
+    direction: Option<Direction>,
+    unicode_bidi: UnicodeBidi,
+    display_none: bool,
+    xml_space: Option<XmlSpace>,
+}
+
+const XML_NS: &str = "http://www.w3.org/XML/1998/namespace";
+const XLINK_NS: &str = "http://www.w3.org/1999/xlink";
+
+fn in_svg_ns(node: roxmltree::Node) -> bool {
+    matches!(node.tag_name().namespace(), None | Some(refs::SVG_NS))
+}
+
+fn switch_passes(node: roxmltree::Node) -> bool {
+    if refs::usvg_attr(node, "requiredExtensions").is_some() {
+        return false;
+    }
+    if let Some(lang) = refs::usvg_attr(node, "systemLanguage") {
+        let matches_en = lang.value().split(',').any(|part| {
+            let trimmed = part.trim();
+            trimmed == "en"
+                || trimmed
+                    .split('-')
+                    .next()
+                    .is_some_and(|prefix| prefix == "en")
+        });
+        if !matches_en {
+            return false;
+        }
+    }
+    true
+}
+
+fn set_prop(slot: &mut Option<(String, bool)>, value: &str, important: bool, replace: bool) {
+    match slot {
+        Some((_, true)) if !important => {}
+        Some(_) if !replace => {}
+        _ => *slot = Some((value.to_owned(), important)),
+    }
+}
+
+fn parse_direction(value: &str) -> Option<Direction> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "ltr" => Some(Direction::Ltr),
+        "rtl" => Some(Direction::Rtl),
+        _ => None,
+    }
+}
+
+fn parse_unicode_bidi(value: &str) -> Option<UnicodeBidi> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "normal" => Some(UnicodeBidi::Normal),
+        "embed" => Some(UnicodeBidi::Embed),
+        "isolate" => Some(UnicodeBidi::Isolate),
+        "bidi-override" => Some(UnicodeBidi::BidiOverride),
+        "isolate-override" => Some(UnicodeBidi::IsolateOverride),
+        "plaintext" => Some(UnicodeBidi::Plaintext),
+        _ => None,
+    }
+}
+
+/// Checks whether `node` specifies more than one coordinate value in `dx` or `dy`, using
+/// `usvg::svgtypes::LengthListParser` (the SVG library's own coordinate-list parser).
+fn element_has_multi_shift(node: roxmltree::Node) -> bool {
+    for attr_name in ["dx", "dy"] {
+        if let Some(attr) = refs::usvg_attr(node, attr_name) {
+            let mut count = 0usize;
+            for item in svgtypes::LengthListParser::from(attr.value()) {
+                if item.is_ok() {
+                    count += 1;
+                    if count > 1 {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Mirrors `usvg/src/parser/svgtree/text.rs::trim_text` for SVG 1.1 whitespace handling.
+fn trim_svg_text(text: &str, space: XmlSpace) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut prev_space = false;
+    for c in text.chars() {
+        match space {
+            XmlSpace::Default => match c {
+                '\n' | '\r' => {}
+                '\t' | ' ' => {
+                    if !prev_space {
+                        out.push(' ');
+                        prev_space = true;
+                    }
+                }
+                other => {
+                    out.push(other);
+                    prev_space = false;
+                }
+            },
+            XmlSpace::Preserve => match c {
+                '\n' | '\r' | '\t' => out.push(' '),
+                other => out.push(other),
+            },
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Bidirectional level computation (reusing `inline/paragraph.rs` algorithm)
+// ---------------------------------------------------------------------------
+
+fn compute_bidi_levels(
+    text: &str,
+    root_dir: Direction,
+    root_bidi: UnicodeBidi,
+    edges: &[BidiEdge],
+) -> Vec<u8> {
+    let base = match root_dir {
+        Direction::Rtl => Level::rtl(),
+        Direction::Ltr => Level::ltr(),
+    };
+    let has_controls = edges.iter().any(|e| e.unicode_bidi != UnicodeBidi::Normal);
+    let root_override = match root_bidi {
+        UnicodeBidi::BidiOverride | UnicodeBidi::IsolateOverride => true,
+        UnicodeBidi::Normal
+        | UnicodeBidi::Embed
+        | UnicodeBidi::Isolate
+        | UnicodeBidi::Plaintext => false,
+    };
+    let strong_rtl = text.chars().any(is_rtl_trigger);
+    if !strong_rtl
+        && !has_controls
+        && !root_override
+        && !base.is_rtl()
+        && root_bidi != UnicodeBidi::Plaintext
+    {
+        return vec![0; text.len()];
+    }
+
+    let mut controlled = String::with_capacity(text.len() + 16);
+    let mut map = vec![0usize; text.len()];
+    if root_override {
+        controlled.push(match root_dir {
+            Direction::Rtl => '\u{202E}',
+            Direction::Ltr => '\u{202D}',
+        });
+    }
+    let mut edge_idx = 0usize;
+    let emit_edges = |pos: usize, controlled: &mut String, edge_idx: &mut usize| {
+        while let Some(&e) = edges.get(*edge_idx) {
+            if e.pos != pos {
+                break;
+            }
+            let rtl = e.direction == Direction::Rtl;
+            if e.start {
+                match e.unicode_bidi {
+                    UnicodeBidi::Normal => {}
+                    UnicodeBidi::Embed => {
+                        controlled.push(if rtl { '\u{202B}' } else { '\u{202A}' });
+                    }
+                    UnicodeBidi::Isolate => {
+                        controlled.push(if rtl { '\u{2067}' } else { '\u{2066}' });
+                    }
+                    UnicodeBidi::BidiOverride => {
+                        controlled.push(if rtl { '\u{202E}' } else { '\u{202D}' });
+                    }
+                    UnicodeBidi::IsolateOverride => {
+                        controlled.push(if rtl { '\u{2067}' } else { '\u{2066}' });
+                        controlled.push(if rtl { '\u{202E}' } else { '\u{202D}' });
+                    }
+                    UnicodeBidi::Plaintext => controlled.push('\u{2068}'),
+                }
+            } else {
+                match e.unicode_bidi {
+                    UnicodeBidi::Normal => {}
+                    UnicodeBidi::Embed | UnicodeBidi::BidiOverride => controlled.push('\u{202C}'),
+                    UnicodeBidi::Isolate | UnicodeBidi::Plaintext => controlled.push('\u{2069}'),
+                    UnicodeBidi::IsolateOverride => {
+                        controlled.push('\u{202C}');
+                        controlled.push('\u{2069}');
+                    }
+                }
+            }
+            *edge_idx += 1;
+        }
+    };
+
+    for (i, c) in text.char_indices() {
+        emit_edges(i, &mut controlled, &mut edge_idx);
+        let at = controlled.len();
+        controlled.push(c);
+        for b in 0..c.len_utf8() {
+            if let Some(slot) = map.get_mut(i + b) {
+                *slot = at + b;
+            }
+        }
+    }
+    emit_edges(text.len(), &mut controlled, &mut edge_idx);
+
+    let level = match root_bidi {
+        UnicodeBidi::Plaintext => None,
+        UnicodeBidi::Normal
+        | UnicodeBidi::Embed
+        | UnicodeBidi::Isolate
+        | UnicodeBidi::BidiOverride
+        | UnicodeBidi::IsolateOverride => Some(base),
+    };
+    let info = BidiInfo::new(&controlled, level);
+    map.iter()
+        .map(|&idx| info.levels.get(idx).map_or(0, |lvl| lvl.number()))
+        .collect()
+}
+
+fn is_rtl_trigger(c: char) -> bool {
+    match bidi_class(c) {
+        BidiClass::R
+        | BidiClass::AL
+        | BidiClass::AN
+        | BidiClass::RLE
+        | BidiClass::RLO
+        | BidiClass::RLI
+        | BidiClass::LRE
+        | BidiClass::LRO
+        | BidiClass::LRI
+        | BidiClass::FSI => true,
+        BidiClass::B
+        | BidiClass::BN
+        | BidiClass::CS
+        | BidiClass::EN
+        | BidiClass::ES
+        | BidiClass::ET
+        | BidiClass::L
+        | BidiClass::NSM
+        | BidiClass::ON
+        | BidiClass::PDF
+        | BidiClass::PDI
+        | BidiClass::S
+        | BidiClass::WS => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Real-text layout, metered shaping, and logical-order TextRun emission
+// ---------------------------------------------------------------------------
+
+/// Outcomes from attempting to emit `usvg::Text` as real PDF text.
+pub(crate) enum RealTextOutcome {
+    /// Emitted as real PDF text runs in logical reading order (already metered against limits).
+    Runs(Vec<TextRun>),
+    /// Uses a MAY-list feature that stays on the outline route (nothing charged yet).
+    Outline,
+}
+
+/// Attempts to lay out `text` as real PDF text runs in logical reading order at visual
+/// coordinates, charging produced glyphs as they are shaped via `charge_glyphs`.
+///
+/// Returns `Ok(RealTextOutcome::Outline)` if `text` uses any MAY-list feature (stroked text,
+/// per-glyph `rotate`, multi-valued `dx`/`dy`, `letter-spacing`, `word-spacing`,
+/// `text-decoration`, `textLength`, `<textPath>`, vertical writing modes, non-solid fills,
+/// `baseline-shift`, `small-caps`, or `font-kerning: none`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn layout_real_text<E>(
+    text: &usvg::Text,
+    meta_doc: &DocumentTextMeta,
+    meta_cursor: &mut usize,
+    style: &SvgTextStyle,
+    doc_fonts: &Fonts,
+    font_cache: &mut HashMap<usvg::Font, FontChoice>,
+    warn: &mut dyn FnMut(SvgWarning),
+    charge_glyphs: &mut dyn FnMut(usize) -> Result<(), E>,
+) -> Result<RealTextOutcome, E> {
+    // Locate matching pre-conversion metadata (if any) without mutating cursor unless matched.
+    let full_text: String = text.chunks().iter().map(usvg::TextChunk::text).collect();
+    let matched_meta = meta_doc.entries.get(*meta_cursor..).and_then(|slice| {
+        slice
+            .iter()
+            .position(|entry| entry.text == full_text)
+            .map(|offset| {
+                *meta_cursor += offset + 1;
+                &slice[offset]
+            })
+    });
+
+    if !is_eligible_for_real_text(text, matched_meta) {
+        return Ok(RealTextOutcome::Outline);
+    }
+
+    let root_dir = matched_meta.map_or(Direction::Ltr, |m| m.direction);
+    let root_bidi = matched_meta.map_or(UnicodeBidi::Normal, |m| m.unicode_bidi);
+
+    let mut runs = Vec::new();
+    let (mut last_x, mut last_y, mut char_before, mut byte_before) =
+        (0.0f32, 0.0f32, 0usize, 0usize);
+
+    for chunk in text.chunks() {
+        let chunk_text = chunk.text();
+        let chunk_char_count = chunk_text.chars().count();
+        let chunk_byte_len = chunk_text.len();
+        let chunk_byte_end = byte_before.saturating_add(chunk_byte_len);
+
+        // Determine the chunk's base direction (inherited from `<text>`, or overridden on the
+        // `<tspan>` that started this chunk).
+        let chunk_dir = matched_meta
+            .and_then(|m| {
+                m.span_directions
+                    .iter()
+                    .find(|(r, _)| r.start <= byte_before && byte_before < r.end)
+                    .map(|(_, d)| *d)
+            })
+            .unwrap_or(root_dir);
+
+        // Slice bidi edges that lie inside this chunk and shift offsets to chunk-local bytes.
+        let chunk_edges: Vec<BidiEdge> = matched_meta
+            .map(|m| {
+                m.edges
+                    .iter()
+                    .filter(|e| e.pos >= byte_before && e.pos <= chunk_byte_end)
+                    .map(|e| BidiEdge {
+                        pos: e.pos - byte_before,
+                        start: e.start,
+                        direction: e.direction,
+                        unicode_bidi: e.unicode_bidi,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        // Compute per-span cumulative (shift_x, shift_y) in logical order.
+        let span_shifts = compute_span_shifts(text, chunk, char_before);
+
+        let levels = compute_bidi_levels(chunk_text, chunk_dir, root_bidi, &chunk_edges);
+
+        // Itemize all spans in this chunk into homogeneous (range, font, level, span) pieces.
+        struct ShapedPiece<'s> {
+            span: &'s usvg::TextSpan,
+            range: Range<usize>,
+            font: Font,
+            primary_font: Font,
+            size: f32,
+            color: Color,
+            level: u8,
+            oblique: f32,
+            embolden: f32,
+            shift_x: f32,
+            shift_y: f32,
+            glyphs: Vec<crate::Glyph>,
+            width: f32,
+            x_pos: f32,
+            y_pos: f32,
+        }
+
+        let mut pieces: Vec<ShapedPiece<'_>> = Vec::new();
+        for (span_idx, span) in chunk.spans().iter().enumerate() {
+            let Some(part) = chunk_text.get(span.start()..span.end()) else {
+                continue;
+            };
+            if part.is_empty() {
+                continue;
+            }
+            let Some(fill_color) = solid_fill_color(span) else {
+                return Ok(RealTextOutcome::Outline);
+            };
+            let wanted = font_style(&style.style, span.font());
+            if !font_cache.contains_key(span.font()) {
+                let (choice, was_ignored) = select_guarded(style, wanted.clone(), doc_fonts);
+                if was_ignored {
+                    warn(SvgWarning::FontFaceIgnored);
+                }
+                font_cache.insert(span.font().clone(), choice);
+            }
+            let Some(choice) = font_cache.get(span.font()).cloned() else {
+                continue;
+            };
+            let (shift_x, shift_y) = span_shifts.get(span_idx).copied().unwrap_or((0.0, 0.0));
+            let size = span.font_size().get();
+
+            // Cache script fallback fonts per span.
+            let mut script_fonts: Vec<Font> = Vec::new();
+            let mut pick_script = |c: char| -> Option<Font> {
+                if let Some(found) = script_fonts.iter().find(|f| f.covers(c)) {
+                    return Some(found.clone());
+                }
+                let loaded = crate::fonts::script_fallback(&wanted, c)?;
+                script_fonts.push(loaded.clone());
+                Some(loaded)
+            };
+
+            let mut span_pieces: Vec<(Range<usize>, Font, u8, bool)> = Vec::new();
+            let mut pending_ws_start: Option<usize> = None;
+            let mut pending_ws_level: u8 = 0;
+
+            for (rel_off, grapheme) in part.grapheme_indices(true) {
+                let abs_start = span.start() + rel_off;
+                let abs_end = abs_start + grapheme.len();
+                let Some(first) = grapheme.chars().next() else {
+                    continue;
+                };
+                let level = levels.get(abs_start).copied().unwrap_or(0);
+                let is_rtl = level % 2 == 1;
+                let is_ws = first.is_whitespace();
+
+                let chosen_font = if is_ws || first.is_control() {
+                    if let Some(last) = span_pieces.last()
+                        && last.2 == level
+                        && last.1.covers(first)
+                    {
+                        last.1.clone()
+                    } else if let Some(f) = std::iter::once(&choice.font)
+                        .chain(&choice.fallbacks)
+                        .find(|f| f.covers(first))
+                    {
+                        f.clone()
+                    } else {
+                        choice.font.clone()
+                    }
+                } else if let Some(f) = std::iter::once(&choice.font)
+                    .chain(&choice.fallbacks)
+                    .find(|f| f.covers(first))
+                {
+                    f.clone()
+                } else {
+                    pick_script(first).unwrap_or_else(|| choice.font.clone())
+                };
+
+                // Keep leading whitespace with the first non-whitespace font if that font
+                // covers it, or split on whitespace transitions in RTL runs so each RTL word
+                // is emitted in logical order at its visual X coordinate.
+                if is_ws && !is_rtl && span_pieces.is_empty() && !chosen_font.covers(first) {
+                    if pending_ws_start.is_none() {
+                        pending_ws_start = Some(abs_start);
+                        pending_ws_level = level;
+                    }
+                    continue;
+                }
+
+                let start = if let Some(ws_start) = pending_ws_start.take() {
+                    if pending_ws_level == level {
+                        ws_start
+                    } else {
+                        span_pieces.push((
+                            ws_start..abs_start,
+                            choice.font.clone(),
+                            pending_ws_level,
+                            true,
+                        ));
+                        abs_start
+                    }
+                } else {
+                    abs_start
+                };
+
+                let can_merge = span_pieces.last().is_some_and(|last| {
+                    last.0.end == start
+                        && last.1 == chosen_font
+                        && last.2 == level
+                        && (!is_rtl || last.3 == is_ws)
+                });
+                if can_merge {
+                    if let Some(last) = span_pieces.last_mut() {
+                        last.0.end = abs_end;
+                    }
+                } else {
+                    span_pieces.push((start..abs_end, chosen_font, level, is_ws));
+                }
+            }
+            if let Some(ws_start) = pending_ws_start.take() {
+                span_pieces.push((
+                    ws_start..span.end(),
+                    choice.font.clone(),
+                    pending_ws_level,
+                    true,
+                ));
+            }
+
+            for (range, font, level, _) in span_pieces {
+                rustyprint_dom::budget::check_deadline();
+                let is_rtl = level % 2 == 1;
+                let features: Vec<Feature> = font
+                    .instance()
+                    .features
+                    .iter()
+                    .map(|&(tag, value)| Feature::new(&tag, value))
+                    .collect();
+                let shape_opts = ShapeOptions {
+                    rtl: is_rtl,
+                    language: None,
+                    features: &features,
+                };
+                let mut glyphs = shape_range(&font, size, chunk_text, range.clone(), &shape_opts);
+                // Charge glyphs as they are shaped (stopping immediately at `max_svg_glyphs`).
+                if span.is_visible() && span.fill().is_some() && !fill_color.is_transparent() {
+                    charge_glyphs(glyphs.len())?;
+                }
+                // Rebase glyph byte ranges to be relative to the piece's own substring.
+                for g in &mut glyphs {
+                    g.text = g.text.start.saturating_sub(range.start)
+                        ..g.text.end.saturating_sub(range.start);
+                }
+                let width: f32 = glyphs.iter().map(|g| g.x_advance).sum();
+                let (oblique, embolden) = synthetic_style(&choice, &wanted, &font, size);
+                pieces.push(ShapedPiece {
+                    span,
+                    range,
+                    font,
+                    primary_font: choice.font.clone(),
+                    size,
+                    color: fill_color,
+                    level,
+                    oblique,
+                    embolden,
+                    shift_x,
+                    shift_y,
+                    glyphs,
+                    width,
+                    x_pos: 0.0,
+                    y_pos: 0.0,
+                });
+            }
+        }
+
+        let (x, y) = (chunk.x().unwrap_or(last_x), chunk.y().unwrap_or(last_y));
+
+        if !pieces.is_empty() {
+            // Reorder pieces visually according to Unicode Bidi Rule L2.
+            let piece_levels: Vec<Level> = pieces
+                .iter()
+                .map(|p| Level::new(p.level).unwrap_or(Level::ltr()))
+                .collect();
+            let visual_order = BidiInfo::reorder_visual(&piece_levels);
+
+            let mut left = f32::INFINITY;
+            let mut right = f32::NEG_INFINITY;
+            let mut visual_advance = 0.0f32;
+            for &logical_idx in &visual_order {
+                if let Some(p) = pieces.get(logical_idx) {
+                    let start = visual_advance + p.shift_x;
+                    let end = start + p.width;
+                    left = left.min(start).min(end);
+                    right = right.max(start).max(end);
+                    visual_advance += p.width;
+                }
+            }
+            let chunk_width = if left.is_finite() && right.is_finite() {
+                (right - left).max(0.0)
+            } else {
+                0.0
+            };
+            let first_shift_x = pieces.first().map_or(0.0, |p| p.shift_x);
+            let anchor_offset = match (chunk_dir, chunk.anchor()) {
+                (Direction::Ltr, usvg::TextAnchor::Start) => 0.0,
+                (Direction::Ltr, usvg::TextAnchor::Middle) => -chunk_width / 2.0,
+                (Direction::Ltr, usvg::TextAnchor::End) => -chunk_width,
+                (Direction::Rtl, usvg::TextAnchor::Start) => -chunk_width,
+                (Direction::Rtl, usvg::TextAnchor::Middle) => -chunk_width / 2.0,
+                (Direction::Rtl, usvg::TextAnchor::End) => 0.0,
+            };
+            let base_x = x + first_shift_x - left + anchor_offset;
+
+            let mut cursor_x = 0.0f32;
+            for &logical_idx in &visual_order {
+                if let Some(p) = pieces.get_mut(logical_idx) {
+                    p.x_pos = base_x + cursor_x + p.shift_x;
+                    p.y_pos = y + p.shift_y + baseline(p.span, &p.primary_font, p.size);
+                    cursor_x += p.width;
+                }
+            }
+
+            let last_shift = pieces.last().map_or((0.0, 0.0), |p| (p.shift_x, p.shift_y));
+            last_x = base_x + cursor_x + last_shift.0;
+            last_y = y + last_shift.1;
+
+            // Emit visible runs in LOGICAL reading order at their computed visual coordinates.
+            for p in pieces {
+                if !p.span.is_visible() || p.span.fill().is_none() || p.color.is_transparent() {
+                    continue;
+                }
+                let Some(slice) = chunk_text.get(p.range) else {
+                    continue;
+                };
+                runs.push(TextRun {
+                    origin: Point::new(p.x_pos, p.y_pos),
+                    font: p.font,
+                    size: p.size,
+                    color: p.color,
+                    glyphs: p.glyphs,
+                    text: Arc::from(slice),
+                    oblique: p.oblique,
+                    embolden: p.embolden,
+                    stroke: None,
+                    fill: true,
+                    stroke_first: false,
+                    upright: None,
+                });
+            }
+        } else {
+            last_x = x;
+            last_y = y;
+        }
+
+        char_before = char_before.saturating_add(chunk_char_count);
+        byte_before = chunk_byte_end;
+    }
+
+    Ok(RealTextOutcome::Runs(runs))
+}
+
+/// Checks whether every chunk and span in `text` stays within the Section 5.4 MUST list.
+fn is_eligible_for_real_text(text: &usvg::Text, meta: Option<&TextMeta>) -> bool {
+    if text.writing_mode() != usvg::WritingMode::LeftToRight
+        || text.rotate().iter().any(|&angle| angle != 0.0)
+    {
+        return false;
+    }
+    if meta.is_some_and(|m| m.has_multi_shift) {
+        return false;
+    }
+
+    let mut char_before = 0usize;
+    for chunk in text.chunks() {
+        match chunk.text_flow() {
+            usvg::TextFlow::Linear => {}
+            usvg::TextFlow::Path(_) => return false,
+        }
+        let chunk_text = chunk.text();
+        let chunk_chars = chunk_text.chars().count();
+        // Verify that any non-zero `dx`/`dy` falls only on a span boundary (single-valued
+        // `<text>` or `<tspan>` shift), never on an interior character of a span.
+        let mut span_start_chars: Vec<usize> = Vec::with_capacity(chunk.spans().len());
+        for span in chunk.spans() {
+            if let Some(prefix) = chunk_text.get(..span.start()) {
+                span_start_chars.push(char_before + prefix.chars().count());
+            }
+            if !is_span_eligible(span) {
+                return false;
+            }
+        }
+        for i in char_before..char_before.saturating_add(chunk_chars) {
+            let dx = text.dx().get(i).copied().unwrap_or(0.0);
+            let dy = text.dy().get(i).copied().unwrap_or(0.0);
+            if (dx != 0.0 || dy != 0.0) && !span_start_chars.contains(&i) {
+                return false;
+            }
+        }
+        char_before = char_before.saturating_add(chunk_chars);
+    }
+    true
+}
+
+fn is_span_eligible(span: &usvg::TextSpan) -> bool {
+    let decorated = span.decoration().underline().is_some()
+        || span.decoration().overline().is_some()
+        || span.decoration().line_through().is_some();
+    let shifted = span.baseline_shift().iter().any(|shift| match shift {
+        usvg::BaselineShift::Baseline => false,
+        usvg::BaselineShift::Subscript
+        | usvg::BaselineShift::Superscript
+        | usvg::BaselineShift::Number(_) => true,
+    });
+    if span.stroke().is_some()
+        || decorated
+        || shifted
+        || span.letter_spacing() != 0.0
+        || span.word_spacing() != 0.0
+        || span.text_length().is_some()
+        || span.small_caps()
+        || !span.apply_kerning()
+    {
+        return false;
+    }
+    solid_fill_color(span).is_some()
+}
+
+fn solid_fill_color(span: &usvg::TextSpan) -> Option<Color> {
+    match span.fill().map(|fill| (fill.paint(), fill.opacity().get())) {
+        Some((usvg::Paint::Color(c), opacity)) => {
+            let a = (opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
+            Some(Color::rgba(c.red, c.green, c.blue, a))
+        }
+        Some((
+            usvg::Paint::LinearGradient(_)
+            | usvg::Paint::RadialGradient(_)
+            | usvg::Paint::Pattern(_),
+            _,
+        )) => None,
+        None => Some(Color::rgba(0, 0, 0, 0)),
+    }
+}
+
+/// Computes cumulative `(shift_x, shift_y)` for each span in `chunk`, accumulating `dx`/`dy`
+/// in logical order (mirroring `usvg/src/text/layout.rs::resolve_relative_shifts`).
+fn compute_span_shifts(
+    text: &usvg::Text,
+    chunk: &usvg::TextChunk,
+    char_before: usize,
+) -> Vec<(f32, f32)> {
+    let chunk_text = chunk.text();
+    let mut shifts = Vec::with_capacity(chunk.spans().len());
+    let (mut sx, mut sy) = (0.0f32, 0.0f32);
+    for span in chunk.spans() {
+        let cp_start = chunk_text
+            .get(..span.start())
+            .map_or(0, |p| p.chars().count());
+        let cp_end = chunk_text
+            .get(..span.end())
+            .map_or(cp_start, |p| p.chars().count());
+        for cp in cp_start..cp_end {
+            let idx = char_before + cp;
+            sx += text.dx().get(idx).copied().unwrap_or(0.0);
+            sy += text.dy().get(idx).copied().unwrap_or(0.0);
+        }
+        shifts.push((sx, sy));
+    }
+    shifts
+}
+
+fn synthetic_style(
+    choice: &FontChoice,
+    wanted: &rustyprint_css::ComputedValues,
+    font: &Font,
+    size: f32,
+) -> (f32, f32) {
+    if *font == choice.font {
+        let embolden = if choice.synthetic_bold {
+            size / 24.0
+        } else {
+            0.0
+        };
+        return (choice.synthetic_oblique, embolden);
+    }
+    let synthetic_bold = wanted.font_weight >= 600.0
+        && font.weight() < 600
+        && wanted.font_synthesis_weight == Synthesis::Auto;
+    let embolden = if synthetic_bold { size / 24.0 } else { 0.0 };
+    let (wants_italic, angle) = match wanted.font_style {
+        FontStyle::Normal => (false, 0.0),
+        FontStyle::Italic => (true, 14.0),
+        FontStyle::Oblique(deg) => (deg > 0.0, deg),
+    };
+    let allowed = match wanted.font_synthesis_style {
+        FontSynthesisStyle::Auto => true,
+        FontSynthesisStyle::None => false,
+        FontSynthesisStyle::ObliqueOnly => matches!(wanted.font_style, FontStyle::Oblique(_)),
+    };
+    let oblique = if wants_italic && !font.is_italic() && allowed {
+        angle
+    } else {
+        0.0
+    };
+    (oblique, embolden)
+}
+
+/// How far below the line's position a span's alphabetic baseline sits, matching the SVG
+/// library's baseline alignment metrics across all seven required `dominant-baseline` values
+/// (`auto`, `alphabetic`, `middle`, `central`, `hanging`, `text-before-edge`, `text-after-edge`).
+pub(crate) fn baseline(span: &usvg::TextSpan, font: &Font, size: f32) -> f32 {
+    use usvg::AlignmentBaseline as Alignment;
+    use usvg::DominantBaseline as Dominant;
+    let metrics = font.metrics();
+    let ascent = font.scale(metrics.ascender, size);
+    let descent = font.scale(metrics.descender, size);
+    let alignment = match span.alignment_baseline() {
+        Alignment::Auto | Alignment::Baseline => match span.dominant_baseline() {
+            Dominant::Ideographic => Alignment::Ideographic,
+            Dominant::Hanging => Alignment::Hanging,
+            Dominant::Mathematical => Alignment::Mathematical,
+            Dominant::Central => Alignment::Central,
+            Dominant::Middle => Alignment::Middle,
+            Dominant::TextAfterEdge => Alignment::TextAfterEdge,
+            Dominant::TextBeforeEdge => Alignment::TextBeforeEdge,
+            Dominant::Auto
+            | Dominant::UseScript
+            | Dominant::NoChange
+            | Dominant::ResetSize
+            | Dominant::Alphabetic => Alignment::Alphabetic,
+        },
+        set @ (Alignment::BeforeEdge
+        | Alignment::TextBeforeEdge
+        | Alignment::Middle
+        | Alignment::Central
+        | Alignment::AfterEdge
+        | Alignment::TextAfterEdge
+        | Alignment::Ideographic
+        | Alignment::Alphabetic
+        | Alignment::Hanging
+        | Alignment::Mathematical) => set,
+    };
+    match alignment {
+        Alignment::Auto | Alignment::Baseline | Alignment::Alphabetic => 0.0,
+        Alignment::BeforeEdge | Alignment::TextBeforeEdge => ascent,
+        Alignment::Middle => font.scale(metrics.x_height, size) * 0.5,
+        Alignment::Central => ascent - (ascent - descent) * 0.5,
+        Alignment::AfterEdge | Alignment::TextAfterEdge | Alignment::Ideographic => descent,
+        Alignment::Hanging => ascent * 0.8,
+        Alignment::Mathematical => ascent * 0.5,
+    }
+}

@@ -19,10 +19,11 @@ mod size;
 mod sniff;
 mod style;
 mod tags;
+mod text;
 
 pub(crate) use error::{Source, SvgError, SvgWarning};
 pub use fonts::SvgFontValidator;
-pub(crate) use fonts::{Fonts, SvgTextStyle, font_style, select_guarded};
+pub(crate) use fonts::{Fonts, SvgTextStyle};
 pub(crate) use guard::Checked;
 pub(crate) use limits::{FallbackCharge, MAX_SHAPES, PixelBudget, SvgBudget, SvgLimit, SvgUsage};
 pub use limits::{HARD_MAX_SVG_DEPTH, SvgLimits};
@@ -88,6 +89,10 @@ pub(crate) struct Parsed {
     /// Styles of nested `<image href="data:image/svg+xml,...">` SVGs that declared their own
     /// `@font-face` rules, keyed by their `usvg::Tree::fontdb()` `Arc` identity.
     pub nested_styles: Vec<(Arc<usvg::fontdb::Database>, SvgTextStyle)>,
+    /// Pre-conversion expanded `<text>` bidi and positioning metadata for this SVG.
+    pub text_meta: text::DocumentTextMeta,
+    /// Pre-conversion `<text>` metadata for nested `<image href="data:image/svg+xml,...">` SVGs.
+    pub nested_text_meta: Vec<(Arc<usvg::fontdb::Database>, text::DocumentTextMeta)>,
     /// Shared document-wide font validator and subsetter trial cache for drawing text.
     pub fonts: Fonts,
     /// What was left out of it, such as an image over the limit.
@@ -174,6 +179,8 @@ struct Nest {
     base_fonts: Fonts,
     /// Effective styles of nested `<image>` SVGs that declared local `@font-face` rules.
     nested_styles: Vec<(Arc<usvg::fontdb::Database>, SvgTextStyle)>,
+    /// Pre-conversion `<text>` metadata for nested `<image>` SVGs.
+    nested_text_meta: Vec<(Arc<usvg::fontdb::Database>, text::DocumentTextMeta)>,
     /// How deep the deepest SVG read so far reaches, counting the depth of the SVGs holding
     /// it, while an SVG that holds it is being read.
     reached: usize,
@@ -440,10 +447,10 @@ fn held_svg(
     let Ok(mut nest) = nest.lock() else {
         return Ok(None);
     };
-    let (tree, style_entry) = match tree {
-        Ok((tree, left_out, style_entry)) => {
+    let (tree, style_entry, meta_entry) = match tree {
+        Ok((tree, left_out, style_entry, meta_entry)) => {
             left_out.into_iter().for_each(warn);
-            (tree, style_entry)
+            (tree, style_entry, meta_entry)
         }
         Err(error) => {
             nest.used = used;
@@ -453,6 +460,9 @@ fn held_svg(
     };
     if let Some(entry) = style_entry {
         nest.nested_styles.push(entry);
+    }
+    if let Some(entry) = meta_entry {
+        nest.nested_text_meta.push(entry);
     }
     let reach = nest.reached.saturating_sub(at);
     let cut = nest.too_deep != too_deep_before;
@@ -567,6 +577,7 @@ pub(crate) fn parse_document_within(
         known: HashMap::new(),
         base_fonts: fonts.clone(),
         nested_styles: Vec::new(),
+        nested_text_meta: Vec::new(),
         reached: usage.depth,
         too_deep: 0,
     }));
@@ -617,7 +628,7 @@ pub(crate) fn parse_document_within(
         effective_style.clone(),
         parse_fonts.clone(),
     );
-    let (tree, content_space, left_out) = if too_many {
+    let (tree, content_space, left_out, text_meta) = if too_many {
         let tree = if sizing.empty {
             None
         } else {
@@ -629,16 +640,23 @@ pub(crate) fn parse_document_within(
             (Some(t), false) => ContentSpace::Scaled(t.size().width(), t.size().height()),
             (Some(_), true) | (None, _) => ContentSpace::Unscaled,
         };
-        (tree, space, Vec::new())
+        (tree, space, Vec::new(), text::DocumentTextMeta::default())
     } else if sizing.empty {
-        (None, ContentSpace::Unscaled, Vec::new())
+        (
+            None,
+            ContentSpace::Unscaled,
+            Vec::new(),
+            text::DocumentTextMeta::default(),
+        )
     } else {
+        text::precheck_text_chars(effective_xml, remaining.glyphs, configured.glyphs)?;
         // What the SVG library will leave out of it, found on the XML it is handed: only for
         // one that is read, since one refused for its shapes is blank.
         let mut left_out = loss::scan(effective_xml, inline);
         if font_ignored && !left_out.contains(&SvgWarning::FontFaceIgnored) {
             left_out.push(SvgWarning::FontFaceIgnored);
         }
+        let text_meta = text::extract_metadata(effective_xml, effective_style.style.direction);
         let rewritten = rewrite_for_usvg(
             effective_text,
             effective_xml,
@@ -664,13 +682,19 @@ pub(crate) fn parse_document_within(
         } else {
             ContentSpace::Scaled(tree.size().width(), tree.size().height())
         };
-        (Some(tree), space, left_out)
+        (Some(tree), space, left_out, text_meta)
     };
     drop(options);
-    let (total_usage, nested_styles) = nest
+    let (total_usage, nested_styles, nested_text_meta) = nest
         .lock()
-        .map(|mut n| (n.used, std::mem::take(&mut n.nested_styles)))
-        .unwrap_or((usage, Vec::new()));
+        .map(|mut n| {
+            (
+                n.used,
+                std::mem::take(&mut n.nested_styles),
+                std::mem::take(&mut n.nested_text_meta),
+            )
+        })
+        .unwrap_or((usage, Vec::new(), Vec::new()));
     let mut warnings = warnings
         .lock()
         .map(|mut warnings| std::mem::take(&mut *warnings))
@@ -696,6 +720,8 @@ pub(crate) fn parse_document_within(
         fit: sizing.fit,
         style: effective_style,
         nested_styles,
+        text_meta,
+        nested_text_meta,
         fonts: parse_fonts,
         warnings,
         usage: total_usage,
@@ -719,10 +745,12 @@ fn convert_xml(
         usvg::Tree,
         Vec<SvgWarning>,
         Option<(Arc<usvg::fontdb::Database>, SvgTextStyle)>,
+        Option<(Arc<usvg::fontdb::Database>, text::DocumentTextMeta)>,
     ),
     SvgError,
 > {
     let convert_doc = |doc: &usvg::roxmltree::Document| {
+        text::precheck_text_chars(doc, limits.glyphs, configured.glyphs)?;
         let mut left_out = loss::scan(doc, false);
         let sheets = refs::style_texts(doc);
         let loaded = fonts::load_svg_font_faces(
@@ -739,7 +767,10 @@ fn convert_xml(
             loaded.faces,
             loaded.variable_fonts,
         );
-        let nested_fonts = if has_local_faces {
+        let nested_meta =
+            text::extract_metadata(doc, rustyprint_css::properties::types::Direction::Ltr);
+        let has_text_meta = !nested_meta.entries.is_empty();
+        let nested_fonts = if has_local_faces || has_text_meta {
             base_fonts.fork()
         } else {
             base_fonts.clone()
@@ -747,7 +778,8 @@ fn convert_xml(
         let options = make_usvg_options(nest, refused, limits, nested_style.clone(), nested_fonts);
         let tree = usvg::Tree::from_xmltree(doc, &options)?;
         let style_entry = has_local_faces.then(|| (tree.fontdb().clone(), nested_style));
-        Ok((tree, left_out, style_entry))
+        let meta_entry = has_text_meta.then(|| (tree.fontdb().clone(), nested_meta));
+        Ok((tree, left_out, style_entry, meta_entry))
     };
     match stripped {
         Some(clean) => {
@@ -1304,6 +1336,8 @@ impl SvgPicture {
         let context = draw::Context {
             style: &parsed.style,
             nested_styles: &parsed.nested_styles,
+            text_meta: &parsed.text_meta,
+            nested_text_meta: &parsed.nested_text_meta,
             fonts: &parsed.fonts,
             decode,
             shapes,

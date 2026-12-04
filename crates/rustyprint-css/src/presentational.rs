@@ -348,6 +348,7 @@ pub fn presentational_hints(document: &Document, node: NodeId) -> Vec<(&'static 
 const SVG_PRESENTATION: &[&str] = &[
     "clip-rule",
     "color",
+    "direction",
     "display",
     "dominant-baseline",
     "fill",
@@ -370,6 +371,7 @@ const SVG_PRESENTATION: &[&str] = &[
     "stroke-opacity",
     "stroke-width",
     "text-anchor",
+    "unicode-bidi",
     "visibility",
 ];
 

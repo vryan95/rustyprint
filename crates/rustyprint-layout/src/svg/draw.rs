@@ -10,12 +10,10 @@ use std::sync::{Arc, OnceLock};
 
 use resvg::usvg;
 use rustyprint_css::ComputedValues;
-use unicode_bidi::{BidiClass, bidi_class};
 
-use crate::Font;
 use crate::display::{
     BlendMode, Color, DisplayItem, FillRule, Group, IDENTITY, LineCap, LineJoin, LineStyle, Matrix,
-    Path, PathSegment, Point, Rect, StrokeShape, TextRun, drawable, multiply,
+    Path, PathSegment, Point, Rect, StrokeShape, drawable, multiply,
 };
 use crate::fonts::FontChoice;
 use crate::images::Image;
@@ -23,6 +21,7 @@ use crate::images::Image;
 use super::error::SvgWarning;
 use super::fonts::{Fonts, SvgTextStyle};
 use super::limits::SvgLimit;
+use super::text::{DocumentTextMeta, RealTextOutcome, layout_real_text};
 
 /// What a drawing needs besides the SVG.
 pub(crate) struct Context<'a> {
@@ -31,6 +30,11 @@ pub(crate) struct Context<'a> {
     /// Effective styles of nested `<image href="data:image/svg+xml,...">` SVGs that declared
     /// local `@font-face` rules, keyed by their `usvg::Tree::fontdb()` `Arc` identity.
     pub nested_styles: &'a [(Arc<usvg::fontdb::Database>, SvgTextStyle)],
+    /// Pre-conversion expanded `<text>` bidi and positioning metadata for this SVG.
+    pub text_meta: &'a DocumentTextMeta,
+    /// Pre-conversion `<text>` metadata for nested `<image href="data:image/svg+xml,...">` SVGs,
+    /// keyed by their `usvg::Tree::fontdb()` `Arc` identity.
+    pub nested_text_meta: &'a [(Arc<usvg::fontdb::Database>, DocumentTextMeta)],
     /// Shared document-wide font validator and subsetter trial cache.
     pub fonts: &'a Fonts,
     /// Decodes an image file the SVG holds, or gives `None` for one that cannot be shown.
@@ -110,11 +114,18 @@ fn initial_style() -> &'static SvgTextStyle {
     INITIAL.get_or_init(|| SvgTextStyle::plain(Arc::new(ComputedValues::initial())))
 }
 
+fn empty_text_meta() -> &'static DocumentTextMeta {
+    static EMPTY: OnceLock<DocumentTextMeta> = OnceLock::new();
+    EMPTY.get_or_init(DocumentTextMeta::default)
+}
+
 /// The display items of `tree`.
 pub(crate) fn items(tree: &usvg::Tree, context: &Context) -> Result<Drawing, Refused> {
     let mut painter = Painter {
         context,
         style: context.style,
+        text_meta: context.text_meta,
+        text_meta_cursor: 0,
         items: Vec::new(),
         left_out: false,
         warnings: Vec::new(),
@@ -206,24 +217,19 @@ fn paint_glyphs(paint: Option<&usvg::Paint>) -> u64 {
     }
 }
 
-/// Counts visible glyphs in a `usvg::Text` node whose runs are outlined or rasterised.
+/// Counts visible glyphs actually produced for a `usvg::Text` node whose runs are outlined
+/// or rasterised.
 ///
-/// `usvg` merges all glyphs of a span into a single flattened `Path`, so we count the visible
-/// characters across `text.chunks()` / `chunk.spans()` (with flattened path count as a floor).
+/// Uses `text.layouted()` (the positioned glyphs actually produced by `usvg`'s shaper,
+/// including GSUB expansions and ligatures), with flattened visible path count as a floor.
 fn count_text_glyphs(text: &usvg::Text) -> u64 {
-    let mut chars = 0u64;
-    for chunk in text.chunks() {
-        for span in chunk.spans() {
-            if !span.is_visible() {
-                continue;
-            }
-            if let Some(part) = chunk.text().get(span.start()..span.end()) {
-                chars =
-                    chars.saturating_add(u64::try_from(part.chars().count()).unwrap_or(u64::MAX));
-            }
-        }
-    }
-    chars.max(count_flattened_paths(text.flattened()))
+    let layouted: u64 = text
+        .layouted()
+        .iter()
+        .filter(|span| span.visible)
+        .map(|span| u64::try_from(span.positioned_glyphs.len()).unwrap_or(u64::MAX))
+        .fold(0u64, u64::saturating_add);
+    layouted.max(count_flattened_paths(text.flattened()))
 }
 
 fn count_flattened_paths(group: &usvg::Group) -> u64 {
@@ -246,6 +252,10 @@ struct Painter<'a> {
     context: &'a Context<'a>,
     /// Active style for the SVG currently being painted (swapped for nested `<image>` SVGs).
     style: &'a SvgTextStyle,
+    /// Active `<text>` metadata for the SVG currently being painted.
+    text_meta: &'a DocumentTextMeta,
+    /// Cursor into `text_meta.entries` for pre-order matching of `usvg::Node::Text`.
+    text_meta_cursor: usize,
     items: Vec<DisplayItem>,
     /// Whether something was left out for a number that cannot be drawn.
     left_out: bool,
@@ -521,11 +531,24 @@ impl Painter<'_> {
                     Some((_, style)) => style,
                     None => initial_style(),
                 };
+                let nested_meta = match self
+                    .context
+                    .nested_text_meta
+                    .iter()
+                    .find(|(db, _)| Arc::ptr_eq(db, tree.fontdb()))
+                {
+                    Some((_, meta)) => meta,
+                    None => empty_text_meta(),
+                };
                 let outer_style = std::mem::replace(&mut self.style, nested_style);
+                let outer_meta = std::mem::replace(&mut self.text_meta, nested_meta);
+                let outer_cursor = std::mem::replace(&mut self.text_meta_cursor, 0);
                 let outer_fonts = std::mem::take(&mut self.fonts);
                 self.items.push(DisplayItem::PushClip(rect));
                 let result = self.group(tree.root());
                 self.style = outer_style;
+                self.text_meta = outer_meta;
+                self.text_meta_cursor = outer_cursor;
                 self.fonts = outer_fonts;
                 result?;
                 self.items.push(DisplayItem::PopClip);
@@ -534,264 +557,56 @@ impl Painter<'_> {
         Ok(())
     }
 
-    /// Text, as runs of page text where it is laid out simply, or else as the outlines of
-    /// its glyphs.
+    /// Text, as real PDF text runs for the Section 5.4 MUST profile (metered against
+    /// `max_svg_glyphs` as glyphs are shaped), or else as the outlines of its glyphs.
     fn text(&mut self, text: &usvg::Text) -> Result<(), Refused> {
-        match self.runs(text) {
-            Some(runs) => {
+        let mut pending_warnings: Vec<SvgWarning> = Vec::new();
+        let remaining_glyphs = self.context.remaining_glyphs;
+        let mut glyphs_used = self.glyphs_used;
+        let mut shapes = self.shapes;
+        let mut charge = |count: usize| -> Result<(), Refused> {
+            let count_u64 = u64::try_from(count).unwrap_or(u64::MAX);
+            let next = glyphs_used.saturating_add(count_u64);
+            if next > remaining_glyphs {
+                return Err(Refused::LimitExceeded(SvgLimit::Glyphs));
+            }
+            shapes = shapes.checked_sub(count_u64).ok_or(Refused::TooLarge)?;
+            glyphs_used = next;
+            Ok(())
+        };
+        let mut warn = |warning: SvgWarning| {
+            if !pending_warnings.contains(&warning) {
+                pending_warnings.push(warning);
+            }
+        };
+        let outcome = layout_real_text(
+            text,
+            self.text_meta,
+            &mut self.text_meta_cursor,
+            self.style,
+            self.context.fonts,
+            &mut self.fonts,
+            &mut warn,
+            &mut charge,
+        )?;
+        self.glyphs_used = glyphs_used;
+        self.shapes = shapes;
+        for warning in pending_warnings {
+            self.warn(warning);
+        }
+        match outcome {
+            RealTextOutcome::Runs(runs) => {
                 for run in runs {
-                    let glyph_count = u64::try_from(run.glyphs.len()).unwrap_or(u64::MAX);
-                    self.take_glyphs(glyph_count)?;
-                    self.take(run.glyphs.len())?;
                     self.paint(DisplayItem::Text(run));
                 }
                 Ok(())
             }
-            None => {
+            RealTextOutcome::Outline => {
                 let glyphs = count_text_glyphs(text);
                 self.take_glyphs(glyphs)?;
                 self.group(text.flattened())
             }
         }
-    }
-
-    /// The runs of text that is set along straight horizontal lines from left to right,
-    /// each span in one font, or `None` for any other.
-    fn runs(&mut self, text: &usvg::Text) -> Option<Vec<TextRun>> {
-        if text.writing_mode() != usvg::WritingMode::LeftToRight
-            || text.rotate().iter().any(|angle| *angle != 0.0)
-        {
-            return None;
-        }
-        let mut runs = Vec::new();
-        // Where the chunk before ended, and how many characters came before this one.
-        let (mut last_x, mut last_y, mut before) = (0.0, 0.0, 0);
-        for chunk in text.chunks() {
-            match chunk.text_flow() {
-                usvg::TextFlow::Linear => {}
-                usvg::TextFlow::Path(_) => return None,
-            }
-            let count = chunk.text().chars().count();
-            // `dx` and `dy` may move the chunk, but no character inside it.
-            let shift = |list: &[f32]| {
-                let inside = list.iter().skip(before + 1).take(count.saturating_sub(1));
-                inside
-                    .clone()
-                    .all(|shift| *shift == 0.0)
-                    .then(|| list.get(before).copied().unwrap_or(0.0))
-            };
-            let (dx, dy) = (shift(text.dx())?, shift(text.dy())?);
-            let (x, y) = (chunk.x().unwrap_or(last_x), chunk.y().unwrap_or(last_y));
-            let first = runs.len();
-            let mut width = 0.0;
-            for span in chunk.spans() {
-                let part = chunk.text().get(span.start()..span.end())?;
-                if part.is_empty() {
-                    continue;
-                }
-                let span_runs = self.span_runs(span, part, width)?;
-                for run in span_runs {
-                    width += run.width();
-                    if span.is_visible() && span.fill().is_some() && !run.color.is_transparent() {
-                        runs.push(run);
-                    }
-                }
-            }
-            let start = x
-                + dx
-                + match chunk.anchor() {
-                    usvg::TextAnchor::Start => 0.0,
-                    usvg::TextAnchor::Middle => -width / 2.0,
-                    usvg::TextAnchor::End => -width,
-                };
-            for run in &mut runs[first..] {
-                run.origin.x += start;
-                run.origin.y += y + dy;
-            }
-            (last_x, last_y) = (start + width, y + dy);
-            before += count;
-        }
-        Some(runs)
-    }
-
-    /// The runs of a span's text `part`, starting `x` along its line, with each run's
-    /// baseline measured from the line's. Splits across faces when `unicode-range` or
-    /// fallback selects different fonts within one span. `None` for a span that page text
-    /// cannot express.
-    fn span_runs(&mut self, span: &usvg::TextSpan, part: &str, x: f32) -> Option<Vec<TextRun>> {
-        let decorated = span.decoration().underline().is_some()
-            || span.decoration().overline().is_some()
-            || span.decoration().line_through().is_some();
-        let shifted = span.baseline_shift().iter().any(|shift| match shift {
-            usvg::BaselineShift::Baseline => false,
-            usvg::BaselineShift::Subscript
-            | usvg::BaselineShift::Superscript
-            | usvg::BaselineShift::Number(_) => true,
-        });
-        if span.stroke().is_some()
-            || decorated
-            || shifted
-            || span.letter_spacing() != 0.0
-            || span.word_spacing() != 0.0
-            || span.text_length().is_some()
-            || span.small_caps()
-            || !span.apply_kerning()
-            || part.chars().any(right_to_left)
-        {
-            return None;
-        }
-        let color = match span.fill().map(|fill| (fill.paint(), fill.opacity().get())) {
-            Some((usvg::Paint::Color(c), opacity)) => {
-                Color::rgba(c.red, c.green, c.blue, alpha(opacity))
-            }
-            Some((
-                usvg::Paint::LinearGradient(_)
-                | usvg::Paint::RadialGradient(_)
-                | usvg::Paint::Pattern(_),
-                _,
-            )) => return None,
-            None => Color::rgba(0, 0, 0, 0),
-        };
-        if !self.fonts.contains_key(span.font()) {
-            let wanted = crate::svg::font_style(&self.style.style, span.font());
-            let (choice, was_ignored) =
-                crate::svg::select_guarded(self.style, wanted, self.context.fonts);
-            if was_ignored {
-                self.warn(SvgWarning::FontFaceIgnored);
-            }
-            self.fonts.insert(span.font().clone(), choice);
-        }
-        let choice = self.fonts.get(span.font())?;
-        // Pick the first available font (honouring `unicode-range` and family fallback order)
-        // for each character, keeping whitespace in the surrounding run when that font covers
-        // it and falling back otherwise so subsetted faces do not draw `.notdef` for spaces.
-        let pick_font = |c: char| -> Option<&Font> {
-            std::iter::once(&choice.font)
-                .chain(&choice.fallbacks)
-                .find(|font| font.covers(c))
-        };
-        let mut segments: Vec<(usize, usize, Font)> = Vec::new();
-        let mut pending_ws_start: Option<usize> = None;
-        for (idx, c) in part.char_indices() {
-            let end = idx + c.len_utf8();
-            if c.is_whitespace() {
-                if let Some(last) = segments.last_mut()
-                    && last.2.covers(c)
-                {
-                    last.1 = end;
-                    continue;
-                }
-                if let Some(chosen) = pick_font(c) {
-                    let chosen = chosen.clone();
-                    let start = pending_ws_start.take().unwrap_or(idx);
-                    match segments.last_mut() {
-                        Some(last) if last.2 == chosen => last.1 = end,
-                        Some(_) | None => segments.push((start, end, chosen)),
-                    }
-                    continue;
-                }
-                if let Some(last) = segments.last_mut() {
-                    last.1 = end;
-                } else if pending_ws_start.is_none() {
-                    pending_ws_start = Some(idx);
-                }
-                continue;
-            }
-            let chosen = pick_font(c)?.clone();
-            let start = pending_ws_start.take().unwrap_or(idx);
-            match segments.last_mut() {
-                Some(last) if last.2 == chosen => last.1 = end,
-                Some(_) | None => segments.push((start, end, chosen)),
-            }
-        }
-        if segments.is_empty() {
-            segments.push((0, part.len(), choice.font.clone()));
-        }
-        let size = span.font_size().get();
-        let mut cursor_x = x;
-        let mut out = Vec::with_capacity(segments.len());
-        for (start, end, font) in segments {
-            let slice = part.get(start..end)?;
-            let origin = Point::new(cursor_x, baseline(span, &font, size));
-            let mut run = TextRun::new(font, size, color, origin, slice);
-            run.oblique = choice.synthetic_oblique;
-            if choice.synthetic_bold {
-                run.embolden = size / 24.0;
-            }
-            cursor_x += run.width();
-            out.push(run);
-        }
-        Some(out)
-    }
-}
-
-/// How far below the line's position a span's alphabetic baseline is, as browsers place the
-/// other baselines: from the font's ascent, descent and x-height.
-fn baseline(span: &usvg::TextSpan, font: &Font, size: f32) -> f32 {
-    use usvg::AlignmentBaseline as Alignment;
-    use usvg::DominantBaseline as Dominant;
-    let metrics = font.metrics();
-    let ascent = font.scale(metrics.ascender, size);
-    let descent = font.scale(metrics.descender, size);
-    let alignment = match span.alignment_baseline() {
-        Alignment::Auto | Alignment::Baseline => match span.dominant_baseline() {
-            Dominant::Ideographic => Alignment::Ideographic,
-            Dominant::Hanging => Alignment::Hanging,
-            Dominant::Mathematical => Alignment::Mathematical,
-            Dominant::Central => Alignment::Central,
-            Dominant::Middle => Alignment::Middle,
-            Dominant::TextAfterEdge => Alignment::TextAfterEdge,
-            Dominant::TextBeforeEdge => Alignment::TextBeforeEdge,
-            Dominant::Auto
-            | Dominant::UseScript
-            | Dominant::NoChange
-            | Dominant::ResetSize
-            | Dominant::Alphabetic => Alignment::Alphabetic,
-        },
-        set @ (Alignment::BeforeEdge
-        | Alignment::TextBeforeEdge
-        | Alignment::Middle
-        | Alignment::Central
-        | Alignment::AfterEdge
-        | Alignment::TextAfterEdge
-        | Alignment::Ideographic
-        | Alignment::Alphabetic
-        | Alignment::Hanging
-        | Alignment::Mathematical) => set,
-    };
-    match alignment {
-        Alignment::Auto | Alignment::Baseline | Alignment::Alphabetic => 0.0,
-        Alignment::BeforeEdge | Alignment::TextBeforeEdge => ascent,
-        Alignment::Middle => font.scale(metrics.x_height, size) * 0.5,
-        Alignment::Central => ascent - (ascent - descent) * 0.5,
-        Alignment::AfterEdge | Alignment::TextAfterEdge | Alignment::Ideographic => descent,
-        Alignment::Hanging => ascent * 0.8,
-        Alignment::Mathematical => ascent * 0.5,
-    }
-}
-
-/// Whether `c` is set from right to left, which a run of one direction does not do.
-fn right_to_left(c: char) -> bool {
-    match bidi_class(c) {
-        BidiClass::R | BidiClass::AL | BidiClass::AN | BidiClass::RLE | BidiClass::RLO => true,
-        BidiClass::B
-        | BidiClass::BN
-        | BidiClass::CS
-        | BidiClass::EN
-        | BidiClass::ES
-        | BidiClass::ET
-        | BidiClass::FSI
-        | BidiClass::L
-        | BidiClass::LRE
-        | BidiClass::LRI
-        | BidiClass::LRO
-        | BidiClass::NSM
-        | BidiClass::ON
-        | BidiClass::PDF
-        | BidiClass::PDI
-        | BidiClass::RLI
-        | BidiClass::S
-        | BidiClass::WS => false,
     }
 }
 
