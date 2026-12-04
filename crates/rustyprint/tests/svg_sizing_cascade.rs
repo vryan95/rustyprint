@@ -2425,6 +2425,25 @@ fn inline_svg_without_viewbox_resolves_percentages_against_used_viewport_at_1to1
         "inline svg without viewBox marker",
     );
 
+    // An inline `<svg>` with an invalid `viewBox` (ignored per SVG 2, with `UnreadableValue`
+    // warning) also resolves percentage geometry against its used 150×40 viewport.
+    let invalid_vb_html = "<!doctype html><style>@page { size: 300px 200px; margin: 0; } \
+         body { margin: 0; } svg { display: block; width: 50%; height: 40px; }</style>\
+         <svg viewBox='bogus'><rect width='100%' height='100%' fill='#ff0000'/></svg>";
+    let out = render_with_files(invalid_vb_html, &[]);
+    assert!(
+        out.warnings.iter().any(|w| w.contains("could not be read")),
+        "invalid viewBox should warn: {:?}",
+        out.warnings
+    );
+    assert_bbox_near(
+        page_geometry(&out.pdf, 1)
+            .union_fill(RED)
+            .expect("invalid viewBox red"),
+        BBox::from_xywh(0.0, 0.0, 150.0, 40.0),
+        "inline svg with invalid viewBox resolves 100% against used viewport",
+    );
+
     // Inline `<svg width="40" height="20">` WITHOUT `viewBox` in an 80×80 box (even with
     // `object-fit: none` or `fill`): user units stay 1:1 CSS px (not scaled), while
     // percentage shapes resolve against 80×80.

@@ -1897,4 +1897,16 @@ mod tests {
             "unapplied @document must not be stripped: {stripped}"
         );
     }
+
+    #[test]
+    fn filter_style_declarations_normalizes_important_and_drops_escaped_idents() {
+        let filtered = filter_style_declarations(
+            "clip-path: url(#c) !IMPORTANT; mask: \\75 rl(#m); vector-effect: non-scaling-stroke",
+            &|name| matches!(name, "clip-path" | "mask" | "vector-effect"),
+        );
+        assert_eq!(
+            filtered, "clip-path:url(#c) !important;vector-effect:non-scaling-stroke;",
+            "uppercase !IMPORTANT must normalize to lowercase and backslash-escaped tokens must drop"
+        );
+    }
 }
