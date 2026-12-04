@@ -1041,19 +1041,77 @@ fn in_svg(node: Node) -> bool {
     matches!(node.tag_name().namespace(), None | Some(refs::SVG_NS))
 }
 
-/// The child of a `<switch>` it draws: the first element the SVG library reads that has no
-/// test attribute. One with a test the library might pass is not taken as drawn, so nothing
-/// in it is warned of.
+/// The feature strings the SVG library supports in `requiredFeatures` (`switch.rs`,
+/// `FEATURES`).
+const FEATURES: &[&str] = &[
+    "http://www.w3.org/TR/SVG11/feature#SVGDOM-static",
+    "http://www.w3.org/TR/SVG11/feature#SVG-static",
+    "http://www.w3.org/TR/SVG11/feature#CoreAttribute",
+    "http://www.w3.org/TR/SVG11/feature#Structure",
+    "http://www.w3.org/TR/SVG11/feature#BasicStructure",
+    "http://www.w3.org/TR/SVG11/feature#ContainerAttribute",
+    "http://www.w3.org/TR/SVG11/feature#ConditionalProcessing",
+    "http://www.w3.org/TR/SVG11/feature#Image",
+    "http://www.w3.org/TR/SVG11/feature#Style",
+    "http://www.w3.org/TR/SVG11/feature#Shape",
+    "http://www.w3.org/TR/SVG11/feature#Text",
+    "http://www.w3.org/TR/SVG11/feature#BasicText",
+    "http://www.w3.org/TR/SVG11/feature#PaintAttribute",
+    "http://www.w3.org/TR/SVG11/feature#BasicPaintAttribute",
+    "http://www.w3.org/TR/SVG11/feature#OpacityAttribute",
+    "http://www.w3.org/TR/SVG11/feature#GraphicsAttribute",
+    "http://www.w3.org/TR/SVG11/feature#BasicGraphicsAttribute",
+    "http://www.w3.org/TR/SVG11/feature#Marker",
+    "http://www.w3.org/TR/SVG11/feature#Gradient",
+    "http://www.w3.org/TR/SVG11/feature#Pattern",
+    "http://www.w3.org/TR/SVG11/feature#Clip",
+    "http://www.w3.org/TR/SVG11/feature#BasicClip",
+    "http://www.w3.org/TR/SVG11/feature#Mask",
+    "http://www.w3.org/TR/SVG11/feature#Filter",
+    "http://www.w3.org/TR/SVG11/feature#BasicFilter",
+    "http://www.w3.org/TR/SVG11/feature#XlinkAttribute",
+];
+
+/// The languages `systemLanguage` is tested against: the SVG library's default
+/// (`Options::languages`), which the engine does not change.
+const LANGUAGES: &[&str] = &["en"];
+
+/// The child of a `<switch>` the SVG library draws: the first element it reads whose tests
+/// pass (`switch.rs`, `convert`).
 fn switch_branch<'a, 'input>(children: &[Node<'a, 'input>]) -> Option<Node<'a, 'input>> {
-    let tested = |node: &Node| {
-        ["requiredExtensions", "requiredFeatures", "systemLanguage"]
-            .iter()
-            .any(|name| node.has_attribute(*name))
-    };
-    let first = children
+    children
         .iter()
-        .find(|node| in_svg(**node) && KNOWN.contains(&node.tag_name().name()))?;
-    (!tested(first)).then_some(*first)
+        .copied()
+        .filter(|node| in_svg(*node) && KNOWN.contains(&node.tag_name().name()))
+        .find(|node| condition_passed(*node))
+}
+
+/// Whether the tests of `node` pass as the SVG library takes them (`switch.rs`,
+/// `is_condition_passed` and `is_valid_sys_lang`): no `requiredExtensions`, every feature of
+/// `requiredFeatures` supported, and a language of `systemLanguage` that is, or begins up to
+/// a `-` with, one of [`LANGUAGES`].
+fn condition_passed(node: Node) -> bool {
+    if refs::usvg_attr(node, "requiredExtensions").is_some() {
+        return false;
+    }
+    if let Some(features) = refs::usvg_attr(node, "requiredFeatures")
+        && features
+            .value()
+            .split(' ')
+            .any(|feature| !FEATURES.contains(&feature))
+    {
+        return false;
+    }
+    match refs::usvg_attr(node, "systemLanguage") {
+        Some(languages) => languages.value().split(',').any(|language| {
+            let language = language.trim();
+            LANGUAGES.contains(&language)
+                || language
+                    .split_once('-')
+                    .is_some_and(|(prefix, _)| LANGUAGES.contains(&prefix))
+        }),
+        None => true,
+    }
 }
 
 /// Whether two lengths are the same as SVG reads them: a number in user units is one in
