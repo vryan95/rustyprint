@@ -1198,3 +1198,112 @@ fn ordinary_page_size_drop_shadow_draws_without_warning() {
     assert_eq!(out.svg_fallbacks.pixels, 2760 * 2640);
     assert_eq!(count_color(&out.pdf, MARK_COLOR), 1);
 }
+
+#[test]
+fn invisible_or_off_canvas_elements_do_not_trigger_renderer_failure_warnings() {
+    // 1. Reviewer's off-canvas filtered shape: must draw with zero warnings.
+    let off_canvas = b"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"60\" height=\"30\" \
+        viewBox=\"0 0 60 30\">\
+        <defs><filter id=\"shadow\"><feDropShadow dx=\"1\" dy=\"1\" stdDeviation=\"1\"/></filter></defs>\
+        <rect width=\"60\" height=\"30\" fill=\"red\"/>\
+        <rect x=\"80\" y=\"5\" width=\"12\" height=\"12\" fill=\"blue\" filter=\"url(#shadow)\"/>\
+        </svg>"
+        .to_vec();
+    let mut opts = RenderOptions::default();
+    opts.assets
+        .files
+        .insert("off-canvas.svg".into(), off_canvas);
+    let out = render(
+        &format!(
+            "<!doctype html><style>@page{{size:80px 50px;margin:0}}body{{margin:0}}</style>\
+             <img src=\"off-canvas.svg\">{MARK}"
+        ),
+        &opts,
+    )
+    .unwrap();
+    assert!(
+        out.warnings.is_empty(),
+        "off-canvas filtered element must emit no warning: {:?}",
+        out.warnings
+    );
+    assert_eq!(primary_image_dimensions(&out.pdf), vec![(240, 120)]);
+
+    // 2. Other invisible cases: off-canvas tiny pattern, off-canvas tiny filter subregion,
+    //    fully clipped tiny pattern & outside filter, fill-opacity=0 tiny pattern, and
+    //    pattern inside a clipPath (where paints are ignored).
+    let silent_cases: &[(&str, &str)] = &[
+        (
+            "off-canvas-tiny-pattern",
+            "<svg xmlns='http://www.w3.org/2000/svg' width='60' height='30' viewBox='0 0 60 30'>\
+             <defs><pattern id='p' width='0.001' height='0.001' patternUnits='userSpaceOnUse'>\
+             <rect width='1' height='1' fill='blue'/></pattern></defs>\
+             <rect width='60' height='30' fill='red'/>\
+             <rect x='80' y='5' width='12' height='12' fill='url(#p)'/></svg>",
+        ),
+        (
+            "off-canvas-tiny-subregion",
+            "<svg xmlns='http://www.w3.org/2000/svg' width='60' height='30' viewBox='0 0 60 30'>\
+             <defs><filter id='f'>\
+             <feGaussianBlur x='0' y='0' width='0.001' height='0.001' stdDeviation='1'/>\
+             </filter></defs>\
+             <rect width='60' height='30' fill='red'/>\
+             <rect x='80' y='5' width='12' height='12' fill='blue' filter='url(#f)'/></svg>",
+        ),
+        (
+            "fully-clipped-pattern-and-filter",
+            "<svg xmlns='http://www.w3.org/2000/svg' width='60' height='30' viewBox='0 0 60 30'>\
+             <defs>\
+             <clipPath id='c'><rect x='0' y='0' width='10' height='10'/></clipPath>\
+             <pattern id='p' width='0.001' height='0.001' patternUnits='userSpaceOnUse'>\
+             <rect width='1' height='1' fill='blue'/></pattern>\
+             <filter id='f' filterUnits='userSpaceOnUse' x='500' y='500' width='20' height='20'>\
+             <feFlood flood-color='blue'/></filter></defs>\
+             <rect width='60' height='30' fill='red'/>\
+             <g clip-path='url(#c)'>\
+             <rect x='30' y='15' width='10' height='10' fill='url(#p)'/>\
+             <rect x='30' y='15' width='10' height='10' fill='green' filter='url(#f)'/>\
+             </g></svg>",
+        ),
+        (
+            "zero-fill-opacity-tiny-pattern",
+            "<svg xmlns='http://www.w3.org/2000/svg' width='60' height='30' viewBox='0 0 60 30'>\
+             <defs><pattern id='p' width='0.001' height='0.001' patternUnits='userSpaceOnUse'>\
+             <rect width='1' height='1' fill='blue'/></pattern></defs>\
+             <rect width='60' height='30' fill='red'/>\
+             <rect width='20' height='20' fill='url(#p)' fill-opacity='0'/></svg>",
+        ),
+        (
+            "pattern-inside-clip-path",
+            "<svg xmlns='http://www.w3.org/2000/svg' width='60' height='30' viewBox='0 0 60 30'>\
+             <defs>\
+             <pattern id='p' width='0.001' height='0.001' patternUnits='userSpaceOnUse'>\
+             <rect width='1' height='1' fill='blue'/></pattern>\
+             <clipPath id='c'><rect width='30' height='30' fill='url(#p)'/>\
+             <circle cx='40' cy='15' r='10' fill='url(#p)'/></clipPath></defs>\
+             <rect width='60' height='30' fill='red' clip-path='url(#c)'/></svg>",
+        ),
+        (
+            "display-none-and-zero-opacity-filter",
+            "<svg xmlns='http://www.w3.org/2000/svg' width='60' height='30' viewBox='0 0 60 30'>\
+             <defs><filter id='f' filterUnits='userSpaceOnUse' x='500' y='500' width='20' height='20'>\
+             <feFlood flood-color='blue'/></filter></defs>\
+             <rect width='60' height='30' fill='red'/>\
+             <rect width='20' height='20' fill='blue' display='none' filter='url(#f)'/>\
+             <rect width='20' height='20' fill='blue' opacity='0' filter='url(#f)'/></svg>",
+        ),
+    ];
+
+    for (name, svg) in silent_cases {
+        let mut case_opts = RenderOptions::default();
+        case_opts
+            .assets
+            .files
+            .insert(format!("{name}.svg"), svg.as_bytes().to_vec());
+        let res = render(&format!("<img src='{name}.svg'>{MARK}"), &case_opts).unwrap();
+        assert!(
+            res.warnings.is_empty(),
+            "invisible case `{name}` must emit no warning: {:?}",
+            res.warnings
+        );
+    }
+}
