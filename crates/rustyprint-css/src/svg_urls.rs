@@ -483,10 +483,7 @@ pub fn top_level_rules(css: &str) -> Vec<TopLevelRule> {
         let start = parser.position();
         let mut at_rule = false;
         let mut block = None;
-        loop {
-            let Ok(token) = parser.next() else {
-                break;
-            };
+        while let Ok(token) = parser.next() {
             steps = steps.saturating_add(1);
             if steps.is_multiple_of(4096) {
                 rustyprint_dom::budget::check_deadline();
