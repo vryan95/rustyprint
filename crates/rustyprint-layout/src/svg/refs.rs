@@ -1321,7 +1321,8 @@ struct PropSlot {
 impl PropSlot {
     /// The value a `<use>` target inherits, as seen while costing the target: a placeholder
     /// that keeps `important` (which decides whether a later `inherit` sticks) and drops the cost.
-    /// A value with no cost that is not itself inherited from further out cannot add anything.
+    /// An absent value behaves as a non-important value with no cost, so each property has two
+    /// placeholder states and a target has at most 2^5 placeholder contexts.
     fn as_outer(slot: Option<Self>) -> Option<Self> {
         slot.filter(|s| s.outer || s.cost > 0).map(|s| Self {
             cost: 0,
@@ -2099,6 +2100,37 @@ mod tests {
                 .map(|child| match child {
                     usvg::Node::Group(g) => count(g),
                     usvg::Node::Path(p) => p.data().segments().count() as u64,
+                    usvg::Node::Image(_) | usvg::Node::Text(_) => 0,
+                })
+                .sum()
+        }
+        let tree = usvg::Tree::from_str(svg, &usvg::Options::default()).unwrap();
+        count(tree.root())
+    }
+
+    /// Like [`usvg_segments`], but also counts each pattern tile once for every path it paints:
+    /// the node tree alone never shows pattern content, which lives in the paint.
+    fn usvg_segments_with_patterns(svg: &str) -> u64 {
+        fn paint(paint: Option<&usvg::Paint>) -> u64 {
+            match paint {
+                Some(usvg::Paint::Pattern(pattern)) => count(pattern.root()),
+                Some(
+                    usvg::Paint::Color(_)
+                    | usvg::Paint::LinearGradient(_)
+                    | usvg::Paint::RadialGradient(_),
+                )
+                | None => 0,
+            }
+        }
+        fn count(group: &usvg::Group) -> u64 {
+            group
+                .children()
+                .iter()
+                .map(|child| match child {
+                    usvg::Node::Group(g) => count(g),
+                    usvg::Node::Path(p) => (p.data().segments().count() as u64)
+                        .saturating_add(paint(p.fill().map(usvg::Fill::paint)))
+                        .saturating_add(paint(p.stroke().map(usvg::Stroke::paint))),
                     usvg::Node::Image(_) | usvg::Node::Text(_) => 0,
                 })
                 .sum()
@@ -3085,9 +3117,9 @@ mod tests {
                                     override_how,
                                 );
                                 let est = estimated_segments(&svg);
-                                let actual = usvg_segments(&svg);
+                                let actual = usvg_segments_with_patterns(&svg);
                                 let control_est = estimated_segments(&control);
-                                let control_actual = usvg_segments(&control);
+                                let control_actual = usvg_segments_with_patterns(&control);
                                 if est < actual {
                                     failures.push(format!(
                                         "{label}: estimate {est} < usvg actual {actual}"
