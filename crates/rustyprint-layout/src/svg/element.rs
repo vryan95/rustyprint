@@ -16,6 +16,7 @@ use rustyprint_css::properties::{ComputedValues, LonghandId, Property};
 use rustyprint_dom::{Document, Element, NodeData, NodeId, local_name, ns};
 
 use crate::images::Images;
+use crate::svg::size::{LengthReading, read_root_length};
 use crate::svg::{SvgError, SvgLimit, SvgPicture, SvgWarning};
 
 /// The properties an SVG element is written with, which are also the presentation
@@ -54,9 +55,6 @@ enum Serializer {
     /// As SVG reads it, which differs from CSS. `None` for a value that says nothing in SVG.
     Svg(fn(&ComputedValues) -> Option<String>),
 }
-
-/// The size of an `<svg>` element that has neither a size nor a `viewBox`, in CSS pixels.
-const DEFAULT_SIZE: (f32, f32) = (300.0, 150.0);
 
 /// The picture of the `<svg>` element `node`, whose style is `style`, or `None` with a
 /// warning if it cannot be drawn.
@@ -259,37 +257,63 @@ impl Writer<'_> {
 
     /// Writes the size of the outermost element. One with a `viewBox` is written without a
     /// size: it is drawn as that shape and placed in its box as `preserveAspectRatio`
-    /// says. Without a `viewBox` nothing scales, so it is drawn at the size CSS gives its
-    /// box, when that is a length, or else its attributes do.
+    /// says. Without a `viewBox`, definite lengths are written so percentage child geometry
+    /// resolves against them, while omitted or percentage axes are left unset so the drawing
+    /// stays in 1:1 CSS pixels.
     fn size(&mut self, element: &Element, style: Option<&ComputedValues>) {
+        let font_size = style.map_or(crate::svg::fonts::MEDIUM_FONT_SIZE, |s| s.font_size);
+        for attr in ["width", "height"] {
+            match read_root_length(element.attr(attr), font_size) {
+                LengthReading::Zero => self.empty = true,
+                LengthReading::Huge => {
+                    self.warn(SvgWarning::CoordinateLeftOut);
+                    self.empty = true;
+                }
+                LengthReading::Invalid => {
+                    self.warn(SvgWarning::UnreadableValue);
+                    self.empty = true;
+                }
+                LengthReading::Absent | LengthReading::Definite(_) | LengthReading::Percent(_) => {}
+            }
+        }
         if element.has_attr("viewBox") {
             return;
         }
         let zoom = style.map_or(1.0, |style| style.effective_zoom);
-        let length = |size: Option<&SizeValueOf>, attribute: &str, default: f32| match size {
-            Some(Size::Value(LengthPercentage::Length(px))) => px / zoom,
-            // Any other size is not a length of the box's own, and the attribute gives it.
-            None
-            | Some(
-                Size::Value(LengthPercentage::Percentage(_) | LengthPercentage::Calc(_))
-                | Size::Auto
-                | Size::None
-                | Size::MinContent
-                | Size::MaxContent
-                | Size::FitContent(_)
-                | Size::Stretch
-                | Size::CalcSize(_),
-            ) => element
-                .attr(attribute)
-                .and_then(|value| value.trim().trim_end_matches("px").parse::<f32>().ok())
-                .filter(|length| length.is_finite() && *length >= 0.0)
-                .unwrap_or(default),
+        let length = |size: Option<&SizeValueOf>, attribute: &str| -> Option<f32> {
+            match size {
+                Some(Size::Value(LengthPercentage::Length(px))) => Some(px / zoom),
+                None
+                | Some(
+                    Size::Value(LengthPercentage::Percentage(_) | LengthPercentage::Calc(_))
+                    | Size::Auto
+                    | Size::None
+                    | Size::MinContent
+                    | Size::MaxContent
+                    | Size::FitContent(_)
+                    | Size::Stretch
+                    | Size::CalcSize(_),
+                ) => match read_root_length(element.attr(attribute), font_size) {
+                    LengthReading::Definite(px) => Some(px),
+                    LengthReading::Zero => Some(0.0),
+                    LengthReading::Absent
+                    | LengthReading::Percent(_)
+                    | LengthReading::Huge
+                    | LengthReading::Invalid => None,
+                },
+            }
         };
-        let width = length(style.map(|style| &style.width), "width", DEFAULT_SIZE.0);
-        let height = length(style.map(|style| &style.height), "height", DEFAULT_SIZE.1);
-        self.empty = width <= 0.0 || height <= 0.0;
-        self.attribute("width", &width.to_string());
-        self.attribute("height", &height.to_string());
+        let width = length(style.map(|style| &style.width), "width");
+        let height = length(style.map(|style| &style.height), "height");
+        if width.is_some_and(|w| w <= 0.0) || height.is_some_and(|h| h <= 0.0) {
+            self.empty = true;
+        }
+        if let Some(w) = width {
+            self.attribute("width", &w.to_string());
+        }
+        if let Some(h) = height {
+            self.attribute("height", &h.to_string());
+        }
     }
 
     fn attribute(&mut self, name: &str, value: &str) {

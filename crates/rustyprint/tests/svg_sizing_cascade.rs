@@ -1257,7 +1257,8 @@ fn css_image_sources_size_and_place_asymmetric_svg() {
         "border-image stretched left edge",
     );
 
-    // Repeated border-image: top edge 160px wide with 20px tiles -> 8 tiles spanning x=20..180.
+    // Repeated border-image: CSS Backgrounds 3 § 6.4 centers one tile at the middle of the
+    // 160px edge (x=90..110), giving 7 whole 20px tiles plus 2 clipped 10px edge tiles = 9.
     let border_repeat_html = page(
         "<div style='box-sizing:border-box;width:200px;height:100px;border:20px solid transparent;\
          border-image-source:url(b.svg);border-image-slice:20;border-image-repeat:repeat'></div>",
@@ -1275,8 +1276,8 @@ fn css_image_sources_size_and_place_asymmetric_svg() {
         .collect();
     assert_eq!(
         top_tiles.len(),
-        8,
-        "expected 8 repeated 20px tiles across 160px, got {top_tiles:?}"
+        9,
+        "expected 9 centered repeated tiles across 160px, got {top_tiles:?}"
     );
     let top_span = top_tiles.into_iter().reduce(BBox::union).expect("span");
     assert_bbox_near(

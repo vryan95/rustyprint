@@ -1448,8 +1448,7 @@ impl Builder<'_> {
             crate::svg::element::picture(self.document, self.styles, self.images, node, style);
         Embedding::Replaced(Replaced {
             size: match &picture {
-                Some(picture) if picture.shape_only() => None,
-                Some(picture) => Some(picture.size()),
+                Some(picture) => picture.natural_size(),
                 None => Some((300.0, 150.0)),
             },
             picture: picture.map(Picture::Svg),
@@ -1767,7 +1766,7 @@ impl Builder<'_> {
                     Picture::resolve(&marker_style.list_style_image, self.images, &marker_style);
                 if let Some(picture) = picture {
                     let em = marker_style.font_size;
-                    let size = picture.natural_size(&marker_style).unwrap_or((em, em));
+                    let size = picture.size_in(&marker_style, (em, em)).unwrap_or((em, em));
                     vec![
                         self.image_box(picture, Some(size), &marker_style),
                         InlineItem::Text {
@@ -1833,7 +1832,7 @@ impl Builder<'_> {
                 let image = ImageValue::Url(url.clone());
                 if let Some(picture) = Picture::resolve(&image, self.images, &style) {
                     let em = style.font_size;
-                    let size = picture.natural_size(&style).unwrap_or((em, em));
+                    let size = picture.size_in(&style, (em, em)).unwrap_or((em, em));
                     out.push(self.image_box(picture, Some(size), &style));
                 }
             }

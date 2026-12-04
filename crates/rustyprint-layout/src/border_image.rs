@@ -48,9 +48,9 @@ pub(crate) fn paint(
     if area.width <= 0.0 || area.height <= 0.0 {
         return;
     }
-    // An image without a natural size is sized to the area.
+    // An image without a natural size is sized to the area (or fitted by its ratio).
     let (iw, ih) = picture
-        .natural_size(style)
+        .size_in(style, (area.width, area.height))
         .unwrap_or((area.width, area.height));
     if iw <= 0.0 || ih <= 0.0 {
         return;

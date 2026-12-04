@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use rustyprint_css::ComputedValues;
 use rustyprint_css::properties::types::{
-    Direction, FadeSource, Gradient, ImageSetOption, ImageValue, fade_fractions,
+    Direction, FadeSource, Gradient, ImageSetOption, ImageValue, Overflow, fade_fractions,
 };
 use rustyprint_css::values::Color as CssColor;
 
@@ -215,8 +215,7 @@ impl Picture {
                 .filter(|&(w, h)| w > 0.0 && h > 0.0)
                 .map(|(w, h)| w / h),
             Picture::Svg(svg) if svg.shape_only() => {
-                let (w, h) = svg.size();
-                (w > 0.0 && h > 0.0).then(|| w / h)
+                svg.intrinsic().ratio.filter(|r| *r > 0.0 && r.is_finite())
             }
             Picture::Raster { .. }
             | Picture::Svg(_)
@@ -228,9 +227,29 @@ impl Picture {
         }
     }
 
+    /// Any single-axis intrinsic width or height when the image does not establish both
+    /// dimensions (for example, an SVG with `width="100"` and no `height` or `viewBox`).
+    pub(crate) fn intrinsic_axes(&self) -> (Option<f32>, Option<f32>) {
+        match self {
+            Picture::Svg(svg) => {
+                let intrinsic = svg.intrinsic();
+                (intrinsic.width, intrinsic.height)
+            }
+            Picture::Raster { .. }
+            | Picture::Gradient(_)
+            | Picture::Color(_)
+            | Picture::Fade(_)
+            | Picture::Element(_)
+            | Picture::Frame(_) => (None, None),
+        }
+    }
+
     /// The natural size in CSS pixels, where an image with a shape and no size of its own
     /// is the largest of its shape that fits in `area` (CSS Images 3 § 5.3.1).
     pub fn size_in(&self, style: &ComputedValues, area: (f32, f32)) -> Option<(f32, f32)> {
+        if let Picture::Svg(svg) = self {
+            return svg.size_in(area);
+        }
         match self.shape() {
             Some(ratio) if area.0 / ratio <= area.1 => Some((area.0, area.0 / ratio)),
             Some(ratio) => Some((area.1 * ratio, area.1)),
@@ -263,7 +282,7 @@ impl Picture {
             }
             Picture::Gradient(_) | Picture::Color(_) | Picture::Frame(_) => None,
             Picture::Element(element) => Some(element.size),
-            Picture::Svg(svg) => Some(svg.size()),
+            Picture::Svg(svg) => svg.natural_size(),
             // The weighted average of the sizes of the images that have one (§ 2.6).
             Picture::Fade(layers) => {
                 let sized: Vec<((f32, f32), f32)> = layers
@@ -406,7 +425,10 @@ impl Picture {
             }
             Picture::Svg(svg) => {
                 let start = items.len();
-                svg.paint(rect, style.image_rendering.smooth(), items);
+                let clip = !svg.is_element()
+                    || style.overflow_x != Overflow::Visible
+                    || style.overflow_y != Overflow::Visible;
+                svg.paint(rect, fit, clip, style.image_rendering.smooth(), items);
                 if opacity < 1.0 {
                     for item in &mut items[start..] {
                         fade(item, opacity);

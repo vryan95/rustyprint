@@ -356,6 +356,7 @@ const SVG_PRESENTATION: &[&str] = &[
     "font-style",
     "font-weight",
     "opacity",
+    "overflow",
     "shape-rendering",
     "stroke",
     "stroke-dasharray",

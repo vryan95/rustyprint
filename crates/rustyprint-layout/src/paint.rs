@@ -394,8 +394,13 @@ fn paint_contents<'f>(
         }
     };
     let (overflow_x, overflow_y) = (overflow(style.overflow_x), overflow(style.overflow_y));
-    let clip_x = overflow_x != Overflow::Visible;
-    let clip_y = overflow_y != Overflow::Visible;
+    let svg_replaced = fragment
+        .replaced
+        .as_ref()
+        .and_then(|r| r.picture.as_ref())
+        .is_some_and(Picture::is_svg_element);
+    let clip_x = !svg_replaced && overflow_x != Overflow::Visible;
+    let clip_y = !svg_replaced && overflow_y != Overflow::Visible;
     if clip_x || clip_y {
         // `overflow: clip` clips at `overflow-clip-margin`; other values at the padding box.
         let b = fragment.border;

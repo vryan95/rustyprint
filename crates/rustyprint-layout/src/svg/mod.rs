@@ -15,6 +15,7 @@ mod limits;
 mod loss;
 mod refs;
 mod segments;
+mod size;
 mod sniff;
 mod style;
 mod tags;
@@ -24,6 +25,7 @@ pub(crate) use fonts::{Fonts, font_style};
 pub(crate) use guard::Checked;
 pub(crate) use limits::{FallbackCharge, MAX_SHAPES, PixelBudget, SvgBudget, SvgLimit, SvgUsage};
 pub use limits::{HARD_MAX_SVG_DEPTH, SvgLimits};
+pub(crate) use size::{ContentSpace, IntrinsicSize};
 pub(crate) use sniff::{
     Sniffed, classify, classify_candidate, classify_within, is_svg_candidate, prefix_is_svg,
 };
@@ -41,7 +43,6 @@ use usvg::fontdb;
 use crate::display::{DisplayItem, Rect};
 use crate::images::{Fit, Image};
 use crate::raster::Raster;
-use aspect::{MeetOrSlice, PreserveAspectRatio};
 use fonts::{MEDIUM_FONT_SIZE, font_resolver};
 #[cfg(test)]
 use sniff::SCAN_DEADLINE_STRIDE;
@@ -67,9 +68,12 @@ pub(crate) struct Resources {
 
 /// An SVG read into shapes.
 pub(crate) struct Parsed {
-    pub tree: usvg::Tree,
-    /// Whether the SVG has a shape and no size of its own.
-    pub shape_only: bool,
+    /// Converted `usvg::Tree`, or `None` when the SVG renders nothing (e.g. `width="0"`).
+    pub tree: Option<usvg::Tree>,
+    /// Intrinsic sizing of the root `<svg>`.
+    pub intrinsic: IntrinsicSize,
+    /// Coordinate space of `tree`.
+    pub content_space: ContentSpace,
     pub fit: Option<Fit>,
     /// What was left out of it, such as an image over the limit.
     pub warnings: Vec<SvgWarning>,
@@ -497,7 +501,8 @@ pub(crate) fn parse_document_within(
             held_image(&nest, &warnings, mime, bytes, options)
         }
     };
-    let options = usvg::Options {
+    let font_size = style.as_ref().map_or(MEDIUM_FONT_SIZE, |s| s.font_size);
+    let mut options = usvg::Options {
         image_href_resolver: usvg::ImageHrefResolver {
             // An image held in the SVG, or in an SVG it holds, is under the limit on any
             // image, and an SVG it holds under the same limits as the SVG itself.
@@ -522,6 +527,9 @@ pub(crate) fn parse_document_within(
         .unwrap_or(u32::MAX),
         ..usvg::Options::default()
     };
+    if let Some(default_size) = usvg::Size::from_wh(size::DEFAULT_SIZE.0, size::DEFAULT_SIZE.1) {
+        options.default_size = default_size;
+    }
     let clean_xml = match report.stripped_xml.as_deref() {
         Some(clean) => {
             let parse_opts = usvg::roxmltree::ParsingOptions {
@@ -536,33 +544,57 @@ pub(crate) fn parse_document_within(
         None => None,
     };
     let effective_xml = clean_xml.as_ref().unwrap_or(&xml);
+    let effective_text = report.stripped_xml.as_deref().unwrap_or(text);
     // One that would be read into more shapes than a document may draw is not read at
     // all, since reading is what takes the time and the memory: `<use>` can repeat a
     // large path ten thousand times. It keeps its size, and is blank. Honour any caller
     // limit raised above `MAX_SHAPES`.
     let shape_cap = MAX_SHAPES.max(configured.path_segments.saturating_add(configured.glyphs));
     let too_many = expanded_shapes(effective_xml) > shape_cap;
-    let (tree, shape_only, fit, left_out) = if too_many {
-        let blank = root_alone(text, &xml)?;
-        let blank_xml = parse_xml(&blank)?;
-        let tree = usvg::Tree::from_xmltree(&blank_xml, &options)?;
-        (
-            tree,
-            shape_only(blank_xml.root_element()),
-            fit(blank_xml.root_element()),
-            Vec::new(),
-        )
+    let sizing = size::analyze_root(effective_xml.root_element(), font_size);
+    let (tree, content_space, left_out) = if too_many {
+        let tree = if sizing.empty {
+            None
+        } else {
+            let blank = root_alone(text, &xml)?;
+            let blank_xml = parse_xml(&blank)?;
+            Some(usvg::Tree::from_xmltree(&blank_xml, &options)?)
+        };
+        let space = match (&tree, sizing.unscaled) {
+            (Some(t), false) => ContentSpace::Scaled(t.size().width(), t.size().height()),
+            (Some(_), true) | (None, _) => ContentSpace::Unscaled,
+        };
+        (tree, space, Vec::new())
+    } else if sizing.empty {
+        (None, ContentSpace::Unscaled, Vec::new())
     } else {
         // What the SVG library will leave out of it, found on the XML it is handed: only for
         // one that is read, since one refused for its shapes is blank.
         let left_out = loss::scan(effective_xml);
-        let tree = usvg::Tree::from_xmltree(effective_xml, &options)?;
-        (
-            tree,
-            shape_only(effective_xml.root_element()),
-            fit(effective_xml.root_element()),
-            left_out,
-        )
+        let rewritten = if sizing.strip_root_size {
+            size::strip_root_size_attrs(effective_text, effective_xml.root_element())
+        } else {
+            None
+        };
+        let tree = match rewritten.as_deref() {
+            Some(stripped) => {
+                let parse_opts = usvg::roxmltree::ParsingOptions {
+                    allow_dtd: false,
+                    nodes_limit: u32::try_from(remaining.nodes()).unwrap_or(u32::MAX),
+                    entity_resolver: None,
+                };
+                let stripped_doc =
+                    usvg::roxmltree::Document::parse_with_options(stripped, parse_opts)?;
+                usvg::Tree::from_xmltree(&stripped_doc, &options)?
+            }
+            None => usvg::Tree::from_xmltree(effective_xml, &options)?,
+        };
+        let space = if sizing.unscaled {
+            ContentSpace::Unscaled
+        } else {
+            ContentSpace::Scaled(tree.size().width(), tree.size().height())
+        };
+        (Some(tree), space, left_out)
     };
     drop(options);
     let total_usage = nest.lock().map(|n| n.used).unwrap_or(usage);
@@ -570,6 +602,11 @@ pub(crate) fn parse_document_within(
         .lock()
         .map(|mut warnings| std::mem::take(&mut *warnings))
         .unwrap_or_default();
+    for warning in sizing.warnings {
+        if !warnings.contains(&warning) {
+            warnings.push(warning);
+        }
+    }
     if too_many {
         warnings.push(SvgWarning::TooManyShapes);
     } else {
@@ -581,8 +618,9 @@ pub(crate) fn parse_document_within(
     }
     Ok(Parsed {
         tree,
-        shape_only,
-        fit,
+        intrinsic: sizing.intrinsic,
+        content_space,
+        fit: sizing.fit,
         warnings,
         usage: total_usage,
     })
@@ -733,7 +771,10 @@ pub(crate) fn rasterize_document(
     budget: &PixelBudget,
 ) -> Result<Option<Rasterized>, SvgError> {
     let mut parsed = parse_document_within(checked, max_pixels, remaining, configured, resources)?;
-    let glyphs = draw::count_tree_glyphs(parsed.tree.root());
+    let Some(tree) = parsed.tree else {
+        return Err(SvgError::Svg(usvg::Error::InvalidSize));
+    };
+    let glyphs = draw::count_tree_glyphs(tree.root());
     if glyphs > remaining.glyphs {
         return Err(SvgError::LimitExceeded {
             limit: SvgLimit::Glyphs,
@@ -741,7 +782,16 @@ pub(crate) fn rasterize_document(
         });
     }
     parsed.usage.glyphs = glyphs;
-    let (width, height) = (parsed.tree.size().width(), parsed.tree.size().height());
+    let (width, height) = parsed
+        .intrinsic
+        .resolved()
+        .unwrap_or(match parsed.content_space {
+            ContentSpace::Scaled(w, h) => (w, h),
+            ContentSpace::Unscaled => (
+                parsed.intrinsic.width.unwrap_or(size::DEFAULT_SIZE.0),
+                parsed.intrinsic.height.unwrap_or(size::DEFAULT_SIZE.1),
+            ),
+        });
     let long = width.max(height);
     let scale = SCALE.max(MIN_LONG_SIDE / long).min(MAX_LONG_SIDE / long);
     let (pixel_width, pixel_height) = pixel_size(width, height, scale, max_pixels);
@@ -758,14 +808,31 @@ pub(crate) fn rasterize_document(
         return Ok(None);
     }
     rustyprint_dom::budget::check_deadline();
-    let transform =
-        tiny_skia::Transform::from_scale(pixel_width as f32 / width, pixel_height as f32 / height);
-    let Some(mut image) = draw(&parsed.tree, pixel_width, pixel_height, transform) else {
+    let (sx, sy) = (pixel_width as f32 / width, pixel_height as f32 / height);
+    let transform = match parsed.content_space {
+        ContentSpace::Unscaled => tiny_skia::Transform::from_scale(sx, sy),
+        ContentSpace::Scaled(cw, ch) => {
+            let canvas = Rect::new(0.0, 0.0, width, height);
+            let placed = match parsed.fit {
+                Some(fit) => fit.place((cw, ch), canvas),
+                None => canvas,
+            };
+            tiny_skia::Transform::from_row(
+                sx * placed.width / cw,
+                0.0,
+                0.0,
+                sy * placed.height / ch,
+                sx * placed.x,
+                sy * placed.y,
+            )
+        }
+    };
+    let Some(mut image) = draw(&tree, pixel_width, pixel_height, transform) else {
         budget.release(pixels);
         return Err(SvgError::NotDrawable { width, height });
     };
     image.natural = Some((width, height));
-    image.shape_only = parsed.shape_only;
+    image.shape_only = parsed.intrinsic.shape_only();
     image.fit = parsed.fit;
     Ok(Some(Rasterized {
         image,
@@ -817,9 +884,10 @@ fn draw_into(
 /// The picture of an `<svg>` element, or of an SVG file.
 #[derive(Debug)]
 pub struct SvgPicture {
-    /// The size of the drawing in CSS pixels: of the `viewBox`, or else of the element.
-    size: (f32, f32),
-    shape_only: bool,
+    /// Intrinsic sizing of the root `<svg>`.
+    intrinsic: IntrinsicSize,
+    /// Coordinate space of the converted `usvg::Tree`.
+    content_space: ContentSpace,
     fit: Option<Fit>,
     /// What it draws, shared by the pictures of one SVG file at several URLs.
     content: Arc<Content>,
@@ -928,7 +996,6 @@ impl SvgPicture {
         use draw::Refused;
         let remaining = svg_budget.remaining();
         let configured = svg_budget.configured();
-        let size = (parsed.tree.size().width(), parsed.tree.size().height());
         let mut usage = parsed.usage;
         let mut warnings = parsed.warnings;
         let context = draw::Context {
@@ -946,57 +1013,60 @@ impl SvgPicture {
             budget: svg_budget.clone(),
             first_paint_charged: AtomicBool::new(false),
         };
-        let content = match draw::items(&parsed.tree, &context) {
-            Ok(drawing) => {
-                usage.path_segments = usage.path_segments.max(drawing.path_segments);
-                usage.glyphs = drawing.glyphs;
-                warnings.extend(drawing.warnings);
-                Content::Items {
-                    items: drawing.items.into(),
-                    path_segments: drawing.path_segments,
-                    glyphs: drawing.glyphs,
-                    budget: svg_budget.clone(),
-                    first_paint_charged: AtomicBool::new(false),
+        let content = match parsed.tree {
+            None => empty_items(),
+            Some(tree) => match draw::items(&tree, &context) {
+                Ok(drawing) => {
+                    usage.path_segments = usage.path_segments.max(drawing.path_segments);
+                    usage.glyphs = drawing.glyphs;
+                    warnings.extend(drawing.warnings);
+                    Content::Items {
+                        items: drawing.items.into(),
+                        path_segments: drawing.path_segments,
+                        glyphs: drawing.glyphs,
+                        budget: svg_budget.clone(),
+                        first_paint_charged: AtomicBool::new(false),
+                    }
                 }
-            }
-            Err(Refused::LimitExceeded(limit)) => {
-                return Err(BuildError::Limit(SvgError::LimitExceeded {
-                    limit,
-                    max: configured.max_of(limit).unwrap_or(u64::MAX),
-                }));
-            }
-            Err(Refused::TooLarge) => {
-                warnings.push(SvgWarning::TooManyShapes);
-                empty_items()
-            }
-            // Nothing of it shows, as in a hidden element that makes nothing visible, so
-            // there is nothing to draw to pixels.
-            Err(Refused::Unsupported(_)) if !shows(parsed.tree.root()) => empty_items(),
-            Err(Refused::Unsupported(feature)) if vector_only => {
-                return Err(BuildError::VectorOnly(feature.describe()));
-            }
-            Err(Refused::Unsupported(_)) => {
-                let glyphs = draw::count_tree_glyphs(parsed.tree.root());
-                if glyphs > remaining.glyphs {
+                Err(Refused::LimitExceeded(limit)) => {
                     return Err(BuildError::Limit(SvgError::LimitExceeded {
-                        limit: SvgLimit::Glyphs,
-                        max: configured.glyphs,
+                        limit,
+                        max: configured.max_of(limit).unwrap_or(u64::MAX),
                     }));
                 }
-                usage.glyphs = glyphs;
-                Content::Pixels {
-                    tree: Box::new(parsed.tree),
-                    max_pixels,
-                    budget: pixel_budget.clone(),
-                    drawn: Mutex::new(Vec::new()),
-                    charge: Arc::new(FallbackCharge::new(usage, svg_budget.clone())),
+                Err(Refused::TooLarge) => {
+                    warnings.push(SvgWarning::TooManyShapes);
+                    empty_items()
                 }
-            }
+                // Nothing of it shows, as in a hidden element that makes nothing visible, so
+                // there is nothing to draw to pixels.
+                Err(Refused::Unsupported(_)) if !shows(tree.root()) => empty_items(),
+                Err(Refused::Unsupported(feature)) if vector_only => {
+                    return Err(BuildError::VectorOnly(feature.describe()));
+                }
+                Err(Refused::Unsupported(_)) => {
+                    let glyphs = draw::count_tree_glyphs(tree.root());
+                    if glyphs > remaining.glyphs {
+                        return Err(BuildError::Limit(SvgError::LimitExceeded {
+                            limit: SvgLimit::Glyphs,
+                            max: configured.glyphs,
+                        }));
+                    }
+                    usage.glyphs = glyphs;
+                    Content::Pixels {
+                        tree: Box::new(tree),
+                        max_pixels,
+                        budget: pixel_budget.clone(),
+                        drawn: Mutex::new(Vec::new()),
+                        charge: Arc::new(FallbackCharge::new(usage, svg_budget.clone())),
+                    }
+                }
+            },
         };
         Ok(PreparedPicture {
             picture: Self {
-                size,
-                shape_only: parsed.shape_only,
+                intrinsic: parsed.intrinsic,
+                content_space: parsed.content_space,
                 fit: parsed.fit,
                 content: Arc::new(content),
                 element: true,
@@ -1035,8 +1105,8 @@ impl SvgPicture {
     /// with its own URL to warn of.
     pub(crate) fn at_url(&self, url: &str) -> Self {
         Self {
-            size: self.size,
-            shape_only: self.shape_only,
+            intrinsic: self.intrinsic,
+            content_space: self.content_space,
             fit: self.fit,
             content: self.content.clone(),
             element: self.element,
@@ -1051,14 +1121,35 @@ impl SvgPicture {
         self.element
     }
 
-    /// The size of the drawing in CSS pixels.
+    /// Intrinsic sizing of the root `<svg>`.
+    pub(crate) fn intrinsic(&self) -> IntrinsicSize {
+        self.intrinsic
+    }
+
+    /// Concrete natural `(width, height)` in CSS pixels, or `None` if the SVG does not
+    /// establish both dimensions.
+    pub(crate) fn natural_size(&self) -> Option<(f32, f32)> {
+        self.intrinsic.resolved()
+    }
+
+    /// Concrete size in CSS pixels within a default object area (CSS Images 3 § 5.3.1).
+    pub(crate) fn size_in(&self, area: (f32, f32)) -> Option<(f32, f32)> {
+        self.intrinsic.size_in(area)
+    }
+
+    /// The size of the drawing in CSS pixels (its natural size, `viewBox` size, or 300×150).
     pub fn size(&self) -> (f32, f32) {
-        self.size
+        self.intrinsic
+            .resolved()
+            .unwrap_or(match self.content_space {
+                ContentSpace::Scaled(w, h) => (w, h),
+                ContentSpace::Unscaled => size::DEFAULT_SIZE,
+            })
     }
 
     /// Whether the picture has a shape and no size of its own: a `viewBox` alone.
     pub fn shape_only(&self) -> bool {
-        self.shape_only
+        self.intrinsic.shape_only()
     }
 
     /// Notes, the first time an SVG file is painted, the URL it is painted at.
@@ -1069,16 +1160,47 @@ impl SvgPicture {
         }
     }
 
-    /// Paints the picture in `rect`, the box of its element, which clips it.
-    pub(crate) fn paint(&self, rect: Rect, smooth: bool, items: &mut Vec<DisplayItem>) {
-        let (width, height) = self.size;
-        if width <= 0.0 || height <= 0.0 {
+    /// Paints the picture in `rect`. When `apply_fit` is true, `preserveAspectRatio` fits the
+    /// `viewBox` into `rect`; when false (`paint_stretched`), the SVG is stretched to `rect`
+    /// along each axis. When `clip` is true, content is clipped to `rect`.
+    pub(crate) fn paint(
+        &self,
+        rect: Rect,
+        apply_fit: bool,
+        clip: bool,
+        smooth: bool,
+        items: &mut Vec<DisplayItem>,
+    ) {
+        if rect.width <= 0.0 || rect.height <= 0.0 {
             return;
         }
-        // The drawing keeps its shape in a box of another shape.
-        let placed = match self.fit {
-            Some(fit) => fit.place(self.size, rect),
-            None => rect,
+        let (scale_x, scale_y, tx, ty) = match self.content_space {
+            ContentSpace::Unscaled => (1.0, 1.0, rect.x, rect.y),
+            ContentSpace::Scaled(cw, ch) => {
+                if cw <= 0.0 || ch <= 0.0 {
+                    return;
+                }
+                let placed = if apply_fit {
+                    match self.fit {
+                        Some(fit) => fit.place((cw, ch), rect),
+                        None => rect,
+                    }
+                } else if let (Some(fit), Some((nw, nh))) = (self.fit, self.intrinsic.resolved())
+                    && nw > 0.0
+                    && nh > 0.0
+                {
+                    let base = fit.place((cw, ch), Rect::new(0.0, 0.0, nw, nh));
+                    Rect::new(
+                        rect.x + base.x * rect.width / nw,
+                        rect.y + base.y * rect.height / nh,
+                        base.width * rect.width / nw,
+                        base.height * rect.height / nh,
+                    )
+                } else {
+                    rect
+                };
+                (placed.width / cw, placed.height / ch, placed.x, placed.y)
+            }
         };
         match &*self.content {
             Content::Items {
@@ -1088,16 +1210,9 @@ impl SvgPicture {
                 budget,
                 first_paint_charged,
             } => {
-                let clip = DisplayItem::PushClip(rect);
-                let transform = DisplayItem::PushTransform([
-                    placed.width / width,
-                    0.0,
-                    0.0,
-                    placed.height / height,
-                    placed.x,
-                    placed.y,
-                ]);
-                if !clip.is_drawable() || !transform.is_drawable() {
+                let clip_item = DisplayItem::PushClip(rect);
+                let transform = DisplayItem::PushTransform([scale_x, 0.0, 0.0, scale_y, tx, ty]);
+                if !clip_item.is_drawable() || !transform.is_drawable() {
                     return;
                 }
                 // First placement is charged at preparation time; subsequent placements clone
@@ -1108,15 +1223,20 @@ impl SvgPicture {
                     return;
                 }
                 budget.note_painted(*path_segments, *glyphs);
-                items.push(clip);
+                if clip {
+                    items.push(clip_item);
+                }
                 items.push(transform);
                 items.extend(drawing.iter().cloned());
                 items.push(DisplayItem::PopClip);
-                items.push(DisplayItem::PopClip);
+                if clip {
+                    items.push(DisplayItem::PopClip);
+                }
                 self.note_painted();
             }
             Content::Pixels { .. } => {
-                if let Some(image) = self.pixels(rect, placed) {
+                if let Some(image) = self.pixels(rect, (scale_x, scale_y, tx - rect.x, ty - rect.y))
+                {
                     let item = DisplayItem::Image {
                         image,
                         rect,
@@ -1133,10 +1253,11 @@ impl SvgPicture {
         }
     }
 
-    /// The drawing in pixels for the box `rect`, with the drawing itself at `placed`: four
-    /// pixels for each CSS pixel of the box, or fewer within the limit on an image. `None`
-    /// with a warning if the document has too few pixels left for it.
-    fn pixels(&self, rect: Rect, placed: Rect) -> Option<Arc<Image>> {
+    /// The drawing in pixels for the box `rect`, with local content transform
+    /// `(scale_x, scale_y, dx, dy)` relative to `rect`: four pixels for each CSS pixel of
+    /// the box, or fewer within the limit on an image. `None` with a warning if the document
+    /// has too few pixels left for it.
+    fn pixels(&self, rect: Rect, local: (f32, f32, f32, f32)) -> Option<Arc<Image>> {
         let (tree, max_pixels, budget, drawn, charge) = match &*self.content {
             Content::Pixels {
                 tree,
@@ -1166,14 +1287,9 @@ impl SvgPicture {
         let pixels = u64::from(size.0) * u64::from(size.1);
         let image = if budget.take(pixels) {
             let (sx, sy) = (size.0 as f32 / rect.width, size.1 as f32 / rect.height);
-            let transform = tiny_skia::Transform::from_row(
-                sx * placed.width / self.size.0,
-                0.0,
-                0.0,
-                sy * placed.height / self.size.1,
-                sx * (placed.x - rect.x),
-                sy * (placed.y - rect.y),
-            );
+            let (lx, ly, dx, dy) = local;
+            let transform =
+                tiny_skia::Transform::from_row(sx * lx, 0.0, 0.0, sy * ly, sx * dx, sy * dy);
             // Charges not held (given back, or not taken for want of pixels) are taken now,
             // once there is room to draw it in and before it is drawn; if they no longer fit,
             // it is not drawn and gives its pixels back.
@@ -1212,38 +1328,6 @@ fn shows(group: &usvg::Group) -> bool {
         usvg::Node::Image(image) => image.is_visible(),
         usvg::Node::Text(text) => shows(text.flattened()),
     })
-}
-
-/// Whether the SVG has a shape and no size of its own: a `viewBox`, and neither a `width`
-/// nor a `height` that is a length. A percentage, as in `width="100%"`, is not a size.
-fn shape_only(root: usvg::roxmltree::Node) -> bool {
-    let sized = |name: &str| {
-        root.attribute(name)
-            .is_some_and(|value| !value.trim().ends_with('%'))
-    };
-    root.has_attribute("viewBox") && !sized("width") && !sized("height")
-}
-
-/// How the SVG keeps its shape in a box of another shape. It does so when it has a
-/// `viewBox`, as `preserveAspectRatio` says; `none`, or no `viewBox`, stretches it.
-///
-/// The picture placed is the SVG at its own size. For an SVG whose `width` and `height`
-/// are not in the proportion of its `viewBox`, that is the `viewBox` already placed in
-/// that size, where a browser places the `viewBox` in the box itself.
-fn fit(root: usvg::roxmltree::Node) -> Option<Fit> {
-    root.attribute("viewBox")?;
-    let value = root.attribute("preserveAspectRatio").unwrap_or_default();
-    // A value that cannot be read stretches the drawing, as `none` does.
-    match PreserveAspectRatio::parse(value)? {
-        PreserveAspectRatio::Stretch => None,
-        PreserveAspectRatio::Align { x, y, scale } => Some(Fit {
-            align: (x.fraction(), y.fraction()),
-            slice: match scale {
-                MeetOrSlice::Meet => false,
-                MeetOrSlice::Slice => true,
-            },
-        }),
-    }
 }
 
 #[cfg(test)]
@@ -1856,8 +1940,9 @@ mod root_alone_tests {
         let text = too_many("", "<g/>");
         let parsed = parse(text.as_bytes(), u64::MAX, Resources::default()).unwrap();
         assert_eq!(parsed.warnings, [SvgWarning::TooManyShapes]);
-        assert_eq!(parsed.tree.size(), usvg::Size::from_wh(40.0, 30.0).unwrap());
-        assert!(!parsed.tree.root().has_children());
+        let tree = parsed.tree.as_ref().expect("blank root tree");
+        assert_eq!(tree.size(), usvg::Size::from_wh(40.0, 30.0).unwrap());
+        assert!(!tree.root().has_children());
     }
 
     #[test]
@@ -1905,7 +1990,11 @@ mod shape_count_tests {
     /// Whether `parse` leaves the SVG blank for having more shapes than [`MAX_SHAPES`].
     fn blanked(svg: &str) -> bool {
         let parsed = parse(svg.as_bytes(), u64::MAX, Resources::default()).unwrap();
-        parsed.warnings.contains(&SvgWarning::TooManyShapes) && !parsed.tree.root().has_children()
+        parsed.warnings.contains(&SvgWarning::TooManyShapes)
+            && parsed
+                .tree
+                .as_ref()
+                .is_none_or(|tree| !tree.root().has_children())
     }
 
     /// 5,000 `<use>` elements, each with the attributes `link`, of a text of 1,000 characters
