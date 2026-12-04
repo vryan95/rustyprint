@@ -2964,3 +2964,91 @@ fn inline_svg_inherited_currentcolor_resolves_against_each_elements_color() {
         .expect("deferred_mix must paint teal from descendant color");
     assert_bbox_near(teal, BBox::from_xywh(0.0, 0.0, 80.0, 40.0), "deferred_mix");
 }
+
+#[test]
+fn inline_svg_retains_local_clip_on_root_style_and_after_custom_property_in_sheet() {
+    // 1. Root inline `<svg style="clip-path:url(#c)">` must keep the uncarried SVG clip-path
+    // and clip the 80×40 rect to 20×40.
+    let clip_root = page(
+        r#"<svg width="80" height="40" viewBox="0 0 80 40" style="clip-path:url(#c)">
+             <defs><clipPath id="c"><rect x="0" y="0" width="20" height="40"/></clipPath></defs>
+             <rect width="100%" height="100%" fill="red"/>
+           </svg>"#,
+    );
+    let out = render(&clip_root, &RenderOptions::default()).expect("render succeeds");
+    assert!(out.warnings.is_empty(), "clip_root: {:?}", out.warnings);
+    let red = page_geometry(&out.pdf, 1)
+        .union_fill(RED)
+        .expect("clip_root paints red");
+    assert_bbox_near(red, BBox::from_xywh(0.0, 0.0, 20.0, 40.0), "clip_root");
+
+    // 2. Inline `<style>` rule starting with a custom property before `clip-path: url(#c)`
+    // must still reach the SVG library and clip to 20×40 while applying `fill: var(--ink)`.
+    let clip_custom_sheet = page(
+        r#"<svg width="80" height="40" viewBox="0 0 80 40">
+             <defs><clipPath id="c"><rect width="20" height="40"/></clipPath></defs>
+             <style>.panel { --ink: red; clip-path: url(#c); fill: var(--ink); }</style>
+             <rect class="panel" width="80" height="40"/>
+           </svg>"#,
+    );
+    let out = render(&clip_custom_sheet, &RenderOptions::default()).expect("render succeeds");
+    assert!(
+        out.warnings.is_empty(),
+        "clip_custom_sheet: {:?}",
+        out.warnings
+    );
+    let red = page_geometry(&out.pdf, 1)
+        .union_fill(RED)
+        .expect("clip_custom_sheet paints red");
+    assert_bbox_near(
+        red,
+        BBox::from_xywh(0.0, 0.0, 20.0, 40.0),
+        "clip_custom_sheet",
+    );
+
+    // 3. Inline `<style>` rule with unknown and vendor-prefixed declarations before
+    // `clip-path: url(#c)` must also clip to 20×40.
+    let clip_unknown_sheet = page(
+        r#"<svg width="80" height="40" viewBox="0 0 80 40">
+             <defs><clipPath id="c"><rect width="20" height="40"/></clipPath></defs>
+             <style>.panel { -webkit-tap-highlight-color: transparent; bogus-prop: 1; clip-path: url(#c); fill: red; }</style>
+             <rect class="panel" width="80" height="40"/>
+           </svg>"#,
+    );
+    let out = render(&clip_unknown_sheet, &RenderOptions::default()).expect("render succeeds");
+    assert!(
+        out.warnings.is_empty(),
+        "clip_unknown_sheet: {:?}",
+        out.warnings
+    );
+    let red = page_geometry(&out.pdf, 1)
+        .union_fill(RED)
+        .expect("clip_unknown_sheet paints red");
+    assert_bbox_near(
+        red,
+        BBox::from_xywh(0.0, 0.0, 20.0, 40.0),
+        "clip_unknown_sheet",
+    );
+
+    // 4. Root `<svg style="clip-path: inset(10px 60px 0 0)">` is implemented by the HTML box
+    // itself and must clip to 20×30 without emitting an SVG unreadable-value warning.
+    let clip_root_shape = page(
+        r#"<svg width="80" height="40" viewBox="0 0 80 40" style="clip-path:inset(10px 60px 0 0)">
+             <rect width="100%" height="100%" fill="red"/>
+           </svg>"#,
+    );
+    let out = render(&clip_root_shape, &RenderOptions::default()).expect("render succeeds");
+    assert!(
+        out.warnings.is_empty(),
+        "clip_root_shape: {:?}",
+        out.warnings
+    );
+    let red = page_geometry(&out.pdf, 1)
+        .union_fill(RED)
+        .expect("clip_root_shape paints red");
+    assert_bbox_near(
+        red,
+        BBox::from_xywh(0.0, 10.0, 20.0, 30.0),
+        "clip_root_shape",
+    );
+}
