@@ -7545,4 +7545,62 @@ mod tests {
         assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
+    /// A cycle closed only through a fill, stroke or marker that a resource inherits from an
+    /// ancestor outside it: the cycle pass does not follow such a value, and the estimate charges
+    /// it the document-wide bound on a pattern application or marker drawing. Such a document is
+    /// estimated, never lower than usvg's count, which leaves the circular reference out.
+    #[test]
+    fn cycles_closed_through_values_inherited_from_outside_never_undercount_usvg() {
+        let long = format!("M0 0{}", " L1 1".repeat(50));
+        let tile = "width='10' height='10' patternUnits='userSpaceOnUse'";
+        let docs = [
+            (
+                "two patterns, through an inherited fill",
+                format!(
+                    "<defs><pattern id='p1' {tile}><rect width='5' height='5' fill='url(#p2)'/>\
+                       <path d='{long}'/></pattern>\
+                     <g fill='url(#p1)'><pattern id='p2' {tile}><rect width='5' height='5'/>\
+                       <path d='{long}'/></pattern></g></defs>{}",
+                    "<rect width='20' height='20' fill='url(#p2)'/>".repeat(20)
+                ),
+            ),
+            (
+                "two markers, through an inherited marker",
+                format!(
+                    "<defs><marker id='m1' markerWidth='4' markerHeight='4' overflow='visible'>\
+                       <path d='M0 0L5 5' marker-end='url(#m2)'/></marker>\
+                     <g marker-end='url(#m1)'><marker id='m2' markerWidth='4' markerHeight='4' \
+                       overflow='visible'><path d='{long}'/></marker></g></defs>{}",
+                    "<path d='M0 0L10 10' marker-end='url(#m2)'/>".repeat(20)
+                ),
+            ),
+            (
+                "filter, pattern and the element the filter draws, through an inherited fill",
+                format!(
+                    "<defs><filter id='f'><feImage href='#t'/></filter>\
+                     <pattern id='p' {tile}><rect width='5' height='5' filter='url(#f)'/>\
+                       <path d='{long}'/></pattern>\
+                     <g fill='url(#p)'><rect id='t' width='10' height='10'/></g></defs>{}",
+                    "<rect width='20' height='20' filter='url(#f)'/>".repeat(20)
+                ),
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, body) in docs {
+            let svg = format!(
+                "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='100'>{body}</svg>"
+            );
+            let actual = usvg_segments_with_effects(&svg);
+            match check_svg(&svg) {
+                Ok(report) if report.expanded_segments < actual => failures.push(format!(
+                    "{label}: estimate {} < usvg actual {actual}",
+                    report.expanded_segments
+                )),
+                Ok(_) => {}
+                Err(SvgError::CyclicReference { .. }) => {}
+                Err(e) => failures.push(format!("{label}: declined otherwise: {e}")),
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
 }
