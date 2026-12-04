@@ -242,12 +242,34 @@ for file_spec in \
     "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"40\" height=\"20\"><image href=\"${fhref}\" width=\"20\" height=\"20\"/><rect x=\"20\" width=\"20\" height=\"20\" fill=\"#1F4E9C\"/></svg>"
 done
 
+echo "=== negative SVG cases (ignored @font-face sources and system-font requests)"
+run_svg_file_case "font-file-abs" \
+  "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"40\" height=\"20\"><style>@font-face{font-family:F;src:url(\"/tmp/svg-io-sentinel.png\");}</style><text x=\"1\" y=\"14\" font-family=\"F, Arial, DejaVu Sans\">A</text></svg>"
+
+run_svg_file_case "font-file-parent" \
+  "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"40\" height=\"20\"><style>@font-face{font-family:F;src:url(\"../../../tmp/svg-io-sentinel.png\");}</style><text x=\"1\" y=\"14\" font-family=\"F\">A</text></svg>"
+
+run_svg_file_case "font-file-url" \
+  "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"40\" height=\"20\"><style>@font-face{font-family:F;src:url(\"file:///tmp/svg-io-sentinel.png\");}</style><text x=\"1\" y=\"14\" font-family=\"F\">A</text></svg>"
+
+run_svg_file_case "font-local" \
+  "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"40\" height=\"20\"><style>@font-face{font-family:F;src:local(\"DejaVu Sans\"), local(\"Noto Sans\");}</style><text x=\"1\" y=\"14\" font-family=\"F\">A</text></svg>"
+
+run_svg_file_case "font-unsupported-format" \
+  "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"40\" height=\"20\"><style>@font-face{font-family:F;src:url(\"data:font/ttf;base64,AAAA\") format(\"svg\");}</style><text x=\"1\" y=\"14\" font-family=\"F\">A</text></svg>"
+
+run_svg_file_case "font-corrupt-data" \
+  "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"40\" height=\"20\"><style>@font-face{font-family:F;src:url(\"data:font/ttf;base64,AAAA\");}</style><text x=\"1\" y=\"14\" font-family=\"F\">A</text></svg>"
+
 echo "=== negative inline <svg> and <foreignObject> cases"
 run_inline_case "inline-ext-http" \
   "<!doctype html><svg width=\"40\" height=\"20\"><image href=\"http://127.0.0.1:${PORT}/inline.png\" width=\"20\" height=\"20\"/><rect x=\"20\" width=\"20\" height=\"20\" fill=\"#1F4E9C\"/></svg><p>ok</p>"
 
 run_inline_case "inline-file-sentinel" \
   "<!doctype html><svg width=\"40\" height=\"20\"><image href=\"/tmp/svg-io-sentinel.png\" width=\"20\" height=\"20\"/><rect x=\"20\" width=\"20\" height=\"20\" fill=\"#1F4E9C\"/></svg><p>ok</p>"
+
+run_inline_case "inline-ext-font" \
+  "<!doctype html><svg width=\"40\" height=\"20\"><style>@font-face{font-family:F;src:url(\"http://127.0.0.1:${PORT}/inline.woff2\"),url(\"/tmp/svg-io-sentinel.png\"),local(\"Arial\");}</style><text x=\"1\" y=\"14\" font-family=\"F\">A</text></svg><p>ok</p>"
 
 run_inline_case "inline-foreign-object" \
   "<!doctype html><html><head><style>body:has(.foreign-marker) p { background-image: url(\"http://127.0.0.1:${PORT}/has.png\"); }</style></head><body><svg width=\"40\" height=\"20\"><foreignObject width=\"20\" height=\"20\"><base href=\"http://127.0.0.1:${PORT}/\"><link rel=\"stylesheet\" href=\"http://127.0.0.1:${PORT}/fo.css\"><style>@import url(\"http://127.0.0.1:${PORT}/fo-imp.css\");</style><img src=\"http://127.0.0.1:${PORT}/fo.png\"><img src=\"/tmp/svg-io-sentinel.png\"><span class=\"foreign-marker\">x</span></foreignObject><rect x=\"20\" width=\"20\" height=\"20\" fill=\"#1F4E9C\"/></svg><p>ok</p></body></html>"
@@ -258,5 +280,5 @@ if [ -s /tmp/listener.hits ]; then
   exit 1
 fi
 
-echo "ALL 37 STRACE SVG I/O CASES PASSED (0 network syscalls, 0 sentinel opens, 0 non-baseline file accesses, 0 listener hits)"
+echo "ALL 44 STRACE SVG I/O CASES PASSED (0 network syscalls, 0 sentinel opens, 0 non-baseline file accesses, 0 listener hits)"
 '
