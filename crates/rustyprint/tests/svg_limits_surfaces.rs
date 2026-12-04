@@ -471,10 +471,16 @@ fn cloning_a_cached_nested_svg_is_charged_against_max_svg_elements() {
         .files
         .insert("outer.svg".into(), outer.into_bytes());
     let out = render(&format!("<img src='outer.svg'>{MARK}"), &opts).unwrap();
+    assert_eq!(out.warnings.len(), 1, "{:?}", out.warnings);
     assert!(
-        out.warnings.iter().any(|w| w.contains("max_svg_elements")),
+        out.warnings[0].contains("max_svg_elements"),
         "reusing cached nested SVG past element budget must warn: {:?}",
         out.warnings
+    );
+    assert_eq!(
+        count_color(&out.pdf, COLOR_A),
+        1,
+        "first nested SVG draws while over-budget clones are refused"
     );
     assert_eq!(count_color(&out.pdf, MARK_COLOR), 1);
 }
@@ -596,6 +602,27 @@ fn max_svg_path_segments_boundaries_cache_and_cumulative_rollback() {
     assert_eq!(count_color(&third_over.pdf, COLOR_A), 2);
     assert_eq!(count_color(&third_over.pdf, MARK_COLOR), 1);
 
+    // Same bytes under a third distinct URL still count per vector placement.
+    rep.assets.files.insert("a_alias2.svg".into(), a.clone());
+    let third_alias_over = render(
+        &format!("<img src='a.svg'><img src='a_alias.svg'><img src='a_alias2.svg'>{MARK}"),
+        &rep,
+    )
+    .unwrap();
+    assert_eq!(
+        third_alias_over.warnings.len(),
+        1,
+        "{:?}",
+        third_alias_over.warnings
+    );
+    assert!(
+        third_alias_over.warnings[0].contains("max_svg_path_segments"),
+        "{:?}",
+        third_alias_over.warnings
+    );
+    assert_eq!(count_color(&third_alias_over.pdf, COLOR_A), 2);
+    assert_eq!(count_color(&third_alias_over.pdf, MARK_COLOR), 1);
+
     // Many distinct SVGs + rollback: budget = 10; a (6) fits (4 left), b (7) refused (4 left), c (4) fits.
     let mut cum = RenderOptions::default();
     cum.limits.max_svg_path_segments = 10;
@@ -705,6 +732,55 @@ fn max_svg_glyphs_boundaries_cache_and_cumulative_rollback() {
     assert_eq!(count_color(&out.pdf, MARK_COLOR), 1);
 }
 
+#[test]
+fn max_svg_glyphs_enforces_outlined_text_and_pixel_fallback_text() {
+    // Stroked text takes the outlined-glyph path in `svg/draw.rs`.
+    let outlined = "<svg xmlns='http://www.w3.org/2000/svg' width='80' height='20'>\
+        <rect width='10' height='10' fill='#D02020'/>\
+        <text x='2' y='15' font-size='12' fill='#000' stroke='#000'>Hello</text></svg>";
+    let mut opts = RenderOptions::default();
+    opts.limits.max_svg_glyphs = 3;
+    opts.assets
+        .files
+        .insert("outlined.svg".into(), outlined.as_bytes().to_vec());
+    let out = render(&format!("<img src='outlined.svg'>{MARK}"), &opts).unwrap();
+    assert_eq!(out.warnings.len(), 1, "{:?}", out.warnings);
+    assert!(
+        out.warnings[0].contains("max_svg_glyphs"),
+        "{:?}",
+        out.warnings
+    );
+    assert_eq!(
+        count_color(&out.pdf, COLOR_A),
+        0,
+        "whole-SVG refusal on outlined text"
+    );
+    assert_eq!(count_color(&out.pdf, MARK_COLOR), 1);
+
+    // Gradient + text takes the pixel-fallback path (`count_tree_glyphs`).
+    let grad_text = "<svg xmlns='http://www.w3.org/2000/svg' width='80' height='20'>\
+        <defs><linearGradient id='g'><stop offset='0' stop-color='#f00'/>\
+        <stop offset='1' stop-color='#00f'/></linearGradient></defs>\
+        <rect width='80' height='20' fill='url(#g)'/>\
+        <text x='2' y='15' font-size='12' fill='#fff'>Hello</text></svg>";
+    opts.assets
+        .files
+        .insert("grad_text.svg".into(), grad_text.as_bytes().to_vec());
+    let out = render(&format!("<img src='grad_text.svg'>{MARK}"), &opts).unwrap();
+    assert_eq!(out.warnings.len(), 1, "{:?}", out.warnings);
+    assert!(
+        out.warnings[0].contains("max_svg_glyphs"),
+        "{:?}",
+        out.warnings
+    );
+    assert_eq!(
+        image_count(&out.pdf),
+        0,
+        "whole-SVG refusal on pixel-fallback text"
+    );
+    assert_eq!(count_color(&out.pdf, MARK_COLOR), 1);
+}
+
 // ---------------------------------------------------------------------------
 // 8. max_svg_pixels: single, repeat (cache hit at same size), alias, distinct cumulative
 // ---------------------------------------------------------------------------
@@ -776,6 +852,65 @@ fn max_svg_pixels_boundaries_cache_and_cumulative_warning_names_option() {
     );
     assert_eq!(image_count(&two_sizes.pdf), 1);
     assert_eq!(count_color(&two_sizes.pdf, MARK_COLOR), 1);
+
+    // Rollback: an oversized gradient SVG (80x20 -> 320x80 = 25600 px > 6400) is refused without
+    // consuming budget, so a later smaller fitting gradient SVG (40x10 -> 6400 px) still draws.
+    let g_big = "<svg xmlns='http://www.w3.org/2000/svg' width='80' height='20'>\
+        <defs><linearGradient id='g'><stop offset='0' stop-color='#2040D0'/>\
+        <stop offset='1' stop-color='#000000'/></linearGradient></defs>\
+        <rect width='80' height='20' fill='url(#g)'/></svg>";
+    opts.assets
+        .files
+        .insert("g_big.svg".into(), g_big.as_bytes().to_vec());
+    let rollback = render(
+        &format!("<img src='g_big.svg'><img src='g1.svg'>{MARK}"),
+        &opts,
+    )
+    .unwrap();
+    assert_eq!(rollback.warnings.len(), 1, "{:?}", rollback.warnings);
+    assert!(
+        rollback.warnings[0].contains("max_svg_pixels"),
+        "{:?}",
+        rollback.warnings
+    );
+    assert_eq!(
+        image_count(&rollback.pdf),
+        1,
+        "later fitting gradient SVG draws after oversized one is refused"
+    );
+    assert_eq!(count_color(&rollback.pdf, MARK_COLOR), 1);
+}
+
+#[test]
+fn raster_svg_route_deduplicates_bytes_and_honours_svg_vector_only() {
+    // CSS media fragment `#xywh=` takes the direct rasterisation route (`Images::get`).
+    let svg = svg_of_exact_bytes("#D02020", 160, "frag");
+    let mut opts = RenderOptions::default();
+    opts.limits.max_svg_bytes = 160;
+    opts.assets.files.insert("f1.svg".into(), svg.clone());
+    opts.assets.files.insert("f2.svg".into(), svg);
+
+    // Same SVG bytes under two distinct URLs share one raster cache entry (0 extra bytes/pixels).
+    let html = format!(
+        "<div style=\"width:20px;height:20px;background-image:url('f1.svg#xywh=0,0,10,10')\"></div>\
+         <div style=\"width:20px;height:20px;background-image:url('f2.svg#xywh=0,0,10,10')\"></div>\
+         {MARK}"
+    );
+    let ok = render(&html, &opts).unwrap();
+    assert!(ok.warnings.is_empty(), "{:?}", ok.warnings);
+    assert_eq!(count_color(&ok.pdf, MARK_COLOR), 1);
+
+    // Under `svg_vector_only`, direct SVG rasterisation is refused with 1 warning and 0 images.
+    opts.svg_vector_only = true;
+    let strict = render(&html, &opts).unwrap();
+    assert_eq!(strict.warnings.len(), 1, "{:?}", strict.warnings);
+    assert!(
+        strict.warnings[0].contains("svg_vector_only"),
+        "{:?}",
+        strict.warnings
+    );
+    assert_eq!(image_count(&strict.pdf), 0);
+    assert_eq!(count_color(&strict.pdf, MARK_COLOR), 1);
 }
 
 // ---------------------------------------------------------------------------
@@ -854,6 +989,41 @@ fn svg_vector_only_refuses_raster_fallbacks_and_embedded_rasters() {
     );
     assert_eq!(image_count(&strict_emb.pdf), 0);
     assert_eq!(count_color(&strict_emb.pdf, MARK_COLOR), 1);
+
+    // Refusing a gradient SVG under `svg_vector_only` must not consume `max_svg_bytes` from a
+    // subsequent valid vector SVG.
+    let grad_strict = gradient_svg("#20A030", "strict");
+    let small_vec = svg_of_exact_bytes("#D02020", 160, "v");
+    let mut budget_strict = RenderOptions::default();
+    budget_strict.svg_vector_only = true;
+    // Enough for either SVG alone, but NOT both together (`grad_strict.len() + 160 > max`).
+    budget_strict.limits.max_svg_bytes = grad_strict.len();
+    budget_strict
+        .assets
+        .files
+        .insert("grad.svg".into(), grad_strict);
+    budget_strict
+        .assets
+        .files
+        .insert("vec.svg".into(), small_vec);
+    let out = render(
+        &format!("<img src='grad.svg'><img src='vec.svg'>{MARK}"),
+        &budget_strict,
+    )
+    .unwrap();
+    assert_eq!(out.warnings.len(), 1, "{:?}", out.warnings);
+    assert!(
+        out.warnings[0].contains("svg_vector_only"),
+        "{:?}",
+        out.warnings
+    );
+    assert_eq!(image_count(&out.pdf), 0);
+    assert_eq!(
+        count_color(&out.pdf, COLOR_A),
+        1,
+        "valid vector SVG still draws after refused gradient SVG"
+    );
+    assert_eq!(count_color(&out.pdf, MARK_COLOR), 1);
 }
 
 // ---------------------------------------------------------------------------
