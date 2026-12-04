@@ -853,6 +853,30 @@ enum Content {
     },
 }
 
+/// What the warnings about what an SVG holds wait on: its content being painted somewhere
+/// in the document. One drawn as shapes is painted once it is placed on a page; one drawn
+/// to pixels once it is drawn.
+#[derive(Clone)]
+pub(crate) struct Hold(Arc<Content>);
+
+impl Hold {
+    /// Whether the SVG has been painted.
+    pub(crate) fn shown(&self) -> bool {
+        match &*self.0 {
+            Content::Items {
+                first_paint_charged,
+                ..
+            } => first_paint_charged.load(Ordering::Acquire),
+            Content::Pixels { charge, .. } => charge.drawn(),
+        }
+    }
+
+    /// Whether it is the hold of the same SVG content.
+    pub(crate) fn same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
 /// A drawing in pixels, or none if there were too few left, by its size in pixels.
 type Drawn = ((u32, u32), Option<Arc<Image>>);
 
@@ -970,6 +994,11 @@ impl SvgPicture {
             usage,
             warnings,
         })
+    }
+
+    /// What the warnings about what the picture holds wait on: its being painted.
+    pub(crate) fn hold(&self) -> Hold {
+        Hold(self.content.clone())
     }
 
     /// The preparation charges of a picture drawn to pixels; `None` for a picture drawn as

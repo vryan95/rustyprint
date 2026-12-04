@@ -10,7 +10,8 @@ use rustyprint_css::properties::types::ImageOrientation;
 
 use crate::display::Rect;
 use crate::svg::{
-    FallbackCharge, PixelBudget, SvgBudget, SvgError, SvgLimit, SvgPicture, SvgUsage, SvgWarning,
+    FallbackCharge, PixelBudget, Source, SvgBudget, SvgError, SvgLimit, SvgPicture, SvgUsage,
+    SvgWarning,
 };
 pub use crate::svg::{HARD_MAX_SVG_DEPTH, SvgLimits};
 
@@ -563,16 +564,16 @@ pub struct Images<'a> {
     fallback_charges: RefCell<Vec<Arc<FallbackCharge>>>,
 }
 
-/// A problem to report, unless it is about an SVG drawn to pixels that is never drawn.
+/// A problem to report, unless it is about what an SVG holds and that SVG is never painted.
 struct Warning {
     text: String,
-    /// The charges of that SVG: the warning is reported once it is drawn.
-    until: Option<Arc<FallbackCharge>>,
+    /// That SVG: the warning is reported once it is painted.
+    until: Option<crate::svg::Hold>,
 }
 
 impl Warning {
     fn reported(&self) -> bool {
-        self.until.as_ref().is_none_or(|charge| charge.drawn())
+        self.until.as_ref().is_none_or(crate::svg::Hold::shown)
     }
 }
 
@@ -883,7 +884,7 @@ impl<'a> Images<'a> {
             return None;
         }
         for warning in prepared.warnings {
-            self.warn_for(warning.to_string(), &prepared.picture);
+            self.warn_for(&warning, Source::File(url), &prepared.picture);
         }
         Some(Arc::new(prepared.picture.of_file(url)))
     }
@@ -1006,7 +1007,7 @@ impl<'a> Images<'a> {
                     return SvgRaster::NotDrawn;
                 }
                 for warning in rasterized.warnings {
-                    self.warn(warning.to_string());
+                    self.warn(warning.text_in(Source::File(url)));
                 }
                 SvgRaster::Drawn(Arc::new(rasterized.image))
             }
@@ -1058,7 +1059,7 @@ impl<'a> Images<'a> {
         if let Some(drawn) = self.svgs.borrow().get(markup) {
             if let Some(picture) = drawn {
                 for warning in writer_warnings {
-                    self.warn_for(warning.to_string(), picture);
+                    self.warn_for(&warning, Source::Element, picture);
                 }
             }
             return drawn.clone();
@@ -1089,11 +1090,8 @@ impl<'a> Images<'a> {
             ) {
                 Ok(prepared) => match self.charge_prepared(&prepared.picture, &prepared.usage) {
                     Ok(()) => {
-                        for warning in writer_warnings {
-                            self.warn_for(warning.to_string(), &prepared.picture);
-                        }
-                        for warning in prepared.warnings {
-                            self.warn_for(warning.to_string(), &prepared.picture);
+                        for warning in writer_warnings.iter().chain(&prepared.warnings) {
+                            self.warn_for(warning, Source::Element, &prepared.picture);
                         }
                         self.max_cached_inline_bytes
                             .set(self.max_cached_inline_bytes.get().max(markup.len()));
@@ -1243,23 +1241,22 @@ impl<'a> Images<'a> {
         }
     }
 
-    /// Records a problem with what `picture` leaves out, reported only once it is drawn if
-    /// it is drawn to pixels.
-    fn warn_for(&self, message: String, picture: &SvgPicture) {
-        let Some(charge) = picture.fallback_charge() else {
+    /// Records a problem with what `picture`, the SVG `source`, leaves out, reported only
+    /// once it is painted. One with a limit is reported whether or not it is, since the work
+    /// the limit bounds was done.
+    fn warn_for(&self, warning: &SvgWarning, source: Source<'_>, picture: &SvgPicture) {
+        let message = warning.text_in(source);
+        if warning.is_limit() {
             return self.warn(message);
-        };
+        }
+        let hold = picture.hold();
         let mut warnings = self.warnings.borrow_mut();
         if !warnings.iter().any(|known| {
-            known.text == message
-                && known
-                    .until
-                    .as_ref()
-                    .is_none_or(|until| Arc::ptr_eq(until, charge))
+            known.text == message && known.until.as_ref().is_none_or(|until| until.same(&hold))
         }) {
             warnings.push(Warning {
                 text: message,
-                until: Some(charge.clone()),
+                until: Some(hold),
             });
         }
     }

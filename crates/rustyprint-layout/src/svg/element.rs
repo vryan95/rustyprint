@@ -92,7 +92,7 @@ pub(crate) fn picture(
     // An element without a size, as one that only holds definitions has, draws nothing.
     if writer.empty {
         for warning in writer.warnings {
-            images.warn(warning.to_string());
+            images.warn(warning.text_in(crate::svg::Source::Element));
         }
         return None;
     }
