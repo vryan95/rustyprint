@@ -276,12 +276,10 @@ impl Writer<'_> {
                 }
             }
             if !computed.is_empty() {
-                if declarations.trim().is_empty() {
-                    declarations.clear();
-                } else if !declarations.trim_end().ends_with(';') {
-                    declarations.push(';');
+                if !declarations.trim().is_empty() {
+                    computed.push_str(declarations.trim());
                 }
-                declarations.push_str(&computed);
+                declarations = computed;
             }
         }
         if !declarations.trim().is_empty() {
@@ -372,6 +370,59 @@ pub(super) fn is_event_handler(name: &str) -> bool {
 pub(crate) fn is_carried(name: &str) -> bool {
     matches!(name, "overflow" | "overflow-x" | "overflow-y" | "font")
         || PROPERTIES.iter().any(|(id, _)| id.name() == name)
+}
+
+/// Uncarried SVG presentation properties that `usvg` reads from a `style="..."` attribute.
+/// Any other property (custom `--*`, unknown, vendor-prefixed, or CSS layout property) is
+/// ignored by `usvg` or would cause its declaration tokenizer to abort on following entries.
+const USVG_UNCARRIED_STYLE_PROPS: &[&str] = &[
+    "alignment-baseline",
+    "background-color",
+    "baseline-shift",
+    "clip-path",
+    "color-interpolation",
+    "color-interpolation-filters",
+    "color-rendering",
+    "direction",
+    "filter",
+    "flood-color",
+    "flood-opacity",
+    "font-kerning",
+    "font-optical-sizing",
+    "font-size-adjust",
+    "font-stretch",
+    "font-variant",
+    "font-variation-settings",
+    "glyph-orientation-horizontal",
+    "glyph-orientation-vertical",
+    "image-rendering",
+    "isolation",
+    "letter-spacing",
+    "lighting-color",
+    "marker",
+    "marker-end",
+    "marker-mid",
+    "marker-start",
+    "mask",
+    "mask-type",
+    "stop-color",
+    "stop-opacity",
+    "text-decoration",
+    "text-overflow",
+    "text-rendering",
+    "transform",
+    "transform-origin",
+    "unicode-bidi",
+    "vector-effect",
+    "white-space",
+    "word-spacing",
+    "writing-mode",
+];
+
+/// Whether the lowercased property `name` is understood by `usvg` inside a `style="..."`
+/// attribute (either carried by our host cascade or an uncarried `usvg` presentation property).
+pub(crate) fn is_usvg_style_prop(name: &str) -> bool {
+    is_carried(name) || USVG_UNCARRIED_STYLE_PROPS.contains(&name)
 }
 
 /// The computed value of the property `id`, written by `serializer`, or `None` for one
@@ -516,6 +567,21 @@ fn is_xml_name(name: &str) -> bool {
     };
     let mut chars = name.chars();
     chars.next().is_some_and(start) && chars.all(part)
+}
+
+/// Writes text as XML character data (leaving quotes literal so text content does not grow).
+pub(super) fn escape_text(out: &mut String, text: &str) {
+    for c in text.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            // Characters XML does not allow.
+            c if c < ' ' && !matches!(c, '\t' | '\n' | '\r') => {}
+            '\u{FFFE}' | '\u{FFFF}' => {}
+            c => out.push(c),
+        }
+    }
 }
 
 /// Writes text as XML character data or an attribute value.

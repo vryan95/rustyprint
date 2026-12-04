@@ -708,7 +708,70 @@ fn rewrite_for_usvg(
             current = Some(stripped);
         }
     }
+    if inline {
+        let base_doc;
+        let (base_text, base_xml) = match current.as_deref() {
+            Some(s) => {
+                base_doc = parse_xml(s).ok()?;
+                (s, &base_doc)
+            }
+            None => (text, xml),
+        };
+        if let Some(sanitized) = sanitize_inline_style_attributes(base_text, base_xml) {
+            current = Some(sanitized);
+        }
+    }
     current
+}
+
+/// Filters `style="..."` attributes in an inline `<svg>` right before `usvg` conversion (after
+/// `guard`, `refs`, and `loss::scan` have inspected the original attributes) so custom
+/// properties, unknown/vendor-prefixed properties, or values that `simplecss` cannot tokenize
+/// cannot cut short computed or surviving SVG declarations.
+fn sanitize_inline_style_attributes(text: &str, xml: &usvg::roxmltree::Document) -> Option<String> {
+    let mut edits: Vec<(std::ops::Range<usize>, String)> = Vec::new();
+    for node in xml.descendants() {
+        if !node.is_element() {
+            continue;
+        }
+        let Some(attr) = node
+            .attributes()
+            .find(|a| a.name() == "style" && a.namespace().is_none())
+        else {
+            continue;
+        };
+        let raw = attr.value();
+        let filtered =
+            rustyprint_css::svg_urls::filter_style_declarations(raw, &element::is_usvg_style_prop);
+        if filtered != raw {
+            let replacement = if filtered.is_empty() {
+                String::new()
+            } else {
+                let mut escaped = String::with_capacity(filtered.len() + 8);
+                escaped.push_str(r#"style=""#);
+                element::escape(&mut escaped, &filtered);
+                escaped.push('"');
+                escaped
+            };
+            edits.push((attr.range(), replacement));
+        }
+    }
+    if edits.is_empty() {
+        return None;
+    }
+    edits.sort_by_key(|(r, _)| r.start);
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    for (range, replacement) in edits {
+        if range.start < cursor {
+            continue;
+        }
+        out.push_str(text.get(cursor..range.start)?);
+        out.push_str(&replacement);
+        cursor = range.end;
+    }
+    out.push_str(text.get(cursor..)?);
+    Some(out)
 }
 
 /// Strips carried CSS property declarations from every SVG `<style>` element in `xml`,
@@ -736,7 +799,7 @@ fn strip_carried_style_declarations(text: &str, xml: &usvg::roxmltree::Document)
             rustyprint_css::svg_urls::strip_stylesheet_declarations(&css, &element::is_carried);
         if stripped != css {
             let mut escaped = String::with_capacity(stripped.len());
-            element::escape(&mut escaped, &stripped);
+            element::escape_text(&mut escaped, &stripped);
             edits.push((start..end, escaped));
         }
     }

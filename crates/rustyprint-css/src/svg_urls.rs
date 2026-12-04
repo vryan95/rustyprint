@@ -1065,6 +1065,249 @@ pub fn strip_style_declarations(css: &str, drop_prop: &dyn Fn(&str) -> bool) -> 
     out
 }
 
+/// Filters a declaration list (such as a `style="..."` attribute) to keep only declarations
+/// whose lowercased property name satisfies `keep_prop` and whose value is cleanly readable by
+/// `simplecss::DeclarationTokenizer` (non-empty, balanced, and free of syntax that causes the
+/// tokenizer to abort and drop following declarations).
+pub fn filter_style_declarations(css: &str, keep_prop: &dyn Fn(&str) -> bool) -> String {
+    let mut parser = Parser::new(css);
+    let mut out = String::with_capacity(css.len());
+    let mut steps = 0usize;
+    loop {
+        let mut prop: Option<String> = None;
+        let mut seen_colon = false;
+        let mut seen_any = false;
+        let mut invalid = false;
+        let mut has_value = false;
+        let mut value_start: Option<cssparser::SourcePosition> = None;
+        let mut value_end: Option<cssparser::SourcePosition> = None;
+        let mut seen_bang = false;
+        let mut seen_important = false;
+
+        while let Ok(token) = parser.next_including_whitespace_and_comments() {
+            steps = steps.saturating_add(1);
+            if steps.is_multiple_of(4096) {
+                rustyprint_dom::budget::check_deadline();
+            }
+            seen_any = true;
+            if matches!(token, Token::Semicolon) {
+                break;
+            }
+            if matches!(token, Token::CurlyBracketBlock) {
+                let _ = parser.parse_nested_block(|nested| {
+                    while nested.next().is_ok() {}
+                    Ok::<(), cssparser::ParseError<()>>(())
+                });
+                invalid = true;
+                break;
+            }
+            if matches!(token, Token::WhiteSpace(_) | Token::Comment(_)) {
+                continue;
+            }
+            if invalid {
+                continue;
+            }
+            if !seen_colon {
+                match token {
+                    Token::Ident(name) if prop.is_none() => {
+                        let lower = name.to_ascii_lowercase();
+                        if lower.starts_with("--") || !keep_prop(&lower) {
+                            invalid = true;
+                        } else {
+                            prop = Some(lower);
+                        }
+                    }
+                    Token::Colon if prop.is_some() => {
+                        seen_colon = true;
+                        value_start = Some(parser.position());
+                    }
+                    Token::Ident(_)
+                    | Token::Colon
+                    | Token::AtKeyword(_)
+                    | Token::Hash(_)
+                    | Token::IDHash(_)
+                    | Token::QuotedString(_)
+                    | Token::UnquotedUrl(_)
+                    | Token::Delim(_)
+                    | Token::Number { .. }
+                    | Token::Percentage { .. }
+                    | Token::Dimension { .. }
+                    | Token::WhiteSpace(_)
+                    | Token::Comment(_)
+                    | Token::Semicolon
+                    | Token::Comma
+                    | Token::IncludeMatch
+                    | Token::DashMatch
+                    | Token::PrefixMatch
+                    | Token::SuffixMatch
+                    | Token::SubstringMatch
+                    | Token::CDO
+                    | Token::CDC
+                    | Token::Function(_)
+                    | Token::ParenthesisBlock
+                    | Token::SquareBracketBlock
+                    | Token::CurlyBracketBlock
+                    | Token::BadUrl(_)
+                    | Token::BadString(_)
+                    | Token::CloseParenthesis
+                    | Token::CloseSquareBracket
+                    | Token::CloseCurlyBracket => {
+                        invalid = true;
+                    }
+                }
+                continue;
+            }
+            if seen_bang {
+                if let Token::Ident(kw) = token
+                    && kw.eq_ignore_ascii_case("important")
+                {
+                    seen_bang = false;
+                    seen_important = true;
+                    value_end = Some(parser.position());
+                } else {
+                    invalid = true;
+                }
+                continue;
+            }
+            if seen_important {
+                invalid = true;
+                continue;
+            }
+            match token {
+                Token::Delim('!') if has_value => {
+                    seen_bang = true;
+                }
+                Token::Ident(id) if !id.starts_with("--") => {
+                    has_value = true;
+                    value_end = Some(parser.position());
+                }
+                Token::Number { .. }
+                | Token::Percentage { .. }
+                | Token::Dimension { .. }
+                | Token::Hash(_)
+                | Token::IDHash(_)
+                | Token::QuotedString(_)
+                | Token::UnquotedUrl(_)
+                | Token::Comma => {
+                    has_value = true;
+                    value_end = Some(parser.position());
+                }
+                Token::Function(fn_name)
+                    if !fn_name.starts_with("--") && !fn_name.eq_ignore_ascii_case("var") =>
+                {
+                    let mut ok = true;
+                    let res = parser.parse_nested_block(|nested| {
+                        let start = nested.position();
+                        while let Ok(inner) = nested.next_including_whitespace_and_comments() {
+                            match inner {
+                                Token::BadUrl(_)
+                                | Token::BadString(_)
+                                | Token::CurlyBracketBlock
+                                | Token::SquareBracketBlock
+                                | Token::ParenthesisBlock
+                                | Token::Function(_) => {
+                                    ok = false;
+                                }
+                                Token::WhiteSpace(_)
+                                | Token::Comment(_)
+                                | Token::Ident(_)
+                                | Token::AtKeyword(_)
+                                | Token::Hash(_)
+                                | Token::IDHash(_)
+                                | Token::QuotedString(_)
+                                | Token::UnquotedUrl(_)
+                                | Token::Delim(_)
+                                | Token::Number { .. }
+                                | Token::Percentage { .. }
+                                | Token::Dimension { .. }
+                                | Token::Colon
+                                | Token::Semicolon
+                                | Token::Comma
+                                | Token::IncludeMatch
+                                | Token::DashMatch
+                                | Token::PrefixMatch
+                                | Token::SuffixMatch
+                                | Token::SubstringMatch
+                                | Token::CDO
+                                | Token::CDC
+                                | Token::CloseParenthesis
+                                | Token::CloseSquareBracket
+                                | Token::CloseCurlyBracket => {}
+                            }
+                        }
+                        let body = nested.slice_from(start);
+                        if body.contains('(') || body.contains(')') {
+                            ok = false;
+                        }
+                        Ok::<(), cssparser::ParseError<()>>(())
+                    });
+                    if res.is_ok() && ok {
+                        has_value = true;
+                        value_end = Some(parser.position());
+                    } else {
+                        invalid = true;
+                    }
+                }
+                Token::Ident(_)
+                | Token::Function(_)
+                | Token::AtKeyword(_)
+                | Token::Delim(_)
+                | Token::Colon
+                | Token::WhiteSpace(_)
+                | Token::Comment(_)
+                | Token::Semicolon
+                | Token::CurlyBracketBlock
+                | Token::IncludeMatch
+                | Token::DashMatch
+                | Token::PrefixMatch
+                | Token::SuffixMatch
+                | Token::SubstringMatch
+                | Token::CDO
+                | Token::CDC
+                | Token::ParenthesisBlock
+                | Token::SquareBracketBlock
+                | Token::BadUrl(_)
+                | Token::BadString(_)
+                | Token::CloseParenthesis
+                | Token::CloseSquareBracket
+                | Token::CloseCurlyBracket => {
+                    invalid = true;
+                }
+            }
+        }
+        if !seen_any {
+            break;
+        }
+        if !invalid
+            && !seen_bang
+            && seen_colon
+            && has_value
+            && let (Some(name), Some(start), Some(end)) = (prop, value_start, value_end)
+        {
+            let value = parser.slice(start..end).trim();
+            if !value.is_empty() {
+                out.push_str(&name);
+                out.push(':');
+                out.push_str(value);
+                out.push(';');
+            }
+        }
+        if parser.is_exhausted() {
+            break;
+        }
+    }
+    out
+}
+
+/// Whether `@name` is a grouping at-rule whose nested rules the host CSS cascade applies.
+fn is_applied_grouping_at_rule(name: &str) -> bool {
+    name.eq_ignore_ascii_case("media")
+        || name.eq_ignore_ascii_case("supports")
+        || name.eq_ignore_ascii_case("layer")
+        || name.eq_ignore_ascii_case("container")
+        || name.eq_ignore_ascii_case("scope")
+}
+
 fn strip_sheet(
     parser: &mut Parser<'_>,
     drop_prop: &dyn Fn(&str) -> bool,
@@ -1087,13 +1330,7 @@ fn strip_sheet(
         }
         match token {
             Token::AtKeyword(name) => {
-                if name.eq_ignore_ascii_case("media")
-                    || name.eq_ignore_ascii_case("supports")
-                    || name.eq_ignore_ascii_case("layer")
-                    || name.eq_ignore_ascii_case("container")
-                    || name.eq_ignore_ascii_case("document")
-                    || name.eq_ignore_ascii_case("scope")
-                {
+                if is_applied_grouping_at_rule(name) {
                     at_rule = Some(AtRuleKind::NestedRules);
                 } else {
                     at_rule = Some(AtRuleKind::Other);
@@ -1176,6 +1413,8 @@ fn strip_decl_list(
         let mut seen_any = false;
         let mut ended_by_semi = false;
         let mut non_decl_first = false;
+        let mut nested_at_rule: Option<AtRuleKind> = None;
+        let mut handled_block = false;
         while let Ok(token) = parser.next_including_whitespace_and_comments() {
             *steps = steps.saturating_add(1);
             if (*steps).is_multiple_of(4096) {
@@ -1194,16 +1433,36 @@ fn strip_decl_list(
                 Token::Colon if prop.is_some() && !seen_colon => {
                     seen_colon = true;
                 }
+                Token::AtKeyword(name) if !seen_colon => {
+                    non_decl_first = true;
+                    prop = None;
+                    if nested_at_rule.is_none() {
+                        nested_at_rule = Some(if is_applied_grouping_at_rule(name) {
+                            AtRuleKind::NestedRules
+                        } else {
+                            AtRuleKind::Other
+                        });
+                    }
+                }
                 Token::CurlyBracketBlock => {
-                    // A `{...}` block inside a style rule is a nested rule, not a declaration;
-                    // consume the nested block and end this item so any declaration after `}`
-                    // starts cleanly.
+                    // A `{...}` block inside a style rule is a nested rule or nested at-rule.
+                    // Recurse into nested style rules and applied grouping at-rules so carried
+                    // declarations inside them are stripped too, while keeping unapplied
+                    // at-rule blocks (such as `@keyframes`) verbatim.
+                    out.push_str(parser.slice_from(decl_start));
+                    let recurse = matches!(nested_at_rule, None | Some(AtRuleKind::NestedRules));
                     let _ = parser.parse_nested_block(|nested| {
-                        while nested.next().is_ok() {}
+                        if recurse {
+                            strip_decl_list(nested, drop_prop, depth + 1, steps, out);
+                        } else {
+                            let start = nested.position();
+                            while nested.next_including_whitespace_and_comments().is_ok() {}
+                            out.push_str(nested.slice_from(start));
+                        }
                         Ok::<(), cssparser::ParseError<()>>(())
                     });
-                    prop = None;
-                    seen_colon = false;
+                    out.push('}');
+                    handled_block = true;
                     ended_by_semi = true;
                     break;
                 }
@@ -1244,9 +1503,11 @@ fn strip_decl_list(
         if !seen_any {
             break;
         }
-        let drop = seen_colon && prop.as_deref().is_some_and(drop_prop);
-        if !drop {
-            out.push_str(parser.slice_from(decl_start));
+        if !handled_block {
+            let drop = seen_colon && prop.as_deref().is_some_and(drop_prop);
+            if !drop {
+                out.push_str(parser.slice_from(decl_start));
+            }
         }
         if !ended_by_semi && parser.is_exhausted() {
             break;
