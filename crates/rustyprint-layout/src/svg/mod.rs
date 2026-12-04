@@ -21,6 +21,8 @@ mod tags;
 mod text;
 
 pub(crate) use error::{Source, SvgError, SvgWarning};
+pub(crate) use fallback::FallbackTracker;
+pub use fallback::SvgFallbacks;
 pub use fonts::SvgFontValidator;
 pub(crate) use fonts::{Fonts, SvgTextStyle};
 pub(crate) use guard::Checked;
@@ -1878,6 +1880,13 @@ impl SvgPicture {
                     items.push(clip_item);
                 }
                 items.push(transform);
+                if let Some(images) = images {
+                    for item in drawing.iter() {
+                        if let DisplayItem::Image { image, .. } = item {
+                            images.record_svg_fallback(image);
+                        }
+                    }
+                }
                 items.extend(drawing.iter().cloned());
                 items.push(DisplayItem::PopClip);
                 if clip {
@@ -1913,13 +1922,16 @@ impl SvgPicture {
                     images,
                 ) {
                     let item = DisplayItem::Image {
-                        image,
+                        image: image.clone(),
                         rect,
                         smooth,
                         orientation,
                         alpha: 255,
                     };
                     if item.is_drawable() {
+                        if let Some(images) = images {
+                            images.record_svg_fallback(&image);
+                        }
                         items.push(item);
                         first_paint_charged.store(true, Ordering::Release);
                         self.note_painted();
@@ -1957,13 +1969,16 @@ impl SvgPicture {
                     raster.render(render_size, render_local, false, self.url.as_ref(), images)
                 {
                     let item = DisplayItem::Image {
-                        image,
+                        image: image.clone(),
                         rect: draw_rect,
                         smooth,
                         orientation,
                         alpha: 255,
                     };
                     if item.is_drawable() {
+                        if let Some(images) = images {
+                            images.record_svg_fallback(&image);
+                        }
                         items.push(item);
                         self.note_painted();
                     }

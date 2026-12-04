@@ -193,6 +193,14 @@ async fn handle(state: &AppState, request: Request) -> Result<Response, ApiError
         HeaderValue::from_static("application/pdf"),
     );
     headers.insert("x-rustyprint-warning-count", output.warnings.len().into());
+    headers.insert(
+        "x-rustyprint-svg-fallback-count",
+        output.svg_fallbacks.count.into(),
+    );
+    headers.insert(
+        "x-rustyprint-svg-fallback-pixels",
+        output.svg_fallbacks.pixels.into(),
+    );
     if !output.warnings.is_empty() {
         let shown: Vec<String> = output
             .warnings

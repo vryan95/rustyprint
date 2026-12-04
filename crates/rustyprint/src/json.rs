@@ -2,9 +2,11 @@
 
 use std::time::Duration;
 
-use serde::{Deserialize, Deserializer};
+use serde::{Deserialize, Deserializer, Serialize};
 
-use crate::{Error, Limits, Remote, RenderOptions, Size, page_size, parse_length, parse_margin};
+use crate::{
+    Error, Limits, Output, Remote, RenderOptions, Size, page_size, parse_length, parse_margin,
+};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -132,6 +134,34 @@ pub(crate) fn from_json(json: &str) -> Result<RenderOptions, Error> {
             .map_or(default.timeout, |ms| ms.map(Duration::from_millis)),
     };
     Ok(options)
+}
+
+#[derive(Serialize)]
+struct Report<'a> {
+    warnings: &'a [String],
+    svg_fallbacks: ReportFallbacks,
+}
+
+#[derive(Serialize)]
+struct ReportFallbacks {
+    count: u64,
+    pixels: u64,
+}
+
+pub(crate) fn report_json(output: &Output) -> String {
+    let report = Report {
+        warnings: &output.warnings,
+        svg_fallbacks: ReportFallbacks {
+            count: output.svg_fallbacks.count,
+            pixels: output.svg_fallbacks.pixels,
+        },
+    };
+    serde_json::to_string(&report).unwrap_or_else(|_| {
+        format!(
+            "{{\"warnings\":[],\"svg_fallbacks\":{{\"count\":{},\"pixels\":{}}}}}",
+            output.svg_fallbacks.count, output.svg_fallbacks.pixels
+        )
+    })
 }
 
 fn page_size_of(value: serde_json::Value) -> Result<Size, Error> {

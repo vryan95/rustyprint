@@ -559,6 +559,8 @@ pub struct Images<'a> {
     /// The preparation charges of the SVGs drawn to pixels, which warn of each URL a
     /// placement was refused at if, given back, they do not fit when it is to be drawn.
     fallback_charges: RefCell<Vec<Arc<FallbackCharge>>>,
+    /// Distinct SVG-derived raster images committed to the document's pages.
+    svg_fallbacks: crate::svg::FallbackTracker,
 }
 
 /// A problem to report, unless it is about what an SVG holds and that SVG is never painted.
@@ -644,6 +646,7 @@ impl<'a> Images<'a> {
             max_pixels: u64::MAX,
             warnings: RefCell::new(Vec::new()),
             fallback_charges: RefCell::new(Vec::new()),
+            svg_fallbacks: crate::svg::FallbackTracker::default(),
         }
     }
 
@@ -752,6 +755,16 @@ impl<'a> Images<'a> {
     /// How many pixels `<svg>` elements have been drawn to.
     pub fn svg_pixels(&self) -> u64 {
         self.svg_pixels.used()
+    }
+
+    /// Records a distinct SVG-derived raster image committed into page display items.
+    pub(crate) fn record_svg_fallback(&self, image: &Arc<Image>) {
+        self.svg_fallbacks.record(image);
+    }
+
+    /// Summary of distinct SVG-derived raster images committed into the document's pages.
+    pub fn svg_fallbacks(&self) -> crate::svg::SvgFallbacks {
+        self.svg_fallbacks.totals()
     }
 
     /// A loader without files: every image is unavailable.

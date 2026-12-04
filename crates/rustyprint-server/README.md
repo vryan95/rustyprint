@@ -75,6 +75,8 @@ Up to `RUSTYPRINT_CONCURRENCY` renders run at once; other requests wait for one 
 | `Content-Type` | `application/pdf` |
 | `X-Rustyprint-Warning-Count` | How many warnings the render had, such as `0` |
 | `X-Rustyprint-Warnings` | The warnings, problems found in the document's CSS and assets, as a JSON array of strings, such as `` ["invoice.css:12: unsupported property `colr`"] ``. Only when there are warnings. It holds at most the first 50, each cut to 300 characters, with every character outside ASCII escaped as `\uXXXX`. |
+| `X-Rustyprint-Svg-Fallback-Count` | Number of distinct SVG-derived raster images (pixel fallbacks and embedded rasters) committed into the rendered PDF, such as `0` |
+| `X-Rustyprint-Svg-Fallback-Pixels` | Total pixel area (`width * height`) across those distinct SVG-derived raster images, such as `0` |
 
 ### Errors
 

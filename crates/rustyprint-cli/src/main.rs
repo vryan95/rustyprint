@@ -69,6 +69,9 @@ struct Args {
     /// them to pixels.
     #[arg(long)]
     svg_vector_only: bool,
+    /// Write a JSON report of warnings and SVG pixel fallbacks to FILE.
+    #[arg(long, value_name = "FILE")]
+    report: Option<PathBuf>,
     /// Fail, without writing the PDF, if rendering gives any warnings.
     #[arg(long)]
     fail_on_warnings: bool,
@@ -157,6 +160,12 @@ fn run(args: Args) -> Result<(), Failure> {
     let output = rustyprint::render(&html, &options)?;
     for warning in &output.warnings {
         eprintln!("warning: {warning}");
+    }
+    if let Some(path) = &args.report {
+        let mut json = output.report_json();
+        json.push('\n');
+        fs::write(path, json)
+            .map_err(|e| Failure::Io(format!("writing {}: {e}", path.display())))?;
     }
     if args.fail_on_warnings && !output.warnings.is_empty() {
         return Err(Failure::Warnings(output.warnings.len()));

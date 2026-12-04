@@ -55,7 +55,7 @@ pub use fragment::{Sides, Turn};
 pub use images::{HARD_MAX_SVG_DEPTH, Image, ImageData, Images, SvgLimits};
 pub use margins::MarginBoxFragment;
 pub use paginate::LaidPage;
-pub use svg::SvgFontValidator;
+pub use svg::{SvgFallbacks, SvgFontValidator};
 pub use text::{Glyph, shape};
 
 /// The page box: its size and margins, in CSS pixels.

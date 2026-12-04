@@ -21,7 +21,7 @@
 //!    after rounding; refuse if it overflows or exceeds `max_image_pixels`.
 
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use resvg::{tiny_skia, usvg};
@@ -32,6 +32,49 @@ use crate::raster::Raster;
 
 use super::error::{Source, SvgError, SvgWarning};
 use super::limits::{FallbackCharge, PixelBudget, SvgBudget, SvgLimit};
+
+/// Summary of SVG-derived raster images committed to the rendered document.
+///
+/// Counts each distinct SVG fallback pixmap and each distinct embedded raster `<image>` inside
+/// a vector SVG once, regardless of how many times that image is placed on pages.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SvgFallbacks {
+    /// Number of distinct committed SVG-derived raster images.
+    pub count: u64,
+    /// Total pixel area (`width * height`) across those distinct images.
+    pub pixels: u64,
+}
+
+/// Deduplicating document-level tracker for [`SvgFallbacks`].
+#[derive(Debug, Default)]
+pub(crate) struct FallbackTracker {
+    seen: Mutex<HashSet<usize>>,
+    count: AtomicU64,
+    pixels: AtomicU64,
+}
+
+impl FallbackTracker {
+    /// Records one committed SVG-derived raster image, counting each distinct `Arc<Image>` once.
+    pub(crate) fn record(&self, image: &Arc<Image>) {
+        let ptr = Arc::as_ptr(image) as usize;
+        let Ok(mut seen) = self.seen.lock() else {
+            return;
+        };
+        if seen.insert(ptr) {
+            let px = u64::from(image.width).saturating_mul(u64::from(image.height));
+            self.count.fetch_add(1, Ordering::Relaxed);
+            self.pixels.fetch_add(px, Ordering::Relaxed);
+        }
+    }
+
+    /// Totals recorded so far.
+    pub(crate) fn totals(&self) -> SvgFallbacks {
+        SvgFallbacks {
+            count: self.count.load(Ordering::Relaxed),
+            pixels: self.pixels.load(Ordering::Relaxed),
+        }
+    }
+}
 
 /// Device pixels drawn per CSS pixel of the displayed SVG box (384 DPI at 96 CSS px/in).
 pub(crate) const SCALE: f32 = 4.0;

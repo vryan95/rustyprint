@@ -26,7 +26,7 @@ use rustyprint_layout::{Images, PageOptions, SvgLimits, layout};
 pub use assets::Assets;
 pub use options::{page_size, parse_length, parse_margin};
 pub use remote::Remote;
-pub use rustyprint_layout::{Sides, Size};
+pub use rustyprint_layout::{Sides, Size, SvgFallbacks};
 
 /// Options for a single render.
 #[derive(Debug, Clone, PartialEq)]
@@ -172,6 +172,16 @@ pub struct Output {
     /// Problems found in the document's CSS, as `source:line: message`, and problems loading
     /// images.
     pub warnings: Vec<String>,
+    /// Distinct SVG-derived raster images committed into the rendered document.
+    pub svg_fallbacks: SvgFallbacks,
+}
+
+#[cfg(feature = "serde")]
+impl Output {
+    /// Serialises warnings and SVG pixel fallback totals as JSON for the CLI `--report` flag.
+    pub fn report_json(&self) -> String {
+        json::report_json(self)
+    }
 }
 
 /// Errors returned by [`render`].
@@ -315,8 +325,13 @@ fn render_on_this_thread(html: &str, options: &RenderOptions) -> Result<Output, 
     if options.title.is_some() {
         laid_out.title = options.title.clone();
     }
+    let svg_fallbacks = images.svg_fallbacks();
     let pdf = rustyprint_pdf::write(&laid_out).map_err(|e| Error::Internal(e.to_string()))?;
-    Ok(Output { pdf, warnings })
+    Ok(Output {
+        pdf,
+        warnings,
+        svg_fallbacks,
+    })
 }
 
 #[cfg(test)]
