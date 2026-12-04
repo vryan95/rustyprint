@@ -379,6 +379,12 @@ impl Picture {
                 if w <= 0.0 || h <= 0.0 {
                     return;
                 }
+                // Each copy repeats the SVG content recorded with it.
+                if let Some(svg) = &element.svg
+                    && !svg.charge_copy()
+                {
+                    return;
+                }
                 items.push(DisplayItem::PushClip(rect));
                 items.push(DisplayItem::PushTransform([
                     rect.width / w,
@@ -581,6 +587,7 @@ pub fn register_elements(document: &Document, pages: &[LaidPage], images: &Image
             continue;
         };
         let (x, y) = (block.rect.x, block.rect.y);
+        let before = images.svg_painted();
         let painted: Vec<DisplayItem> = crate::paint_fragment(&block, images)
             .iter()
             .map(|item| item.translated(-x, -y))
@@ -590,6 +597,7 @@ pub fn register_elements(document: &Document, pages: &[LaidPage], images: &Image
             ElementImage {
                 items: painted.into(),
                 size: (block.rect.width, block.rect.height),
+                svg: images.svg_copies(before),
             },
         );
     }

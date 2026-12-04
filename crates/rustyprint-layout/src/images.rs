@@ -582,6 +582,30 @@ impl Warning {
 pub struct ElementImage {
     pub items: Arc<[crate::display::DisplayItem]>,
     pub size: (f32, f32),
+    /// The SVG path segments and glyphs among the items, if any, charged for each copy.
+    pub(crate) svg: Option<SvgCopies>,
+}
+
+/// The SVG content painted among an element's recorded items, which each copy of them repeats
+/// and is charged for as another placement of an SVG is.
+#[derive(Debug, Clone)]
+pub(crate) struct SvgCopies {
+    path_segments: u64,
+    glyphs: u64,
+    budget: Arc<SvgBudget>,
+}
+
+impl SvgCopies {
+    /// Charges one more copy; `false`, with the refusal counted for the warning naming the
+    /// limit, if it does not fit.
+    pub(crate) fn charge_copy(&self) -> bool {
+        if !self.budget.take_placement(self.path_segments, self.glyphs) {
+            return false;
+        }
+        // A copy painted while another element is recorded is part of that recording too.
+        self.budget.note_painted(self.path_segments, self.glyphs);
+        true
+    }
 }
 
 impl<'a> Images<'a> {
@@ -1143,6 +1167,24 @@ impl<'a> Images<'a> {
     /// The painted element with an ID, for `element()`.
     pub fn element(&self, id: &str) -> Option<ElementImage> {
         self.elements.borrow().get(id).cloned()
+    }
+
+    /// The SVG path segments and glyphs painted as shapes so far, to tell what a recording
+    /// holds by the difference ([`Images::svg_copies`]).
+    pub(crate) fn svg_painted(&self) -> (u64, u64) {
+        self.svg_budget.painted()
+    }
+
+    /// The SVG content painted since `before`, as [`Images::svg_painted`] gave it, which
+    /// copies of what was painted repeat; `None` if there is none.
+    pub(crate) fn svg_copies(&self, before: (u64, u64)) -> Option<SvgCopies> {
+        let (segments, glyphs) = self.svg_budget.painted();
+        let copies = SvgCopies {
+            path_segments: segments.saturating_sub(before.0),
+            glyphs: glyphs.saturating_sub(before.1),
+            budget: self.svg_budget.clone(),
+        };
+        (copies.path_segments > 0 || copies.glyphs > 0).then_some(copies)
     }
 
     /// Registers the painting of the element with an ID.

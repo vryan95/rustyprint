@@ -145,6 +145,10 @@ pub(crate) struct SvgBudget {
     used_glyphs: AtomicU64,
     refused_path_segments: AtomicU64,
     refused_glyphs: AtomicU64,
+    /// Path segments and glyphs of every vector placement painted so far, charged or not:
+    /// what a recording of painted items holds, for CSS `element()` to charge per copy.
+    painted_path_segments: AtomicU64,
+    painted_glyphs: AtomicU64,
 }
 
 impl SvgBudget {
@@ -161,6 +165,8 @@ impl SvgBudget {
             used_glyphs: AtomicU64::new(0),
             refused_path_segments: AtomicU64::new(0),
             refused_glyphs: AtomicU64::new(0),
+            painted_path_segments: AtomicU64::new(0),
+            painted_glyphs: AtomicU64::new(0),
         }
     }
 
@@ -273,6 +279,20 @@ impl SvgBudget {
         true
     }
 
+    /// Counts a vector placement's path segments and glyphs as painted.
+    pub fn note_painted(&self, path_segments: u64, glyphs: u64) {
+        add_saturating(&self.painted_path_segments, path_segments);
+        add_saturating(&self.painted_glyphs, glyphs);
+    }
+
+    /// The path segments and glyphs of all vector placements painted so far.
+    pub fn painted(&self) -> (u64, u64) {
+        (
+            self.painted_path_segments.load(Ordering::Acquire),
+            self.painted_glyphs.load(Ordering::Acquire),
+        )
+    }
+
     /// Warnings for any vector placements refused at paint time.
     pub fn warnings(&self) -> Vec<SvgWarning> {
         let mut out = Vec::new();
@@ -379,6 +399,17 @@ fn reserve_usize(used: usize, amount: usize, max: usize) -> Option<usize> {
     } else {
         None
     }
+}
+
+/// Adds `amount` to `counter`, stopping at the largest count.
+fn add_saturating(counter: &AtomicU64, amount: u64) {
+    if amount == 0 {
+        return;
+    }
+    // The closure always gives a value, so the update cannot fail.
+    let _ = counter.fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+        Some(used.saturating_add(amount))
+    });
 }
 
 fn take_usize(counter: &AtomicUsize, max: usize, amount: usize) -> bool {

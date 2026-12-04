@@ -1005,6 +1005,7 @@ impl SvgPicture {
                 {
                     return;
                 }
+                budget.note_painted(*path_segments, *glyphs);
                 items.push(clip);
                 items.push(transform);
                 items.extend(drawing.iter().cloned());

@@ -1596,3 +1596,113 @@ fn a_fallback_refused_for_pixels_at_one_size_is_charged_when_drawn_at_another() 
     );
     assert_eq!(image_count(&out.pdf), 1);
 }
+
+// ---------------------------------------------------------------------------
+// 14. CSS `element()` copies of SVG content are charged as placements
+// ---------------------------------------------------------------------------
+
+/// `count` boxes painted with `element(#id)`.
+fn element_copies(id: &str, count: usize) -> String {
+    format!("<div style='width:20px;height:20px;background-image:element(#{id})'></div>")
+        .repeat(count)
+}
+
+#[test]
+fn element_copies_of_an_svg_are_charged_against_max_svg_path_segments() {
+    // The path is five segments. Preparing it charges its first painting, which is the
+    // one `element()` records; the page's own painting of it and each copy are charged again.
+    let mut opts = RenderOptions::default();
+    opts.assets
+        .files
+        .insert("s.svg".into(), path_segments_svg("#20A030", 5, "s"));
+    let html = format!(
+        "<div id='sample' style='width:20px;height:20px'><img src='s.svg'></div>{}{MARK}",
+        element_copies("sample", 3)
+    );
+
+    opts.limits.max_svg_path_segments = 25;
+    let all = render(&html, &opts).unwrap();
+    assert!(all.warnings.is_empty(), "{:?}", all.warnings);
+    assert_eq!(count_color(&all.pdf, COLOR_B), 4);
+
+    opts.limits.max_svg_path_segments = 20;
+    let fewer = render(&html, &opts).unwrap();
+    assert_eq!(fewer.warnings.len(), 1, "{:?}", fewer.warnings);
+    assert!(
+        fewer.warnings[0].contains("max_svg_path_segments"),
+        "{:?}",
+        fewer.warnings
+    );
+    assert_eq!(count_color(&fewer.pdf, COLOR_B), 3);
+    assert_eq!(count_color(&fewer.pdf, MARK_COLOR), 1);
+}
+
+#[test]
+fn element_copies_of_svg_text_are_charged_against_max_svg_glyphs() {
+    let mut opts = RenderOptions::default();
+    opts.assets
+        .files
+        .insert("t.svg".into(), glyph_svg("#20A030", "Hello", "t"));
+    let html = format!(
+        "<div id='sample' style='width:80px;height:20px'><img src='t.svg'></div>{}{MARK}",
+        element_copies("sample", 3)
+    );
+    // Five glyphs: one recorded painting, the page's own and three copies.
+    opts.limits.max_svg_glyphs = 25;
+    let all = render(&html, &opts).unwrap();
+    assert!(all.warnings.is_empty(), "{:?}", all.warnings);
+    assert_eq!(count_color(&all.pdf, COLOR_B), 4);
+
+    opts.limits.max_svg_glyphs = 24;
+    let fewer = render(&html, &opts).unwrap();
+    assert_eq!(fewer.warnings.len(), 1, "{:?}", fewer.warnings);
+    assert!(
+        fewer.warnings[0].contains("max_svg_glyphs"),
+        "{:?}",
+        fewer.warnings
+    );
+    assert_eq!(count_color(&fewer.pdf, COLOR_B), 3);
+}
+
+#[test]
+fn element_copies_carry_the_svg_cost_of_element_copies_they_hold() {
+    // `#outer` holds a copy of `#inner`, and is copied twice in turn. Charged: the inner
+    // path's preparation (its recorded painting), the copy recorded in `#outer`, the
+    // page's own painting of `#inner`, the page's own painting of `#outer`'s copy, and the
+    // two copies of `#outer`: six of five segments.
+    let mut opts = RenderOptions::default();
+    opts.assets
+        .files
+        .insert("s.svg".into(), path_segments_svg("#20A030", 5, "s"));
+    let html = format!(
+        "<div id='inner' style='width:20px;height:20px'><img src='s.svg'></div>\
+         <div id='outer' style='width:20px;height:20px'>{}</div>{}{MARK}",
+        element_copies("inner", 1),
+        element_copies("outer", 2)
+    );
+
+    opts.limits.max_svg_path_segments = 30;
+    let all = render(&html, &opts).unwrap();
+    assert!(all.warnings.is_empty(), "{:?}", all.warnings);
+    assert_eq!(count_color(&all.pdf, COLOR_B), 4);
+
+    opts.limits.max_svg_path_segments = 25;
+    let fewer = render(&html, &opts).unwrap();
+    assert_eq!(fewer.warnings.len(), 1, "{:?}", fewer.warnings);
+    assert!(fewer.warnings[0].contains("max_svg_path_segments"));
+    assert_eq!(count_color(&fewer.pdf, COLOR_B), 3);
+}
+
+#[test]
+fn element_copies_without_svg_are_not_charged() {
+    let mut opts = RenderOptions::default();
+    opts.limits.max_svg_path_segments = 0;
+    opts.limits.max_svg_glyphs = 0;
+    let html = format!(
+        "<div id='sample' style='width:20px;height:20px;background:#20A030'>Hi</div>{}{MARK}",
+        element_copies("sample", 3)
+    );
+    let out = render(&html, &opts).unwrap();
+    assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+    assert_eq!(count_color(&out.pdf, COLOR_B), 4);
+}
