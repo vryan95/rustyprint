@@ -391,7 +391,9 @@ fn svg_hints(document: &Document, node: NodeId, element: &Element) -> Vec<(&'sta
         }
     }
     // The size of an `<svg>` element in HTML content, which sizes its box. An inner
-    // `<svg>` is placed by the SVG it is in.
+    // `<svg>` is placed by the SVG it is in. Omit extreme magnitudes (> 1e15 px) so a
+    // degenerate attribute like `width="1e30"` cannot overflow layout while `svg/element.rs`
+    // still inspects the raw attribute and emits its warning.
     let outermost = document
         .parent_element(node)
         .and_then(|parent| document.element(parent))
@@ -399,11 +401,68 @@ fn svg_hints(document: &Document, node: NodeId, element: &Element) -> Vec<(&'sta
     if element.name.local == local_name!("svg") && outermost {
         for property in ["width", "height"] {
             if let Some(value) = element.attr(property) {
-                hints.push((property, user_units(value)));
+                let css_value = user_units(value);
+                if svg_size_hint_within_bounds(&css_value) {
+                    hints.push((property, css_value));
+                }
             }
         }
     }
     hints
+}
+
+/// Whether a root `<svg>` `width`/`height` CSS hint is within the drawable coordinate range.
+fn svg_size_hint_within_bounds(css_value: &str) -> bool {
+    const MAX_SVG_HINT_PX: f32 = 1.0e15;
+    let mut input = cssparser::Parser::new(css_value);
+    let Ok(token) = input.next() else {
+        return false;
+    };
+    let magnitude = match token {
+        cssparser::Token::Dimension { value, unit, .. } => {
+            if let Some(unit) = crate::values::LengthUnit::from_name(unit) {
+                let len = crate::values::Length {
+                    value: *value,
+                    unit,
+                };
+                len.to_px(&crate::values::LengthContext::initial((794.0, 1123.0)))
+                    .abs()
+            } else {
+                value.abs()
+            }
+        }
+        cssparser::Token::Percentage { unit_value, .. } => (unit_value * 100.0).abs(),
+        cssparser::Token::Number { value, .. } => value.abs(),
+        cssparser::Token::Ident(_)
+        | cssparser::Token::AtKeyword(_)
+        | cssparser::Token::Hash(_)
+        | cssparser::Token::IDHash(_)
+        | cssparser::Token::QuotedString(_)
+        | cssparser::Token::UnquotedUrl(_)
+        | cssparser::Token::Delim(_)
+        | cssparser::Token::WhiteSpace(_)
+        | cssparser::Token::Comment(_)
+        | cssparser::Token::Colon
+        | cssparser::Token::Semicolon
+        | cssparser::Token::Comma
+        | cssparser::Token::IncludeMatch
+        | cssparser::Token::DashMatch
+        | cssparser::Token::PrefixMatch
+        | cssparser::Token::SuffixMatch
+        | cssparser::Token::SubstringMatch
+        | cssparser::Token::CDO
+        | cssparser::Token::CDC
+        | cssparser::Token::Function(_)
+        | cssparser::Token::ParenthesisBlock
+        | cssparser::Token::SquareBracketBlock
+        | cssparser::Token::CurlyBracketBlock
+        | cssparser::Token::BadUrl(_)
+        | cssparser::Token::BadString(_)
+        | cssparser::Token::CloseParenthesis
+        | cssparser::Token::CloseSquareBracket
+        | cssparser::Token::CloseCurlyBracket => return true,
+    };
+    magnitude.is_finite() && magnitude <= MAX_SVG_HINT_PX
 }
 
 /// The table an element belongs to.

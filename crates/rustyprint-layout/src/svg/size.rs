@@ -166,30 +166,53 @@ fn read_view_box(value: Option<&str>) -> ViewBoxReading {
     let Some(raw) = value else {
         return ViewBoxReading::Absent;
     };
-    let Ok(vb) = ViewBox::from_str(raw.trim()) else {
-        return ViewBoxReading::Invalid;
+    let trimmed = raw.trim();
+    let (x, y, w, h) = match ViewBox::from_str(trimmed) {
+        Ok(vb) => (vb.x, vb.y, vb.w, vb.h),
+        Err(_) => {
+            // `svgtypes::ViewBox::from_str` rejects `w == 0` or `h == 0`, whereas SVG 2 treats a
+            // zero viewBox axis as valid (disabling rendering with no warning). Read the four
+            // numbers with `svgtypes::NumberListParser` to distinguish zero from negative/invalid.
+            let mut nums = [0.0_f64; 4];
+            let mut count = 0usize;
+            for item in svgtypes::NumberListParser::from(trimmed) {
+                let Ok(n) = item else {
+                    return ViewBoxReading::Invalid;
+                };
+                if count >= 4 {
+                    return ViewBoxReading::Invalid;
+                }
+                if let Some(slot) = nums.get_mut(count) {
+                    *slot = n;
+                }
+                count += 1;
+            }
+            if count != 4 {
+                return ViewBoxReading::Invalid;
+            }
+            (nums[0], nums[1], nums[2], nums[3])
+        }
     };
-    if !vb.x.is_finite() || !vb.y.is_finite() || !vb.w.is_finite() || !vb.h.is_finite() {
+    if !x.is_finite() || !y.is_finite() || !w.is_finite() || !h.is_finite() {
         return ViewBoxReading::Invalid;
     }
-    if vb.w < 0.0 || vb.h < 0.0 {
+    if w < 0.0 || h < 0.0 {
         return ViewBoxReading::Invalid;
     }
-    if vb.w == 0.0 || vb.h == 0.0 {
-        return ViewBoxReading::Zero;
-    }
-    let (x, y, w, h) = (vb.x as f32, vb.y as f32, vb.w as f32, vb.h as f32);
-    let coords = [x, y, w, h];
+    let coords = [x as f32, y as f32, w as f32, h as f32];
     if coords
         .iter()
         .any(|c| !c.is_finite() || c.abs() > MAX_COORDINATE)
     {
         return ViewBoxReading::Huge;
     }
-    if w == 0.0 || h == 0.0 {
+    if w == 0.0 || h == 0.0 || coords[2] == 0.0 || coords[3] == 0.0 {
         return ViewBoxReading::Zero;
     }
-    ViewBoxReading::Valid { w, h }
+    ViewBoxReading::Valid {
+        w: coords[2],
+        h: coords[3],
+    }
 }
 
 /// What the root `<svg>` sizing analysis produces.

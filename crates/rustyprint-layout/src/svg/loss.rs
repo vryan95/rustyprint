@@ -976,6 +976,11 @@ impl<'s, 'a, 'input> Scan<'s, 'a, 'input> {
                 self.warn(SvgWarning::UnreadableValue);
             }
         }
+        for attr_name in ["transform", "gradientTransform", "patternTransform"] {
+            if let Some(raw) = refs::usvg_attr(node, attr_name).map(|a| a.value()) {
+                self.check_transform(raw);
+            }
+        }
         if matches!(tag, "image" | "feImage")
             && refs::usvg_attr(node, "href").is_some_and(|href| undecodable(href.value()))
         {
@@ -991,6 +996,54 @@ impl<'s, 'a, 'input> Scan<'s, 'a, 'input> {
             }
         }
         self.check_href(node, tag, context);
+    }
+
+    /// Checks a `transform`, `gradientTransform` or `patternTransform` attribute using
+    /// `svgtypes::TransformListParser` (the parser `usvg` uses): syntax errors or non-finite
+    /// tokens warn [`SvgWarning::UnreadableValue`], and matrices whose entries overflow the
+    /// drawable coordinate range warn [`SvgWarning::CoordinateLeftOut`]. Singular transforms
+    /// such as `scale(0)` and negative scales (reflections) are valid SVG and emit no warning.
+    fn check_transform(&mut self, raw: &str) {
+        let mut matrix = [1.0_f64, 0.0, 0.0, 1.0, 0.0, 0.0];
+        for token in svgtypes::TransformListParser::from(raw) {
+            let Ok(token) = token else {
+                self.warn(SvgWarning::UnreadableValue);
+                return;
+            };
+            let op = match token {
+                svgtypes::TransformListToken::Matrix { a, b, c, d, e, f } => [a, b, c, d, e, f],
+                svgtypes::TransformListToken::Translate { tx, ty } => [1.0, 0.0, 0.0, 1.0, tx, ty],
+                svgtypes::TransformListToken::Scale { sx, sy } => [sx, 0.0, 0.0, sy, 0.0, 0.0],
+                svgtypes::TransformListToken::Rotate { angle } => {
+                    let rad = angle.to_radians();
+                    let (s, c) = rad.sin_cos();
+                    [c, s, -s, c, 0.0, 0.0]
+                }
+                svgtypes::TransformListToken::SkewX { angle } => {
+                    [1.0, 0.0, angle.to_radians().tan(), 1.0, 0.0, 0.0]
+                }
+                svgtypes::TransformListToken::SkewY { angle } => {
+                    [1.0, angle.to_radians().tan(), 0.0, 1.0, 0.0, 0.0]
+                }
+            };
+            let [a1, b1, c1, d1, e1, f1] = matrix;
+            let [a2, b2, c2, d2, e2, f2] = op;
+            matrix = [
+                a1 * a2 + c1 * b2,
+                b1 * a2 + d1 * b2,
+                a1 * c2 + c1 * d2,
+                b1 * c2 + d1 * d2,
+                a1 * e2 + c1 * f2 + e1,
+                b1 * e2 + d1 * f2 + f1,
+            ];
+            if matrix.iter().any(|&v| {
+                let f = v as f32;
+                !v.is_finite() || !f.is_finite() || f.abs() > crate::display::MAX_COORDINATE
+            }) {
+                self.warn(SvgWarning::CoordinateLeftOut);
+                return;
+            }
+        }
     }
 
     /// A `fill` or `stroke`: a `url()` must name a paint server, unless it gives a fallback,
