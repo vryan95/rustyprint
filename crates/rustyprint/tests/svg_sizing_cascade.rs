@@ -1386,3 +1386,494 @@ fn svg_image_moves_whole_to_next_page_when_near_page_end() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// 6. Inline <svg> style cascade (S7, fixture A11)
+// ---------------------------------------------------------------------------------------------
+
+const BLACK: [u8; 3] = [0, 0, 0];
+const ORANGE: [u8; 3] = [255, 165, 0];
+const PURPLE: [u8; 3] = [128, 0, 128];
+
+fn all_pdf_ops(pdf: &[u8]) -> (Vec<lopdf::content::Operation>, Vec<lopdf::Dictionary>) {
+    let doc = Document::load_mem(pdf).expect("valid PDF");
+    let mut ops = Vec::new();
+    for page in doc.get_pages().values() {
+        let content = doc.get_page_content(*page);
+        ops.extend(
+            lopdf::content::Content::decode(&content)
+                .expect("decode page ops")
+                .operations,
+        );
+    }
+    let mut states = Vec::new();
+    for object in doc.objects.values() {
+        let dict = match object {
+            Object::Dictionary(d) => d,
+            Object::Stream(stream) => {
+                if stream.dict.get(b"Subtype").and_then(Object::as_name).ok() == Some(b"Form") {
+                    let bytes = stream
+                        .decompressed_content()
+                        .unwrap_or_else(|_| stream.content.clone());
+                    if let Ok(decoded) = lopdf::content::Content::decode(&bytes) {
+                        ops.extend(decoded.operations);
+                    }
+                }
+                &stream.dict
+            }
+            _ => continue,
+        };
+        if dict.has(b"BM") || dict.has(b"ca") || dict.has(b"CA") {
+            states.push(dict.clone());
+        }
+    }
+    (ops, states)
+}
+
+#[test]
+fn inline_cascade_specificity_importance_source_order_and_presentation_attributes() {
+    // 1. Host rule on inline descendant.
+    let html = page(
+        "<style>.host-target { fill: #008000; }</style>\
+         <svg width='40' height='40'><rect class='host-target' width='40' height='40'/></svg>",
+    );
+    let out = render_with_files(&html, &[]);
+    assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+    assert!(
+        page_geometry(&out.pdf, 1).union_fill(GREEN).is_some(),
+        "host rule must apply to inline SVG descendant"
+    );
+
+    // 2. SVG-local <style> rule beats presentation attribute (Phase 8 known defect).
+    let html = page(
+        "<svg width='40' height='40'>\
+         <style>.s { fill: #0000ff; }</style>\
+         <rect class='s' fill='#ff0000' width='40' height='40'/></svg>",
+    );
+    let out = render_with_files(&html, &[]);
+    assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+    let g = page_geometry(&out.pdf, 1);
+    assert!(
+        g.union_fill(BLUE).is_some(),
+        "SVG-local rule must beat presentation attribute"
+    );
+    assert!(
+        g.union_fill(RED).is_none(),
+        "presentation attribute must not override SVG-local rule"
+    );
+
+    // 3. Presentation attribute loses to host rule, and beats inherited value.
+    let html = page(
+        "<style>rect.over { fill: #008000; }</style>\
+         <svg width='80' height='40'>\
+           <g fill='#0000ff'>\
+             <rect class='over' x='0' width='40' height='40' fill='#ff0000'/>\
+             <rect x='40' width='40' height='40' fill='#ffa500'/>\
+           </g>\
+         </svg>",
+    );
+    let out = render_with_files(&html, &[]);
+    assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+    let g = page_geometry(&out.pdf, 1);
+    assert_bbox_near(
+        g.union_fill(GREEN).expect("host rule beats attr"),
+        BBox::from_xywh(0.0, 0.0, 40.0, 40.0),
+        "host rule over attr",
+    );
+    assert_bbox_near(
+        g.union_fill(ORANGE).expect("attr beats inherited"),
+        BBox::from_xywh(40.0, 0.0, 40.0, 40.0),
+        "attr over inherited",
+    );
+
+    // 4. SVG-local rule of higher specificity beats host rule.
+    let html = page(
+        "<style>svg rect { fill: #ff0000; }</style>\
+         <svg width='40' height='40'>\
+           <style>#hi { fill: #0000ff; }</style>\
+           <rect id='hi' width='40' height='40'/>\
+         </svg>",
+    );
+    let out = render_with_files(&html, &[]);
+    assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+    let g = page_geometry(&out.pdf, 1);
+    assert!(
+        g.union_fill(BLUE).is_some(),
+        "higher-specificity SVG-local #id beats host"
+    );
+    assert!(g.union_fill(RED).is_none());
+
+    // 5. Host rule of higher specificity beats SVG-local rule.
+    let html = page(
+        "<style>#wrap #hi { fill: #008000; }</style>\
+         <div id='wrap'><svg width='40' height='40'>\
+           <style>.cls { fill: #ff0000; }</style>\
+           <rect id='hi' class='cls' width='40' height='40'/>\
+         </svg></div>",
+    );
+    let out = render_with_files(&html, &[]);
+    assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+    let g = page_geometry(&out.pdf, 1);
+    assert!(
+        g.union_fill(GREEN).is_some(),
+        "higher-specificity host rule beats SVG-local"
+    );
+    assert!(g.union_fill(RED).is_none());
+
+    // 6. !important in each direction (including host !important beating SVG-local !important
+    // of lower specificity, which usvg alone gets backwards if <style> is left unfiltered!).
+    let host_imp_html = page(
+        "<style>rect { fill: #008000 !important; }</style>\
+         <svg width='40' height='40'>\
+           <style>#hi { fill: #ff0000; }</style>\
+           <rect id='hi' width='40' height='40'/>\
+         </svg>",
+    );
+    let out = render_with_files(&host_imp_html, &[]);
+    let g = page_geometry(&out.pdf, 1);
+    assert!(
+        g.union_fill(GREEN).is_some(),
+        "host !important beats SVG-local"
+    );
+    assert!(g.union_fill(RED).is_none());
+
+    let svg_imp_html = page(
+        "<style>#wrap #hi { fill: #ff0000; }</style>\
+         <div id='wrap'><svg width='40' height='40'>\
+           <style>rect { fill: #0000ff !important; }</style>\
+           <rect id='hi' width='40' height='40'/>\
+         </svg></div>",
+    );
+    let out = render_with_files(&svg_imp_html, &[]);
+    let g = page_geometry(&out.pdf, 1);
+    assert!(
+        g.union_fill(BLUE).is_some(),
+        "SVG-local !important beats host"
+    );
+    assert!(g.union_fill(RED).is_none());
+
+    let both_imp_host_wins = page(
+        "<svg width='40' height='40'>\
+           <style>rect { fill: #ff0000 !important; }</style>\
+           <rect id='hi' width='40' height='40'/>\
+         </svg>\
+         <style>#hi { fill: #008000 !important; }</style>",
+    );
+    let out = render_with_files(&both_imp_host_wins, &[]);
+    let g = page_geometry(&out.pdf, 1);
+    assert!(
+        g.union_fill(GREEN).is_some(),
+        "higher-specificity host !important must beat SVG-local !important"
+    );
+    assert!(g.union_fill(RED).is_none());
+
+    // 7. Equal specificity tie-break: later in source order wins in both directions.
+    let svg_later = page(
+        "<style>.tie { fill: #ff0000; }</style>\
+         <svg width='40' height='40'>\
+           <style>.tie { fill: #0000ff; }</style>\
+           <rect class='tie' width='40' height='40'/>\
+         </svg>",
+    );
+    let out = render_with_files(&svg_later, &[]);
+    assert!(
+        page_geometry(&out.pdf, 1).union_fill(BLUE).is_some(),
+        "later SVG-local beats earlier host"
+    );
+
+    let host_later = page(
+        "<svg width='40' height='40'>\
+           <style>.tie { fill: #ff0000; }</style>\
+           <rect class='tie' width='40' height='40'/>\
+         </svg>\
+         <style>.tie { fill: #008000; }</style>",
+    );
+    let out = render_with_files(&host_later, &[]);
+    assert!(
+        page_geometry(&out.pdf, 1).union_fill(GREEN).is_some(),
+        "later host beats earlier SVG-local"
+    );
+
+    // 8. Unstyled element keeps SVG default (black) AND still inherits (including through <use>).
+    let unstyled = page(
+        "<svg width='120' height='40'>\
+           <defs><rect id='u' width='40' height='40'/></defs>\
+           <rect x='0' width='40' height='40'/>\
+           <g fill='#008000'><rect x='40' width='40' height='40'/></g>\
+           <g fill='#0000ff'><use href='#u' x='80'/></g>\
+         </svg>",
+    );
+    let out = render_with_files(&unstyled, &[]);
+    assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+    let g = page_geometry(&out.pdf, 1);
+    assert_bbox_near(
+        g.union_fill(BLACK).expect("unstyled default black"),
+        BBox::from_xywh(0.0, 0.0, 40.0, 40.0),
+        "unstyled default black",
+    );
+    assert_bbox_near(
+        g.union_fill(GREEN).expect("inherited green"),
+        BBox::from_xywh(40.0, 0.0, 40.0, 40.0),
+        "inherited green",
+    );
+    assert_bbox_near(
+        g.union_fill(BLUE).expect("inherited blue via <use>"),
+        BBox::from_xywh(80.0, 0.0, 40.0, 40.0),
+        "inherited blue via <use>",
+    );
+
+    // 9. File and data: URI forms are unaffected by host styles.
+    let ext_svg = "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='40'>\
+                   <rect class='box' width='40' height='40' fill='#ff0000'/></svg>";
+    let ext_html = page(&format!(
+        "<style>.box, rect {{ fill: #008000 !important; }}</style>\
+         <img src='e.svg'><img src='{}'>",
+        data_svg_uri(ext_svg)
+    ));
+    let out = render_with_files(&ext_html, &[("e.svg", ext_svg.as_bytes().to_vec())]);
+    assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+    let g = page_geometry(&out.pdf, 1);
+    assert_eq!(g.all_fills(RED).len(), 2, "both file and data: stay red");
+    assert!(
+        g.union_fill(GREEN).is_none(),
+        "host styles must not leak into file or data: SVG"
+    );
+}
+
+#[test]
+fn inline_cascade_carries_newly_supported_svg_properties() {
+    // Exercise all 7 properties via host CSS rules on inline <svg> descendants:
+    // mix-blend-mode, fill-rule, clip-rule, stroke-miterlimit, stroke-dashoffset, paint-order, overflow.
+    let html = page(
+        "<style>\
+           .blend { mix-blend-mode: multiply; }\
+           .eo { fill-rule: evenodd; }\
+           .cr { clip-rule: evenodd; }\
+           .miter { stroke-miterlimit: 12; stroke-dasharray: 6 4; stroke-dashoffset: 3; }\
+           .order { paint-order: stroke fill; }\
+           .nested-vis { overflow: visible; }\
+         </style>\
+         <svg width='200' height='120'>\
+           <defs>\
+             <clipPath id='cp'><path class='cr' d='M0 0 H40 V40 H0 Z M10 10 H30 V30 H10 Z'/></clipPath>\
+           </defs>\
+           <rect class='blend' x='0' y='0' width='20' height='20' fill='#ff0000'/>\
+           <path class='eo' d='M30 0 H70 V40 H30 Z M40 10 H60 V30 H40 Z' fill='#008000'/>\
+           <rect x='0' y='0' width='40' height='40' fill='#0000ff' clip-path='url(#cp)'/>\
+           <path class='miter' d='M80 10 L110 20 L80 30' fill='none' stroke='#ffa500' stroke-width='4'/>\
+           <rect class='order' x='120' y='10' width='30' height='30' fill='#800080' stroke='#ff0000' stroke-width='6'/>\
+           <svg class='nested-vis' x='10' y='60' width='20' height='20'>\
+             <rect x='10' y='0' width='40' height='20' fill='#ffff00'/>\
+           </svg>\
+         </svg>",
+    );
+    let out = render_with_files(&html, &[]);
+    assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+    let (ops, states) = all_pdf_ops(&out.pdf);
+
+    // 1. mix-blend-mode: multiply -> ExtGState BM /Multiply.
+    assert!(
+        states
+            .iter()
+            .any(|s| s.get(b"BM").and_then(Object::as_name).ok() == Some(b"Multiply")),
+        "expected /BM /Multiply in PDF ExtGState"
+    );
+    // 2. fill-rule: evenodd -> `f*` operator.
+    assert!(
+        ops.iter().any(|op| op.operator == "f*"),
+        "expected even-odd fill operator `f*`"
+    );
+    // 3. clip-rule: evenodd -> `W*` operator.
+    assert!(
+        ops.iter().any(|op| op.operator == "W*"),
+        "expected even-odd clip operator `W*`"
+    );
+    // 4. stroke-miterlimit: 12 -> `M` operator with operand ~12.
+    assert!(
+        ops.iter().any(|op| op.operator == "M"
+            && op
+                .operands
+                .first()
+                .and_then(num)
+                .is_some_and(|m| (m - 12.0).abs() < 0.1)),
+        "expected miter limit 12 in PDF `M` operator"
+    );
+    // 5. stroke-dashoffset: 3 -> `d` operator with phase ~2.25 pt (3 * 0.75).
+    assert!(
+        ops.iter().any(|op| op.operator == "d"
+            && op
+                .operands
+                .get(1)
+                .and_then(num)
+                .is_some_and(|p| (p - 2.25).abs() < 0.1)),
+        "expected dash offset 3px (2.25pt) in PDF `d` operator"
+    );
+    // 6. paint-order: stroke fill -> stroke (`S`) precedes purple fill (`f`).
+    let purple_fill_pos = ops.iter().position(|op| {
+        op.operator == "rg"
+            && op.operands.len() == 3
+            && color_near(
+                [
+                    (num(&op.operands[0]).unwrap_or(0.0) * 255.0).round() as u8,
+                    (num(&op.operands[1]).unwrap_or(0.0) * 255.0).round() as u8,
+                    (num(&op.operands[2]).unwrap_or(0.0) * 255.0).round() as u8,
+                ],
+                PURPLE,
+            )
+    });
+    let red_stroke_pos = ops.iter().position(|op| {
+        op.operator == "RG"
+            && op.operands.len() == 3
+            && color_near(
+                [
+                    (num(&op.operands[0]).unwrap_or(0.0) * 255.0).round() as u8,
+                    (num(&op.operands[1]).unwrap_or(0.0) * 255.0).round() as u8,
+                    (num(&op.operands[2]).unwrap_or(0.0) * 255.0).round() as u8,
+                ],
+                RED,
+            )
+    });
+    assert!(
+        matches!((red_stroke_pos, purple_fill_pos), (Some(s), Some(f)) if s < f),
+        "paint-order: stroke fill should stroke red before filling purple (s={red_stroke_pos:?}, f={purple_fill_pos:?})"
+    );
+    // 7. overflow: visible on nested <svg> via host CSS -> yellow rect extends past x=30 to x=60.
+    let yellow = page_geometry(&out.pdf, 1)
+        .union_fill(YELLOW)
+        .expect("yellow nested rect");
+    assert_bbox_near(
+        yellow,
+        BBox::from_xywh(20.0, 60.0, 40.0, 20.0),
+        "nested svg overflow:visible via host CSS",
+    );
+}
+
+#[test]
+fn a11_styling_methods_in_all_three_forms() {
+    // Fixture A11: presentation attributes, style attributes, and internal <style> with
+    // element, class, and id selectors — all three forms must paint identical colours with 0 warnings.
+    let a11 = "<svg xmlns='http://www.w3.org/2000/svg' width='200' height='40' viewBox='0 0 200 40'>\
+        <style>\
+          rect { fill: #008000; }\
+          .cls { fill: #0000ff; }\
+          #uid { fill: #800080; }\
+        </style>\
+        <rect x='0' y='0' width='40' height='40' fill='#ff0000'/>\
+        <rect class='cls' x='40' y='0' width='40' height='40' fill='#ff0000'/>\
+        <rect id='uid' class='cls' x='80' y='0' width='40' height='40' fill='#ff0000'/>\
+        <rect id='uid2' class='cls' x='120' y='0' width='40' height='40' style='fill:#ffa500'/>\
+        <circle cx='180' cy='20' r='15' fill='#ff0000'/>\
+      </svg>";
+
+    for (mode, out) in render_three_modes(a11, "<img src='{}'>", "{}") {
+        assert!(out.warnings.is_empty(), "A11 ({mode}): {:?}", out.warnings);
+        let g = page_geometry(&out.pdf, 1);
+        assert_eq!(g.image_objects, 0, "A11 ({mode}) must stay vector");
+        // Rect 1: element selector `rect` beats presentation attribute fill=#ff0000 -> GREEN.
+        assert_bbox_near(
+            g.union_fill(GREEN).expect("element selector green"),
+            BBox::from_xywh(0.0, 0.0, 40.0, 40.0),
+            &format!("A11 element selector ({mode})"),
+        );
+        // Rect 2: class selector `.cls` beats `rect` and presentation attr -> BLUE.
+        assert_bbox_near(
+            g.union_fill(BLUE).expect("class selector blue"),
+            BBox::from_xywh(40.0, 0.0, 40.0, 40.0),
+            &format!("A11 class selector ({mode})"),
+        );
+        // Rect 3: id selector `#uid` beats `.cls` -> PURPLE.
+        assert_bbox_near(
+            g.union_fill(PURPLE).expect("id selector purple"),
+            BBox::from_xywh(80.0, 0.0, 40.0, 40.0),
+            &format!("A11 id selector ({mode})"),
+        );
+        // Rect 4: inline `style` attribute beats `.cls` -> ORANGE.
+        assert_bbox_near(
+            g.union_fill(ORANGE).expect("style attr orange"),
+            BBox::from_xywh(120.0, 0.0, 40.0, 40.0),
+            &format!("A11 style attr ({mode})"),
+        );
+        // Circle 5: only presentation attribute -> RED.
+        assert_bbox_near(
+            g.union_fill(RED).expect("presentation attr red"),
+            BBox::from_xywh(165.0, 5.0, 30.0, 30.0),
+            &format!("A11 presentation attr ({mode})"),
+        );
+    }
+}
+
+#[test]
+fn inline_cascade_warnings_stay_in_step_with_what_is_applied() {
+    // A rule in inline <svg> <style> that the unified cascade NOW applies (`:not()`, `@media print`)
+    // must draw its colour and emit NO "not applied" warning inline, while still warning in file mode.
+    let applied_svg = "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='40'>\
+        <style>@media print { rect:not(.x) { fill: #0000ff; } }</style>\
+        <rect width='40' height='40' fill='#ff0000'/></svg>";
+    let inline_out = render_with_files(&page(applied_svg), &[]);
+    assert!(
+        inline_out.warnings.is_empty(),
+        "inline cascade applied the rule so no warning expected: {:?}",
+        inline_out.warnings
+    );
+    assert!(
+        page_geometry(&inline_out.pdf, 1).union_fill(BLUE).is_some(),
+        "inline cascade must actually draw blue"
+    );
+    let file_out = render_with_files(
+        &page("<img src='a.svg'>"),
+        &[("a.svg", applied_svg.as_bytes().to_vec())],
+    );
+    assert!(
+        file_out
+            .warnings
+            .iter()
+            .any(|w| w.contains("a style rule in an SVG was not applied")),
+        "file mode must still warn: {:?}",
+        file_out.warnings
+    );
+
+    // A rule that is STILL not applied inline (e.g. unevaluable vendor media feature, or `:not()`
+    // setting a non-carried property like `clip-path`) must still warn inline.
+    let unapplied_vendor = "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='40'>\
+        <style>@media print and (-webkit-min-device-pixel-ratio: 1) { rect { fill: #0000ff; } }</style>\
+        <rect width='40' height='40' fill='#ff0000'/></svg>";
+    let out = render_with_files(&page(unapplied_vendor), &[]);
+    assert!(
+        out.warnings
+            .iter()
+            .any(|w| w.contains("a style rule in an SVG was not applied")),
+        "unevaluable vendor media query must still warn inline: {:?}",
+        out.warnings
+    );
+
+    let unapplied_prop = "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='40'>\
+        <defs><clipPath id='c'><rect width='20' height='20'/></clipPath></defs>\
+        <style>rect:not(.x) { clip-path: url(#c); }</style>\
+        <rect width='40' height='40' fill='#ff0000'/></svg>";
+    let out = render_with_files(&page(unapplied_prop), &[]);
+    assert!(
+        out.warnings
+            .iter()
+            .any(|w| w.contains("a style rule in an SVG was not applied")),
+        "non-carried property in skipped selector must still warn inline: {:?}",
+        out.warnings
+    );
+
+    // Animation and @font-face warnings for inline SVG stay unchanged.
+    let anim_font = "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='40'>\
+        <style>@keyframes k { from { opacity: 0 } to { opacity: 1 } } @font-face { font-family: F; src: url(data:font/ttf;base64,AA==); }</style>\
+        <rect width='40' height='40' fill='#ff0000'/></svg>";
+    let out = render_with_files(&page(anim_font), &[]);
+    assert!(
+        out.warnings
+            .iter()
+            .any(|w| w.contains("animation in an SVG")),
+        "animation warning must remain inline: {:?}",
+        out.warnings
+    );
+    assert!(
+        out.warnings.iter().any(|w| w.contains("@font-face")),
+        "@font-face warning must remain inline: {:?}",
+        out.warnings
+    );
+}
