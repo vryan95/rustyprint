@@ -27,6 +27,7 @@ const SIMPLE_WOFF2: &[u8] =
     include_bytes!("../../../tests/fixtures/css-at-rules/assets/simple.woff2");
 const NARROW_TTF: &[u8] = include_bytes!("../../../tests/fixtures/css-at-rules/assets/narrow.ttf");
 const VAR_TTF: &[u8] = include_bytes!("../../../tests/fixtures/css-at-rules/assets/var.ttf");
+const NOTO_SANS_ARABIC_TTF: &[u8] = include_bytes!("../../../fonts/NotoSansArabic.ttf");
 
 /// A box drawn after the SVG, proving the rest of the page still renders.
 const MARK: &str = "<div style='width:10px;height:10px;background:#123456'></div>";
@@ -2308,6 +2309,325 @@ fn variable_font_with_unordered_fvar_axes_is_ignored_with_warning_and_fallback()
             assert!(
                 !fonts.iter().any(|f| f.contains("TestVar")),
                 "{label} ({how}): unordered-axis font must not be embedded: {fonts:?}"
+            );
+        }
+    }
+}
+
+/// Builds a copy of `NOTO_SANS_ARABIC_TTF` with:
+/// 1. `.notdef` (glyph 0) `endPtsOfContours[0]` set to `5000`, which passes plain subsetting
+///    (and variation subsetting at the default location) but fails whenever `subsetter` takes
+///    its non-default variation outline path;
+/// 2. every axis's `avar` segment map sending endpoints `-1.0` and `+1.0` to `0.0` while
+///    keeping intermediate mappings non-zero, so any endpoint-only trial misses the defect.
+fn noto_arabic_endpoint_zero_avar_corrupt_notdef() -> Vec<u8> {
+    let mut ttf = NOTO_SANS_ARABIC_TTF.to_vec();
+    let (_, glyf_off) = find_sfnt_table(&ttf, b"glyf");
+    ttf[glyf_off + 10..glyf_off + 12].copy_from_slice(&5000u16.to_be_bytes());
+
+    let (_, avar_off) = find_sfnt_table(&ttf, b"avar");
+    let axis_count = u16::from_be_bytes([ttf[avar_off + 6], ttf[avar_off + 7]]) as usize;
+    let mut pos = avar_off + 8;
+    for _ in 0..axis_count {
+        let count = u16::from_be_bytes([ttf[pos], ttf[pos + 1]]) as usize;
+        pos += 2;
+        for _ in 0..count {
+            let from = i16::from_be_bytes([ttf[pos], ttf[pos + 1]]);
+            if from == -16384 || from == 16384 {
+                ttf[pos + 2..pos + 4].copy_from_slice(&0i16.to_be_bytes());
+            }
+            pos += 4;
+        }
+    }
+    ttf
+}
+
+#[test]
+fn variable_font_with_endpoint_zero_avar_draws_at_default_and_falls_back_at_intermediate_weight() {
+    let bad_uri = format!(
+        "data:font/ttf;base64,{}",
+        base64(&noto_arabic_endpoint_zero_avar_corrupt_notdef())
+    );
+
+    // (a) At the default weight (400), the plain/default subsetting path accepts the font:
+    //     it draws in NotoSansArabic with zero warnings across file, data:, and inline forms.
+    let default_doc = format!(
+        "<svg xmlns='http://www.w3.org/2000/svg' width='80' height='40' viewBox='0 0 80 40'>\
+         {SAFE}\
+         <style>@font-face {{ font-family: 'Adv'; src: url('{bad_uri}'); }}</style>\
+         <text x='10' y='28' font-family='Adv' font-weight='400' font-size='18'>1</text>\
+         </svg>"
+    );
+    for (how, _, out) in three_ways(&default_doc) {
+        assert!(
+            out.warnings.is_empty(),
+            "endpoint-zero avar default weight ({how}) warnings: {:?}",
+            out.warnings
+        );
+        let fonts = embedded_fonts(&out.pdf);
+        assert!(
+            fonts.iter().any(|f| f.contains("NotoSansArabic-Regular")),
+            "endpoint-zero avar default weight ({how}) should embed NotoSansArabic-Regular: {fonts:?}"
+        );
+        let drawn = colors(&out.pdf);
+        assert!(near(&drawn, SAFE_COLOR), "default ({how}): safe rect");
+        assert!(near(&drawn, MARK_COLOR), "default ({how}): page marker");
+    }
+
+    // (b) At an intermediate weight (600), the real instance takes the variation outline path
+    //     and fails subsetting: text falls back, one FontFaceIgnored warning names the image,
+    //     and the rest of the document renders cleanly.
+    let mid_doc = format!(
+        "<svg xmlns='http://www.w3.org/2000/svg' width='80' height='40' viewBox='0 0 80 40'>\
+         {SAFE}\
+         <style>@font-face {{ font-family: 'Adv'; src: url('{bad_uri}'); }}</style>\
+         <text x='10' y='28' font-family='Adv' font-weight='600' font-size='18'>1</text>\
+         </svg>"
+    );
+    for (how, name, out) in three_ways(&mid_doc) {
+        let ff: Vec<&String> = out
+            .warnings
+            .iter()
+            .filter(|w| w.contains("`@font-face` rule in an SVG was ignored"))
+            .collect();
+        assert_eq!(
+            ff.len(),
+            1,
+            "endpoint-zero avar w=600 ({how}): expected 1 FontFaceIgnored warning in {:?}",
+            out.warnings
+        );
+        assert!(
+            ff[0].contains(&name),
+            "endpoint-zero avar w=600 ({how}): {:?} does not name {name}",
+            ff[0]
+        );
+        let fonts = embedded_fonts(&out.pdf);
+        assert!(
+            !fonts.iter().any(|f| f.contains("NotoSansArabic")),
+            "endpoint-zero avar w=600 ({how}): failing instance must not be embedded: {fonts:?}"
+        );
+        assert!(
+            fonts.iter().any(|f| f.contains("NotoSerif")),
+            "endpoint-zero avar w=600 ({how}): expected bundled NotoSerif fallback: {fonts:?}"
+        );
+        let drawn = colors(&out.pdf);
+        assert!(near(&drawn, SAFE_COLOR), "w=600 ({how}): safe rect");
+        assert!(near(&drawn, MARK_COLOR), "w=600 ({how}): page marker");
+    }
+
+    // (c) Outlined text, pixel fallback, and nested `<image>` SVG all go through the same
+    //     guarded selection at the failing intermediate weight (600).
+    let outlined_doc = format!(
+        "<svg xmlns='http://www.w3.org/2000/svg' width='80' height='40' viewBox='0 0 80 40'>\
+         {SAFE}\
+         <style>@font-face {{ font-family: 'Adv'; src: url('{bad_uri}'); }}</style>\
+         <text x='10' y='28' font-family='Adv' font-weight='600' font-size='18' stroke='#000'>1</text>\
+         </svg>"
+    );
+    let outlined_fallback = format!(
+        "<svg xmlns='http://www.w3.org/2000/svg' width='80' height='40' viewBox='0 0 80 40'>\
+         {SAFE}\
+         <text x='10' y='28' font-family='Adv' font-weight='600' font-size='18' stroke='#000'>1</text>\
+         </svg>"
+    );
+    let out_outlined = render(&outlined_doc, &RenderOptions::default()).expect("outlined renders");
+    let out_outlined_fb =
+        render(&outlined_fallback, &RenderOptions::default()).expect("outlined fallback renders");
+    assert_eq!(
+        out_outlined
+            .warnings
+            .iter()
+            .filter(|w| w.contains("`@font-face` rule in an SVG was ignored"))
+            .count(),
+        1,
+        "outlined w=600 warnings: {:?}",
+        out_outlined.warnings
+    );
+    assert_eq!(
+        vector_streams(&out_outlined.pdf),
+        vector_streams(&out_outlined_fb.pdf),
+        "outlined w=600 must draw fallback outlines"
+    );
+
+    let pixel_doc = format!(
+        "<svg xmlns='http://www.w3.org/2000/svg' width='80' height='40' viewBox='0 0 80 40'>\
+         <defs><linearGradient id='g'><stop offset='0' stop-color='#000'/><stop offset='1' stop-color='#333'/></linearGradient></defs>\
+         {SAFE}\
+         <style>@font-face {{ font-family: 'Adv'; src: url('{bad_uri}'); }}</style>\
+         <text x='10' y='28' font-family='Adv' font-weight='600' font-size='18' fill='url(#g)'>1</text>\
+         </svg>"
+    );
+    let pixel_fallback = format!(
+        "<svg xmlns='http://www.w3.org/2000/svg' width='80' height='40' viewBox='0 0 80 40'>\
+         <defs><linearGradient id='g'><stop offset='0' stop-color='#000'/><stop offset='1' stop-color='#333'/></linearGradient></defs>\
+         {SAFE}\
+         <text x='10' y='28' font-family='Adv' font-weight='600' font-size='18' fill='url(#g)'>1</text>\
+         </svg>"
+    );
+    let out_pixel = render(&pixel_doc, &RenderOptions::default()).expect("pixel renders");
+    let out_pixel_fb =
+        render(&pixel_fallback, &RenderOptions::default()).expect("pixel fallback renders");
+    assert_eq!(
+        out_pixel
+            .warnings
+            .iter()
+            .filter(|w| w.contains("`@font-face` rule in an SVG was ignored"))
+            .count(),
+        1,
+        "pixel fallback w=600 warnings: {:?}",
+        out_pixel.warnings
+    );
+    assert_eq!(
+        image_streams(&out_pixel.pdf),
+        image_streams(&out_pixel_fb.pdf),
+        "pixel fallback w=600 must draw fallback pixels"
+    );
+
+    let nested_uri = format!("data:image/svg+xml;base64,{}", base64(mid_doc.as_bytes()));
+    let outer_doc = format!(
+        "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='50' viewBox='0 0 100 50'>\
+         <image href='{nested_uri}' width='80' height='40'/>\
+         </svg>"
+    );
+    let out_nested = render(&outer_doc, &RenderOptions::default()).expect("nested renders");
+    assert_eq!(
+        out_nested
+            .warnings
+            .iter()
+            .filter(|w| w.contains("`@font-face` rule in an SVG was ignored"))
+            .count(),
+        1,
+        "nested w=600 warnings: {:?}",
+        out_nested.warnings
+    );
+    let nested_fonts = embedded_fonts(&out_nested.pdf);
+    assert!(
+        !nested_fonts.iter().any(|f| f.contains("NotoSansArabic")),
+        "nested w=600 must not embed failing instance: {nested_fonts:?}"
+    );
+    assert!(
+        nested_fonts.iter().any(|f| f.contains("NotoSerif")),
+        "nested w=600 must fall back to NotoSerif: {nested_fonts:?}"
+    );
+}
+
+#[test]
+fn variable_font_supports_multiple_instances_and_weights_across_embed_forms() {
+    let valid_uri = format!("data:font/ttf;base64,{}", base64(VAR_TTF));
+
+    // (a) Two instances of one valid variable font in one SVG (different weights):
+    //     both drawn in that font with two distinct embedded subset instances.
+    let two_weights_svg = format!(
+        "<svg xmlns='http://www.w3.org/2000/svg' width='120' height='60' viewBox='0 0 120 60'>\
+         <style>@font-face {{ font-family: 'VarDual'; src: url('{valid_uri}'); }}</style>\
+         <text x='10' y='24' font-family='VarDual' font-weight='200' font-size='18'>A</text>\
+         <text x='10' y='50' font-family='VarDual' font-weight='800' font-size='18'>A</text>\
+         </svg>"
+    );
+    let same_weight_svg = format!(
+        "<svg xmlns='http://www.w3.org/2000/svg' width='120' height='60' viewBox='0 0 120 60'>\
+         <style>@font-face {{ font-family: 'VarDual'; src: url('{valid_uri}'); }}</style>\
+         <text x='10' y='24' font-family='VarDual' font-weight='200' font-size='18'>A</text>\
+         <text x='10' y='50' font-family='VarDual' font-weight='200' font-size='18'>A</text>\
+         </svg>"
+    );
+    for ((how, _, dual), (_, _, same)) in three_ways(&two_weights_svg)
+        .into_iter()
+        .zip(three_ways(&same_weight_svg))
+    {
+        assert!(
+            dual.warnings.is_empty(),
+            "dual ({how}): {:?}",
+            dual.warnings
+        );
+        let var_fonts: Vec<String> = embedded_fonts(&dual.pdf)
+            .into_iter()
+            .filter(|f| f.contains("TestVar-Regular"))
+            .collect();
+        assert_eq!(
+            var_fonts.len(),
+            2,
+            "dual ({how}) should embed two distinct TestVar-Regular instances: {var_fonts:?}"
+        );
+        assert_ne!(
+            dual.pdf, same.pdf,
+            "dual ({how}) weights 200+800 must differ from 200+200"
+        );
+    }
+
+    // (b) One valid variable font used at three weights (100, 500, 900) across file, data:,
+    //     and inline forms: zero warnings, TestVar-Regular embedded, and distinct PDFs per weight.
+    let mut by_form: [Vec<Vec<u8>>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+    for weight in [100u16, 500, 900] {
+        let svg = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='80' height='40' viewBox='0 0 80 40'>\
+             <style>@font-face {{ font-family: 'VarTri'; src: url('{valid_uri}'); }}</style>\
+             <text x='10' y='28' font-family='VarTri' font-weight='{weight}' font-size='18'>A</text>\
+             </svg>"
+        );
+        for (i, (how, _, out)) in three_ways(&svg).into_iter().enumerate() {
+            assert!(
+                out.warnings.is_empty(),
+                "weight {weight} ({how}): {:?}",
+                out.warnings
+            );
+            let fonts = embedded_fonts(&out.pdf);
+            assert!(
+                fonts.iter().any(|f| f.contains("TestVar-Regular")),
+                "weight {weight} ({how}) should embed TestVar-Regular: {fonts:?}"
+            );
+            by_form[i].push(out.pdf);
+        }
+    }
+    for (form, pdfs) in ["file", "data", "inline"].into_iter().zip(&by_form) {
+        assert_ne!(pdfs[0], pdfs[1], "{form}: weight 100 and 500 must differ");
+        assert_ne!(pdfs[1], pdfs[2], "{form}: weight 500 and 900 must differ");
+        assert_ne!(pdfs[0], pdfs[2], "{form}: weight 100 and 900 must differ");
+    }
+
+    // (c) Round 2's two altered variable fonts still fall back with one warning at non-default weights.
+    let r2_cases: [(&str, Vec<u8>, u16); 2] = [
+        ("corrupt-notdef-w700", var_ttf_corrupt_notdef_contour(), 700),
+        (
+            "unordered-fvar-w500",
+            var_ttf_with_axis0_bounds(900, 500, 100),
+            500,
+        ),
+    ];
+    for (label, bytes, weight) in r2_cases {
+        let uri = format!("data:font/ttf;base64,{}", base64(&bytes));
+        let doc = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='80' height='40' viewBox='0 0 80 40'>\
+             {SAFE}\
+             <style>@font-face {{ font-family: 'R2Bad'; src: url('{uri}'); }}</style>\
+             <text x='15' y='25' font-family='R2Bad' font-weight='{weight}' font-size='18'>A</text>\
+             </svg>"
+        );
+        for (how, name, out) in three_ways(&doc) {
+            let ff: Vec<&String> = out
+                .warnings
+                .iter()
+                .filter(|w| w.contains("`@font-face` rule in an SVG was ignored"))
+                .collect();
+            assert_eq!(
+                ff.len(),
+                1,
+                "{label} ({how}): expected 1 FontFaceIgnored warning in {:?}",
+                out.warnings
+            );
+            assert!(
+                ff[0].contains(&name),
+                "{label} ({how}): {:?} does not name {name}",
+                ff[0]
+            );
+            let fonts = embedded_fonts(&out.pdf);
+            assert!(
+                !fonts.iter().any(|f| f.contains("TestVar")),
+                "{label} ({how}) must not embed TestVar: {fonts:?}"
+            );
+            assert!(
+                fonts.iter().any(|f| f.contains("Noto")),
+                "{label} ({how}) must fall back to Noto: {fonts:?}"
             );
         }
     }
