@@ -746,7 +746,7 @@ const SELECTOR_MATCH_STEP_CAP: usize = 256;
 
 /// Mirrors `usvg`'s `style_texts` (`src/parser/svgtree/parse.rs`): collects the child text
 /// content of every `<style>` element with no `type`, empty `type`, or `text/css`.
-fn style_texts(xml: &roxmltree::Document) -> Vec<String> {
+pub(super) fn style_texts(xml: &roxmltree::Document) -> Vec<String> {
     xml.descendants()
         .filter(|n| n.has_tag_name("style"))
         .filter(|n| {
@@ -763,7 +763,7 @@ fn style_texts(xml: &roxmltree::Document) -> Vec<String> {
 }
 
 /// Mirrors `usvg`'s `resolve_css` (`src/parser/svgtree/parse.rs`).
-fn resolve_css<'a>(texts: &'a [String]) -> simplecss::StyleSheet<'a> {
+pub(super) fn resolve_css<'a>(texts: &'a [String]) -> simplecss::StyleSheet<'a> {
     let mut sheet = simplecss::StyleSheet::new();
     for text in texts {
         sheet.parse_more(text);
@@ -845,13 +845,13 @@ impl simplecss::Element for BudgetedXmlNode<'_, '_, '_> {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum MatchResult {
+pub(super) enum MatchResult {
     Matched,
     NotMatched,
     Exhausted,
 }
 
-fn selector_matches(
+pub(super) fn selector_matches(
     node: roxmltree::Node<'_, '_>,
     selector: &simplecss::Selector<'_>,
 ) -> MatchResult {
@@ -900,7 +900,7 @@ pub(super) fn href_id(value: &str) -> Option<&str> {
 /// The `id` a `url()` in `clip-path`, `mask` or a marker property names, as usvg reads it:
 /// `svgtypes::FuncIRI` on the value as written (`svgtree/mod.rs` `node_attribute` and the
 /// `FromValue` for `SvgNode`). `None` where it rejects the value.
-fn func_iri_id(value: &str) -> Option<&str> {
+pub(super) fn func_iri_id(value: &str) -> Option<&str> {
     svgtypes::FuncIRI::from_str(value).ok().map(|iri| iri.0)
 }
 
@@ -959,12 +959,12 @@ fn property_ids<'v>(property: &str, value: &'v str) -> Vec<&'v str> {
     }
 }
 
-const SVG_NS: &str = "http://www.w3.org/2000/svg";
+pub(super) const SVG_NS: &str = "http://www.w3.org/2000/svg";
 const XLINK_NS: &str = "http://www.w3.org/1999/xlink";
 const XML_NS: &str = "http://www.w3.org/XML/1998/namespace";
 
 /// Whether `usvg` reads attributes in namespace `ns` (`svgtree/parse.rs`).
-fn is_usvg_attr_ns(ns: Option<&str>) -> bool {
+pub(super) fn is_usvg_attr_ns(ns: Option<&str>) -> bool {
     matches!(ns, None | Some(SVG_NS) | Some(XLINK_NS) | Some(XML_NS))
 }
 

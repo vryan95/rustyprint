@@ -265,6 +265,127 @@ pub(crate) enum SvgWarning {
     EventHandlerIgnored { attribute: String },
     /// A `<foreignObject>` element inside an SVG was not drawn.
     ForeignObjectIgnored,
+    /// The SVG holds SMIL animation elements, or CSS animations, transitions or `@keyframes`.
+    /// They were ignored, and the file's own values drawn, as static SVG renderers do.
+    AnimationIgnored,
+    /// An element that is not drawn as the file stands (`display: none`,
+    /// `visibility: hidden` or `opacity: 0`) is the target of an animation of that same
+    /// property, so the drawing is likely incomplete without it.
+    HiddenUnlessAnimated,
+    /// An element in the SVG namespace that is not one the SVG library draws, and what it
+    /// holds, was left out.
+    UnknownElement,
+    /// An SVG font (`<font>`, `<glyph>`, `<font-face>` and related elements) was ignored.
+    SvgFontIgnored,
+    /// An `@font-face` rule in the SVG's style sheets was ignored.
+    FontFaceIgnored,
+    /// A same-document reference names no element of the kind it needs, or is written so
+    /// that the SVG library cannot read it, and what it applies to was not drawn as written.
+    BrokenReference,
+    /// A value the engine's CSS reads, such as a colour or a length in a unit, could not be
+    /// read by the SVG library, and what it applies to was not drawn as written.
+    UnreadableValue,
+    /// A filter primitive takes `BackgroundImage`, `BackgroundAlpha`, `FillPaint` or
+    /// `StrokePaint`, which the SVG library replaces with the element itself.
+    FilterInputNotDrawn,
+    /// An image the SVG holds is in a format the SVG library does not draw, such as BMP.
+    ImageFormatNotDrawn,
+}
+
+/// Which SVG a warning is about, as it is named in the warning.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Source<'a> {
+    /// An SVG file at a URL, a `data:` URI among them.
+    File(&'a str),
+    /// An `<svg>` element of the document.
+    Element,
+}
+
+impl SvgWarning {
+    /// Whether it is about the use of a limit, which is reported whether or not the SVG is
+    /// painted, since the work it limits was done; any other is about what the SVG holds,
+    /// and is reported once it is painted.
+    pub(crate) fn is_limit(&self) -> bool {
+        match self {
+            Self::TooManyShapes
+            | Self::PixelsUsedUp { .. }
+            | Self::PathSegmentsUsedUp { .. }
+            | Self::GlyphsUsedUp { .. }
+            | Self::ImageOverLimit { .. } => true,
+            Self::VectorOnlyFallback { .. }
+            | Self::CoordinateLeftOut
+            | Self::InvalidImage { .. }
+            | Self::NestedSvgNotDrawn { .. }
+            | Self::ExternalDtdNotRead { .. }
+            | Self::ExternalReference { .. }
+            | Self::CyclicReference { .. }
+            | Self::ScriptIgnored
+            | Self::EventHandlerIgnored { .. }
+            | Self::ForeignObjectIgnored
+            | Self::AnimationIgnored
+            | Self::HiddenUnlessAnimated
+            | Self::UnknownElement
+            | Self::SvgFontIgnored
+            | Self::FontFaceIgnored
+            | Self::BrokenReference
+            | Self::UnreadableValue
+            | Self::FilterInputNotDrawn
+            | Self::ImageFormatNotDrawn => false,
+        }
+    }
+
+    /// Whether its text names the SVG it is about: each class of feature that is left out
+    /// does, and those that were warned of before this naming keep their text.
+    fn names_image(&self) -> bool {
+        match self {
+            Self::AnimationIgnored
+            | Self::HiddenUnlessAnimated
+            | Self::UnknownElement
+            | Self::SvgFontIgnored
+            | Self::FontFaceIgnored
+            | Self::BrokenReference
+            | Self::UnreadableValue
+            | Self::FilterInputNotDrawn
+            | Self::ImageFormatNotDrawn => true,
+            Self::TooManyShapes
+            | Self::PixelsUsedUp { .. }
+            | Self::PathSegmentsUsedUp { .. }
+            | Self::GlyphsUsedUp { .. }
+            | Self::ImageOverLimit { .. }
+            | Self::VectorOnlyFallback { .. }
+            | Self::CoordinateLeftOut
+            | Self::InvalidImage { .. }
+            | Self::NestedSvgNotDrawn { .. }
+            | Self::ExternalDtdNotRead { .. }
+            | Self::ExternalReference { .. }
+            | Self::CyclicReference { .. }
+            | Self::ScriptIgnored
+            | Self::EventHandlerIgnored { .. }
+            | Self::ForeignObjectIgnored => false,
+        }
+    }
+
+    /// The warning as reported for the SVG `source`: its text, followed, for a class of
+    /// feature left out, by the image it is in. A `data:` URI is named by its media type and
+    /// encoding, not its content.
+    pub(crate) fn text_in(&self, source: Source<'_>) -> String {
+        if !self.names_image() {
+            return self.to_string();
+        }
+        match source {
+            Source::File(url) => {
+                let url = match url.get(..5) {
+                    Some(scheme) if scheme.eq_ignore_ascii_case("data:") => {
+                        let head = url.split(',').next().unwrap_or(url);
+                        format!("{head},…")
+                    }
+                    Some(_) | None => url.to_owned(),
+                };
+                format!("{self} (in the SVG image `{url}`)")
+            }
+            Source::Element => format!("{self} (in an `<svg>` element)"),
+        }
+    }
 }
 
 impl fmt::Display for SvgWarning {
@@ -337,6 +458,41 @@ impl fmt::Display for SvgWarning {
             Self::ForeignObjectIgnored => {
                 f.write_str("a `<foreignObject>` element in an SVG was not drawn")
             }
+            Self::AnimationIgnored => f.write_str(
+                "animation in an SVG was ignored: it is drawn as it stands before any animation \
+                 runs",
+            ),
+            Self::HiddenUnlessAnimated => f.write_str(
+                "part of an SVG is hidden unless animated, and was not drawn: the image is \
+                 likely incomplete",
+            ),
+            Self::UnknownElement => f.write_str(
+                "an SVG element this engine does not draw was left out, with what it holds",
+            ),
+            Self::SvgFontIgnored => f.write_str(
+                "an SVG font (`<font>`, `<glyph>` or `<font-face>`) in an SVG was ignored",
+            ),
+            Self::FontFaceIgnored => f.write_str(
+                "an `@font-face` rule in an SVG was ignored: its text is drawn in the engine's \
+                 own fonts",
+            ),
+            Self::BrokenReference => f.write_str(
+                "a reference in an SVG leads nowhere, or cannot be read, so what it applies to \
+                 was not drawn as written",
+            ),
+            Self::UnreadableValue => f.write_str(
+                "a value in an SVG could not be read, so what it applies to was not drawn as \
+                 written",
+            ),
+            Self::FilterInputNotDrawn => f.write_str(
+                "a filter in an SVG takes an input that is not drawn (`BackgroundImage`, \
+                 `BackgroundAlpha`, `FillPaint` or `StrokePaint`); the element itself was used \
+                 instead",
+            ),
+            Self::ImageFormatNotDrawn => f.write_str(
+                "an image in an SVG is in a format that is not drawn in SVG images (only PNG, \
+                 JPEG, GIF and WebP are), and was left out",
+            ),
         }
     }
 }

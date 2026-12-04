@@ -12,13 +12,14 @@ mod error;
 mod fonts;
 mod guard;
 mod limits;
+mod loss;
 mod refs;
 mod segments;
 mod sniff;
 mod style;
 mod tags;
 
-pub(crate) use error::{SvgError, SvgWarning};
+pub(crate) use error::{Source, SvgError, SvgWarning};
 pub(crate) use fonts::{Fonts, font_style};
 pub(crate) use guard::Checked;
 pub(crate) use limits::{FallbackCharge, MAX_SHAPES, PixelBudget, SvgBudget, SvgLimit, SvgUsage};
@@ -370,7 +371,10 @@ fn held_svg(
         return Ok(None);
     };
     let tree = match tree {
-        Ok(tree) => tree,
+        Ok((tree, left_out)) => {
+            left_out.into_iter().for_each(warn);
+            tree
+        }
         Err(error) => {
             nest.used = used;
             nest.reached = reached;
@@ -442,7 +446,13 @@ fn held_raster(
         }
     }
     match crate::images::check_decodes(&bytes, max_pixels) {
-        Ok(format) => crate::images::held_image_kind(format, bytes),
+        Ok(format) => {
+            let kind = crate::images::held_image_kind(format, bytes);
+            if kind.is_none() {
+                warn(SvgWarning::ImageFormatNotDrawn);
+            }
+            kind
+        }
         Err(reason) => {
             warn(SvgWarning::InvalidImage { reason });
             None
@@ -526,6 +536,8 @@ pub(crate) fn parse_document_within(
         None => None,
     };
     let effective_xml = clean_xml.as_ref().unwrap_or(&xml);
+    // What the SVG library will leave out of it, found on the XML it is handed.
+    let left_out = loss::scan(effective_xml);
     // One that would be read into more shapes than a document may draw is not read at
     // all, since reading is what takes the time and the memory: `<use>` can repeat a
     // large path ten thousand times. It keeps its size, and is blank. Honour any caller
@@ -557,6 +569,12 @@ pub(crate) fn parse_document_within(
         .unwrap_or_default();
     if too_many {
         warnings.push(SvgWarning::TooManyShapes);
+    } else {
+        for warning in left_out {
+            if !warnings.contains(&warning) {
+                warnings.push(warning);
+            }
+        }
     }
     Ok(Parsed {
         tree,
@@ -567,13 +585,14 @@ pub(crate) fn parse_document_within(
     })
 }
 
-/// Converts `xml` (or its sanitized replacement `stripped`, when present) with `usvg`.
+/// Converts `xml` (or its sanitized replacement `stripped`, when present) with `usvg`, with
+/// what the conversion leaves out of it ([`loss::scan`]).
 fn convert_xml(
     xml: &usvg::roxmltree::Document,
     stripped: Option<&str>,
     limits: &SvgLimits,
     options: &usvg::Options,
-) -> Result<usvg::Tree, SvgError> {
+) -> Result<(usvg::Tree, Vec<SvgWarning>), SvgError> {
     match stripped {
         Some(clean) => {
             let parse_opts = usvg::roxmltree::ParsingOptions {
@@ -582,9 +601,13 @@ fn convert_xml(
                 entity_resolver: None,
             };
             let clean_xml = usvg::roxmltree::Document::parse_with_options(clean, parse_opts)?;
-            Ok(usvg::Tree::from_xmltree(&clean_xml, options)?)
+            let left_out = loss::scan(&clean_xml);
+            Ok((usvg::Tree::from_xmltree(&clean_xml, options)?, left_out))
         }
-        None => Ok(usvg::Tree::from_xmltree(xml, options)?),
+        None => {
+            let left_out = loss::scan(xml);
+            Ok((usvg::Tree::from_xmltree(xml, options)?, left_out))
+        }
     }
 }
 

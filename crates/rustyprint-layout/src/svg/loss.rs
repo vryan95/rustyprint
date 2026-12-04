@@ -1,0 +1,823 @@
+//! What the SVG library leaves out of an SVG it converts, found on the XML it is handed so
+//! that each class of it is warned of once (requirement B1).
+//!
+//! The SVG library drops what it does not draw without saying so: elements it does not know,
+//! with what they hold; references it cannot follow; values it cannot read. Each check here
+//! follows what the library itself does, using the parsers it uses (`svgtypes`, `simplecss`)
+//! and the same style cascade, and the engine's CSS parser only to tell a value that the
+//! library rejects but a browser reads from one that no renderer reads. Nothing is warned of
+//! where SVG's own rules say not to draw it (`display: none`, a definition never used, a
+//! branch of `<switch>` not taken), nor for what the engine draws to pixels instead.
+
+use std::collections::{HashMap, HashSet};
+use std::str::FromStr;
+
+use resvg::usvg::roxmltree::{self, Node, NodeId};
+use rustyprint_css::svg_urls::{CssText, SvgValueKind, css_reads, features, scan_value};
+
+use super::error::SvgWarning;
+use super::refs::{self, MatchResult};
+
+/// The elements the SVG library reads (its `EId`, `svgtree/names.rs`). Any other in the SVG
+/// namespace is left out with what it holds.
+const KNOWN: &[&str] = &[
+    "a",
+    "circle",
+    "clipPath",
+    "defs",
+    "ellipse",
+    "feBlend",
+    "feColorMatrix",
+    "feComponentTransfer",
+    "feComposite",
+    "feConvolveMatrix",
+    "feDiffuseLighting",
+    "feDisplacementMap",
+    "feDistantLight",
+    "feDropShadow",
+    "feFlood",
+    "feFuncA",
+    "feFuncB",
+    "feFuncG",
+    "feFuncR",
+    "feGaussianBlur",
+    "feImage",
+    "feMerge",
+    "feMergeNode",
+    "feMorphology",
+    "feOffset",
+    "fePointLight",
+    "feSpecularLighting",
+    "feSpotLight",
+    "feTile",
+    "feTurbulence",
+    "filter",
+    "g",
+    "image",
+    "line",
+    "linearGradient",
+    "marker",
+    "mask",
+    "path",
+    "pattern",
+    "polygon",
+    "polyline",
+    "radialGradient",
+    "rect",
+    "stop",
+    "style",
+    "svg",
+    "switch",
+    "symbol",
+    "text",
+    "textPath",
+    "tref",
+    "tspan",
+    "use",
+];
+
+/// SVG elements that no renderer draws: descriptions, metadata, views, cursors and colour
+/// profiles, and those warned of before conversion (`<script>`, `<foreignObject>`).
+const NOT_DRAWN: &[&str] = &[
+    "title",
+    "desc",
+    "metadata",
+    "view",
+    "cursor",
+    "color-profile",
+    "script",
+    "foreignObject",
+];
+
+/// SMIL animation elements, and `<mpath>`, which only an animation uses.
+const ANIMATION: &[&str] = &[
+    "animate",
+    "set",
+    "animateTransform",
+    "animateMotion",
+    "animateColor",
+    "discard",
+    "mpath",
+];
+
+/// The elements of SVG fonts.
+const SVG_FONTS: &[&str] = &[
+    "font",
+    "glyph",
+    "missing-glyph",
+    "hkern",
+    "vkern",
+    "font-face",
+    "font-face-src",
+    "font-face-uri",
+    "font-face-format",
+    "font-face-name",
+    "altGlyph",
+    "altGlyphDef",
+    "altGlyphItem",
+    "glyphRef",
+];
+
+/// Elements drawn only where something refers to them.
+const TEMPLATES: &[&str] = &[
+    "defs",
+    "clipPath",
+    "mask",
+    "pattern",
+    "marker",
+    "filter",
+    "linearGradient",
+    "radialGradient",
+    "symbol",
+];
+
+const SHAPES: &[&str] = &[
+    "rect", "circle", "ellipse", "line", "polyline", "polygon", "path",
+];
+
+/// The elements whose text is drawn, which take a fill and a stroke as shapes do.
+const TEXT_CONTENT: &[&str] = &["text", "tspan", "textPath", "tref"];
+
+/// The elements a clip path, mask or filter applies to.
+const GRAPHICS: &[&str] = &[
+    "a", "g", "svg", "use", "image", "switch", "text", "rect", "circle", "ellipse", "line",
+    "polyline", "polygon", "path",
+];
+
+/// Filter inputs the SVG library replaces with `SourceGraphic` (`filter.rs`, `parse_in`).
+const INPUTS_NOT_DRAWN: &[&str] = &[
+    "BackgroundImage",
+    "BackgroundAlpha",
+    "FillPaint",
+    "StrokePaint",
+];
+
+/// The properties read here, from presentation attributes, style sheets and `style`
+/// attributes, as the SVG library reads them.
+const PROPERTIES: &[&str] = &[
+    "fill",
+    "stroke",
+    "clip-path",
+    "mask",
+    "filter",
+    "marker-start",
+    "marker-mid",
+    "marker-end",
+    "display",
+    "visibility",
+    "opacity",
+    "stop-color",
+    "flood-color",
+    "lighting-color",
+    "x",
+    "y",
+    "width",
+    "height",
+    "rx",
+    "ry",
+    "cx",
+    "cy",
+    "r",
+    "x1",
+    "y1",
+    "x2",
+    "y2",
+];
+
+/// The geometry each shape and placed element reads as one length.
+fn geometry(tag: &str) -> &'static [&'static str] {
+    match tag {
+        "rect" => &["x", "y", "width", "height", "rx", "ry"],
+        "circle" => &["cx", "cy", "r"],
+        "ellipse" => &["cx", "cy", "rx", "ry"],
+        "line" => &["x1", "y1", "x2", "y2"],
+        "use" | "image" => &["x", "y", "width", "height"],
+        _ => &[],
+    }
+}
+
+/// What the SVG `xml` leaves out when the SVG library converts it, once for each class.
+pub(crate) fn scan(xml: &roxmltree::Document) -> Vec<SvgWarning> {
+    let texts = refs::style_texts(xml);
+    let sheet = refs::resolve_css(&texts);
+    let mut scan = Scan {
+        sheet,
+        links: HashMap::new(),
+        id_map: HashMap::new(),
+        values: HashMap::new(),
+        referenced: HashSet::new(),
+        warnings: Vec::new(),
+        steps: 0,
+    };
+    scan.style_sheets(&texts);
+    scan.index(xml);
+    scan.walk(xml);
+    scan.warnings
+}
+
+/// The values of [`PROPERTIES`] an element has of its own, with whether each is
+/// `!important`.
+type Values = Vec<(&'static str, String, bool)>;
+
+struct Scan<'s, 'a, 'input> {
+    sheet: simplecss::StyleSheet<'s>,
+    /// The element each `id` names for a paint, clip path, mask, filter or marker: the last
+    /// element the SVG library reads with it (`svgtree/parse.rs`, `doc.links`).
+    links: HashMap<&'a str, Node<'a, 'input>>,
+    /// The element each `id` names for `<use>` and `<tref>`: the first element with it, in
+    /// any namespace (`svgtree/parse.rs`, `id_map`).
+    id_map: HashMap<&'a str, Node<'a, 'input>>,
+    /// Each element's own values, or `None` where a style sheet's selector could not be
+    /// matched within its budget, so they are not known.
+    values: HashMap<NodeId, Option<Values>>,
+    /// Every `id` something refers to.
+    referenced: HashSet<String>,
+    warnings: Vec<SvgWarning>,
+    steps: usize,
+}
+
+impl<'s, 'a, 'input> Scan<'s, 'a, 'input> {
+    fn warn(&mut self, warning: SvgWarning) {
+        if !self.warnings.contains(&warning) {
+            self.warnings.push(warning);
+        }
+    }
+
+    fn step(&mut self) {
+        self.steps = self.steps.saturating_add(1);
+        if self.steps.is_multiple_of(4096) {
+            rustyprint_dom::budget::check_deadline();
+        }
+    }
+
+    /// Animations, transitions, `@keyframes` and `@font-face` in the style sheets the SVG
+    /// library reads.
+    fn style_sheets(&mut self, texts: &[String]) {
+        for text in texts {
+            let found = features(text, CssText::Sheet);
+            if found.at_rules.iter().any(|rule| is_keyframes(rule))
+                || found.properties.iter().any(|p| is_animation(p))
+            {
+                self.warn(SvgWarning::AnimationIgnored);
+            }
+            if found.at_rules.iter().any(|rule| rule == "font-face") {
+                self.warn(SvgWarning::FontFaceIgnored);
+            }
+        }
+    }
+
+    /// Finds what each `id` names, and every `id` something refers to.
+    fn index(&mut self, xml: &'a roxmltree::Document<'input>) {
+        for node in xml.descendants().filter(Node::is_element) {
+            self.step();
+            if let Some(id) = node.attribute("id") {
+                self.id_map.entry(id).or_insert(node);
+            }
+        }
+        self.index_links(xml.root_element());
+        for node in xml.descendants().filter(Node::is_element) {
+            self.step();
+            if let Some(href) = refs::usvg_attr(node, "href").and_then(|a| refs::href_id(a.value()))
+            {
+                self.referenced.insert(href.to_owned());
+            }
+            if let Some(Some(values)) = self.own(node).cloned() {
+                for (name, value, _) in &values {
+                    for id in reference_ids(name, value) {
+                        self.referenced.insert(id.to_owned());
+                    }
+                }
+            }
+        }
+    }
+
+    /// The elements the SVG library reads, by `id`, as it reads them: from `node` down, past
+    /// elements it does not know and the content of text it does not read.
+    fn index_links(&mut self, root: Node<'a, 'input>) {
+        let mut stack = vec![(root, false)];
+        while let Some((node, in_text)) = stack.pop() {
+            self.step();
+            if !node.is_element() || !in_svg(node) {
+                continue;
+            }
+            let tag = node.tag_name().name();
+            if !KNOWN.contains(&tag) || tag == "style" {
+                continue;
+            }
+            if in_text && !matches!(tag, "tspan" | "tref" | "textPath" | "a") {
+                continue;
+            }
+            if let Some(id) = refs::usvg_attr(node, "id").map(|a| a.value())
+                && !id.is_empty()
+            {
+                self.links.insert(id, node);
+            }
+            // A `<tref>`'s content is the text it names, not its own.
+            if tag == "tref" {
+                continue;
+            }
+            let in_text = in_text || tag == "text";
+            let children: Vec<_> = node.children().filter(Node::is_element).collect();
+            stack.extend(children.into_iter().rev().map(|child| (child, in_text)));
+        }
+    }
+
+    /// The values `node` has of its own, as the SVG library sets them: presentation
+    /// attributes, then the rules of the style sheets that match it in order of specificity,
+    /// then its `style` attribute, each replacing what came before unless that is
+    /// `!important` (`svgtree/parse.rs`, `parse_svg_element`).
+    fn own(&mut self, node: Node<'a, 'input>) -> Option<&Option<Values>> {
+        if !self.values.contains_key(&node.id()) {
+            let values = self.cascade(node);
+            self.values.insert(node.id(), values);
+        }
+        self.values.get(&node.id())
+    }
+
+    fn cascade(&mut self, node: Node<'a, 'input>) -> Option<Values> {
+        fn set(values: &mut Values, name: &str, value: &str, important: bool, replace: bool) {
+            let Some(property) = PROPERTIES.iter().find(|p| **p == name) else {
+                return;
+            };
+            match values.iter_mut().find(|(known, _, _)| known == property) {
+                Some(known) if replace && !known.2 => {
+                    *known = (property, value.to_owned(), important);
+                }
+                Some(_) => {}
+                None => values.push((property, value.to_owned(), important)),
+            }
+        }
+        let declare = |values: &mut Values, name: &str, value: &str, important: bool| {
+            if name == "marker" {
+                for marker in ["marker-start", "marker-mid", "marker-end"] {
+                    set(values, marker, value, important, true);
+                }
+            } else {
+                set(values, name, value, important, true);
+            }
+        };
+        let mut values = Values::new();
+        for attr in node.attributes() {
+            if refs::is_usvg_attr_ns(attr.namespace()) {
+                set(&mut values, attr.name(), attr.value(), false, false);
+            }
+        }
+        for rule in &self.sheet.rules {
+            self.steps = self.steps.saturating_add(1);
+            if self.steps.is_multiple_of(4096) {
+                rustyprint_dom::budget::check_deadline();
+            }
+            match refs::selector_matches(node, &rule.selector) {
+                MatchResult::Matched => {
+                    for declaration in &rule.declarations {
+                        declare(
+                            &mut values,
+                            declaration.name,
+                            declaration.value,
+                            declaration.important,
+                        );
+                    }
+                }
+                MatchResult::NotMatched => {}
+                MatchResult::Exhausted => return None,
+            }
+        }
+        if let Some(style) = node.attribute_node("style") {
+            for declaration in simplecss::DeclarationTokenizer::from(style.value()) {
+                declare(
+                    &mut values,
+                    declaration.name,
+                    declaration.value,
+                    declaration.important,
+                );
+            }
+        }
+        Some(values)
+    }
+
+    /// `node`'s own value of `property`. `Err` where it is not known.
+    fn value(&mut self, node: Node<'a, 'input>, property: &str) -> Result<Option<String>, ()> {
+        match self.own(node) {
+            Some(Some(values)) => Ok(values
+                .iter()
+                .find(|(name, _, _)| *name == property)
+                .map(|(_, value, _)| value.clone())),
+            Some(None) | None => Err(()),
+        }
+    }
+
+    /// The value of `property` that `node` has or inherits from the nearest element that sets
+    /// it, as the SVG library finds an inherited value. `Err` where it is not known, and
+    /// `Ok(None)` for `inherit`, which the SVG library resolves itself.
+    fn inherited(&mut self, node: Node<'a, 'input>, property: &str) -> Result<Option<String>, ()> {
+        for element in node.ancestors().filter(Node::is_element) {
+            if let Some(value) = self.value(element, property)? {
+                return Ok((value.trim() != "inherit").then_some(value));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Walks the SVG, warning of what is left out of what is drawn.
+    fn walk(&mut self, xml: &'a roxmltree::Document<'input>) {
+        let mut animations: Vec<Node<'a, 'input>> = Vec::new();
+        // Each element with whether it is drawn where it is, whether what it inherits is
+        // visible, and whether it is inside text.
+        let mut stack = vec![(xml.root_element(), true, true, false)];
+        while let Some((node, live, visible, in_text)) = stack.pop() {
+            self.step();
+            if !node.is_element() || !in_svg(node) {
+                continue;
+            }
+            let tag = node.tag_name().name();
+            // `visibility` inherits, and a descendant may set it back to `visible`.
+            let visible = match self.value(node, "visibility") {
+                Ok(Some(value)) => match value.trim() {
+                    "hidden" | "collapse" => false,
+                    "visible" => true,
+                    _ => visible,
+                },
+                Ok(None) => visible,
+                Err(()) => false,
+            };
+            if NOT_DRAWN.contains(&tag) {
+                continue;
+            }
+            if ANIMATION.contains(&tag) {
+                self.warn(SvgWarning::AnimationIgnored);
+                animations.push(node);
+                continue;
+            }
+            if SVG_FONTS.contains(&tag) {
+                self.warn(SvgWarning::SvgFontIgnored);
+                continue;
+            }
+            if !KNOWN.contains(&tag) {
+                if live && visible {
+                    self.warn(SvgWarning::UnknownElement);
+                }
+                continue;
+            }
+            if let Some(style) = node.attribute_node("style") {
+                let found = features(style.value(), CssText::Declarations);
+                if found.properties.iter().any(|p| is_animation(p)) {
+                    self.warn(SvgWarning::AnimationIgnored);
+                }
+            }
+            // Other SVG elements in text are not drawn, by SVG's rules.
+            if in_text && !matches!(tag, "tspan" | "tref" | "textPath" | "a") {
+                continue;
+            }
+            let referenced =
+                refs::usvg_attr(node, "id").is_some_and(|id| self.referenced.contains(id.value()));
+            // A definition is drawn where it is referred to, and anything referred to is
+            // drawn there.
+            let live = if TEMPLATES.contains(&tag) {
+                referenced
+            } else {
+                live || referenced
+            };
+            // What is not visible is not drawn, so nothing of it is lost; a group may still
+            // hold what is.
+            if live && visible {
+                self.check(node, tag);
+            }
+            // A `<tref>` draws the text it names, not its own content.
+            if tag == "tref" {
+                continue;
+            }
+            let shown = live
+                && self
+                    .value(node, "display")
+                    .is_ok_and(|display| display.as_deref().map(str::trim) != Some("none"));
+            let children: Vec<Node<'a, 'input>> =
+                node.children().filter(Node::is_element).collect();
+            let chosen = (tag == "switch")
+                .then(|| switch_branch(&children))
+                .flatten();
+            let in_text = in_text || tag == "text";
+            for child in children.into_iter().rev() {
+                let child_live = match tag {
+                    // What is inside `<defs>` is drawn only where it is referred to.
+                    "defs" => false,
+                    "switch" => shown && chosen.is_some_and(|branch| branch == child),
+                    _ => shown,
+                };
+                stack.push((child, child_live, visible, in_text));
+            }
+        }
+        self.hidden_unless_animated(&animations);
+    }
+
+    /// Warns where an animation is all that would show an element hidden as the file stands.
+    fn hidden_unless_animated(&mut self, animations: &[Node<'a, 'input>]) {
+        for animation in animations {
+            if !matches!(
+                animation.tag_name().name(),
+                "animate" | "set" | "animateColor"
+            ) {
+                continue;
+            }
+            let target = match refs::usvg_attr(*animation, "href") {
+                Some(href) => {
+                    refs::href_id(href.value()).and_then(|id| self.id_map.get(id).copied())
+                }
+                None => animation.parent_element(),
+            };
+            let (Some(target), Some(property)) = (target, animation.attribute("attributeName"))
+            else {
+                continue;
+            };
+            let property = property.trim();
+            if !matches!(property, "display" | "visibility" | "opacity") {
+                continue;
+            }
+            let Ok(Some(value)) = self.value(target, property) else {
+                continue;
+            };
+            let value = value.trim();
+            let hidden = match property {
+                "display" => value == "none",
+                "visibility" => matches!(value, "hidden" | "collapse"),
+                _ => svgtypes::Number::from_str(value).is_ok_and(|n| n.0 == 0.0),
+            };
+            if hidden {
+                self.warn(SvgWarning::HiddenUnlessAnimated);
+            }
+        }
+    }
+
+    /// Checks the references and values of `node`, a `tag` element that is drawn.
+    fn check(&mut self, node: Node<'a, 'input>, tag: &str) {
+        if SHAPES.contains(&tag) || TEXT_CONTENT.contains(&tag) {
+            for property in ["fill", "stroke"] {
+                if let Ok(Some(value)) = self.inherited(node, property) {
+                    self.check_paint(&value);
+                }
+            }
+        }
+        if matches!(tag, "path" | "line" | "polyline" | "polygon") {
+            for property in ["marker-start", "marker-mid", "marker-end"] {
+                if let Ok(Some(value)) = self.inherited(node, property) {
+                    self.check_link(&value, &["marker"], None);
+                }
+            }
+        }
+        if GRAPHICS.contains(&tag) {
+            if let Ok(Some(value)) = self.value(node, "clip-path") {
+                self.check_link(&value, &["clipPath"], Some(SvgValueKind::ClipPath));
+            }
+            if let Ok(Some(value)) = self.value(node, "mask") {
+                self.check_link(&value, &["mask"], None);
+            }
+            if let Ok(Some(value)) = self.value(node, "filter") {
+                self.check_filter(&value);
+            }
+        }
+        for property in geometry(tag) {
+            if let Ok(Some(value)) = self.value(node, property)
+                && svgtypes::Length::from_str(&value).is_err()
+                && css_reads(SvgValueKind::Length, &value)
+            {
+                self.warn(SvgWarning::UnreadableValue);
+            }
+        }
+        for property in ["stop-color", "flood-color", "lighting-color"] {
+            if let Ok(Some(value)) = self.value(node, property)
+                && svgtypes::Paint::from_str(&value).is_err()
+                && css_reads(SvgValueKind::Color, &value)
+            {
+                self.warn(SvgWarning::UnreadableValue);
+            }
+        }
+        if tag.starts_with("fe") {
+            for input in ["in", "in2"] {
+                if refs::usvg_attr(node, input)
+                    .is_some_and(|value| INPUTS_NOT_DRAWN.contains(&value.value()))
+                {
+                    self.warn(SvgWarning::FilterInputNotDrawn);
+                }
+            }
+        }
+        self.check_href(node, tag);
+    }
+
+    /// A `fill` or `stroke`: a `url()` must name a paint server, unless it gives a fallback,
+    /// and a value the SVG library cannot read is one CSS cannot read either.
+    fn check_paint(&mut self, value: &str) {
+        match svgtypes::Paint::from_str(value) {
+            Ok(svgtypes::Paint::FuncIRI(id, fallback)) => {
+                let server = self.links.get(id).is_some_and(|link| {
+                    matches!(
+                        link.tag_name().name(),
+                        "linearGradient" | "radialGradient" | "pattern"
+                    )
+                });
+                if !server && fallback.is_none() {
+                    self.warn(SvgWarning::BrokenReference);
+                }
+            }
+            Ok(
+                svgtypes::Paint::None
+                | svgtypes::Paint::Inherit
+                | svgtypes::Paint::CurrentColor
+                | svgtypes::Paint::Color(_)
+                | svgtypes::Paint::ContextFill
+                | svgtypes::Paint::ContextStroke,
+            ) => {}
+            Err(_) => self.unreadable(value, SvgValueKind::Paint),
+        }
+    }
+
+    /// A clip path, mask or marker: a `url()` that names an element of one of `tags`. Any
+    /// other value that CSS reads as `css` is not read.
+    fn check_link(&mut self, value: &str, tags: &[&str], css: Option<SvgValueKind>) {
+        if value.trim() == "none" {
+            return;
+        }
+        match refs::func_iri_id(value) {
+            Some(id) => {
+                let found = self
+                    .links
+                    .get(id)
+                    .is_some_and(|link| tags.contains(&link.tag_name().name()));
+                if !found {
+                    self.warn(SvgWarning::BrokenReference);
+                }
+            }
+            None if !scan_value(value).is_empty() => self.warn(SvgWarning::BrokenReference),
+            None => {
+                if let Some(kind) = css {
+                    self.unreadable(value, kind);
+                }
+            }
+        }
+    }
+
+    /// A `filter` list: the SVG library drops all of it at the first value it cannot read
+    /// (`filter.rs`, `convert`), and each `url()` must name a `<filter>`.
+    fn check_filter(&mut self, value: &str) {
+        if value.trim() == "none" {
+            return;
+        }
+        for filter in svgtypes::FilterValueListParser::from(value) {
+            match filter {
+                Ok(svgtypes::FilterValue::Url(id)) => {
+                    let found = self
+                        .links
+                        .get(id)
+                        .is_some_and(|link| link.tag_name().name() == "filter");
+                    if !found {
+                        self.warn(SvgWarning::BrokenReference);
+                    }
+                }
+                Ok(
+                    svgtypes::FilterValue::Blur(_)
+                    | svgtypes::FilterValue::DropShadow { .. }
+                    | svgtypes::FilterValue::Brightness(_)
+                    | svgtypes::FilterValue::Contrast(_)
+                    | svgtypes::FilterValue::Grayscale(_)
+                    | svgtypes::FilterValue::HueRotate(_)
+                    | svgtypes::FilterValue::Invert(_)
+                    | svgtypes::FilterValue::Opacity(_)
+                    | svgtypes::FilterValue::Saturate(_)
+                    | svgtypes::FilterValue::Sepia(_),
+                ) => {}
+                Err(_) => {
+                    if scan_value(value).is_empty() {
+                        self.warn(SvgWarning::UnreadableValue);
+                    } else {
+                        self.warn(SvgWarning::BrokenReference);
+                    }
+                    return;
+                }
+            }
+        }
+    }
+
+    /// A value the SVG library could not read: a reference if it holds a `url()`, and
+    /// otherwise a loss only where CSS reads it as `kind`.
+    fn unreadable(&mut self, value: &str, kind: SvgValueKind) {
+        if !scan_value(value).is_empty() {
+            self.warn(SvgWarning::BrokenReference);
+        } else if css_reads(kind, value) {
+            self.warn(SvgWarning::UnreadableValue);
+        }
+    }
+
+    /// The `href` of `<use>`, `<textPath>`, `<tref>`, `<feImage>` and the templates of
+    /// gradients, patterns and filters must name an element of the SVG, written so that the
+    /// SVG library reads it. One to a file or URL is warned of before conversion.
+    fn check_href(&mut self, node: Node<'a, 'input>, tag: &str) {
+        let wanted: Option<&[&str]> = match tag {
+            "use" | "tref" | "feImage" => Some(&[]),
+            "textPath" if refs::usvg_attr(node, "path").is_none() => Some(SHAPES),
+            "linearGradient" | "radialGradient" => Some(&["linearGradient", "radialGradient"]),
+            "pattern" => Some(&["pattern"]),
+            "filter" => Some(&["filter"]),
+            _ => None,
+        };
+        let Some(wanted) = wanted else {
+            return;
+        };
+        let link = match tag {
+            // `resolve_tref_text`: the XLink `href` first.
+            "tref" => node
+                .attributes()
+                .find(|a| a.name() == "href" && a.namespace() == Some(XLINK_NS))
+                .or_else(|| refs::usvg_attr(node, "href")),
+            _ => refs::usvg_attr(node, "href"),
+        };
+        let Some(link) = link else {
+            // An `href` in a namespace the SVG library does not read it from, as `svg:href`,
+            // where nothing else gives the element its content.
+            let unread = node.attributes().any(|a| a.name() == "href");
+            if unread && matches!(tag, "use" | "tref" | "textPath" | "feImage") {
+                self.warn(SvgWarning::BrokenReference);
+            }
+            return;
+        };
+        let written = link.value().trim();
+        if !written.starts_with('#') {
+            // A `data:` URI or an external reference, checked elsewhere.
+            return;
+        }
+        let target = refs::href_id(link.value()).and_then(|id| match tag {
+            "use" | "tref" => self.id_map.get(id).copied(),
+            _ => self.links.get(id).copied(),
+        });
+        let found = target
+            .is_some_and(|target| wanted.is_empty() || wanted.contains(&target.tag_name().name()));
+        if !found {
+            self.warn(SvgWarning::BrokenReference);
+        }
+    }
+}
+
+const XLINK_NS: &str = "http://www.w3.org/1999/xlink";
+
+/// Whether `node` is in the SVG namespace, or none, where the SVG library reads elements.
+fn in_svg(node: Node) -> bool {
+    matches!(node.tag_name().namespace(), None | Some(refs::SVG_NS))
+}
+
+/// The child of a `<switch>` it draws: the first element the SVG library reads that has no
+/// test attribute. One with a test the library might pass is not taken as drawn, so nothing
+/// in it is warned of.
+fn switch_branch<'a, 'input>(children: &[Node<'a, 'input>]) -> Option<Node<'a, 'input>> {
+    let tested = |node: &Node| {
+        ["requiredExtensions", "requiredFeatures", "systemLanguage"]
+            .iter()
+            .any(|name| node.has_attribute(*name))
+    };
+    let first = children
+        .iter()
+        .find(|node| in_svg(**node) && KNOWN.contains(&node.tag_name().name()))?;
+    (!tested(first)).then_some(*first)
+}
+
+/// Every `id` the value of `property` refers to, as the SVG library reads it.
+fn reference_ids<'v>(property: &str, value: &'v str) -> Vec<&'v str> {
+    match property {
+        "fill" | "stroke" => match svgtypes::Paint::from_str(value) {
+            Ok(svgtypes::Paint::FuncIRI(id, _)) => vec![id],
+            Ok(
+                svgtypes::Paint::None
+                | svgtypes::Paint::Inherit
+                | svgtypes::Paint::CurrentColor
+                | svgtypes::Paint::Color(_)
+                | svgtypes::Paint::ContextFill
+                | svgtypes::Paint::ContextStroke,
+            )
+            | Err(_) => Vec::new(),
+        },
+        "filter" => svgtypes::FilterValueListParser::from(value)
+            .map_while(Result::ok)
+            .filter_map(|filter| match filter {
+                svgtypes::FilterValue::Url(id) => Some(id),
+                svgtypes::FilterValue::Blur(_)
+                | svgtypes::FilterValue::DropShadow { .. }
+                | svgtypes::FilterValue::Brightness(_)
+                | svgtypes::FilterValue::Contrast(_)
+                | svgtypes::FilterValue::Grayscale(_)
+                | svgtypes::FilterValue::HueRotate(_)
+                | svgtypes::FilterValue::Invert(_)
+                | svgtypes::FilterValue::Opacity(_)
+                | svgtypes::FilterValue::Saturate(_)
+                | svgtypes::FilterValue::Sepia(_) => None,
+            })
+            .collect(),
+        "clip-path" | "mask" | "marker-start" | "marker-mid" | "marker-end" => {
+            refs::func_iri_id(value).into_iter().collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn is_keyframes(rule: &str) -> bool {
+    matches!(rule, "keyframes" | "-webkit-keyframes" | "-moz-keyframes")
+}
+
+fn is_animation(property: &str) -> bool {
+    property.starts_with("animation") || property.starts_with("transition")
+}
