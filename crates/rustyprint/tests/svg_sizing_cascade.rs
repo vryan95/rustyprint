@@ -3471,6 +3471,150 @@ fn byte_identical_deferred_svg_urls_at_same_viewport_convert_once() {
     );
 }
 
+#[test]
+fn deferred_svg_file_bytes_are_charged_when_admitted_even_if_never_converted() {
+    let hidden = r##"<svg xmlns="http://www.w3.org/2000/svg"><rect width="100%" height="100%" fill="#ff0000"/></svg>"##;
+    let shown = r##"<svg xmlns="http://www.w3.org/2000/svg"><rect width="100%" height="100%" fill="#008000"/></svg>"##;
+    assert_eq!(hidden.len(), shown.len());
+    let files = |names: &[(&str, &str)]| {
+        let mut assets = Assets::default();
+        for (name, svg) in names {
+            assets
+                .files
+                .insert((*name).to_owned(), svg.as_bytes().to_vec());
+        }
+        assets
+    };
+    let html = |first: &str, second: &str, second_style: &str| {
+        format!(
+            "<!doctype html><style>@page{{size:520px 320px;margin:0}}html,body{{margin:0}}\
+             img{{display:block}}</style>\
+             <img src='{first}' style='width:40px;height:30px;visibility:hidden'>\
+             <img src='{second}' style='{second_style}'>\
+             <div style='background:blue;width:20px;height:10px'></div>"
+        )
+    };
+
+    // A hidden deferred file is admitted but never converted. Its bytes still count against
+    // the document's allowance, so a different file that no longer fits is refused with one
+    // warning naming the limit, its box stays blank and the content after it is drawn.
+    let mut opts = RenderOptions {
+        assets: files(&[("hidden.svg", hidden), ("shown.svg", shown)]),
+        ..RenderOptions::default()
+    };
+    opts.limits.max_svg_bytes = hidden.len();
+    let out = render(
+        &html("hidden.svg", "shown.svg", "width:40px;height:30px"),
+        &opts,
+    )
+    .expect("render succeeds");
+    let byte_warnings: Vec<_> = out
+        .warnings
+        .iter()
+        .filter(|w| w.contains("max_svg_bytes"))
+        .collect();
+    assert_eq!(
+        byte_warnings.len(),
+        1,
+        "one max_svg_bytes warning expected: {:?}",
+        out.warnings
+    );
+    assert!(
+        byte_warnings[0].contains("shown.svg"),
+        "the warning must name the refused file: {:?}",
+        out.warnings
+    );
+    let geometry = page_geometry(&out.pdf, 1);
+    assert!(
+        geometry.union_fill(GREEN).is_none(),
+        "the refused file must not be drawn"
+    );
+    assert!(
+        geometry.union_fill(RED).is_none(),
+        "the hidden file must not be drawn"
+    );
+    let blue = geometry
+        .union_fill(BLUE)
+        .expect("the marker after the refused image is drawn");
+    assert_bbox_near(
+        blue,
+        BBox::from_xywh(0.0, 60.0, 20.0, 10.0),
+        "marker after refused deferred file",
+    );
+
+    // The same bytes under another URL are the same source, charged once: drawn, no warning.
+    let opts = RenderOptions {
+        assets: files(&[("hidden.svg", hidden), ("alias.svg", hidden)]),
+        limits: opts.limits.clone(),
+        ..RenderOptions::default()
+    };
+    let out = render(
+        &html("hidden.svg", "alias.svg", "width:40px;height:30px"),
+        &opts,
+    )
+    .expect("render succeeds");
+    assert!(
+        out.warnings.is_empty(),
+        "identical bytes at another URL must not warn: {:?}",
+        out.warnings
+    );
+    let red = page_geometry(&out.pdf, 1)
+        .union_fill(RED)
+        .expect("the aliased URL is drawn");
+    assert_bbox_near(
+        red,
+        BBox::from_xywh(0.0, 30.0, 40.0, 30.0),
+        "aliased URL after hidden deferred file",
+    );
+
+    // One source drawn at two sizes: the bytes charged when it was admitted are those of its
+    // first conversion, and only the second size charges them again. An allowance of twice
+    // the file fits both sizes.
+    let mut opts = RenderOptions {
+        assets: files(&[("shown.svg", shown)]),
+        ..RenderOptions::default()
+    };
+    opts.limits.max_svg_bytes = 2 * shown.len();
+    let two_sizes = "<!doctype html><style>@page{size:520px 320px;margin:0}html,body{margin:0}\
+                     img{display:block}</style>\
+                     <img src='shown.svg' style='width:40px;height:30px'>\
+                     <img src='shown.svg' style='width:60px;height:30px'>";
+    let out = render(two_sizes, &opts).expect("render succeeds");
+    assert!(
+        out.warnings.is_empty(),
+        "two sizes within twice the file's bytes must not warn: {:?}",
+        out.warnings
+    );
+    let green = page_geometry(&out.pdf, 1)
+        .union_fill(GREEN)
+        .expect("both sizes are drawn");
+    assert_bbox_near(
+        green,
+        BBox::from_xywh(0.0, 0.0, 60.0, 60.0),
+        "one deferred file at two sizes",
+    );
+
+    // An allowance of exactly the file still fits its first size; the second size is
+    // refused, as before.
+    opts.limits.max_svg_bytes = shown.len();
+    let out = render(two_sizes, &opts).expect("render succeeds");
+    assert!(
+        out.warnings
+            .iter()
+            .any(|w| w.contains("shown.svg") && w.contains("max_svg_bytes")),
+        "the second size must be refused for max_svg_bytes: {:?}",
+        out.warnings
+    );
+    let green = page_geometry(&out.pdf, 1)
+        .union_fill(GREEN)
+        .expect("the first size is drawn");
+    assert_bbox_near(
+        green,
+        BBox::from_xywh(0.0, 0.0, 40.0, 30.0),
+        "one deferred file, second size refused",
+    );
+}
+
 /// Computes the CSS-pixel `[start_x, end_x]` of the first painted dash on a stroked horizontal
 /// path in `pdf`, from the active PDF `d` operator (`[dash, gap] phase`) and path coordinates.
 fn first_horizontal_dash_css_px(pdf: &[u8]) -> (f32, f32) {
