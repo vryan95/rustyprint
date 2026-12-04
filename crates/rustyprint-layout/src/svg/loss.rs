@@ -1114,25 +1114,38 @@ fn condition_passed(node: Node) -> bool {
     }
 }
 
+/// The resolution the SVG library converts absolute units at: its default `Options::dpi`,
+/// which the engine does not change, and CSS's.
+const DPI: f32 = 96.0;
+
 /// Whether two lengths are the same as SVG reads them: a number in user units is one in
-/// pixels.
+/// pixels, and an absolute unit is converted to pixels as the SVG library converts it
+/// (`units.rs`, `convert_length`), in its precision. Relative units are the same only as
+/// written.
 fn same_length(a: &str, b: &str) -> bool {
-    let px = |length: svgtypes::Length| match length.unit {
-        svgtypes::LengthUnit::None | svgtypes::LengthUnit::Px => {
-            svgtypes::Length::new(length.number, svgtypes::LengthUnit::Px)
+    let px = |length: svgtypes::Length| -> Result<f32, svgtypes::Length> {
+        let n = length.number as f32;
+        match length.unit {
+            svgtypes::LengthUnit::None | svgtypes::LengthUnit::Px => Ok(n),
+            svgtypes::LengthUnit::In => Ok(n * DPI),
+            svgtypes::LengthUnit::Cm => Ok(n * DPI / 2.54),
+            svgtypes::LengthUnit::Mm => Ok(n * DPI / 25.4),
+            svgtypes::LengthUnit::Pt => Ok(n * DPI / 72.0),
+            svgtypes::LengthUnit::Pc => Ok(n * DPI / 6.0),
+            svgtypes::LengthUnit::Em | svgtypes::LengthUnit::Ex | svgtypes::LengthUnit::Percent => {
+                Err(length)
+            }
         }
-        svgtypes::LengthUnit::Em
-        | svgtypes::LengthUnit::Ex
-        | svgtypes::LengthUnit::In
-        | svgtypes::LengthUnit::Cm
-        | svgtypes::LengthUnit::Mm
-        | svgtypes::LengthUnit::Pt
-        | svgtypes::LengthUnit::Pc
-        | svgtypes::LengthUnit::Percent => length,
     };
     match (svgtypes::Length::from_str(a), svgtypes::Length::from_str(b)) {
-        (Ok(a), Ok(b)) => px(a) == px(b),
-        (Ok(_) | Err(_), Ok(_) | Err(_)) => false,
+        (Ok(a), Ok(b)) => match (px(a), px(b)) {
+            // The same length written in two units may differ in the last bits of the
+            // library's single precision; no drawing shows that.
+            (Ok(a), Ok(b)) => (a - b).abs() <= f32::EPSILON * 16.0 * a.abs().max(b.abs()).max(1.0),
+            (Err(a), Err(b)) => a == b,
+            (Ok(_), Err(_)) | (Err(_), Ok(_)) => false,
+        },
+        (Ok(_), Err(_)) | (Err(_), Ok(_)) | (Err(_), Err(_)) => false,
     }
 }
 

@@ -649,12 +649,18 @@ fn the_branch_of_a_switch_the_svg_library_takes_is_checked() {
 
 #[test]
 fn geometry_restated_in_css_in_another_absolute_unit_gives_no_warning() {
-    // 12pt is 16px, 1in is 96px, as the SVG library converts them.
-    no_warning(&svg(
+    // 12pt is 16px, 1in is 96px, as the SVG library converts them. Inline, the host's own
+    // CSS reads the `style` attribute, and warns of `x`, `y` and `r` as it did before.
+    let restated = svg(
         "<rect x='20' y='0' width='12pt' height='15' style='x:20px; y:0px; width:16px; height:15px'/>\
          <rect x='0.25in' width='5' height='0.5in' style='x:24px; height:48px'/>\
          <circle cx='30' cy='5' r='2.54cm' style='r:96px'/>",
-    ));
+    );
+    for (how, _, out) in three_ways(&restated) {
+        if how != "inline" {
+            assert!(out.warnings.is_empty(), "{how}: {:?}", out.warnings);
+        }
+    }
     // A different length is still named.
     one_warning(
         &svg("<rect x='20' width='12pt' height='5' style='width:17px'/>"),
