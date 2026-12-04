@@ -1,0 +1,1387 @@
+//! Sizing, placement, CSS image sources, pagination, inline cascade, and degenerate-number
+//! tests for SVG images (requirements 5.5, S5, S6, S7, X8, fixtures A9 and A11).
+//!
+//! Run with `cargo test -p rustyprint --test svg_sizing_cascade`.
+
+use std::collections::HashMap;
+use std::io::Cursor;
+
+use lopdf::{Document, Object};
+use rustyprint::{Assets, RenderOptions, render};
+
+const PT_TO_PX: f32 = 4.0 / 3.0;
+const EPS: f32 = 0.5;
+
+/// Minimal page wrapper with zero margins and a fixed 600×800 CSS px page so coordinates
+/// map directly from `(0, 0)` at the top-left corner.
+fn page(body: &str) -> String {
+    format!(
+        "<!doctype html><html><head><style>\
+         @page {{ size: 600px 800px; margin: 0; }}\
+         html, body {{ margin: 0; padding: 0; }}\
+         img, svg {{ display: block; }}\
+         </style></head><body>{body}</body></html>"
+    )
+}
+
+fn page_inline_flow(body: &str) -> String {
+    format!(
+        "<!doctype html><html><head><style>\
+         @page {{ size: 600px 800px; margin: 0; }}\
+         html, body {{ margin: 0; padding: 0; }}\
+         </style></head><body>{body}</body></html>"
+    )
+}
+
+fn base64(bytes: &[u8]) -> String {
+    const DIGITS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let n =
+            chunk.iter().fold(0u32, |acc, &b| (acc << 8) | u32::from(b)) << (8 * (3 - chunk.len()));
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(DIGITS[((n >> (18 - 6 * i)) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+fn data_svg_uri(svg: &str) -> String {
+    format!("data:image/svg+xml;base64,{}", base64(svg.as_bytes()))
+}
+
+fn render_with_files(html: &str, files: &[(&str, Vec<u8>)]) -> rustyprint::Output {
+    let mut assets = Assets::default();
+    for (name, bytes) in files {
+        assets.files.insert((*name).to_owned(), bytes.clone());
+    }
+    let options = RenderOptions {
+        assets,
+        ..RenderOptions::default()
+    };
+    render(html, &options).expect("render succeeds")
+}
+
+fn solid_png(width: u32, height: u32, rgb: [u8; 3]) -> Vec<u8> {
+    let image = image::RgbImage::from_pixel(width, height, image::Rgb(rgb));
+    let mut out = Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgb8(image)
+        .write_to(&mut out, image::ImageFormat::Png)
+        .expect("encode png");
+    out.into_inner()
+}
+
+/// Axis-aligned bounding box in CSS pixels (origin top-left).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct BBox {
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+}
+
+impl BBox {
+    fn from_xywh(x: f32, y: f32, w: f32, h: f32) -> Self {
+        Self {
+            x0: x,
+            y0: y,
+            x1: x + w,
+            y1: y + h,
+        }
+    }
+
+    fn width(self) -> f32 {
+        self.x1 - self.x0
+    }
+
+    fn height(self) -> f32 {
+        self.y1 - self.y0
+    }
+
+    fn intersect(self, other: Self) -> Option<Self> {
+        let x0 = self.x0.max(other.x0);
+        let y0 = self.y0.max(other.y0);
+        let x1 = self.x1.min(other.x1);
+        let y1 = self.y1.min(other.y1);
+        (x1 > x0 + 1e-4 && y1 > y0 + 1e-4).then_some(Self { x0, y0, x1, y1 })
+    }
+
+    fn union(self, other: Self) -> Self {
+        Self {
+            x0: self.x0.min(other.x0),
+            y0: self.y0.min(other.y0),
+            x1: self.x1.max(other.x1),
+            y1: self.y1.max(other.y1),
+        }
+    }
+}
+
+fn assert_bbox_near(actual: BBox, expected: BBox, label: &str) {
+    assert!(
+        (actual.x0 - expected.x0).abs() <= EPS
+            && (actual.y0 - expected.y0).abs() <= EPS
+            && (actual.x1 - expected.x1).abs() <= EPS
+            && (actual.y1 - expected.y1).abs() <= EPS,
+        "{label}: expected {expected:?} (w={:.2}, h={:.2}), got {actual:?} (w={:.2}, h={:.2})",
+        expected.width(),
+        expected.height(),
+        actual.width(),
+        actual.height(),
+    );
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Painted {
+    color: [u8; 3],
+    bbox: BBox,
+}
+
+#[derive(Debug, Clone)]
+struct State {
+    ctm: [f32; 6],
+    fill: [u8; 3],
+    stroke: [u8; 3],
+    clip: Option<BBox>,
+}
+
+fn mul(a: [f32; 6], b: [f32; 6]) -> [f32; 6] {
+    [
+        a[0] * b[0] + a[2] * b[1],
+        a[1] * b[0] + a[3] * b[1],
+        a[0] * b[2] + a[2] * b[3],
+        a[1] * b[2] + a[3] * b[3],
+        a[0] * b[4] + a[2] * b[5] + a[4],
+        a[1] * b[4] + a[3] * b[5] + a[5],
+    ]
+}
+
+fn apply(m: [f32; 6], x: f32, y: f32) -> (f32, f32) {
+    (m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5])
+}
+
+fn num(obj: &Object) -> Option<f32> {
+    match obj {
+        Object::Real(n) => Some(*n),
+        Object::Integer(n) => Some(*n as f32),
+        _ => None,
+    }
+}
+
+fn to_css_bbox(pts: &[(f32, f32)], page_h_pt: f32) -> Option<BBox> {
+    if pts.is_empty() {
+        return None;
+    }
+    let (mut x0, mut y0, mut x1, mut y1) = (
+        f32::INFINITY,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NEG_INFINITY,
+    );
+    for &(px_pt, py_pt) in pts {
+        let x = px_pt * PT_TO_PX;
+        let y = (page_h_pt - py_pt) * PT_TO_PX;
+        x0 = x0.min(x);
+        y0 = y0.min(y);
+        x1 = x1.max(x);
+        y1 = y1.max(y);
+    }
+    Some(BBox { x0, y0, x1, y1 })
+}
+
+struct PageGeometry {
+    fills: Vec<Painted>,
+    strokes: Vec<Painted>,
+    images: Vec<BBox>,
+    image_objects: usize,
+}
+
+impl PageGeometry {
+    fn union_fill(&self, color: [u8; 3]) -> Option<BBox> {
+        self.fills
+            .iter()
+            .filter(|p| color_near(p.color, color))
+            .map(|p| p.bbox)
+            .reduce(BBox::union)
+    }
+
+    fn all_fills(&self, color: [u8; 3]) -> Vec<BBox> {
+        self.fills
+            .iter()
+            .filter(|p| color_near(p.color, color))
+            .map(|p| p.bbox)
+            .collect()
+    }
+
+    fn union_images(&self) -> Option<BBox> {
+        self.images.iter().copied().reduce(BBox::union)
+    }
+}
+
+fn color_near(a: [u8; 3], b: [u8; 3]) -> bool {
+    a.iter().zip(b).all(|(x, y)| x.abs_diff(y) <= 2)
+}
+
+/// Parses one page (1-indexed) of a PDF and extracts painted fills, strokes and image boxes
+/// in CSS pixels (origin top-left), honoring `q`/`Q`, `cm`, and rectangular clip intersections.
+fn page_geometry(pdf: &[u8], page_number: u32) -> PageGeometry {
+    let doc = Document::load_mem(pdf).expect("valid PDF");
+    let pages = doc.get_pages();
+    let &page_id = pages
+        .get(&page_number)
+        .unwrap_or_else(|| panic!("missing page {page_number} of {}", pages.len()));
+    let page_dict = doc.get_dictionary(page_id).expect("page dict");
+    let media_box = page_dict
+        .get(b"MediaBox")
+        .and_then(Object::as_array)
+        .expect("MediaBox");
+    let page_h_pt = num(&media_box[3]).expect("page height");
+
+    let mut xobjects: HashMap<Vec<u8>, lopdf::ObjectId> = HashMap::new();
+    if let Ok(resources) = page_dict
+        .get(b"Resources")
+        .and_then(|o| doc.dereference(o).map(|(_, v)| v))
+        .and_then(Object::as_dict)
+        && let Ok(xobj_dict) = resources
+            .get(b"XObject")
+            .and_then(|o| doc.dereference(o).map(|(_, v)| v))
+            .and_then(Object::as_dict)
+    {
+        for (k, v) in xobj_dict.iter() {
+            if let Ok(id) = v.as_reference() {
+                xobjects.insert(k.clone(), id);
+            }
+        }
+    }
+
+    let content = doc.get_page_content(page_id);
+    let ops = lopdf::content::Content::decode(&content)
+        .expect("decode page content")
+        .operations;
+
+    let mut out = PageGeometry {
+        fills: Vec::new(),
+        strokes: Vec::new(),
+        images: Vec::new(),
+        image_objects: 0,
+    };
+    let mut state = State {
+        ctm: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+        fill: [0, 0, 0],
+        stroke: [0, 0, 0],
+        clip: None,
+    };
+    let mut stack: Vec<State> = Vec::new();
+    let mut path_pts: Vec<(f32, f32)> = Vec::new();
+    let mut pending_clip = false;
+
+    for op in &ops {
+        let nums: Vec<f32> = op.operands.iter().filter_map(num).collect();
+        match op.operator.as_str() {
+            "q" => stack.push(state.clone()),
+            "Q" => {
+                if let Some(prev) = stack.pop() {
+                    state = prev;
+                }
+            }
+            "cm" if nums.len() == 6 => {
+                let m = [nums[0], nums[1], nums[2], nums[3], nums[4], nums[5]];
+                state.ctm = mul(state.ctm, m);
+            }
+            "rg" if nums.len() == 3 => {
+                state.fill = [
+                    (nums[0] * 255.0).round() as u8,
+                    (nums[1] * 255.0).round() as u8,
+                    (nums[2] * 255.0).round() as u8,
+                ];
+            }
+            "RG" if nums.len() == 3 => {
+                state.stroke = [
+                    (nums[0] * 255.0).round() as u8,
+                    (nums[1] * 255.0).round() as u8,
+                    (nums[2] * 255.0).round() as u8,
+                ];
+            }
+            "g" if nums.len() == 1 => {
+                let v = (nums[0] * 255.0).round() as u8;
+                state.fill = [v, v, v];
+            }
+            "G" if nums.len() == 1 => {
+                let v = (nums[0] * 255.0).round() as u8;
+                state.stroke = [v, v, v];
+            }
+            "re" if nums.len() == 4 => {
+                let (x, y, w, h) = (nums[0], nums[1], nums[2], nums[3]);
+                for (px, py) in [(x, y), (x + w, y), (x + w, y + h), (x, y + h)] {
+                    path_pts.push(apply(state.ctm, px, py));
+                }
+            }
+            "m" | "l" if nums.len() == 2 => {
+                path_pts.push(apply(state.ctm, nums[0], nums[1]));
+            }
+            "c" if nums.len() == 6 => {
+                for pair in [(nums[0], nums[1]), (nums[2], nums[3]), (nums[4], nums[5])] {
+                    path_pts.push(apply(state.ctm, pair.0, pair.1));
+                }
+            }
+            "v" | "y" if nums.len() == 4 => {
+                for pair in [(nums[0], nums[1]), (nums[2], nums[3])] {
+                    path_pts.push(apply(state.ctm, pair.0, pair.1));
+                }
+            }
+            "W" | "W*" => {
+                pending_clip = true;
+            }
+            "n" => {
+                if pending_clip {
+                    if let Some(cb) = to_css_bbox(&path_pts, page_h_pt) {
+                        state.clip = Some(match state.clip {
+                            Some(cur) => cur
+                                .intersect(cb)
+                                .unwrap_or(BBox::from_xywh(0.0, 0.0, 0.0, 0.0)),
+                            None => cb,
+                        });
+                    }
+                    pending_clip = false;
+                }
+                path_pts.clear();
+            }
+            "f" | "F" | "f*" => {
+                if let Some(raw) = to_css_bbox(&path_pts, page_h_pt) {
+                    let clipped = match state.clip {
+                        Some(c) => raw.intersect(c),
+                        None => Some(raw),
+                    };
+                    if let Some(bbox) = clipped {
+                        out.fills.push(Painted {
+                            color: state.fill,
+                            bbox,
+                        });
+                    }
+                }
+                if pending_clip {
+                    if let Some(cb) = to_css_bbox(&path_pts, page_h_pt) {
+                        state.clip = Some(match state.clip {
+                            Some(cur) => cur
+                                .intersect(cb)
+                                .unwrap_or(BBox::from_xywh(0.0, 0.0, 0.0, 0.0)),
+                            None => cb,
+                        });
+                    }
+                    pending_clip = false;
+                }
+                path_pts.clear();
+            }
+            "S" | "s" => {
+                if let Some(raw) = to_css_bbox(&path_pts, page_h_pt) {
+                    let clipped = match state.clip {
+                        Some(c) => raw.intersect(c),
+                        None => Some(raw),
+                    };
+                    if let Some(bbox) = clipped {
+                        out.strokes.push(Painted {
+                            color: state.stroke,
+                            bbox,
+                        });
+                    }
+                }
+                path_pts.clear();
+            }
+            "B" | "B*" | "b" | "b*" => {
+                if let Some(raw) = to_css_bbox(&path_pts, page_h_pt) {
+                    let clipped = match state.clip {
+                        Some(c) => raw.intersect(c),
+                        None => Some(raw),
+                    };
+                    if let Some(bbox) = clipped {
+                        out.fills.push(Painted {
+                            color: state.fill,
+                            bbox,
+                        });
+                        out.strokes.push(Painted {
+                            color: state.stroke,
+                            bbox,
+                        });
+                    }
+                }
+                path_pts.clear();
+            }
+            "Do" => {
+                if let Some(Ok(name)) = op.operands.first().map(Object::as_name)
+                    && let Some(&obj_id) = xobjects.get(name)
+                    && let Ok(Object::Stream(stream)) = doc.get_object(obj_id)
+                {
+                    let subtype = stream.dict.get(b"Subtype").and_then(Object::as_name).ok();
+                    if subtype == Some(b"Image") {
+                        out.image_objects += 1;
+                        let corners = [
+                            apply(state.ctm, 0.0, 0.0),
+                            apply(state.ctm, 1.0, 0.0),
+                            apply(state.ctm, 1.0, 1.0),
+                            apply(state.ctm, 0.0, 1.0),
+                        ];
+                        if let Some(raw) = to_css_bbox(&corners, page_h_pt) {
+                            let clipped = match state.clip {
+                                Some(c) => raw.intersect(c),
+                                None => Some(raw),
+                            };
+                            if let Some(bbox) = clipped {
+                                out.images.push(bbox);
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn page_count(pdf: &[u8]) -> usize {
+    let doc = Document::load_mem(pdf).expect("valid PDF");
+    doc.get_pages().len()
+}
+
+/// Renders an SVG in all three embedding modes: file in `<img>`, `data:` URI in `<img>`,
+/// and inline `<svg>`, wrapping each in the given HTML template (where `{}` is replaced).
+fn render_three_modes(
+    svg: &str,
+    wrap_img: &str,
+    wrap_inline: &str,
+) -> Vec<(&'static str, rustyprint::Output)> {
+    let file_html = page(&wrap_img.replace("{}", "test.svg"));
+    let data_html = page(&wrap_img.replace("{}", &data_svg_uri(svg)));
+    let inline_html = page(&wrap_inline.replace("{}", svg));
+    vec![
+        (
+            "file",
+            render_with_files(&file_html, &[("test.svg", svg.as_bytes().to_vec())]),
+        ),
+        ("data", render_with_files(&data_html, &[])),
+        ("inline", render_with_files(&inline_html, &[])),
+    ]
+}
+
+const RED: [u8; 3] = [255, 0, 0];
+const GREEN: [u8; 3] = [0, 128, 0];
+const BLUE: [u8; 3] = [0, 0, 255];
+const YELLOW: [u8; 3] = [255, 255, 0];
+
+// ---------------------------------------------------------------------------------------------
+// 1. Absolute units (5.5, S5)
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn units_produce_distinct_intrinsic_sizes_and_painted_boxes() {
+    // Each entry: (unit suffix, width value, height value, expected width px, expected height px).
+    // Chosen so every unit produces a distinct size in CSS px at 96 dpi.
+    let cases: &[(&str, &str, &str, f32, f32)] = &[
+        ("unitless", "40", "20", 40.0, 20.0),
+        ("px", "50px", "25px", 50.0, 25.0),
+        ("pt", "60pt", "30pt", 80.0, 40.0), // 60 * 96 / 72 = 80
+        ("pc", "6pc", "3pc", 96.0, 48.0),   // 6 * 16 = 96
+        ("mm", "25.4mm", "12.7mm", 96.0, 48.0), // 1in = 96px
+        ("cm", "3.81cm", "1.905cm", 144.0, 72.0), // 1.5in = 144px
+        ("in", "2in", "1in", 192.0, 96.0),  // 2 * 96 = 192px
+    ];
+
+    let mut distinct_widths = Vec::new();
+    for &(label, w, h, exp_w, exp_h) in cases {
+        let svg = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='{w}' height='{h}' viewBox='0 0 100 50'>\
+             <rect width='100' height='50' fill='#ff0000'/></svg>"
+        );
+        for (mode, out) in render_three_modes(&svg, "<img src='{}'>", "{}") {
+            assert!(
+                out.warnings.is_empty(),
+                "{label} ({mode}): {:?}",
+                out.warnings
+            );
+            let geom = page_geometry(&out.pdf, 1);
+            assert_eq!(geom.image_objects, 0, "{label} ({mode}) must stay vector");
+            let bbox = geom
+                .union_fill(RED)
+                .unwrap_or_else(|| panic!("{label} ({mode}): missing red fill"));
+            assert_bbox_near(
+                bbox,
+                BBox::from_xywh(0.0, 0.0, exp_w, exp_h),
+                &format!("{label} ({mode})"),
+            );
+            if mode == "file" {
+                distinct_widths.push((label, bbox.width()));
+            }
+        }
+    }
+    // Check that different physical units with the same numeric value (e.g. 40 unitless vs
+    // 60pt vs 3.81cm vs 2in) actually produce different boxes.
+    let same_num: &[(&str, &str, f32)] = &[
+        ("unitless", "10", 10.0),
+        ("pt", "10pt", 10.0 * 96.0 / 72.0),
+        ("pc", "10pc", 10.0 * 16.0),
+        ("mm", "10mm", 10.0 * 96.0 / 25.4),
+        ("cm", "10cm", 10.0 * 96.0 / 2.54),
+        ("in", "2in", 192.0),
+    ];
+    let mut prev_widths: Vec<f32> = Vec::new();
+    for &(label, dim, exp) in same_num {
+        let svg = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='{dim}' height='20px' viewBox='0 0 100 50' preserveAspectRatio='none'>\
+             <rect width='100' height='50' fill='#ff0000'/></svg>"
+        );
+        let out = render_with_files(
+            &page("<img src='u.svg'>"),
+            &[("u.svg", svg.as_bytes().to_vec())],
+        );
+        let bbox = page_geometry(&out.pdf, 1)
+            .union_fill(RED)
+            .expect("red fill");
+        assert!(
+            (bbox.width() - exp).abs() <= EPS,
+            "{label}: expected width {exp}, got {}",
+            bbox.width()
+        );
+        for &prev in &prev_widths {
+            assert!(
+                (bbox.width() - prev).abs() > 1.0,
+                "{label} width {} collided with previous {prev}",
+                bbox.width()
+            );
+        }
+        prev_widths.push(bbox.width());
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// 2. Sizing cases (fixture A9): size only, viewBox only, mismatched, neither, one-axis %,
+//    preserveAspectRatio families, overflow: visible vs clipped
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn a9_root_sizing_and_default_object_size() {
+    // (a) Size only, no viewBox.
+    let size_only = "<svg xmlns='http://www.w3.org/2000/svg' width='120' height='60'>\
+                     <rect x='10' y='5' width='100' height='50' fill='#ff0000'/></svg>";
+    for (mode, out) in render_three_modes(size_only, "<img src='{}'>", "{}") {
+        assert!(
+            out.warnings.is_empty(),
+            "size_only ({mode}): {:?}",
+            out.warnings
+        );
+        let bbox = page_geometry(&out.pdf, 1).union_fill(RED).expect("red");
+        assert_bbox_near(
+            bbox,
+            BBox::from_xywh(10.0, 5.0, 100.0, 50.0),
+            &format!("size_only ({mode})"),
+        );
+    }
+
+    // (b) viewBox only, no size: intrinsic ratio 4:1, fills 400px container -> 400×100.
+    let vb_only = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 200 50'>\
+                   <rect width='200' height='50' fill='#ff0000'/></svg>";
+    for (mode, out) in render_three_modes(
+        vb_only,
+        "<div style='width:400px'><img src='{}'></div>",
+        "<div style='width:400px'>{}</div>",
+    ) {
+        assert!(
+            out.warnings.is_empty(),
+            "vb_only ({mode}): {:?}",
+            out.warnings
+        );
+        let bbox = page_geometry(&out.pdf, 1).union_fill(RED).expect("red");
+        assert_bbox_near(
+            bbox,
+            BBox::from_xywh(0.0, 0.0, 400.0, 100.0),
+            &format!("vb_only ({mode})"),
+        );
+    }
+
+    // (c) Neither size nor viewBox: default object size is 300×150 CSS px (NOT the 40×30
+    // content bbox!), and the rect stays 40×30 at (10, 10). Follow with a marker div to prove
+    // the replaced box itself occupies 300×150 (marker starts at y = 150).
+    let neither = "<svg xmlns='http://www.w3.org/2000/svg'>\
+                   <rect x='10' y='10' width='40' height='30' fill='#ff0000'/></svg>";
+    let marker = "<div style='width:20px;height:20px;background:#0000ff'></div>";
+    for (mode, out) in render_three_modes(
+        neither,
+        &format!("<img src='{{}}'>{marker}"),
+        &format!("{{}}{marker}"),
+    ) {
+        assert!(
+            out.warnings.is_empty(),
+            "neither ({mode}): {:?}",
+            out.warnings
+        );
+        let geom = page_geometry(&out.pdf, 1);
+        let red = geom.union_fill(RED).expect("red");
+        let blue = geom.union_fill(BLUE).expect("blue marker");
+        assert_bbox_near(
+            red,
+            BBox::from_xywh(10.0, 10.0, 40.0, 30.0),
+            &format!("neither red ({mode})"),
+        );
+        assert_bbox_near(
+            blue,
+            BBox::from_xywh(0.0, 150.0, 20.0, 20.0),
+            &format!("neither box height 150 ({mode})"),
+        );
+    }
+    // Also prove default object width is 300 in inline flow (sibling starts at x = 300).
+    let inline_neither_html = page_inline_flow(
+        "<img src='n.svg' style='display:inline-block'><span style='display:inline-block;width:20px;height:20px;background:#0000ff'></span>",
+    );
+    let out = render_with_files(
+        &inline_neither_html,
+        &[("n.svg", neither.as_bytes().to_vec())],
+    );
+    let blue = page_geometry(&out.pdf, 1)
+        .union_fill(BLUE)
+        .expect("blue marker");
+    assert!(
+        (blue.x0 - 300.0).abs() <= EPS,
+        "neither default width should be 300, sibling at x={}",
+        blue.x0
+    );
+
+    // (d) Mismatched width/height vs viewBox: width=200, height=50, viewBox=0 0 100 100.
+    // At natural size (200×50) with default xMidYMid meet: 50×50 centered at x=75..125.
+    // In a 100×100 CSS box: viewBox maps directly to 100×100 (NO double-fitting to 25×25!).
+    let mismatched = "<svg xmlns='http://www.w3.org/2000/svg' width='200' height='50' viewBox='0 0 100 100'>\
+                      <rect width='100' height='100' fill='#ff0000'/></svg>";
+    for (mode, out) in render_three_modes(mismatched, "<img src='{}'>", "{}") {
+        assert!(
+            out.warnings.is_empty(),
+            "mismatched natural ({mode}): {:?}",
+            out.warnings
+        );
+        let red = page_geometry(&out.pdf, 1).union_fill(RED).expect("red");
+        assert_bbox_near(
+            red,
+            BBox::from_xywh(75.0, 0.0, 50.0, 50.0),
+            &format!("mismatched natural ({mode})"),
+        );
+    }
+    for (mode, out) in render_three_modes(
+        mismatched,
+        "<img src='{}' style='width:100px;height:100px'>",
+        "<style>.sq {{ width:100px; height:100px }}</style><div class='wrap'>{}</div>",
+    ) {
+        if mode == "inline" {
+            // Apply CSS width/height directly on inline <svg>.
+            let html = page(&format!(
+                "<style>svg {{ width: 100px; height: 100px; }}</style>{mismatched}"
+            ));
+            let out = render_with_files(&html, &[]);
+            assert!(
+                out.warnings.is_empty(),
+                "mismatched 100x100 (inline): {:?}",
+                out.warnings
+            );
+            let red = page_geometry(&out.pdf, 1).union_fill(RED).expect("red");
+            assert_bbox_near(
+                red,
+                BBox::from_xywh(0.0, 0.0, 100.0, 100.0),
+                "mismatched 100x100 (inline)",
+            );
+            continue;
+        }
+        assert!(
+            out.warnings.is_empty(),
+            "mismatched 100x100 ({mode}): {:?}",
+            out.warnings
+        );
+        let red = page_geometry(&out.pdf, 1).union_fill(RED).expect("red");
+        assert_bbox_near(
+            red,
+            BBox::from_xywh(0.0, 0.0, 100.0, 100.0),
+            &format!("mismatched 100x100 ({mode})"),
+        );
+    }
+
+    // (e) One axis given, other axis absent or %.
+    // width=100 + viewBox 0 0 200 100 -> 100×50.
+    let w_and_vb = "<svg xmlns='http://www.w3.org/2000/svg' width='100' viewBox='0 0 200 100'>\
+                    <rect width='200' height='100' fill='#ff0000'/></svg>";
+    for (mode, out) in render_three_modes(w_and_vb, "<img src='{}'>", "{}") {
+        assert!(
+            out.warnings.is_empty(),
+            "w_and_vb ({mode}): {:?}",
+            out.warnings
+        );
+        let red = page_geometry(&out.pdf, 1).union_fill(RED).expect("red");
+        assert_bbox_near(
+            red,
+            BBox::from_xywh(0.0, 0.0, 100.0, 50.0),
+            &format!("w_and_vb ({mode})"),
+        );
+    }
+
+    // width=100, height=100%, viewBox 0 0 200 100: % height is NOT an intrinsic length,
+    // so in <img> height comes from width + viewBox ratio -> 100×50!
+    let w_pct_h_vb = "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='100%' viewBox='0 0 200 100'>\
+                      <rect width='200' height='100' fill='#ff0000'/></svg>";
+    for (mode, out) in render_three_modes(w_pct_h_vb, "<img src='{}'>", "{}") {
+        assert!(
+            out.warnings.is_empty(),
+            "w_pct_h_vb ({mode}): {:?}",
+            out.warnings
+        );
+        let red = page_geometry(&out.pdf, 1).union_fill(RED).expect("red");
+        assert_bbox_near(
+            red,
+            BBox::from_xywh(0.0, 0.0, 100.0, 50.0),
+            &format!("w_pct_h_vb ({mode})"),
+        );
+    }
+
+    // width=50%, height=80, viewBox 0 0 200 100: in <img>, % width is not intrinsic -> 160×80.
+    let pct_w_h_vb = "<svg xmlns='http://www.w3.org/2000/svg' width='50%' height='80' viewBox='0 0 200 100'>\
+                      <rect width='200' height='100' fill='#ff0000'/></svg>";
+    for (mode, out) in render_three_modes(pct_w_h_vb, "<img src='{}'>", "{}") {
+        if mode == "inline" {
+            // Inline <svg width='50%' height='80'> resolves 50% against containing block (600px -> 300×80),
+            // and viewBox 2:1 fits centered as 160×80 at x=70..230!
+            let red = page_geometry(&out.pdf, 1).union_fill(RED).expect("red");
+            assert_bbox_near(
+                red,
+                BBox::from_xywh(70.0, 0.0, 160.0, 80.0),
+                "pct_w_h_vb (inline)",
+            );
+            continue;
+        }
+        assert!(
+            out.warnings.is_empty(),
+            "pct_w_h_vb ({mode}): {:?}",
+            out.warnings
+        );
+        let red = page_geometry(&out.pdf, 1).union_fill(RED).expect("red");
+        assert_bbox_near(
+            red,
+            BBox::from_xywh(0.0, 0.0, 160.0, 80.0),
+            &format!("pct_w_h_vb ({mode})"),
+        );
+    }
+
+    // width=100, height=50%, NO viewBox in <img> -> intrinsic width 100, default height 150.
+    let w_pct_h_novb = "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='50%'>\
+                        <rect width='40' height='40' fill='#ff0000'/></svg>";
+    let html = page(&format!("<img src='a.svg'>{marker}"));
+    let out = render_with_files(&html, &[("a.svg", w_pct_h_novb.as_bytes().to_vec())]);
+    let geom = page_geometry(&out.pdf, 1);
+    assert_bbox_near(
+        geom.union_fill(RED).expect("red"),
+        BBox::from_xywh(0.0, 0.0, 40.0, 40.0),
+        "w_pct_h_novb red",
+    );
+    assert_bbox_near(
+        geom.union_fill(BLUE).expect("blue"),
+        BBox::from_xywh(0.0, 150.0, 20.0, 20.0),
+        "w_pct_h_novb box height 150",
+    );
+}
+
+#[test]
+fn a9_preserve_aspect_ratio_every_alignment_meet_slice_and_none() {
+    // `none`: stretches 100×100 viewBox to 200×100.
+    let none_svg = "<svg xmlns='http://www.w3.org/2000/svg' width='200' height='100' \
+                    viewBox='0 0 100 100' preserveAspectRatio='none'>\
+                    <rect width='100' height='100' fill='#ff0000'/></svg>";
+    for (mode, out) in render_three_modes(none_svg, "<img src='{}'>", "{}") {
+        assert!(out.warnings.is_empty(), "none ({mode}): {:?}", out.warnings);
+        let red = page_geometry(&out.pdf, 1).union_fill(RED).expect("red");
+        assert_bbox_near(
+            red,
+            BBox::from_xywh(0.0, 0.0, 200.0, 100.0),
+            &format!("par none ({mode})"),
+        );
+    }
+
+    // All 9 alignments with `meet` in a 200×100 box (horizontal slack 100px) and in a
+    // 100×200 box (vertical slack 100px), testing both X and Y alignments.
+    let alignments = [("xMin", 0.0_f32), ("xMid", 0.5_f32), ("xMax", 1.0_f32)];
+    let y_alignments = [("YMin", 0.0_f32), ("YMid", 0.5_f32), ("YMax", 1.0_f32)];
+    for &(xname, xf) in &alignments {
+        for &(yname, yf) in &y_alignments {
+            let par = format!("{xname}{yname} meet");
+            // Wide viewport 200×100 -> 100×100 square shifted along x by xf * 100.
+            let wide = format!(
+                "<svg xmlns='http://www.w3.org/2000/svg' width='200' height='100' \
+                 viewBox='0 0 100 100' preserveAspectRatio='{par}'>\
+                 <rect width='100' height='100' fill='#ff0000'/></svg>"
+            );
+            for (mode, out) in render_three_modes(&wide, "<img src='{}'>", "{}") {
+                assert!(
+                    out.warnings.is_empty(),
+                    "{par} wide ({mode}): {:?}",
+                    out.warnings
+                );
+                let red = page_geometry(&out.pdf, 1).union_fill(RED).expect("red");
+                assert_bbox_near(
+                    red,
+                    BBox::from_xywh(xf * 100.0, 0.0, 100.0, 100.0),
+                    &format!("{par} wide ({mode})"),
+                );
+            }
+            // Tall viewport 100×200 -> 100×100 square shifted along y by yf * 100.
+            let tall = format!(
+                "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='200' \
+                 viewBox='0 0 100 100' preserveAspectRatio='{par}'>\
+                 <rect width='100' height='100' fill='#ff0000'/></svg>"
+            );
+            let out = render_with_files(
+                &page("<img src='t.svg'>"),
+                &[("t.svg", tall.as_bytes().to_vec())],
+            );
+            let red = page_geometry(&out.pdf, 1).union_fill(RED).expect("red");
+            assert_bbox_near(
+                red,
+                BBox::from_xywh(0.0, yf * 100.0, 100.0, 100.0),
+                &format!("{par} tall"),
+            );
+        }
+    }
+
+    // `slice`: 100×100 viewBox in a 200×100 viewport scales by 2.0 (to 200×200), clipped to
+    // 200×100. Place a 50×50 red marker at (25, 25) in viewBox coords (scaled to 100×100 at
+    // (50, 50) in the 200×200 viewBox space) so YMin / YMid / YMax slice shift its visible y:
+    // - YMin slice (y offset 0): marker is at y=50..150, clipped to y=50..100!
+    // - YMid slice (y offset -50): marker is at y=0..100, wholly visible!
+    // - YMax slice (y offset -100): marker is at y=-50..50, clipped to y=0..50!
+    for &(par, exp) in &[
+        ("xMinYMin slice", BBox::from_xywh(50.0, 50.0, 100.0, 50.0)),
+        ("xMidYMid slice", BBox::from_xywh(50.0, 0.0, 100.0, 100.0)),
+        ("xMaxYMax slice", BBox::from_xywh(50.0, 0.0, 100.0, 50.0)),
+    ] {
+        let svg = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='200' height='100' \
+             viewBox='0 0 100 100' preserveAspectRatio='{par}'>\
+             <rect x='25' y='25' width='50' height='50' fill='#ff0000'/></svg>"
+        );
+        for (mode, out) in render_three_modes(&svg, "<img src='{}'>", "{}") {
+            assert!(
+                out.warnings.is_empty(),
+                "{par} ({mode}): {:?}",
+                out.warnings
+            );
+            let red = page_geometry(&out.pdf, 1).union_fill(RED).expect("red");
+            assert_bbox_near(red, exp, &format!("{par} ({mode})"));
+        }
+    }
+}
+
+#[test]
+fn a9_overflow_visible_versus_clipped() {
+    // Inline <svg> defaults to clipped (overflow: hidden per SVG 2), and unclips when
+    // `overflow="visible"`, `style="overflow: visible"`, or CSS `svg { overflow: visible }`.
+    let inner = "<rect x='80' y='10' width='60' height='40' fill='#ff0000'/>";
+
+    // Default inline: clipped to 100×100 -> red visible at x=80..100.
+    let clipped_html = page(&format!("<svg width='100' height='100'>{inner}</svg>"));
+    let out = render_with_files(&clipped_html, &[]);
+    assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+    let red = page_geometry(&out.pdf, 1).union_fill(RED).expect("red");
+    assert_bbox_near(
+        red,
+        BBox::from_xywh(80.0, 10.0, 20.0, 40.0),
+        "inline default clipped",
+    );
+
+    // Inline with overflow="visible", style="overflow: visible", or CSS rule: NOT clipped -> x=80..140.
+    for (label, html) in [
+        (
+            "attr",
+            page(&format!(
+                "<svg width='100' height='100' overflow='visible'>{inner}</svg>"
+            )),
+        ),
+        (
+            "style",
+            page(&format!(
+                "<svg width='100' height='100' style='overflow:visible'>{inner}</svg>"
+            )),
+        ),
+        (
+            "css",
+            page(&format!(
+                "<style>svg {{ overflow: visible; }}</style><svg width='100' height='100'>{inner}</svg>"
+            )),
+        ),
+    ] {
+        let out = render_with_files(&html, &[]);
+        assert!(
+            out.warnings.is_empty(),
+            "inline overflow visible ({label}): {:?}",
+            out.warnings
+        );
+        let red = page_geometry(&out.pdf, 1).union_fill(RED).expect("red");
+        assert_bbox_near(
+            red,
+            BBox::from_xywh(80.0, 10.0, 60.0, 40.0),
+            &format!("inline overflow visible ({label})"),
+        );
+    }
+
+    // Nested <svg>: clipped by default, unclipped with overflow="visible" in all 3 modes.
+    let nested_clipped = "<svg xmlns='http://www.w3.org/2000/svg' width='200' height='100'>\
+        <svg x='10' y='10' width='50' height='50'>\
+            <rect x='30' y='0' width='60' height='40' fill='#ff0000'/>\
+        </svg></svg>";
+    let nested_visible = "<svg xmlns='http://www.w3.org/2000/svg' width='200' height='100'>\
+        <svg x='10' y='10' width='50' height='50' overflow='visible'>\
+            <rect x='30' y='0' width='60' height='40' fill='#ff0000'/>\
+        </svg></svg>";
+    for (mode, out) in render_three_modes(nested_clipped, "<img src='{}'>", "{}") {
+        let red = page_geometry(&out.pdf, 1).union_fill(RED).expect("red");
+        assert_bbox_near(
+            red,
+            BBox::from_xywh(40.0, 10.0, 20.0, 40.0),
+            &format!("nested clipped ({mode})"),
+        );
+    }
+    for (mode, out) in render_three_modes(nested_visible, "<img src='{}'>", "{}") {
+        let red = page_geometry(&out.pdf, 1).union_fill(RED).expect("red");
+        assert_bbox_near(
+            red,
+            BBox::from_xywh(40.0, 10.0, 60.0, 40.0),
+            &format!("nested visible ({mode})"),
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// 3. Raster parity: object-fit, object-position, min/max, aspect-ratio, HTML width/height
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn svg_matches_raster_box_across_object_fit_position_min_max_aspect_ratio_and_html_attrs() {
+    let png = solid_png(100, 50, RED);
+    // Intrinsic 100×50 SVG with preserveAspectRatio='none' matches a 100×50 raster even under
+    // object-fit: fill; also test default preserveAspectRatio on contain/cover/none/scale-down.
+    let svg_stretch = "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='50' \
+                       viewBox='0 0 100 50' preserveAspectRatio='none'>\
+                       <rect width='100' height='50' fill='#ff0000'/></svg>";
+    let svg_meet = "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='50' \
+                    viewBox='0 0 100 50'>\
+                    <rect width='100' height='50' fill='#ff0000'/></svg>";
+
+    let cases: &[(&str, &str, bool)] = &[
+        // (name, img attributes, also_test_meet)
+        (
+            "object-fit: fill",
+            "style='width:200px;height:200px;object-fit:fill'",
+            false,
+        ),
+        (
+            "object-fit: contain",
+            "style='width:200px;height:200px;object-fit:contain'",
+            true,
+        ),
+        (
+            "object-fit: cover",
+            "style='width:200px;height:200px;object-fit:cover'",
+            true,
+        ),
+        (
+            "object-fit: none",
+            "style='width:200px;height:200px;object-fit:none'",
+            true,
+        ),
+        (
+            "object-fit: scale-down (larger)",
+            "style='width:200px;height:200px;object-fit:scale-down'",
+            true,
+        ),
+        (
+            "object-fit: scale-down (smaller)",
+            "style='width:80px;height:80px;object-fit:scale-down'",
+            true,
+        ),
+        (
+            "object-position: 0% 0%",
+            "style='width:200px;height:200px;object-fit:none;object-position:0% 0%'",
+            true,
+        ),
+        (
+            "object-position: 100% 100%",
+            "style='width:200px;height:200px;object-fit:none;object-position:100% 100%'",
+            true,
+        ),
+        (
+            "object-position: 25% 75%",
+            "style='width:200px;height:200px;object-fit:contain;object-position:25% 75%'",
+            true,
+        ),
+        (
+            "object-position: 10px 15px",
+            "style='width:200px;height:200px;object-fit:none;object-position:10px 15px'",
+            true,
+        ),
+        ("min-width", "style='min-width:200px'", true),
+        ("max-width", "style='max-width:60px'", true),
+        ("min-height", "style='min-height:100px'", true),
+        ("max-height", "style='max-height:25px'", true),
+        (
+            "aspect-ratio",
+            "style='width:120px;aspect-ratio:1/1'",
+            false,
+        ),
+        ("html width attr", "width='200'", true),
+        ("html height attr", "height='100'", true),
+        ("html width+height attrs", "width='160' height='40'", false),
+    ];
+
+    for &(label, attrs, test_meet) in cases {
+        let png_out = render_with_files(
+            &page(&format!("<img src='r.png' {attrs}>")),
+            &[("r.png", png.clone())],
+        );
+        let raster_box = page_geometry(&png_out.pdf, 1)
+            .union_images()
+            .unwrap_or_else(|| panic!("{label}: missing raster image"));
+
+        let svg_out = render_with_files(
+            &page(&format!("<img src='s.svg' {attrs}>")),
+            &[("s.svg", svg_stretch.as_bytes().to_vec())],
+        );
+        assert!(
+            svg_out.warnings.is_empty(),
+            "{label} svg: {:?}",
+            svg_out.warnings
+        );
+        let svg_box = page_geometry(&svg_out.pdf, 1)
+            .union_fill(RED)
+            .unwrap_or_else(|| panic!("{label}: missing svg fill"));
+        assert_bbox_near(svg_box, raster_box, &format!("raster parity: {label}"));
+
+        if test_meet {
+            let meet_out = render_with_files(
+                &page(&format!("<img src='m.svg' {attrs}>")),
+                &[("m.svg", svg_meet.as_bytes().to_vec())],
+            );
+            assert!(
+                meet_out.warnings.is_empty(),
+                "{label} meet: {:?}",
+                meet_out.warnings
+            );
+            let meet_box = page_geometry(&meet_out.pdf, 1)
+                .union_fill(RED)
+                .unwrap_or_else(|| panic!("{label}: missing meet fill"));
+            assert_bbox_near(
+                meet_box,
+                raster_box,
+                &format!("raster parity (meet): {label}"),
+            );
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// 4. CSS image sources (S6): asymmetric drawings through all four properties
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn css_image_sources_size_and_place_asymmetric_svg() {
+    // Asymmetric 4-quadrant drawing (TL red, TR green, BL blue, BR yellow):
+    // any flip, wrong crop, or unintended aspect-ratio shrink moves quadrants out of place.
+    let quad_body = "<rect x='0' y='0' width='30' height='30' fill='#ff0000'/>\
+                     <rect x='30' y='0' width='30' height='30' fill='#008000'/>\
+                     <rect x='0' y='30' width='30' height='30' fill='#0000ff'/>\
+                     <rect x='30' y='30' width='30' height='30' fill='#ffff00'/>";
+    let sized_svg = format!(
+        "<svg xmlns='http://www.w3.org/2000/svg' width='60' height='60' viewBox='0 0 60 60'>{quad_body}</svg>"
+    );
+    let vb_only_svg = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 60 30'>\
+         <rect x='0' y='0' width='30' height='30' fill='#ff0000'/>\
+         <rect x='30' y='0' width='30' height='30' fill='#008000'/></svg>";
+    let neither_svg = "<svg xmlns='http://www.w3.org/2000/svg'>\
+                       <rect x='0' y='0' width='20' height='15' fill='#ff0000'/>\
+                       <rect x='20' y='0' width='20' height='15' fill='#008000'/></svg>";
+
+    // (a) background-image: sized, viewBox-only, and neither.
+    let bg_html = page(
+        "<div style='width:120px;height:120px;background-image:url(q.svg);background-repeat:no-repeat;background-position:20px 10px'></div>",
+    );
+    let out = render_with_files(&bg_html, &[("q.svg", sized_svg.as_bytes().to_vec())]);
+    assert!(out.warnings.is_empty(), "bg sized: {:?}", out.warnings);
+    let g = page_geometry(&out.pdf, 1);
+    assert_bbox_near(
+        g.union_fill(RED).expect("TL"),
+        BBox::from_xywh(20.0, 10.0, 30.0, 30.0),
+        "bg TL red",
+    );
+    assert_bbox_near(
+        g.union_fill(GREEN).expect("TR"),
+        BBox::from_xywh(50.0, 10.0, 30.0, 30.0),
+        "bg TR green",
+    );
+    assert_bbox_near(
+        g.union_fill(BLUE).expect("BL"),
+        BBox::from_xywh(20.0, 40.0, 30.0, 30.0),
+        "bg BL blue",
+    );
+    assert_bbox_near(
+        g.union_fill(YELLOW).expect("BR"),
+        BBox::from_xywh(50.0, 40.0, 30.0, 30.0),
+        "bg BR yellow",
+    );
+
+    // background-image with viewBox-only (2:1 ratio) in 120×100 box -> fits 120×60.
+    let bg_vb_html = page(
+        "<div style='width:120px;height:100px;background-image:url(vb.svg);background-repeat:no-repeat'></div>",
+    );
+    let out = render_with_files(&bg_vb_html, &[("vb.svg", vb_only_svg.as_bytes().to_vec())]);
+    assert!(out.warnings.is_empty(), "bg vb: {:?}", out.warnings);
+    let g = page_geometry(&out.pdf, 1);
+    assert_bbox_near(
+        g.union_fill(RED).expect("L"),
+        BBox::from_xywh(0.0, 0.0, 60.0, 60.0),
+        "bg vb L",
+    );
+    assert_bbox_near(
+        g.union_fill(GREEN).expect("R"),
+        BBox::from_xywh(60.0, 0.0, 60.0, 60.0),
+        "bg vb R",
+    );
+
+    // background-image with neither size nor viewBox in 100×60 box -> fills positioning area (100×60), 1:1 coords.
+    let bg_neither_html = page(
+        "<div style='width:100px;height:60px;background-image:url(n.svg);background-repeat:no-repeat'></div>",
+    );
+    let out = render_with_files(
+        &bg_neither_html,
+        &[("n.svg", neither_svg.as_bytes().to_vec())],
+    );
+    assert!(out.warnings.is_empty(), "bg neither: {:?}", out.warnings);
+    let g = page_geometry(&out.pdf, 1);
+    assert_bbox_near(
+        g.union_fill(RED).expect("L"),
+        BBox::from_xywh(0.0, 0.0, 20.0, 15.0),
+        "bg neither L",
+    );
+    assert_bbox_near(
+        g.union_fill(GREEN).expect("R"),
+        BBox::from_xywh(20.0, 0.0, 20.0, 15.0),
+        "bg neither R",
+    );
+
+    // (b) list-style-image: sized (20×20), viewBox-only (2:1 in 1em=20px -> 20×10), neither (1em=20px -> 20×20).
+    let list_sized = "<svg xmlns='http://www.w3.org/2000/svg' width='20' height='20' viewBox='0 0 20 20'>\
+                      <rect x='0' y='0' width='10' height='20' fill='#ff0000'/>\
+                      <rect x='10' y='0' width='10' height='20' fill='#008000'/></svg>";
+    let list_html = page_inline_flow(
+        "<ul style='margin:0;padding-left:40px;font-size:20px;list-style-image:url(m.svg)'><li>item</li></ul>",
+    );
+    let out = render_with_files(&list_html, &[("m.svg", list_sized.as_bytes().to_vec())]);
+    assert!(out.warnings.is_empty(), "list sized: {:?}", out.warnings);
+    let g = page_geometry(&out.pdf, 1);
+    let red = g.union_fill(RED).expect("list red");
+    let green = g.union_fill(GREEN).expect("list green");
+    assert!(
+        (red.width() - 10.0).abs() <= EPS && (red.height() - 20.0).abs() <= EPS,
+        "list red {red:?}"
+    );
+    assert!(
+        (green.x0 - red.x1).abs() <= EPS && (green.width() - 10.0).abs() <= EPS,
+        "list green {green:?}"
+    );
+
+    let out_vb = render_with_files(&list_html, &[("m.svg", vb_only_svg.as_bytes().to_vec())]);
+    assert!(out_vb.warnings.is_empty(), "list vb: {:?}", out_vb.warnings);
+    let g = page_geometry(&out_vb.pdf, 1);
+    let red = g.union_fill(RED).expect("list vb red");
+    let green = g.union_fill(GREEN).expect("list vb green");
+    // 2:1 viewBox-only inside 1em=20px square -> 20×10 (each half 10×10).
+    assert!(
+        (red.width() - 10.0).abs() <= EPS && (red.height() - 10.0).abs() <= EPS,
+        "list vb red {red:?}"
+    );
+    assert!(
+        (green.width() - 10.0).abs() <= EPS && (green.height() - 10.0).abs() <= EPS,
+        "list vb green {green:?}"
+    );
+
+    // (c) border-image-source: 9-slice SVG (60×60, slices 20px each).
+    // Corners = blue, top/bottom center = red, left/right center = green, middle = yellow.
+    let border_svg = "<svg xmlns='http://www.w3.org/2000/svg' width='60' height='60' viewBox='0 0 60 60'>\
+        <rect x='0' y='0' width='20' height='20' fill='#0000ff'/>\
+        <rect x='40' y='0' width='20' height='20' fill='#0000ff'/>\
+        <rect x='0' y='40' width='20' height='20' fill='#0000ff'/>\
+        <rect x='40' y='40' width='20' height='20' fill='#0000ff'/>\
+        <rect x='20' y='0' width='20' height='20' fill='#ff0000'/>\
+        <rect x='20' y='40' width='20' height='20' fill='#ff0000'/>\
+        <rect x='0' y='20' width='20' height='20' fill='#008000'/>\
+        <rect x='40' y='20' width='20' height='20' fill='#008000'/>\
+        <rect x='20' y='20' width='20' height='20' fill='#ffff00'/></svg>";
+
+    // Stretched border-image on a 200×100 border-box with 20px borders:
+    // Top red edge MUST stretch across the full 160px middle (x=20..180, y=0..20)!
+    let border_stretch_html = page(
+        "<div style='box-sizing:border-box;width:200px;height:100px;border:20px solid transparent;\
+         border-image-source:url(b.svg);border-image-slice:20;border-image-repeat:stretch'></div>",
+    );
+    let out = render_with_files(
+        &border_stretch_html,
+        &[("b.svg", border_svg.as_bytes().to_vec())],
+    );
+    assert!(
+        out.warnings.is_empty(),
+        "border stretch: {:?}",
+        out.warnings
+    );
+    let g = page_geometry(&out.pdf, 1);
+    let reds = g.all_fills(RED);
+    let top_red = reds
+        .iter()
+        .copied()
+        .filter(|b| b.y1 <= 21.0)
+        .reduce(BBox::union)
+        .expect("top red edge");
+    assert_bbox_near(
+        top_red,
+        BBox::from_xywh(20.0, 0.0, 160.0, 20.0),
+        "border-image stretched top edge",
+    );
+    let left_green = g
+        .all_fills(GREEN)
+        .into_iter()
+        .filter(|b| b.x1 <= 21.0)
+        .reduce(BBox::union)
+        .expect("left green edge");
+    assert_bbox_near(
+        left_green,
+        BBox::from_xywh(0.0, 20.0, 20.0, 60.0),
+        "border-image stretched left edge",
+    );
+
+    // Repeated border-image: top edge 160px wide with 20px tiles -> 8 tiles spanning x=20..180.
+    let border_repeat_html = page(
+        "<div style='box-sizing:border-box;width:200px;height:100px;border:20px solid transparent;\
+         border-image-source:url(b.svg);border-image-slice:20;border-image-repeat:repeat'></div>",
+    );
+    let out = render_with_files(
+        &border_repeat_html,
+        &[("b.svg", border_svg.as_bytes().to_vec())],
+    );
+    assert!(out.warnings.is_empty(), "border repeat: {:?}", out.warnings);
+    let g = page_geometry(&out.pdf, 1);
+    let top_tiles: Vec<BBox> = g
+        .all_fills(RED)
+        .into_iter()
+        .filter(|b| b.y1 <= 21.0)
+        .collect();
+    assert_eq!(
+        top_tiles.len(),
+        8,
+        "expected 8 repeated 20px tiles across 160px, got {top_tiles:?}"
+    );
+    let top_span = top_tiles.into_iter().reduce(BBox::union).expect("span");
+    assert_bbox_near(
+        top_span,
+        BBox::from_xywh(20.0, 0.0, 160.0, 20.0),
+        "border-image repeated top span",
+    );
+
+    // (d) content: url(): sized (60×60), viewBox-only (2:1 in 200px div -> 200×100), neither (300×150).
+    let content_html = page_inline_flow(
+        "<style>.c::before { content: url(q.svg); }</style><div style='width:200px'><span class='c'></span></div>",
+    );
+    let out = render_with_files(&content_html, &[("q.svg", sized_svg.as_bytes().to_vec())]);
+    assert!(out.warnings.is_empty(), "content sized: {:?}", out.warnings);
+    let g = page_geometry(&out.pdf, 1);
+    assert_bbox_near(
+        g.union_fill(RED).expect("TL"),
+        BBox::from_xywh(0.0, 0.0, 30.0, 30.0),
+        "content TL",
+    );
+    assert_bbox_near(
+        g.union_fill(YELLOW).expect("BR"),
+        BBox::from_xywh(30.0, 30.0, 30.0, 30.0),
+        "content BR",
+    );
+
+    let out_vb = render_with_files(&content_html, &[("q.svg", vb_only_svg.as_bytes().to_vec())]);
+    assert!(
+        out_vb.warnings.is_empty(),
+        "content vb: {:?}",
+        out_vb.warnings
+    );
+    let g = page_geometry(&out_vb.pdf, 1);
+    assert_bbox_near(
+        g.union_fill(RED).expect("L"),
+        BBox::from_xywh(0.0, 0.0, 100.0, 100.0),
+        "content vb L",
+    );
+    assert_bbox_near(
+        g.union_fill(GREEN).expect("R"),
+        BBox::from_xywh(100.0, 0.0, 100.0, 100.0),
+        "content vb R",
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// 5. Pagination atomicity (5.5)
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn svg_image_moves_whole_to_next_page_when_near_page_end() {
+    // Page height 200px; spacer 150px leaves 50px; SVG is 80px tall -> must move whole to page 2.
+    let svg = "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='80' viewBox='0 0 100 80'>\
+               <rect width='100' height='80' fill='#ff0000'/></svg>";
+    let make_html = |elem: &str| {
+        format!(
+            "<!doctype html><html><head><style>\
+             @page {{ size: 300px 200px; margin: 0; }}\
+             html, body {{ margin: 0; padding: 0; }}\
+             img, svg {{ display: block; }}\
+             </style></head><body>\
+             <div style='width:100px;height:150px;background:#0000ff'></div>\
+             {elem}</body></html>"
+        )
+    };
+    let modes = [
+        (
+            "file",
+            render_with_files(
+                &make_html("<img src='p.svg'>"),
+                &[("p.svg", svg.as_bytes().to_vec())],
+            ),
+        ),
+        (
+            "data",
+            render_with_files(
+                &make_html(&format!("<img src='{}'>", data_svg_uri(svg))),
+                &[],
+            ),
+        ),
+        ("inline", render_with_files(&make_html(svg), &[])),
+    ];
+    for (mode, out) in modes {
+        assert!(
+            out.warnings.is_empty(),
+            "pagination ({mode}): {:?}",
+            out.warnings
+        );
+        assert_eq!(
+            page_count(&out.pdf),
+            2,
+            "pagination ({mode}) should produce 2 pages"
+        );
+        let p1 = page_geometry(&out.pdf, 1);
+        let p2 = page_geometry(&out.pdf, 2);
+        assert!(p1.union_fill(BLUE).is_some(), "page 1 has spacer ({mode})");
+        assert!(
+            p1.union_fill(RED).is_none(),
+            "page 1 must not split SVG ({mode})"
+        );
+        let red2 = p2.union_fill(RED).expect("page 2 has whole SVG");
+        assert_bbox_near(
+            red2,
+            BBox::from_xywh(0.0, 0.0, 100.0, 80.0),
+            &format!("page 2 whole SVG ({mode})"),
+        );
+    }
+}
