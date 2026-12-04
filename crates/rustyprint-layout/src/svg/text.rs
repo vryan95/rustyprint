@@ -958,10 +958,11 @@ pub(crate) fn layout_real_text<E>(
     let matched_meta = meta_doc.entries.get(*meta_cursor..).and_then(|slice| {
         slice
             .iter()
-            .position(|entry| entry.text == full_text)
-            .map(|offset| {
+            .enumerate()
+            .find(|(_, entry)| entry.text == full_text)
+            .map(|(offset, entry)| {
                 *meta_cursor += offset + 1;
-                &slice[offset]
+                entry
             })
     });
 
