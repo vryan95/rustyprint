@@ -610,6 +610,75 @@ fn split_selectors(text: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// Extracts all `@font-face` rules from an SVG stylesheet `css` that apply to print output:
+/// top-level rules, plus rules inside print-matching `@media`, true `@supports`, `@layer`,
+/// `@scope`, and `@container` blocks.
+pub fn font_face_rules(css: &str) -> Vec<crate::stylesheet::DescriptorRule> {
+    let sheet = crate::stylesheet::Stylesheet::parse(css);
+    let mut out = Vec::new();
+    let mut steps = 0usize;
+    collect_font_faces(&sheet.rules, &sheet.namespaces, 0, &mut steps, &mut out);
+    out
+}
+
+fn collect_font_faces(
+    rules: &[crate::stylesheet::CssRule],
+    namespaces: &crate::selector::Namespaces,
+    depth: usize,
+    steps: &mut usize,
+    out: &mut Vec<crate::stylesheet::DescriptorRule>,
+) {
+    use crate::stylesheet::CssRule;
+    if depth > MAX_BLOCK_DEPTH {
+        return;
+    }
+    for rule in rules {
+        *steps = steps.saturating_add(1);
+        if (*steps).is_multiple_of(4096) {
+            rustyprint_dom::budget::check_deadline();
+        }
+        match rule {
+            CssRule::FontFace(face) => out.push(face.clone()),
+            CssRule::Media { queries, rules } => {
+                if print_media(queries) == PrintMedia::Matches {
+                    collect_font_faces(rules, namespaces, depth + 1, steps, out);
+                }
+            }
+            CssRule::Supports { condition, rules } => {
+                let declaration = |name: &str, value: &str| {
+                    crate::properties::parse_declaration_with(
+                        name,
+                        value,
+                        crate::properties::PropertyScope::WithSvg,
+                    )
+                    .is_ok()
+                };
+                if condition.evaluate(namespaces, &declaration) {
+                    collect_font_faces(rules, namespaces, depth + 1, steps, out);
+                }
+            }
+            CssRule::LayerBlock { rules, .. }
+            | CssRule::Scope { rules, .. }
+            | CssRule::Container { rules, .. } => {
+                collect_font_faces(rules, namespaces, depth + 1, steps, out);
+            }
+            CssRule::Style(_)
+            | CssRule::CustomMedia { .. }
+            | CssRule::LayerStatement(_)
+            | CssRule::Import(_)
+            | CssRule::Page(_)
+            | CssRule::CounterStyle(_)
+            | CssRule::PositionTry(_)
+            | CssRule::FontPaletteValues(_)
+            | CssRule::FontFeatureValues(_)
+            | CssRule::Keyframes(_)
+            | CssRule::Property(_)
+            | CssRule::ColorProfile(_)
+            | CssRule::Function { .. } => {}
+        }
+    }
+}
+
 /// Whether the SVG style sheet `css` holds a style rule that the SVG library does not apply,
 /// as its CSS reader skips every at-rule and every rule nested in a style rule, and that
 /// applies to a static print rendering or may: a rule inside `@media` whose query matches
@@ -1997,5 +2066,27 @@ mod tests {
         let with_blocks = ".panel { --tok: { a: 1 }; & .x { fill: blue; } clip-path: url(#c); }";
         let filtered = filter_stylesheet_declarations(with_blocks, &|name| name == "clip-path");
         assert_eq!(filtered, ".panel {clip-path:url(#c);}");
+    }
+
+    #[test]
+    fn font_face_rules_collects_active_print_faces_and_skips_screen() {
+        let css = "\
+            @font-face { font-family: Top; src: url('data:font/ttf;base64,AA=='); }\
+            @media screen { @font-face { font-family: ScreenOnly; src: url('screen.ttf'); } }\
+            @media print { @font-face { font-family: PrintOnly; src: url('data:font/woff2;base64,AA=='); } }\
+            @supports (fill: red) { @font-face { font-family: Supported; src: url('data:font/woff;base64,AA=='); } }\
+            @supports (not-a-prop: bogus) { @font-face { font-family: Unsupported; src: url('x.ttf'); } }\
+            @layer base { @font-face { font-family: Layered; src: url('data:font/ttf;base64,AA=='); } }";
+        let rules = font_face_rules(css);
+        let families: Vec<&str> = rules
+            .iter()
+            .filter_map(|r| {
+                r.declarations
+                    .iter()
+                    .find(|d| d.name == "font-family")
+                    .map(|d| d.value.as_str())
+            })
+            .collect();
+        assert_eq!(families, ["Top", "PrintOnly", "Supported", "Layered"]);
     }
 }
