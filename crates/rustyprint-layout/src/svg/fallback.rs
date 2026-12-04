@@ -179,19 +179,49 @@ pub(crate) fn parse_crop(fragment: &str) -> Option<SvgCrop> {
     Some(SvgCrop { unit, x, y, w, h })
 }
 
+/// Why [`compute_pixel_size`] refused to allocate a fallback pixmap.
+enum PixelSizeError {
+    TooManyPixels {
+        width: f32,
+        height: f32,
+        max_pixels: u64,
+    },
+    NotDrawable {
+        width: f32,
+        height: f32,
+    },
+}
+
+impl From<PixelSizeError> for SvgError {
+    fn from(error: PixelSizeError) -> Self {
+        match error {
+            PixelSizeError::TooManyPixels {
+                width,
+                height,
+                max_pixels,
+            } => Self::TooManyPixels {
+                width,
+                height,
+                max_pixels,
+            },
+            PixelSizeError::NotDrawable { width, height } => Self::NotDrawable { width, height },
+        }
+    }
+}
+
 /// Computes the fallback pixmap dimensions `(pixel_width, pixel_height, total_pixels)` for a
 /// displayed CSS size `(width, height)` under `max_pixels` (`max_image_pixels`), following the
 /// single documented resolution rule.
-pub(crate) fn compute_pixel_size(
+fn compute_pixel_size(
     width: f32,
     height: f32,
     max_pixels: u64,
-) -> Result<(u32, u32, u64), SvgError> {
+) -> Result<(u32, u32, u64), PixelSizeError> {
     if !(width.is_finite() && height.is_finite() && width > 0.0 && height > 0.0) {
-        return Err(SvgError::NotDrawable { width, height });
+        return Err(PixelSizeError::NotDrawable { width, height });
     }
     if max_pixels == 0 {
-        return Err(SvgError::TooManyPixels {
+        return Err(PixelSizeError::TooManyPixels {
             width,
             height,
             max_pixels,
@@ -202,16 +232,16 @@ pub(crate) fn compute_pixel_size(
     let max_side = f64::from(MAX_LONG_SIDE);
     let mut scale = f64::from(SCALE).min(max_side / w.max(h));
     if !scale.is_finite() || scale <= 0.0 {
-        return Err(SvgError::NotDrawable { width, height });
+        return Err(PixelSizeError::NotDrawable { width, height });
     }
     let est = (w * scale) * (h * scale);
     if !est.is_finite() || est <= 0.0 {
-        return Err(SvgError::NotDrawable { width, height });
+        return Err(PixelSizeError::NotDrawable { width, height });
     }
     if est > max_pixels as f64 {
         scale *= (max_pixels as f64 / est).sqrt();
         if !scale.is_finite() || scale <= 0.0 {
-            return Err(SvgError::TooManyPixels {
+            return Err(PixelSizeError::TooManyPixels {
                 width,
                 height,
                 max_pixels,
@@ -225,13 +255,13 @@ pub(crate) fn compute_pixel_size(
     let ih = (h * scale).floor().clamp(1.0, max_side) as u32;
     let pixels = u64::from(iw)
         .checked_mul(u64::from(ih))
-        .ok_or(SvgError::TooManyPixels {
+        .ok_or(PixelSizeError::TooManyPixels {
             width,
             height,
             max_pixels,
         })?;
     if pixels > max_pixels {
-        return Err(SvgError::TooManyPixels {
+        return Err(PixelSizeError::TooManyPixels {
             width,
             height,
             max_pixels,
@@ -396,14 +426,14 @@ impl RasterSource {
         };
         let (pw, ph, pixels) = match compute_pixel_size(width, height, self.max_pixels) {
             Ok(dims) => dims,
-            Err(SvgError::TooManyPixels { max_pixels, .. }) => {
+            Err(PixelSizeError::TooManyPixels { max_pixels, .. }) => {
                 if let Some(charge) = &self.charge {
                     charge.give_back();
                 }
                 warn(&SvgWarning::FallbackOverImageLimit { max_pixels });
                 return None;
             }
-            Err(_) => {
+            Err(PixelSizeError::NotDrawable { .. }) => {
                 if let Some(charge) = &self.charge {
                     charge.give_back();
                 }
