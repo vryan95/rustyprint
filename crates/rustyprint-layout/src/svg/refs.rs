@@ -1324,9 +1324,9 @@ impl PropSlot {
     /// An absent value behaves as a non-important value with no cost, so each property has two
     /// placeholder states and a target has at most 2^5 placeholder contexts.
     fn as_outer(slot: Option<Self>) -> Option<Self> {
-        slot.filter(|s| s.outer || s.cost > 0).map(|s| Self {
+        Some(Self {
             cost: 0,
-            important: s.important,
+            important: slot.is_some_and(|s| s.important),
             outer: true,
         })
     }
@@ -3159,5 +3159,44 @@ mod tests {
             failures.len(),
             failures.join("\n")
         );
+    }
+
+    /// An `!important` solid fill on `<use>` makes a target shape's `inherit` stick, so a later
+    /// rule giving that shape a pattern is ignored by `usvg` and must not be charged.
+    #[test]
+    fn important_solid_fill_inherited_across_use_blocks_later_pattern() {
+        let svg_with = |use_style: &str| {
+            format!(
+                "<svg xmlns='http://www.w3.org/2000/svg' width='60' height='60'>\
+                   <style>.own {{ fill: url(#pat) }}</style>\
+                   <defs>\
+                     <pattern id='pat' width='10' height='10' patternUnits='userSpaceOnUse'>\
+                       <path d='M0 0 L5 5 L10 0 L5 10 Z' fill='none' stroke='#aa3344'/>\
+                     </pattern>\
+                     <path id='t' class='own' fill='inherit' d='M0 5 L40 5 L40 15 L0 15'/>\
+                   </defs>\
+                   <use href='#t'{use_style}/><use href='#t' y='20'{use_style}/>\
+                 </svg>"
+            )
+        };
+        let important = svg_with(" style='fill: #123456 !important'");
+        let normal = svg_with(" style='fill: #123456'");
+        assert_eq!(
+            usvg_segments_with_patterns(&important),
+            8,
+            "usvg keeps the inherited solid fill"
+        );
+        assert!(
+            usvg_segments_with_patterns(&normal) > 8,
+            "usvg draws the later pattern"
+        );
+        let (est_important, est_normal) =
+            (estimated_segments(&important), estimated_segments(&normal));
+        assert!(est_normal >= usvg_segments_with_patterns(&normal));
+        assert!(
+            est_important < est_normal,
+            "pattern charged under an important inherited fill ({est_important} vs {est_normal})"
+        );
+        assert!(est_important >= usvg_segments_with_patterns(&important));
     }
 }
