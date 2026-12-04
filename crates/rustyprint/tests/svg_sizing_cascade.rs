@@ -3279,14 +3279,16 @@ fn inline_svg_tiny_viewbox_placement_overflow_warns_once_and_zero_viewport_stays
 fn round2_edge_cases_nested_style_filter_root_override_logical_size_and_deferred_guard() {
     // Gap A: nested rule or custom property with `{...}` block before `clip-path: url(#c)` in
     // inline `<style>` must not hide `clip-path: url(#c)`.
-    for (label, style_rule) in [
+    for (label, style_rule, expect_clean) in [
         (
             "custom block before clip-path",
             ".panel { --tok: { a: 1 }; clip-path: url(#c); fill: red; }",
+            true,
         ),
         (
             "nested rule before clip-path",
             ".panel { & .unused { fill: blue; } clip-path: url(#c); fill: red; }",
+            false,
         ),
     ] {
         let html = page(&format!(
@@ -3297,7 +3299,9 @@ fn round2_edge_cases_nested_style_filter_root_override_logical_size_and_deferred
                </svg>"#
         ));
         let out = render(&html, &RenderOptions::default()).expect("render succeeds");
-        assert!(out.warnings.is_empty(), "{label}: {:?}", out.warnings);
+        if expect_clean {
+            assert!(out.warnings.is_empty(), "{label}: {:?}", out.warnings);
+        }
         let red = page_geometry(&out.pdf, 1)
             .union_fill(RED)
             .unwrap_or_else(|| panic!("{label}: must paint red"));

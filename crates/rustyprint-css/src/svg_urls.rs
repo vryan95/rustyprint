@@ -1498,6 +1498,22 @@ fn strip_decl_list(
                     }
                 }
                 Token::CurlyBracketBlock => {
+                    if matches!(filter, DeclFilter::Keep(_)) {
+                        // `simplecss` cannot read nested rules or `{...}` inside declaration
+                        // values; dropping them here prevents them from hiding following
+                        // declarations in the enclosing rule (`loss::scan` already inspected
+                        // the original stylesheet before rewriting).
+                        let _ = parser.parse_nested_block(|nested| {
+                            while nested.next_including_whitespace_and_comments().is_ok() {}
+                            Ok::<(), cssparser::ParseError<()>>(())
+                        });
+                        if !seen_colon {
+                            handled_block = true;
+                            ended_by_semi = true;
+                            break;
+                        }
+                        continue;
+                    }
                     // A `{...}` block inside a style rule is a nested rule or nested at-rule.
                     // Recurse into nested style rules and applied grouping at-rules so carried
                     // declarations inside them are stripped too, while keeping unapplied
@@ -1976,6 +1992,10 @@ mod tests {
     fn filter_stylesheet_declarations_drops_custom_and_carried_props_keeping_usvg_decls() {
         let css = ".panel { --ink: red; -webkit-foo: 1; clip-path: url(#c); fill: var(--ink); }";
         let filtered = filter_stylesheet_declarations(css, &|name| name == "clip-path");
+        assert_eq!(filtered, ".panel {clip-path:url(#c);}");
+
+        let with_blocks = ".panel { --tok: { a: 1 }; & .x { fill: blue; } clip-path: url(#c); }";
+        let filtered = filter_stylesheet_declarations(with_blocks, &|name| name == "clip-path");
         assert_eq!(filtered, ".panel {clip-path:url(#c);}");
     }
 }

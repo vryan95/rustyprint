@@ -831,6 +831,13 @@ impl<'a> Images<'a> {
                         crate::svg::Sniffed::Svg(checked) => {
                             let sizing = crate::svg::analyze_checked_root(&checked);
                             if sizing.unscaled && !sizing.empty {
+                                if let Err(error) =
+                                    crate::svg::check_tree_within(&checked, &remaining, &configured)
+                                {
+                                    self.warn(format!("could not decode image `{url}`: {error}"));
+                                    self.cache.borrow_mut().insert(url.to_owned(), None);
+                                    return None;
+                                }
                                 let svg = Arc::new(SvgPicture::deferred_file(
                                     bytes,
                                     url,

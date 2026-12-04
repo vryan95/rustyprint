@@ -672,6 +672,18 @@ pub(crate) fn analyze_checked_root(checked: &Checked<'_>) -> size::RootSizing {
     size::analyze_root(checked.xml.root_element(), MEDIUM_FONT_SIZE)
 }
 
+/// Validates an already-checked SVG tree against `remaining` tree limits (elements, depth,
+/// `<use>` expansions) without committing charges, reporting `configured` limits on refusal.
+pub(crate) fn check_tree_within(
+    checked: &Checked<'_>,
+    remaining: &SvgLimits,
+    configured: &SvgLimits,
+) -> Result<(), SvgError> {
+    guard::check_tree_full(&checked.xml, remaining)
+        .map(|_| ())
+        .map_err(|e| restate_limit(e, configured))
+}
+
 /// Prepares `text` for `usvg::Tree::from_xmltree`: strips root `width`/`height` when root
 /// sizing overrides `usvg` or a concrete viewport replaces them, and for inline `<svg>` strips
 /// carried property declarations from `<style>` elements so `usvg` cannot override the host CSS

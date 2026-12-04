@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use rustyprint_css::cascade::Styles;
 use rustyprint_css::properties::types::{
-    ClipPath, Display, FilterFunction, FontStyle, ImageValue, Overflow, Paint,
+    ClipPath, Display, FilterFunction, FontStyle, ImageValue, Overflow, Paint, Size,
 };
 use rustyprint_css::properties::{ComputedValues, LonghandId};
 use rustyprint_css::values::{AbsoluteColor, Color, ColorContext};
@@ -206,20 +206,25 @@ impl Writer<'_> {
                 });
                 continue;
             }
-            if prefix.is_empty() && style.is_some() {
-                if is_carried(&local.to_ascii_lowercase()) {
+            if prefix.is_empty()
+                && let Some(elem_style) = &style
+            {
+                let lower = local.to_ascii_lowercase();
+                if is_carried(&lower) {
+                    continue;
+                }
+                if parent.is_none()
+                    && matches!(lower.as_str(), "clip-path" | "filter" | "mask")
+                    && !is_root_svg_style_prop(&lower, elem_style)
+                {
                     continue;
                 }
                 if local == "style" {
                     declarations = if parent.is_none() {
-                        if let Some(root_style) = &style {
-                            rustyprint_css::svg_urls::strip_style_declarations(
-                                &attribute.value,
-                                &|name| !is_root_svg_style_prop(name, root_style),
-                            )
-                        } else {
-                            String::new()
-                        }
+                        rustyprint_css::svg_urls::strip_style_declarations(
+                            &attribute.value,
+                            &|name| !is_root_svg_style_prop(name, elem_style),
+                        )
                     } else {
                         rustyprint_css::svg_urls::strip_style_declarations(
                             &attribute.value,
@@ -349,10 +354,23 @@ impl Writer<'_> {
     /// its used box with 1:1 CSS pixel user units.
     fn size(&mut self, node: NodeId, element: &Element, style: Option<&ComputedValues>) {
         let font_size = style.map_or(crate::svg::fonts::MEDIUM_FONT_SIZE, |s| s.font_size);
-        for (attr, id) in [("width", LonghandId::Width), ("height", LonghandId::Height)] {
-            // When CSS specifies a valid `width`/`height` declaration, the presentation attribute
-            // lost the cascade (SVG 2 §§ 6.6, 7.8): do not warn or blank the drawing.
-            if self.styles.svg_specified(node, id) {
+        let axes = [
+            (
+                "width",
+                LonghandId::Width,
+                style.is_some_and(|s| !matches!(s.width, Size::Auto)),
+            ),
+            (
+                "height",
+                LonghandId::Height,
+                style.is_some_and(|s| !matches!(s.height, Size::Auto)),
+            ),
+        ];
+        for (attr, id, computed_non_auto) in axes {
+            // When CSS specifies a valid `width`/`height` (including logical `inline-size` /
+            // `block-size`), the presentation attribute lost the cascade (SVG 2 §§ 6.6, 7.8):
+            // do not warn or blank the drawing.
+            if self.styles.svg_specified(node, id) || computed_non_auto {
                 continue;
             }
             match read_root_length(element.attr(attr), font_size) {
