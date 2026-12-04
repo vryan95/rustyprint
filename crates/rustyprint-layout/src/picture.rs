@@ -382,14 +382,28 @@ impl Picture {
                 elem_style,
                 warnings,
             ) {
-                resolved.paint(rect, true, clip, style.image_rendering.smooth(), items);
+                resolved.paint(
+                    rect,
+                    true,
+                    clip,
+                    style.image_rendering.smooth(),
+                    Some(images),
+                    items,
+                );
             }
             return;
         }
         if rect.width <= 0.0 || rect.height <= 0.0 {
             return;
         }
-        svg.paint(rect, true, clip, style.image_rendering.smooth(), items);
+        svg.paint(
+            rect,
+            true,
+            clip,
+            style.image_rendering.smooth(),
+            Some(images),
+            items,
+        );
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -523,6 +537,7 @@ impl Picture {
                     fit,
                     clip,
                     style.image_rendering.smooth(),
+                    images,
                     items,
                 );
                 if opacity < 1.0 {

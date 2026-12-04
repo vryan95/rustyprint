@@ -1092,6 +1092,8 @@ enum Content {
         budget: Arc<SvgBudget>,
         /// First placement is already accounted for at preparation time.
         first_paint_charged: AtomicBool,
+        /// Whether an overflowed placement transform has already emitted `CoordinateLeftOut`.
+        placement_overflow_warned: AtomicBool,
     },
     /// A drawing that shapes cannot express, drawn to pixels for each size it is shown at.
     Pixels {
@@ -1203,6 +1205,7 @@ impl SvgPicture {
             glyphs: 0,
             budget: svg_budget.clone(),
             first_paint_charged: AtomicBool::new(false),
+            placement_overflow_warned: AtomicBool::new(false),
         };
         let content = match parsed.tree {
             None => empty_items(),
@@ -1217,6 +1220,7 @@ impl SvgPicture {
                         glyphs: drawing.glyphs,
                         budget: svg_budget.clone(),
                         first_paint_charged: AtomicBool::new(false),
+                        placement_overflow_warned: AtomicBool::new(false),
                     }
                 }
                 Err(Refused::LimitExceeded(limit)) => {
@@ -1429,19 +1433,22 @@ impl SvgPicture {
     /// Paints the picture in `rect`. When `apply_fit` is true, `preserveAspectRatio` fits the
     /// `viewBox` into `rect`; when false (`paint_stretched`), the SVG is stretched to `rect`
     /// along each axis. When `clip` is true, content is clipped to `rect`.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn paint(
         &self,
         rect: Rect,
         apply_fit: bool,
         clip: bool,
         smooth: bool,
+        images: Option<&crate::images::Images>,
         items: &mut Vec<DisplayItem>,
     ) {
-        self.paint_from_area(rect, None, apply_fit, clip, smooth, items);
+        self.paint_from_area(rect, None, apply_fit, clip, smooth, images, items);
     }
 
     /// Paints the picture in `rect`, mapping an unsized, viewBox-less SVG from `source_size`
     /// (such as a border-image area chosen for nine-slice painting) to `rect` with both scales.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn paint_from_area(
         &self,
         rect: Rect,
@@ -1449,6 +1456,7 @@ impl SvgPicture {
         apply_fit: bool,
         clip: bool,
         smooth: bool,
+        images: Option<&crate::images::Images>,
         items: &mut Vec<DisplayItem>,
     ) {
         if rect.width <= 0.0 || rect.height <= 0.0 {
@@ -1497,6 +1505,7 @@ impl SvgPicture {
                 glyphs,
                 budget,
                 first_paint_charged,
+                placement_overflow_warned,
             } => {
                 let clip_item = DisplayItem::PushClip(rect);
                 let transform = DisplayItem::PushTransform([
@@ -1508,6 +1517,16 @@ impl SvgPicture {
                     rect.y + dy,
                 ]);
                 if !clip_item.is_drawable() || !transform.is_drawable() {
+                    if !drawing.is_empty()
+                        && !placement_overflow_warned.swap(true, Ordering::AcqRel)
+                        && let Some(images) = images
+                    {
+                        let source = match (self.element, self.url.as_deref()) {
+                            (true, _) | (false, None) => Source::Element,
+                            (false, Some(url)) => Source::File(url),
+                        };
+                        images.warn(SvgWarning::CoordinateLeftOut.text_in(source));
+                    }
                     return;
                 }
                 // First placement is charged at preparation time; subsequent placements clone
