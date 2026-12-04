@@ -12,24 +12,27 @@ use resvg::usvg;
 use rustyprint_css::ComputedValues;
 use unicode_bidi::{BidiClass, bidi_class};
 
+use crate::Font;
 use crate::display::{
     BlendMode, Color, DisplayItem, FillRule, Group, IDENTITY, LineCap, LineJoin, LineStyle, Matrix,
     Path, PathSegment, Point, Rect, StrokeShape, TextRun, drawable, multiply,
 };
 use crate::fonts::FontChoice;
 use crate::images::Image;
-use crate::{Font, fonts};
 
 use super::error::SvgWarning;
+use super::fonts::{Fonts, SvgTextStyle};
 use super::limits::SvgLimit;
 
 /// What a drawing needs besides the SVG.
 pub(crate) struct Context<'a> {
     /// The style of the SVG, whose fonts its text is drawn in.
-    pub style: &'a ComputedValues,
+    pub style: &'a SvgTextStyle,
     /// Effective styles of nested `<image href="data:image/svg+xml,...">` SVGs that declared
     /// local `@font-face` rules, keyed by their `usvg::Tree::fontdb()` `Arc` identity.
-    pub nested_styles: &'a [(Arc<usvg::fontdb::Database>, Arc<ComputedValues>)],
+    pub nested_styles: &'a [(Arc<usvg::fontdb::Database>, SvgTextStyle)],
+    /// Shared document-wide font validator and subsetter trial cache.
+    pub fonts: &'a Fonts,
     /// Decodes an image file the SVG holds, or gives `None` for one that cannot be shown.
     pub decode: &'a dyn Fn(&[u8]) -> Option<Arc<Image>>,
     /// How many more path segments and glyphs the document may draw. A drawing takes what
@@ -102,9 +105,9 @@ pub(crate) struct Drawing {
     pub glyphs: u64,
 }
 
-fn initial_style() -> &'static ComputedValues {
-    static INITIAL: OnceLock<ComputedValues> = OnceLock::new();
-    INITIAL.get_or_init(ComputedValues::initial)
+fn initial_style() -> &'static SvgTextStyle {
+    static INITIAL: OnceLock<SvgTextStyle> = OnceLock::new();
+    INITIAL.get_or_init(|| SvgTextStyle::plain(Arc::new(ComputedValues::initial())))
 }
 
 /// The display items of `tree`.
@@ -242,7 +245,7 @@ fn count_flattened_paths(group: &usvg::Group) -> u64 {
 struct Painter<'a> {
     context: &'a Context<'a>,
     /// Active style for the SVG currently being painted (swapped for nested `<image>` SVGs).
-    style: &'a ComputedValues,
+    style: &'a SvgTextStyle,
     items: Vec<DisplayItem>,
     /// Whether something was left out for a number that cannot be drawn.
     left_out: bool,
@@ -515,7 +518,7 @@ impl Painter<'_> {
                     .iter()
                     .find(|(db, _)| Arc::ptr_eq(db, tree.fontdb()))
                 {
-                    Some((_, style)) => style.as_ref(),
+                    Some((_, style)) => style,
                     None => initial_style(),
                 };
                 let outer_style = std::mem::replace(&mut self.style, nested_style);
@@ -649,11 +652,16 @@ impl Painter<'_> {
             )) => return None,
             None => Color::rgba(0, 0, 0, 0),
         };
-        let style = self.style;
-        let choice = self
-            .fonts
-            .entry(span.font().clone())
-            .or_insert_with(|| fonts::select(&crate::svg::font_style(style, span.font())));
+        if !self.fonts.contains_key(span.font()) {
+            let wanted = crate::svg::font_style(&self.style.style, span.font());
+            let (choice, was_ignored) =
+                crate::svg::select_guarded(self.style, wanted, self.context.fonts);
+            if was_ignored {
+                self.warn(SvgWarning::FontFaceIgnored);
+            }
+            self.fonts.insert(span.font().clone(), choice);
+        }
+        let choice = self.fonts.get(span.font())?;
         // Pick the first available font (honouring `unicode-range` and family fallback order)
         // for each character, keeping whitespace in the surrounding run when that font covers
         // it and falling back otherwise so subsetted faces do not draw `.notdef` for spaces.

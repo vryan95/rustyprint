@@ -22,7 +22,7 @@ mod tags;
 
 pub(crate) use error::{Source, SvgError, SvgWarning};
 pub use fonts::SvgFontValidator;
-pub(crate) use fonts::{Fonts, font_style};
+pub(crate) use fonts::{Fonts, SvgTextStyle, font_style, select_guarded};
 pub(crate) use guard::Checked;
 pub(crate) use limits::{FallbackCharge, MAX_SHAPES, PixelBudget, SvgBudget, SvgLimit, SvgUsage};
 pub use limits::{HARD_MAX_SVG_DEPTH, SvgLimits};
@@ -83,11 +83,13 @@ pub(crate) struct Parsed {
     pub content_space: ContentSpace,
     pub fit: Option<Fit>,
     /// Effective style for drawing text (host style when inline, plus any `@font-face` rules
-    /// loaded from this SVG's `<style>` sheets).
-    pub style: Arc<ComputedValues>,
+    /// loaded from this SVG's `<style>` sheets and its variable-font metadata).
+    pub style: SvgTextStyle,
     /// Styles of nested `<image href="data:image/svg+xml,...">` SVGs that declared their own
     /// `@font-face` rules, keyed by their `usvg::Tree::fontdb()` `Arc` identity.
-    pub nested_styles: Vec<(Arc<usvg::fontdb::Database>, Arc<ComputedValues>)>,
+    pub nested_styles: Vec<(Arc<usvg::fontdb::Database>, SvgTextStyle)>,
+    /// Shared document-wide font validator and subsetter trial cache for drawing text.
+    pub fonts: Fonts,
     /// What was left out of it, such as an image over the limit.
     pub warnings: Vec<SvgWarning>,
     /// Total cumulative resource usage of this SVG and any nested SVGs it accepted.
@@ -171,7 +173,7 @@ struct Nest {
     /// isolated nested `<image>` SVG conversion.
     base_fonts: Fonts,
     /// Effective styles of nested `<image>` SVGs that declared local `@font-face` rules.
-    nested_styles: Vec<(Arc<usvg::fontdb::Database>, Arc<ComputedValues>)>,
+    nested_styles: Vec<(Arc<usvg::fontdb::Database>, SvgTextStyle)>,
     /// How deep the deepest SVG read so far reaches, counting the depth of the SVGs holding
     /// it, while an SVG that holds it is being read.
     reached: usize,
@@ -226,7 +228,7 @@ fn make_usvg_options(
     nest: &Arc<Mutex<Nest>>,
     warnings: &Arc<Mutex<Vec<SvgWarning>>>,
     remaining: &SvgLimits,
-    style: Arc<ComputedValues>,
+    style: SvgTextStyle,
     fonts: Fonts,
 ) -> usvg::Options<'static> {
     let data = {
@@ -245,7 +247,7 @@ fn make_usvg_options(
             resolve_string: Box::new(|_, _| None),
         },
         fontdb: fonts.database(),
-        font_resolver: font_resolver(style, fonts),
+        font_resolver: font_resolver(style, fonts, warnings.clone()),
         // The font of text that names none, as for page text.
         font_family: "serif".into(),
         font_size: MEDIUM_FONT_SIZE,
@@ -598,7 +600,7 @@ pub(crate) fn parse_document_within(
             fonts::load_svg_font_faces(&sheets, fonts::max_decoded_bytes(configured.bytes), &fonts);
         let has_local_faces = !loaded.faces.is_empty();
         let has_host_faces = !base_style.font_rules.faces.is_empty();
-        let merged = fonts::with_svg_faces(base_style, loaded.faces);
+        let merged = fonts::with_svg_faces(base_style, loaded.faces, loaded.variable_fonts);
         let parse_fonts = if has_local_faces || has_host_faces {
             fonts.fork()
         } else {
@@ -606,14 +608,14 @@ pub(crate) fn parse_document_within(
         };
         (merged, loaded.ignored, parse_fonts)
     } else {
-        (base_style, false, fonts)
+        (SvgTextStyle::plain(base_style), false, fonts)
     };
     let options = make_usvg_options(
         &nest,
         &warnings,
         remaining,
         effective_style.clone(),
-        parse_fonts,
+        parse_fonts.clone(),
     );
     let (tree, content_space, left_out) = if too_many {
         let tree = if sizing.empty {
@@ -694,6 +696,7 @@ pub(crate) fn parse_document_within(
         fit: sizing.fit,
         style: effective_style,
         nested_styles,
+        fonts: parse_fonts,
         warnings,
         usage: total_usage,
     })
@@ -715,7 +718,7 @@ fn convert_xml(
     (
         usvg::Tree,
         Vec<SvgWarning>,
-        Option<(Arc<usvg::fontdb::Database>, Arc<ComputedValues>)>,
+        Option<(Arc<usvg::fontdb::Database>, SvgTextStyle)>,
     ),
     SvgError,
 > {
@@ -731,7 +734,11 @@ fn convert_xml(
             left_out.push(SvgWarning::FontFaceIgnored);
         }
         let has_local_faces = !loaded.faces.is_empty();
-        let nested_style = fonts::with_svg_faces(Arc::new(ComputedValues::initial()), loaded.faces);
+        let nested_style = fonts::with_svg_faces(
+            Arc::new(ComputedValues::initial()),
+            loaded.faces,
+            loaded.variable_fonts,
+        );
         let nested_fonts = if has_local_faces {
             base_fonts.fork()
         } else {
@@ -1297,6 +1304,7 @@ impl SvgPicture {
         let context = draw::Context {
             style: &parsed.style,
             nested_styles: &parsed.nested_styles,
+            fonts: &parsed.fonts,
             decode,
             shapes,
             remaining_segments: remaining.path_segments,
@@ -1317,7 +1325,11 @@ impl SvgPicture {
                 Ok(drawing) => {
                     usage.path_segments = usage.path_segments.max(drawing.path_segments);
                     usage.glyphs = drawing.glyphs;
-                    warnings.extend(drawing.warnings);
+                    for warning in drawing.warnings {
+                        if !warnings.contains(&warning) {
+                            warnings.push(warning);
+                        }
+                    }
                     Content::Items {
                         items: drawing.items.into(),
                         path_segments: drawing.path_segments,

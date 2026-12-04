@@ -16,7 +16,9 @@ use skrifa::raw::{FileRef, TableProvider};
 use usvg::fontdb;
 
 use crate::Font;
-use crate::font::Axis;
+use crate::fonts::FontChoice;
+
+use super::error::SvgWarning;
 
 /// The size of text that sets none, in CSS pixels: `medium`, as in a browser.
 pub(super) const MEDIUM_FONT_SIZE: f32 = 16.0;
@@ -51,10 +53,44 @@ pub(super) fn max_decoded_bytes(max_svg_bytes: usize) -> usize {
         .min(MAX_SVG_FONT_DECODED_BYTES)
 }
 
+/// An SVG-declared variable font loaded from a `data:` `@font-face` rule, kept so every
+/// selected variation instance can be checked with the PDF subsetter before use.
+#[derive(Clone)]
+pub(crate) struct SvgVariableFont {
+    pub sfnt: Arc<[u8]>,
+    pub num_glyphs: u16,
+}
+
+/// Effective style for drawing SVG text together with the metadata needed to validate
+/// variation instances of SVG-declared variable fonts at selection time.
+#[derive(Clone)]
+pub(crate) struct SvgTextStyle {
+    pub style: Arc<ComputedValues>,
+    /// Index in `style.font_rules.faces` where this SVG's own `@font-face` rules start
+    /// (earlier faces belong to the host document and are never filtered here).
+    pub svg_face_start: usize,
+    /// SVG-declared variable fonts loaded into `style.font_rules.faces[svg_face_start..]`.
+    pub variable_fonts: Arc<[SvgVariableFont]>,
+}
+
+impl SvgTextStyle {
+    /// Wraps a style that has no SVG-local `@font-face` rules.
+    pub(crate) fn plain(style: Arc<ComputedValues>) -> Self {
+        let svg_face_start = style.font_rules.faces.len();
+        Self {
+            style,
+            svg_face_start,
+            variable_fonts: Arc::from([]),
+        }
+    }
+}
+
 /// Result of reading all active `@font-face` rules in an SVG's `<style>` sheets.
 pub(super) struct SvgFontLoad {
     /// Honoured `@font-face` rules with already-decompressed, validated SFNT bytes.
     pub faces: Vec<FontFace>,
+    /// Variable fonts among `faces`, whose selected instances must pass variation subsetting.
+    pub variable_fonts: Vec<SvgVariableFont>,
     /// True if at least one active `@font-face` rule in the SVG could not be honoured.
     pub ignored: bool,
 }
@@ -68,6 +104,7 @@ pub(super) fn load_svg_font_faces(
     fonts: &Fonts,
 ) -> SvgFontLoad {
     let mut faces = Vec::new();
+    let mut variable_fonts: Vec<SvgVariableFont> = Vec::new();
     let mut ignored = false;
     let mut remaining_bytes = max_decoded_bytes;
     let mut attempted_files = 0usize;
@@ -103,9 +140,19 @@ pub(super) fn load_svg_font_faces(
                             continue;
                         }
                         attempted_files = attempted_files.saturating_add(1);
-                        if let Some(sfnt) = load_data_font(trimmed, remaining_bytes, fonts) {
-                            remaining_bytes = remaining_bytes.saturating_sub(sfnt.len());
-                            face.sources.push(FontSource::Data(sfnt));
+                        if let Some(loaded) = load_data_font(trimmed, remaining_bytes, fonts) {
+                            remaining_bytes = remaining_bytes.saturating_sub(loaded.sfnt.len());
+                            if loaded.is_variable
+                                && !variable_fonts
+                                    .iter()
+                                    .any(|vf| vf.sfnt.as_ref() == loaded.sfnt.as_ref())
+                            {
+                                variable_fonts.push(SvgVariableFont {
+                                    sfnt: loaded.sfnt.clone(),
+                                    num_glyphs: loaded.num_glyphs,
+                                });
+                            }
+                            face.sources.push(FontSource::Data(loaded.sfnt));
                             break;
                         }
                     }
@@ -119,24 +166,34 @@ pub(super) fn load_svg_font_faces(
         }
     }
 
-    SvgFontLoad { faces, ignored }
+    SvgFontLoad {
+        faces,
+        variable_fonts,
+        ignored,
+    }
 }
 
-/// Returns a `ComputedValues` whose `font_rules` appends `faces` after `base`'s existing
+/// Returns an [`SvgTextStyle`] whose `font_rules` appends `faces` after `base`'s existing
 /// rules without mutating `base` (so SVG file fonts stay isolated and inline `<svg>` keeps
 /// host document `@font-face` rules).
 pub(super) fn with_svg_faces(
     base: Arc<ComputedValues>,
     faces: Vec<FontFace>,
-) -> Arc<ComputedValues> {
+    variable_fonts: Vec<SvgVariableFont>,
+) -> SvgTextStyle {
     if faces.is_empty() {
-        return base;
+        return SvgTextStyle::plain(base);
     }
+    let svg_face_start = base.font_rules.faces.len();
     let mut rules: FontRules = (*base.font_rules).clone();
     rules.faces.extend(faces);
     let mut merged = (*base).clone();
     merged.font_rules = FontRulesRef(Arc::new(rules));
-    Arc::new(merged)
+    SvgTextStyle {
+        style: Arc::new(merged),
+        svg_face_start,
+        variable_fonts: Arc::from(variable_fonts),
+    }
 }
 
 fn is_data_uri(url: &str) -> bool {
@@ -156,10 +213,16 @@ fn read_be_u32(bytes: &[u8], offset: usize) -> Option<u32> {
     Some(u32::from_be_bytes(arr))
 }
 
+struct LoadedDataFont {
+    sfnt: Arc<[u8]>,
+    num_glyphs: u16,
+    is_variable: bool,
+}
+
 /// Decodes, boundedly decompresses, and validates a single `data:` URI font source.
-/// Returns the decompressed SFNT/TTC bytes on success, or `None` if decoding, bounds, or
-/// PDF-subsetter validation fail.
-fn load_data_font(url: &str, max_decoded_bytes: usize, fonts: &Fonts) -> Option<Arc<[u8]>> {
+/// Returns the decompressed SFNT/TTC bytes and metadata on success, or `None` if decoding,
+/// bounds, axis-record checks, or plain-path PDF-subsetter validation fail.
+fn load_data_font(url: &str, max_decoded_bytes: usize, fonts: &Fonts) -> Option<LoadedDataFont> {
     rustyprint_dom::budget::check_deadline();
     let payload = url.get(5..)?;
     let raw = crate::data_url::data_url(payload)?;
@@ -183,10 +246,14 @@ fn load_data_font(url: &str, max_decoded_bytes: usize, fonts: &Fonts) -> Option<
         return None;
     }
     let shared: Arc<[u8]> = Arc::from(sfnt);
-    if !fonts.can_subset(&shared, 0, num_glyphs, font.axes()) {
+    if !fonts.can_subset(&shared, 0, num_glyphs, &[]) {
         return None;
     }
-    Some(shared)
+    Some(LoadedDataFont {
+        sfnt: shared,
+        num_glyphs,
+        is_variable: !font.axes().is_empty(),
+    })
 }
 
 /// Sentinel error used to stop `wuff::decompress_woff2_with_custom_brotli` right after `wuff`
@@ -342,50 +409,24 @@ fn axes_well_ordered(font: &Font) -> bool {
     })
 }
 
-/// Builds non-default variation instances for a variable font so the subsetter's variation
-/// path (`subset_with_variations`) decodes every glyph outline before the font is accepted.
-///
-/// One instance moves every axis with a range above its default to `max` (or `min` when
-/// `default == max`); if any axis spans both sides of its default (`min < default < max`),
-/// a second instance moves those axes to `min`. Static fonts return an empty list.
-fn variation_trial_instances(axes: &[Axis]) -> Vec<Vec<([u8; 4], f32)>> {
-    if axes.is_empty() {
-        return Vec::new();
-    }
-    let high: Vec<([u8; 4], f32)> = axes
-        .iter()
-        .map(|axis| {
-            let value = if axis.max > axis.default {
-                axis.max
-            } else if axis.min < axis.default {
-                axis.min
-            } else {
-                axis.default
-            };
-            (axis.tag, value)
-        })
-        .collect();
-    let mut trials = vec![high];
-    if axes
-        .iter()
-        .any(|axis| axis.min < axis.default && axis.max > axis.default)
-    {
-        let low: Vec<([u8; 4], f32)> = axes
+/// Cache key for PDF subsetter trial outcomes: distinct decoded font bytes, face index,
+/// and canonicalised variation axis coordinates (empty for the plain subsetting path).
+#[derive(PartialEq, Eq, Hash)]
+struct SubsetKey {
+    sfnt: Arc<[u8]>,
+    index: u32,
+    variations: Vec<([u8; 4], u32)>,
+}
+
+fn subset_key(sfnt: &Arc<[u8]>, index: u32, variations: &[([u8; 4], f32)]) -> SubsetKey {
+    SubsetKey {
+        sfnt: sfnt.clone(),
+        index,
+        variations: variations
             .iter()
-            .map(|axis| {
-                let value = if axis.min < axis.default {
-                    axis.min
-                } else if axis.max > axis.default {
-                    axis.max
-                } else {
-                    axis.default
-                };
-                (axis.tag, value)
-            })
-            .collect();
-        trials.push(low);
+            .map(|&(tag, value)| (tag, (value + 0.0).to_bits()))
+            .collect(),
     }
-    trials
 }
 
 /// The fonts given to the SVGs of one document. Each font is given once, without copying
@@ -393,16 +434,16 @@ fn variation_trial_instances(axes: &[Axis]) -> Vec<Vec<([u8; 4], f32)>> {
 #[derive(Clone, Default)]
 pub(crate) struct Fonts {
     set: Arc<Mutex<FontSet>>,
-    /// PDF subsetter trial callback and document-wide cache of outcomes by exact SFNT bytes,
-    /// shared across `fork()` snapshots so each distinct font is trialled at most once per
-    /// document.
+    /// PDF subsetter trial callback and document-wide cache of outcomes by distinct font
+    /// bytes and variation instance, shared across `fork()` snapshots so each distinct font
+    /// and instance is trialled at most once per document.
     subset_check: Arc<SubsetCheck>,
 }
 
 #[derive(Default)]
 struct SubsetCheck {
     validator: Option<SvgFontValidator>,
-    results: Mutex<HashMap<Arc<[u8]>, bool>>,
+    results: Mutex<HashMap<SubsetKey, bool>>,
 }
 
 #[derive(Clone, Default)]
@@ -455,38 +496,30 @@ impl Fonts {
         }
     }
 
-    /// Runs the configured PDF-subsetter validator at most once per distinct font per document.
-    /// For variable fonts (`!axes.is_empty()`), trials both the plain subsetting path and
-    /// non-default variation instances, accepting only if every trial succeeds.
+    /// Runs the configured PDF-subsetter validator at most once per distinct font and
+    /// variation instance per document.
     pub(super) fn can_subset(
         &self,
         sfnt: &Arc<[u8]>,
         index: u32,
         num_glyphs: u16,
-        axes: &[Axis],
+        variations: &[([u8; 4], f32)],
     ) -> bool {
         let Some(validator) = self.subset_check.validator else {
             return true;
         };
+        let key = subset_key(sfnt, index, variations);
         if let Ok(cache) = self.subset_check.results.lock()
-            && let Some(&ok) = cache.get(sfnt.as_ref())
+            && let Some(&ok) = cache.get(&key)
         {
             return ok;
         }
-        let mut ok = validator(sfnt, index, num_glyphs, &[]);
-        if ok {
-            for variations in variation_trial_instances(axes) {
-                rustyprint_dom::budget::check_deadline();
-                if !validator(sfnt, index, num_glyphs, &variations) {
-                    ok = false;
-                    break;
-                }
-            }
-        }
+        rustyprint_dom::budget::check_deadline();
+        let ok = validator(sfnt, index, num_glyphs, variations);
         if let Ok(mut cache) = self.subset_check.results.lock()
             && cache.len() < MAX_CACHED_SUBSET_TRIALS
         {
-            cache.insert(sfnt.clone(), ok);
+            cache.insert(key, ok);
         }
         ok
     }
@@ -550,20 +583,112 @@ pub(crate) fn font_style(style: &ComputedValues, font: &usvg::Font) -> ComputedV
     wanted
 }
 
+fn face_uses_sfnt(face: &FontFace, sfnt: &[u8]) -> bool {
+    face.sources.iter().any(|src| match src {
+        FontSource::Data(data) => data.as_ref() == sfnt,
+        FontSource::Local(_) => false,
+    })
+}
+
+/// Selects a [`FontChoice`] for `wanted` and checks any selected instance of an SVG-declared
+/// variable font against the PDF subsetter at its exact axis coordinates.
+///
+/// If a selected instance fails, the SVG's own `@font-face` rules for that font and family
+/// are excluded from `wanted` (never touching host `@font-face` rules) and selection is re-run
+/// so text falls back as if that font had not matched. Returns `(choice, ignored)`.
+pub(crate) fn select_guarded(
+    text_style: &SvgTextStyle,
+    mut wanted: ComputedValues,
+    fonts: &Fonts,
+) -> (FontChoice, bool) {
+    if text_style.variable_fonts.is_empty() {
+        return (crate::fonts::select(&wanted), false);
+    }
+    let mut ignored = false;
+    loop {
+        let choice = crate::fonts::select(&wanted);
+        let mut rejected: Vec<(Arc<str>, Arc<[u8]>)> = Vec::new();
+        for candidate in std::iter::once(&choice.font).chain(&choice.fallbacks) {
+            let variations = &candidate.instance().variations;
+            if variations.is_empty() || candidate.index() != 0 {
+                continue;
+            }
+            let Some(var_font) = text_style
+                .variable_fonts
+                .iter()
+                .find(|vf| vf.sfnt.as_ref() == candidate.data())
+            else {
+                continue;
+            };
+            let family = &candidate.instance().family;
+            let from_svg = wanted
+                .font_rules
+                .faces
+                .get(text_style.svg_face_start..)
+                .is_some_and(|svg_faces| {
+                    svg_faces.iter().any(|face| {
+                        face.family.eq_ignore_ascii_case(family)
+                            && face_uses_sfnt(face, &var_font.sfnt)
+                    })
+                });
+            if !from_svg {
+                continue;
+            }
+            if !fonts.can_subset(&var_font.sfnt, 0, var_font.num_glyphs, variations) {
+                ignored = true;
+                let already = rejected.iter().any(|(fam, bytes)| {
+                    fam.eq_ignore_ascii_case(family) && bytes.as_ref() == var_font.sfnt.as_ref()
+                });
+                if !already {
+                    rejected.push((family.clone(), var_font.sfnt.clone()));
+                }
+            }
+        }
+        if rejected.is_empty() {
+            return (choice, ignored);
+        }
+        let mut rules: FontRules = (*wanted.font_rules).clone();
+        let before = rules.faces.len();
+        let start = text_style.svg_face_start.min(before);
+        let svg_faces = rules.faces.split_off(start);
+        rules.faces.extend(svg_faces.into_iter().filter(|face| {
+            !rejected.iter().any(|(family, sfnt)| {
+                face.family.eq_ignore_ascii_case(family) && face_uses_sfnt(face, sfnt)
+            })
+        }));
+        if rules.faces.len() == before {
+            return (choice, ignored);
+        }
+        wanted.font_rules = FontRulesRef(Arc::new(rules));
+    }
+}
+
 /// Chooses the fonts of SVG text as the engine chooses them for page text with `style`:
 /// from its `@font-face` rules and the bundled families, with the same fallbacks.
 pub(super) fn font_resolver(
-    style: Arc<ComputedValues>,
+    style: SvgTextStyle,
     fonts: Fonts,
+    warnings: Arc<Mutex<Vec<SvgWarning>>>,
 ) -> usvg::FontResolver<'static> {
-    let (select_style, select_fonts) = (style.clone(), fonts.clone());
+    let (select_style, select_fonts, select_warnings) =
+        (style.clone(), fonts.clone(), warnings.clone());
     let fallbacks_by_id: Arc<Mutex<HashMap<fontdb::ID, Vec<Font>>>> =
         Arc::new(Mutex::new(HashMap::new()));
     let record_fallbacks = fallbacks_by_id.clone();
+    let record_ignored = |list: &Arc<Mutex<Vec<SvgWarning>>>| {
+        if let Ok(mut guard) = list.lock()
+            && !guard.contains(&SvgWarning::FontFaceIgnored)
+        {
+            guard.push(SvgWarning::FontFaceIgnored);
+        }
+    };
     usvg::FontResolver {
         select_font: Box::new(move |font, database| {
-            let wanted = font_style(&select_style, font);
-            let choice = crate::fonts::select(&wanted);
+            let wanted = font_style(&select_style.style, font);
+            let (choice, ignored) = select_guarded(&select_style, wanted, &select_fonts);
+            if ignored {
+                record_ignored(&select_warnings);
+            }
             let id = select_fonts.load(&choice.font, database)?;
             if let Ok(mut map) = record_fallbacks.lock() {
                 map.insert(id, choice.fallbacks);
@@ -576,12 +701,16 @@ pub(super) fn font_resolver(
                 .and_then(|first| fallbacks_by_id.lock().ok()?.get(first).cloned())
                 .unwrap_or_default();
             let base = if span_fallbacks.is_empty() {
-                crate::fonts::select(&style).fallbacks
+                let (choice, ignored) = select_guarded(&style, (*style.style).clone(), &fonts);
+                if ignored {
+                    record_ignored(&warnings);
+                }
+                choice.fallbacks
             } else {
                 span_fallbacks
             };
             base.into_iter()
-                .chain(crate::fonts::script_fallback(&style, c))
+                .chain(crate::fonts::script_fallback(&style.style, c))
                 .filter(|font| font.covers(c))
                 .filter_map(|font| fonts.load(&font, database))
                 .find(|id| !used.contains(id))
@@ -669,20 +798,20 @@ mod tests {
         let a: Arc<[u8]> = Arc::from(&b"font-bytes-a"[..]);
         let a_copy: Arc<[u8]> = Arc::from(&b"font-bytes-a"[..]);
         let b: Arc<[u8]> = Arc::from(&b"font-bytes-b"[..]);
-        let wght = [Axis {
-            tag: *b"wght",
-            min: 100.0,
-            default: 100.0,
-            max: 900.0,
-        }];
+        let w400 = [(*b"wght", 400.0)];
+        let w700 = [(*b"wght", 700.0)];
 
         assert!(fonts.can_subset(&a, 0, 5, &[]));
         assert!(forked.can_subset(&a_copy, 0, 5, &[]));
         assert_eq!(CALLS.load(Ordering::SeqCst), 1);
 
-        // Variable font runs plain + non-default variation trial once, then serves from cache.
-        assert!(forked.can_subset(&b, 0, 5, &wght));
-        assert!(fonts.can_subset(&b, 0, 5, &wght));
+        // Each distinct (font, variation instance) runs once across forks, then serves from cache.
+        assert!(forked.can_subset(&b, 0, 5, &w400));
+        assert!(fonts.can_subset(&b, 0, 5, &w400));
+        assert_eq!(CALLS.load(Ordering::SeqCst), 2);
+
+        assert!(fonts.can_subset(&b, 0, 5, &w700));
+        assert!(forked.can_subset(&b, 0, 5, &w700));
         assert_eq!(CALLS.load(Ordering::SeqCst), 3);
     }
 
