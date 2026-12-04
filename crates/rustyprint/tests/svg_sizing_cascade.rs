@@ -2524,3 +2524,101 @@ fn inline_svg_without_viewbox_resolves_percentages_against_used_viewport_at_1to1
         );
     }
 }
+
+#[test]
+fn inline_svg_style_element_applies_document_wide_in_document_order() {
+    // `<style>` inside the first inline `<svg>` applies to its own `<svg>`, a sibling
+    // `<svg>`, and host HTML content in document order (SVG 2 § 6.4).
+    let scope_html = "<!doctype html><style>@page { size: 300px 160px; margin: 0; } \
+         body { margin: 0; } svg { display: block; } \
+         .swatch { width: 40px; height: 20px; background: #ff0000; }</style>\
+         <svg width='60' height='30' viewBox='0 0 60 30'>\
+           <style>.tone { fill: #0000ff; } .swatch { background: #0000ff; }</style>\
+           <rect class='tone' fill='#ff0000' width='60' height='30'/>\
+         </svg>\
+         <svg width='60' height='30' viewBox='0 0 60 30'>\
+           <rect class='tone' fill='#ff0000' width='60' height='30'/>\
+         </svg>\
+         <div class='swatch'></div>";
+    let out = render_with_files(scope_html, &[]);
+    assert!(out.warnings.is_empty(), "scope: {:?}", out.warnings);
+    let geom = page_geometry(&out.pdf, 1);
+    assert!(
+        geom.union_fill(RED).is_none(),
+        "scope: no red should remain when SVG <style> applies document-wide"
+    );
+    let blue = geom
+        .union_fill(BLUE)
+        .expect("scope: blue shapes and swatch");
+    assert_bbox_near(
+        blue,
+        BBox::from_xywh(0.0, 0.0, 60.0, 80.0),
+        "scope: both SVGs and HTML swatch painted blue",
+    );
+
+    // Document order: a later host `<style>` overrides an earlier inline SVG `<style>` of
+    // equal specificity.
+    let order_html = "<!doctype html><style>@page { size: 300px 160px; margin: 0; } \
+         body { margin: 0; } svg { display: block; }</style>\
+         <svg width='40' height='20' viewBox='0 0 40 20'>\
+           <style>.swatch { background: #ff0000; }</style>\
+           <rect width='40' height='20' fill='#0000ff'/>\
+         </svg>\
+         <style>.swatch { width: 40px; height: 20px; background: #008000; }</style>\
+         <div class='swatch'></div>";
+    let out = render_with_files(order_html, &[]);
+    assert!(out.warnings.is_empty(), "order: {:?}", out.warnings);
+    let geom = page_geometry(&out.pdf, 1);
+    assert!(
+        geom.union_fill(RED).is_none(),
+        "order: later host sheet beats earlier SVG sheet"
+    );
+    assert_bbox_near(
+        geom.union_fill(GREEN).expect("order: green swatch"),
+        BBox::from_xywh(0.0, 20.0, 40.0, 20.0),
+        "order: HTML swatch is green",
+    );
+
+    // An external file or `data:` SVG still neither receives host styles nor exports its
+    // own `<style>` to the host document.
+    let external_svg = "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='20' \
+                        viewBox='0 0 40 20'>\
+                        <style>.swatch { background: #ff0000; }</style>\
+                        <rect class='host-only' width='40' height='20' fill='#008000'/></svg>";
+    let data_url = data_svg_uri(external_svg);
+    for (mode, src, files) in [
+        (
+            "file",
+            "ext.svg",
+            vec![("ext.svg", external_svg.as_bytes().to_vec())],
+        ),
+        ("data", data_url.as_str(), vec![]),
+    ] {
+        let html = format!(
+            "<!doctype html><style>@page {{ size: 300px 160px; margin: 0; }} \
+             body {{ margin: 0; }} img {{ display: block; }} \
+             .host-only {{ fill: #ff0000; }} \
+             .swatch {{ width: 40px; height: 20px; background: #0000ff; }}</style>\
+             <img src='{src}'><div class='swatch'></div>"
+        );
+        let out = render_with_files(&html, &files);
+        assert!(
+            out.warnings.is_empty(),
+            "isolated ({mode}): {:?}",
+            out.warnings
+        );
+        let geom = page_geometry(&out.pdf, 1);
+        assert!(
+            geom.union_fill(RED).is_none(),
+            "isolated ({mode}): external SVG and host must not cross-style"
+        );
+        assert!(
+            geom.union_fill(GREEN).is_some(),
+            "isolated ({mode}): svg green"
+        );
+        assert!(
+            geom.union_fill(BLUE).is_some(),
+            "isolated ({mode}): host blue"
+        );
+    }
+}
