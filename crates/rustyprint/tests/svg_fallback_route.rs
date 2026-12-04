@@ -1307,3 +1307,86 @@ fn invisible_or_off_canvas_elements_do_not_trigger_renderer_failure_warnings() {
         );
     }
 }
+
+#[test]
+fn over_limit_embedded_raster_refuses_entire_svg_on_vector_and_pixel_routes() {
+    let png4 = base64_encode(&solid_png(4, 4, [0xD0, 0x20, 0x20]));
+    let vector_svg = format!(
+        "<svg xmlns='http://www.w3.org/2000/svg' width='20' height='20'>\
+         <rect width='20' height='20' fill='#10B040'/>\
+         <image href='data:image/png;base64,{png4}' width='10' height='10'/></svg>"
+    );
+    let pixel_svg = format!(
+        "<svg xmlns='http://www.w3.org/2000/svg' width='20' height='20'>\
+         <defs><linearGradient id='g'><stop stop-color='#10B040'/>\
+         <stop offset='1' stop-color='#2040D0'/></linearGradient></defs>\
+         <rect width='20' height='20' fill='url(#g)'/>\
+         <image href='data:image/png;base64,{png4}' width='10' height='10'/></svg>"
+    );
+
+    let mut opts = RenderOptions::default();
+    opts.limits.max_image_pixels = 15;
+    opts.assets
+        .files
+        .insert("embedded-vec.svg".into(), vector_svg.as_bytes().to_vec());
+    opts.assets
+        .files
+        .insert("embedded-pix.svg".into(), pixel_svg.as_bytes().to_vec());
+
+    // 1. Vector route (external <img>).
+    let out_vec = render(&format!("<img src='embedded-vec.svg'>{MARK}"), &opts).unwrap();
+    assert_eq!(out_vec.warnings.len(), 1, "{:?}", out_vec.warnings);
+    assert!(
+        out_vec.warnings[0].contains("max_image_pixels"),
+        "{:?}",
+        out_vec.warnings
+    );
+    assert_eq!(
+        count_color(&out_vec.pdf, [0x10, 0xB0, 0x40]),
+        0,
+        "vector SVG with over-limit embedded raster must draw nothing of that SVG"
+    );
+    assert_eq!(image_count(&out_vec.pdf), 0);
+    assert_eq!(out_vec.svg_fallbacks.count, 0);
+    assert_eq!(count_color(&out_vec.pdf, MARK_COLOR), 1);
+
+    // 2. Pixel route (external <img>).
+    let out_pix = render(&format!("<img src='embedded-pix.svg'>{MARK}"), &opts).unwrap();
+    assert_eq!(out_pix.warnings.len(), 1, "{:?}", out_pix.warnings);
+    assert!(
+        out_pix.warnings[0].contains("max_image_pixels"),
+        "{:?}",
+        out_pix.warnings
+    );
+    assert_eq!(
+        image_count(&out_pix.pdf),
+        0,
+        "pixel-fallback SVG with over-limit embedded raster must draw nothing of that SVG"
+    );
+    assert_eq!(out_pix.svg_fallbacks.count, 0);
+    assert_eq!(count_color(&out_pix.pdf, MARK_COLOR), 1);
+
+    // 3. Inline <svg> (vector route and pixel route).
+    let out_inline_vec = render(&format!("{vector_svg}{MARK}"), &opts).unwrap();
+    assert_eq!(
+        out_inline_vec.warnings.len(),
+        1,
+        "{:?}",
+        out_inline_vec.warnings
+    );
+    assert!(out_inline_vec.warnings[0].contains("max_image_pixels"));
+    assert_eq!(count_color(&out_inline_vec.pdf, [0x10, 0xB0, 0x40]), 0);
+    assert_eq!(image_count(&out_inline_vec.pdf), 0);
+    assert_eq!(count_color(&out_inline_vec.pdf, MARK_COLOR), 1);
+
+    let out_inline_pix = render(&format!("{pixel_svg}{MARK}"), &opts).unwrap();
+    assert_eq!(
+        out_inline_pix.warnings.len(),
+        1,
+        "{:?}",
+        out_inline_pix.warnings
+    );
+    assert!(out_inline_pix.warnings[0].contains("max_image_pixels"));
+    assert_eq!(image_count(&out_inline_pix.pdf), 0);
+    assert_eq!(count_color(&out_inline_pix.pdf, MARK_COLOR), 1);
+}
