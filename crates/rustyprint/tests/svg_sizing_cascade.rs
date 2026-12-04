@@ -3470,3 +3470,205 @@ fn byte_identical_deferred_svg_urls_at_same_viewport_convert_once() {
         "different viewport size paints only first tile",
     );
 }
+
+/// Computes the CSS-pixel `[start_x, end_x]` of the first painted dash on a stroked horizontal
+/// path in `pdf`, from the active PDF `d` operator (`[dash, gap] phase`) and path coordinates.
+fn first_horizontal_dash_css_px(pdf: &[u8]) -> (f32, f32) {
+    type Dash = (f32, f32, f32);
+    let (ops, _) = all_pdf_ops(pdf);
+    let mut ctm = [1.0_f32, 0.0, 0.0, 1.0, 0.0, 0.0];
+    let mut dash: Option<Dash> = None;
+    let mut stack: Vec<([f32; 6], Option<Dash>)> = Vec::new();
+    let mut start: Option<(f32, f32)> = None;
+    let mut end: Option<(f32, f32)> = None;
+    for op in &ops {
+        match op.operator.as_str() {
+            "q" => stack.push((ctm, dash)),
+            "Q" => {
+                if let Some((saved_ctm, saved_dash)) = stack.pop() {
+                    ctm = saved_ctm;
+                    dash = saved_dash;
+                }
+            }
+            "cm" if op.operands.len() == 6 => {
+                let m = [
+                    num(&op.operands[0]).unwrap_or(1.0),
+                    num(&op.operands[1]).unwrap_or(0.0),
+                    num(&op.operands[2]).unwrap_or(0.0),
+                    num(&op.operands[3]).unwrap_or(1.0),
+                    num(&op.operands[4]).unwrap_or(0.0),
+                    num(&op.operands[5]).unwrap_or(0.0),
+                ];
+                ctm = [
+                    ctm[0] * m[0] + ctm[2] * m[1],
+                    ctm[1] * m[0] + ctm[3] * m[1],
+                    ctm[0] * m[2] + ctm[2] * m[3],
+                    ctm[1] * m[2] + ctm[3] * m[3],
+                    ctm[0] * m[4] + ctm[2] * m[5] + ctm[4],
+                    ctm[1] * m[4] + ctm[3] * m[5] + ctm[5],
+                ];
+            }
+            "d" if op.operands.len() == 2 => {
+                if let (Ok(arr), Some(phase)) = (op.operands[0].as_array(), num(&op.operands[1]))
+                    && arr.len() >= 2
+                {
+                    let d0 = num(&arr[0]).unwrap_or(0.0);
+                    let d1 = num(&arr[1]).unwrap_or(0.0);
+                    dash = Some((d0, d1, phase));
+                }
+            }
+            "m" if op.operands.len() == 2 => {
+                let x = num(&op.operands[0]).unwrap_or(0.0);
+                let y = num(&op.operands[1]).unwrap_or(0.0);
+                start = Some((
+                    ctm[0] * x + ctm[2] * y + ctm[4],
+                    ctm[1] * x + ctm[3] * y + ctm[5],
+                ));
+                end = None;
+            }
+            "l" if op.operands.len() == 2 => {
+                let x = num(&op.operands[0]).unwrap_or(0.0);
+                let y = num(&op.operands[1]).unwrap_or(0.0);
+                end = Some((
+                    ctm[0] * x + ctm[2] * y + ctm[4],
+                    ctm[1] * x + ctm[3] * y + ctm[5],
+                ));
+            }
+            "S" | "s" | "B" | "B*" | "b" | "b*" => {
+                if let (Some((x0_pt, y0_pt)), Some((x1_pt, y1_pt)), Some((d0_pt, d1_pt, ph_pt))) =
+                    (start, end, dash)
+                    && (y0_pt - y1_pt).abs() < 0.1
+                    && x1_pt > x0_pt
+                {
+                    let to_px = 96.0 / 72.0;
+                    let x0 = x0_pt * to_px;
+                    let x1 = x1_pt * to_px;
+                    let scale = (ctm[0] * ctm[0] + ctm[1] * ctm[1]).sqrt();
+                    let dash_px = d0_pt * scale * to_px;
+                    let gap_px = d1_pt * scale * to_px;
+                    let phase_px = ph_pt * scale * to_px;
+                    let period = dash_px + gap_px;
+                    let p = phase_px.rem_euclid(period);
+                    return if p < dash_px {
+                        (x0, (x0 + dash_px - p).min(x1))
+                    } else {
+                        let s = x0 + (period - p);
+                        (s, (s + dash_px).min(x1))
+                    };
+                }
+                start = None;
+                end = None;
+            }
+            "n" | "f" | "f*" | "F" => {
+                start = None;
+                end = None;
+            }
+            _ => {}
+        }
+    }
+    panic!("no dashed horizontal stroke found in PDF");
+}
+
+#[test]
+fn signed_stroke_dashoffset_matches_file_across_inline_sources() {
+    let assert_dash_near = |actual: (f32, f32), expected: (f32, f32), label: &str| {
+        assert!(
+            (actual.0 - expected.0).abs() <= 0.5 && (actual.1 - expected.1).abs() <= 0.5,
+            "{label}: first dash {actual:?} != expected {expected:?}"
+        );
+    };
+
+    for (val, expected) in [
+        ("-10px", (20.0_f32, 50.0_f32)),
+        ("-10", (20.0_f32, 50.0_f32)),
+        ("10px", (10.0_f32, 30.0_f32)),
+        ("10", (10.0_f32, 30.0_f32)),
+    ] {
+        // 1. SVG file control.
+        let file_svg = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="40" viewBox="0 0 200 40">
+                 <path d="M10 20h180" stroke="blue" stroke-width="4" stroke-dasharray="30 30" stroke-dashoffset="{val}"/>
+               </svg>"#
+        );
+        let file_out = render_with_files(
+            &page("<img src='dash.svg'>"),
+            &[("dash.svg", file_svg.as_bytes().to_vec())],
+        );
+        assert!(
+            file_out.warnings.is_empty(),
+            "file {val}: {:?}",
+            file_out.warnings
+        );
+        let file_dash = first_horizontal_dash_css_px(&file_out.pdf);
+        assert_dash_near(file_dash, expected, &format!("file {val}"));
+
+        // 2. Inline presentation attribute.
+        let attr_out = render_with_files(&page(&file_svg), &[]);
+        assert!(
+            attr_out.warnings.is_empty(),
+            "inline attr {val}: {:?}",
+            attr_out.warnings
+        );
+        assert_dash_near(
+            first_horizontal_dash_css_px(&attr_out.pdf),
+            file_dash,
+            &format!("inline attr {val}"),
+        );
+
+        // 3. Inline `style` attribute.
+        let style_html = page(&format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="40" viewBox="0 0 200 40">
+                 <path d="M10 20h180" style="stroke:blue;stroke-width:4;stroke-dasharray:30 30;stroke-dashoffset:{val}"/>
+               </svg>"#
+        ));
+        let style_out = render_with_files(&style_html, &[]);
+        assert!(
+            style_out.warnings.is_empty(),
+            "inline style {val}: {:?}",
+            style_out.warnings
+        );
+        assert_dash_near(
+            first_horizontal_dash_css_px(&style_out.pdf),
+            file_dash,
+            &format!("inline style {val}"),
+        );
+
+        // 4. Inline host CSS rule.
+        let rule_html = page(&format!(
+            r#"<style>path {{ stroke-dashoffset: {val}; }}</style>
+               <svg xmlns="http://www.w3.org/2000/svg" width="200" height="40" viewBox="0 0 200 40">
+                 <path d="M10 20h180" stroke="blue" stroke-width="4" stroke-dasharray="30 30"/>
+               </svg>"#
+        ));
+        let rule_out = render_with_files(&rule_html, &[]);
+        assert!(
+            rule_out.warnings.is_empty(),
+            "inline rule {val}: {:?}",
+            rule_out.warnings
+        );
+        assert_dash_near(
+            first_horizontal_dash_css_px(&rule_out.pdf),
+            file_dash,
+            &format!("inline rule {val}"),
+        );
+    }
+
+    // Signed `calc(-10px)` must not be clamped to 0.
+    let calc_html = page(
+        r#"<style>path { stroke-dashoffset: calc(-10px); }</style>
+           <svg xmlns="http://www.w3.org/2000/svg" width="200" height="40" viewBox="0 0 200 40">
+             <path d="M10 20h180" stroke="blue" stroke-width="4" stroke-dasharray="30 30"/>
+           </svg>"#,
+    );
+    let calc_out = render_with_files(&calc_html, &[]);
+    assert!(
+        calc_out.warnings.is_empty(),
+        "inline rule calc(-10px): {:?}",
+        calc_out.warnings
+    );
+    assert_dash_near(
+        first_horizontal_dash_css_px(&calc_out.pdf),
+        (20.0, 50.0),
+        "inline rule calc(-10px)",
+    );
+}
