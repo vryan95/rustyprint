@@ -172,6 +172,9 @@ fn load_data_font(url: &str, max_decoded_bytes: usize, fonts: &Fonts) -> Option<
     }
     let num_glyphs = check_sfnt_bounds(&sfnt)?;
     let font = Font::new(sfnt.clone(), 0).ok()?;
+    if !axes_well_ordered(&font) {
+        return None;
+    }
     // Confirm `fontdb` (`ttf-parser`) also accepts face 0 so `usvg` outlines and pixel
     // fallbacks never drop text that `Font::new` accepted.
     let mut check_db = fontdb::Database::new();
@@ -321,7 +324,22 @@ fn check_sfnt_bounds(sfnt: &[u8]) -> Option<u16> {
     if !tables_fit {
         return None;
     }
+    if let Ok(fvar) = font_ref.fvar() {
+        fvar.axes().ok()?;
+    }
     Some(font_ref.maxp().ok()?.num_glyphs())
+}
+
+/// Checks that every `fvar` variation axis record is finite and ordered
+/// (`min <= default <= max`), so `Font::with_instance` never panics in `f32::clamp`.
+fn axes_well_ordered(font: &Font) -> bool {
+    font.axes().iter().all(|axis| {
+        axis.min.is_finite()
+            && axis.default.is_finite()
+            && axis.max.is_finite()
+            && axis.min <= axis.default
+            && axis.default <= axis.max
+    })
 }
 
 /// Builds non-default variation instances for a variable font so the subsetter's variation
