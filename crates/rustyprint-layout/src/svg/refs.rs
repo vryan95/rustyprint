@@ -1646,12 +1646,23 @@ enum Reached {
 /// value a shape inside a resource definition inherits from outside it.
 #[derive(Clone, Copy)]
 struct Unfollowed {
-    /// The charge for each such paint, or each marker drawn with such a value.
-    charge: u64,
-    /// Whether the shapes' own segments are counted, or only these charges, one each.
+    /// The charge for each such fill or stroke: a bound on a pattern application.
+    paint: u64,
+    /// The charge for each marker drawn with such a value: a bound on a marker drawing.
+    marker: u64,
+    /// Whether the shapes' own segments are counted, or only these charges.
     count_own: bool,
-    /// The most a pattern application or a marker drawing is charged.
-    cap: Option<u64>,
+    /// Whether `paint` and `marker` also cap what a pattern or marker reference is charged.
+    capped: bool,
+}
+
+impl Unfollowed {
+    const NONE: Self = Self {
+        paint: 0,
+        marker: 0,
+        count_own: true,
+        capped: false,
+    };
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1787,8 +1798,9 @@ fn check_expanded_segments<'a, 'input>(
 
         /// The cost of `target`, converted by usvg where it is written: a resource, or the
         /// element an `<feImage>` draws. Its content is costed under placeholders for the
-        /// values its ancestors give it, and each shape taking a pattern or marker value from
-        /// outside it is charged as unfollowed.
+        /// values its ancestors give it. Each shape taking a pattern value (or a keyword) from
+        /// outside it is charged the bound on a pattern application, and each marker drawn with
+        /// a marker value from outside it the bound on a marker drawing (see [`Unfollowed`]).
         #[inline(never)]
         fn referenced(&mut self, target: roxmltree::Node<'a, 'input>) -> Result<u64, SvgError> {
             let lexical = self.ancestor_values(target)?;
@@ -1804,19 +1816,19 @@ fn check_expanded_segments<'a, 'input>(
                 &ParentEffects::default(),
                 Reached::Reference,
             )?;
-            let charge = self.unfollowed.charge;
-            let bounded = |slot: Option<PropSlot>| {
+            let bounded = |slot: Option<PropSlot>, charge: u64| {
                 Some(PropSlot {
                     cost: if PropSlot::cost(slot) > 0 { charge } else { 0 },
                     ..PropSlot::default()
                 })
             };
+            let Unfollowed { paint, marker, .. } = self.unfollowed;
             let charges = InheritedCosts {
-                fill: bounded(lexical.fill),
-                stroke: bounded(lexical.stroke),
-                marker_start: bounded(lexical.marker_start),
-                marker_mid: bounded(lexical.marker_mid),
-                marker_end: bounded(lexical.marker_end),
+                fill: bounded(lexical.fill, paint),
+                stroke: bounded(lexical.stroke, paint),
+                marker_start: bounded(lexical.marker_start, marker),
+                marker_mid: bounded(lexical.marker_mid, marker),
+                marker_end: bounded(lexical.marker_end, marker),
             };
             let (charged, _) = metrics.outer.apply(&charges);
             Ok(metrics.segments.saturating_add(charged))
@@ -1855,8 +1867,8 @@ fn check_expanded_segments<'a, 'input>(
         ///
         /// When more than one element carries `id`, the estimate does not try to follow
         /// usvg's choice among them: it charges the costliest candidate of the expected kind,
-        /// wherever it is in the document. A pattern or marker is charged at most the cap of
-        /// [`Unfollowed`], which bounds every pattern application and marker drawing.
+        /// wherever it is in the document. A pattern is charged at most the bound on a pattern
+        /// application, and a marker at most the bound on a marker drawing (see [`Unfollowed`]).
         #[inline(never)]
         fn resource_segs(
             &mut self,
@@ -1888,9 +1900,10 @@ fn check_expanded_segments<'a, 'input>(
                 };
                 self.candidate_cost(from, target)?.unwrap_or_default()
             };
-            let cost = match self.unfollowed.cap {
-                Some(cap) if matches!(expected_tag, "pattern" | "marker") => cost.min(cap),
-                Some(_) | None => cost,
+            let cost = match (self.unfollowed.capped, expected_tag) {
+                (true, "pattern") => cost.min(self.unfollowed.paint),
+                (true, "marker") => cost.min(self.unfollowed.marker),
+                (true | false, _) => cost,
             };
             if let Some((&key, _)) = self.duplicates.get_key_value(id)
                 && let Some(kind) = resource_kind(expected_tag)
@@ -1946,13 +1959,14 @@ fn check_expanded_segments<'a, 'input>(
             self.resource_segs(from, id, expected_tag)
         }
 
-        /// What `context-fill` / `context-stroke` is charged: as unfollowed, or, while
+        /// What `context-fill` / `context-stroke` is charged: the bound on a pattern
+        /// application, or, while
         /// [`Self::symbolic`], 1.
         fn keyword_cost(&self) -> u64 {
             if self.symbolic {
                 1
             } else {
-                self.unfollowed.charge
+                self.unfollowed.paint
             }
         }
 
@@ -2561,8 +2575,9 @@ fn check_expanded_segments<'a, 'input>(
 
     // usvg resolves `context-fill` / `context-stroke` against whatever context it draws the
     // shape in, and a value inherited into a resource definition from outside it names some
-    // pattern or marker. The estimate follows neither: it charges each such paint, and each
-    // marker drawn with such a value, a bound on every pattern application and marker drawing.
+    // pattern or marker. The estimate follows neither: it charges each such paint a bound on
+    // every pattern application, and each marker drawn with such a value a bound on every marker
+    // drawing.
     let unfollowed = if has_resources {
         let drawn: Vec<roxmltree::Node<'a, 'input>> = xml
             .descendants()
@@ -2573,37 +2588,51 @@ fn check_expanded_segments<'a, 'input>(
                     && !n.ancestors().any(|a| stripped_nodes.contains(&a.id()))
             })
             .collect();
-        // Each one's cost with those charges at 0, then how many such charges it holds.
-        let mut alone = Vec::with_capacity(drawn.len());
-        let mut walk = counter(Unfollowed {
-            charge: 0,
-            count_own: true,
-            cap: None,
-        });
-        for &node in &drawn {
-            alone.push(walk.referenced(node)?);
+        // Each one's cost with those charges at 0, then how many paint charges and how many
+        // marker charges it holds.
+        let mut costs = Vec::with_capacity(drawn.len());
+        for unfollowed in [
+            Unfollowed::NONE,
+            Unfollowed {
+                paint: 1,
+                count_own: false,
+                ..Unfollowed::NONE
+            },
+            Unfollowed {
+                marker: 1,
+                count_own: false,
+                ..Unfollowed::NONE
+            },
+        ] {
+            let mut walk = counter(unfollowed);
+            let mut each = Vec::with_capacity(drawn.len());
+            for &node in &drawn {
+                each.push(walk.referenced(node)?);
+            }
+            costs.push(each);
         }
-        let mut charges = Vec::with_capacity(drawn.len());
-        let mut walk = counter(Unfollowed {
-            charge: 1,
-            count_own: false,
-            cap: None,
-        });
-        for &node in &drawn {
-            charges.push(walk.referenced(node)?);
-        }
-        let bound = unfollowed_bound(&drawn, &alone, &charges, limits.path_segments);
+        let held: Vec<Held> = drawn
+            .iter()
+            .enumerate()
+            .map(|(i, node)| {
+                let of = |walk: usize| costs.get(walk).and_then(|c| c.get(i)).copied();
+                Held {
+                    is_pattern: node.tag_name().name() == "pattern",
+                    alone: of(0).unwrap_or_default(),
+                    paint: of(1).unwrap_or_default(),
+                    marker: of(2).unwrap_or_default(),
+                }
+            })
+            .collect();
+        let (paint, marker) = unfollowed_bounds(&held, limits.path_segments);
         Unfollowed {
-            charge: bound,
+            paint,
+            marker,
             count_own: true,
-            cap: Some(bound),
+            capped: true,
         }
     } else {
-        Unfollowed {
-            charge: 0,
-            count_own: true,
-            cap: None,
-        }
+        Unfollowed::NONE
     };
     let root = counter(unfollowed).visit(
         xml.root_element(),
@@ -2614,53 +2643,85 @@ fn check_expanded_segments<'a, 'input>(
     Ok(root.segments)
 }
 
-/// A bound on the cost of every pattern application and marker drawing usvg makes, given each
-/// pattern and marker in `drawn` with its cost `alone` when unfollowed paints and markers inside
-/// it are charged nothing, and the number of such charges it holds, `charges`.
+/// A pattern or marker, its cost when the unfollowed paints and markers inside it are charged
+/// nothing, and how many of each it holds.
+struct Held {
+    is_pattern: bool,
+    alone: u64,
+    paint: u64,
+    marker: u64,
+}
+
+/// Bounds on the cost of every pattern application and of every marker drawing usvg makes.
 ///
-/// A pattern or marker converted by usvg costs at most `alone + charges × C`, where `C` is the
-/// largest cost of a pattern application or marker drawing that usvg finished converting before
-/// it: `context-fill` / `context-stroke` take the paint of a context set before the content is
-/// converted, and a value inherited from outside names a pattern or marker converted within it,
-/// never itself (usvg leaves circular references out). So the bound grows only through
-/// conversions holding such charges, and along any chain of them usvg converts each pattern
-/// once (it caches them) and each marker at most once between two patterns (a marker within
-/// itself is circular): a chain is at most `(patterns + 1) × (markers + 1) − 1` long, counting
-/// those holding charges. Past `limit` the bound no longer matters: every charge it is applied
-/// to exceeds the limit.
-fn unfollowed_bound(drawn: &[roxmltree::Node], alone: &[u64], charges: &[u64], limit: u64) -> u64 {
-    let most = alone.iter().copied().max().unwrap_or(0);
-    let mut most_holding = 0u64;
-    let mut per = 0u64;
-    let mut patterns = 0u64;
-    let mut markers = 0u64;
-    for ((node, &cost), &held) in drawn.iter().zip(alone).zip(charges) {
-        if held == 0 {
-            continue;
+/// A pattern or marker converted by usvg costs at most `alone + paint × Cp + marker × Cm`, where
+/// `Cp` and `Cm` bound the pattern applications and marker drawings usvg finished converting
+/// before it: `context-fill` / `context-stroke` take the paint of a context set before the
+/// content is converted, and a value inherited from outside names a pattern or marker converted
+/// within it, never itself (usvg leaves circular references out, resolving inherited paint and
+/// markers to find them). So the bounds start at the costliest pattern and the costliest marker
+/// alone, and grow only through conversions holding such charges. Along any chain of them usvg
+/// converts each pattern once (it caches them) and each marker at most once between two patterns
+/// (a marker within itself is circular), so a chain is at most `(patterns + 1) × (markers + 1)
+/// − 1` long, counting those holding charges.
+fn unfollowed_bounds(held: &[Held], limit: u64) -> (u64, u64) {
+    /// For one kind: the costliest alone, the costliest alone among those holding charges, and
+    /// the most paint and marker charges any of them holds.
+    #[derive(Default)]
+    struct Kind {
+        most: u64,
+        most_holding: u64,
+        paint: u64,
+        marker: u64,
+        holding: u64,
+    }
+    impl Kind {
+        fn next(&self, paint: u64, marker: u64) -> u64 {
+            self.most.max(
+                self.most_holding
+                    .saturating_add(self.paint.saturating_mul(paint))
+                    .saturating_add(self.marker.saturating_mul(marker)),
+            )
         }
-        most_holding = most_holding.max(cost);
-        per = per.max(held);
-        if node.tag_name().name() == "pattern" {
-            patterns = patterns.saturating_add(1);
+    }
+    let mut patterns = Kind::default();
+    let mut markers = Kind::default();
+    for h in held {
+        let kind = if h.is_pattern {
+            &mut patterns
         } else {
-            markers = markers.saturating_add(1);
+            &mut markers
+        };
+        kind.most = kind.most.max(h.alone);
+        if h.paint > 0 || h.marker > 0 {
+            kind.most_holding = kind.most_holding.max(h.alone);
+            kind.paint = kind.paint.max(h.paint);
+            kind.marker = kind.marker.max(h.marker);
+            kind.holding = kind.holding.saturating_add(1);
         }
     }
     let levels = patterns
+        .holding
         .saturating_add(1)
-        .saturating_mul(markers.saturating_add(1))
+        .saturating_mul(markers.holding.saturating_add(1))
         .saturating_sub(1);
-    let mut bound = most;
+    // Past the limit a bound is held at one more than it, which still exceeds it: so each bound
+    // only grows, by at least one at every level that changes either, and the walk ends.
+    let over = limit.saturating_add(1);
+    let (mut paint, mut marker) = (patterns.most.min(over), markers.most.min(over));
     let mut level = 0u64;
-    while level < levels && bound <= limit {
-        let next = most.max(most_holding.saturating_add(per.saturating_mul(bound)));
-        if next == bound {
+    while level < levels {
+        let next = (
+            patterns.next(paint, marker).min(over),
+            markers.next(paint, marker).min(over),
+        );
+        if next == (paint, marker) {
             break;
         }
-        bound = next;
+        (paint, marker) = next;
         level = level.saturating_add(1);
     }
-    bound
+    (paint, marker)
 }
 
 #[cfg(test)]
@@ -5193,5 +5254,70 @@ mod tests {
             }
         }
         assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    /// Arrowheads that take the line's stroke with `context-stroke`, in a document with no
+    /// pattern: the keyword can only resolve to a colour or nothing, so it adds nothing, and a
+    /// large chart of such arrows is estimated exactly as with solid arrowheads, under the limit.
+    #[test]
+    fn context_stroke_arrowheads_without_patterns_add_nothing() {
+        let chart = |fill: &str, lines: usize, vertices: usize| {
+            let points: String = (0..vertices).map(|i| format!("{i},{} ", i % 7)).collect();
+            format!(
+                "<svg xmlns='http://www.w3.org/2000/svg' width='400' height='400'><defs>\
+                   <marker id='arrow' markerWidth='6' markerHeight='6' refX='5' refY='3' \
+                     orient='auto'><path d='M0 0L6 3L0 6Z' fill='{fill}'/></marker>\
+                 </defs>{}</svg>",
+                format!(
+                    "<polyline points='{points}' fill='none' stroke='#1d4ed8' \
+                     marker-mid='url(#arrow)' marker-end='url(#arrow)'/>"
+                )
+                .repeat(lines)
+            )
+        };
+        let small = chart("context-stroke", 3, 8);
+        assert_eq!(
+            estimated_segments(&small),
+            estimated_segments(&chart("#1d4ed8", 3, 8))
+        );
+        assert!(estimated_segments(&small) >= usvg_segments_with_patterns(&small));
+        // About 1.5 million segments with solid arrowheads: charging each keyword more than
+        // nothing (say the arrow's own cost) would put it past `max_svg_path_segments`.
+        let large = chart("context-stroke", 1_000, 300);
+        let solid = estimated_segments(&chart("#1d4ed8", 1_000, 300));
+        assert!(solid > 1_000_000, "control estimate {solid}");
+        assert_eq!(
+            check_svg(&large).map(|r| r.expanded_segments).ok(),
+            Some(solid)
+        );
+    }
+
+    /// Each bound keeps growing while the other is past the limit, so a marker whose content
+    /// takes a pattern that is past the limit is bounded past the limit too.
+    #[test]
+    fn unfollowed_bounds_grow_together_past_the_limit() {
+        let limit = 2_000_000;
+        let held = |is_pattern, alone, paint, marker| Held {
+            is_pattern,
+            alone,
+            paint,
+            marker,
+        };
+        // No pattern: paint charges are bounded by nothing; the marker by itself.
+        assert_eq!(unfollowed_bounds(&[held(false, 4, 1, 0)], limit), (0, 4));
+        let (paint, marker) = unfollowed_bounds(
+            &[
+                held(true, 10, 0, 0),
+                held(true, 1, limit, 0),
+                held(false, 1, 1, 0),
+            ],
+            limit,
+        );
+        assert!(paint > limit && marker > limit, "({paint}, {marker})");
+        // One level of nesting: the hatch whose line takes the costliest pattern.
+        assert_eq!(
+            unfollowed_bounds(&[held(true, 9, 0, 0), held(true, 1, 1, 0)], limit),
+            (10, 0)
+        );
     }
 }
