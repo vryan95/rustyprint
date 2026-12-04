@@ -515,3 +515,90 @@ fn an_svg_never_painted_gives_no_feature_warning_and_one_painted_does() {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// What is drawn: definitions reached from what is drawn, in the context that draws them
+// ---------------------------------------------------------------------------
+
+const BROKEN: &str = "a reference in an SVG leads nowhere";
+const UNREADABLE: &str = "a value in an SVG could not be read";
+
+#[test]
+fn definitions_reached_only_from_what_is_not_drawn_give_no_warning() {
+    let chip =
+        "<symbol id='chip'><rect x='20' width='5' height='5' fill='url(#missing)'/></symbol>";
+    // Used only from a group that is not drawn.
+    no_warning(&svg(&format!(
+        "<defs>{chip}</defs><g display='none'><use href='#chip'/></g>"
+    )));
+    // Used only from another definition that nothing uses.
+    no_warning(&svg(&format!(
+        "<defs>{chip}<symbol id='unused'><use href='#chip'/></symbol></defs>"
+    )));
+    // Painted only by a shape that is not drawn.
+    no_warning(&svg(
+        "<defs><pattern id='p' width='2' height='2'><rect width='1' height='1' fill='url(#missing)'/></pattern></defs>\
+         <rect display='none' x='20' width='5' height='5' fill='url(#p)'/>",
+    ));
+    // The same definitions reached from what is drawn are checked, through every step.
+    one_warning(
+        &svg(&format!(
+            "<defs>{chip}<symbol id='used'><use href='#chip'/></symbol></defs><use href='#used'/>"
+        )),
+        BROKEN,
+        ALL,
+    );
+    one_warning(
+        &svg(
+            "<defs><pattern id='p' width='2' height='2'><rect width='1' height='1' fill='url(#missing)'/></pattern></defs>\
+             <rect x='20' width='5' height='5' fill='url(#p)'/>",
+        ),
+        BROKEN,
+        ALL,
+    );
+}
+
+#[test]
+fn what_a_drawn_use_instantiates_is_checked_as_the_use_draws_it() {
+    // A definition under a hidden ancestor, drawn by a visible `<use>`, which it inherits
+    // from: drawn, so its unreadable paint is named.
+    let badge = "<g id='badge'><rect x='20' width='5' height='5' fill='color(srgb 0 0 1)'/></g>";
+    one_warning(
+        &svg(&format!(
+            "<defs visibility='hidden'>{badge}</defs><use href='#badge'/>"
+        )),
+        UNREADABLE,
+        &["file", "data"],
+    );
+    one_warning(
+        &svg(&format!(
+            "<g visibility='hidden'>{badge}</g><use visibility='visible' href='#badge'/>"
+        )),
+        UNREADABLE,
+        &["file", "data"],
+    );
+    // The same definition drawn by a hidden `<use>` is not drawn.
+    no_warning(&svg(&format!(
+        "<defs>{badge}</defs><use visibility='hidden' href='#badge'/>"
+    )));
+}
+
+#[test]
+fn an_explicit_inherit_is_judged_by_the_value_it_inherits() {
+    one_warning(
+        &svg("<g fill='color(srgb 0 0 1)'><rect x='20' width='5' height='5' fill='inherit'/></g>"),
+        UNREADABLE,
+        &["file", "data"],
+    );
+    one_warning(
+        &svg(
+            "<g stroke='url(#missing)'><g stroke='inherit'><rect x='20' width='5' height='5' style='stroke: inherit'/></g></g>",
+        ),
+        BROKEN,
+        ALL,
+    );
+    // Inheriting a value that is read gives none.
+    no_warning(&svg(
+        "<g fill='#2E8B57'><rect x='20' width='5' height='5' fill='inherit'/></g>",
+    ));
+}
