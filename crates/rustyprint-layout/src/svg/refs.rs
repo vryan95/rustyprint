@@ -98,6 +98,8 @@ fn scan_pass1<'a, 'input>(
 
         let mut refs = ElementRefs::default();
         let mut href_unprefixed = false;
+        // The inline style usvg splits: the first `style` in any namespace.
+        let usvg_style = usvg_attr(node, "style");
         let mut style_attr_refs: Vec<(String, String)> = Vec::new();
         let mut strip_this = false;
         for attr in node.attributes() {
@@ -144,7 +146,9 @@ fn scan_pass1<'a, 'input>(
                     }
                 }
             } else if name == "style" {
-                let svg_ns = is_usvg_attr_ns(attr.namespace());
+                // The style usvg reads, and any other in a namespace it reads attributes from,
+                // which can only add references.
+                let svg_ns = usvg_style == Some(attr) || is_usvg_attr_ns(attr.namespace());
                 for css_ref in scan_declarations(attr.value()) {
                     if css_ref.url.is_empty() {
                         continue;
@@ -191,6 +195,8 @@ fn scan_pass1<'a, 'input>(
             continue;
         }
 
+        // usvg resolves a `<use>` through a map of the first `id` of each element by local name
+        // alone, in any namespace (`svgtree/parse.rs` `parse`), which this mirrors.
         if let Some(id) = node.attribute("id")
             && !id.is_empty()
         {
@@ -213,10 +219,7 @@ fn scan_pass1<'a, 'input>(
         }
         if matches!(node.tag_name().namespace(), None | Some(SVG_NS))
             && tag != "style"
-            && let Some(id) = node
-                .attributes()
-                .find(|a| a.name() == "id" && is_usvg_attr_ns(a.namespace()))
-                .map(|a| a.value())
+            && let Some(id) = usvg_attr(node, "id").map(|a| a.value())
             && !id.is_empty()
         {
             link_id_map.insert(id, node);
@@ -1173,14 +1176,7 @@ fn slices(node: roxmltree::Node) -> bool {
 /// present and is not a same-document fragment: usvg then draws it as a raster or held image
 /// (`filter.rs` `convert_image_inner`), or draws nothing when it cannot load it.
 fn fe_image_href_is_not_fragment(node: roxmltree::Node) -> bool {
-    let href = node
-        .attributes()
-        .find(|a| a.name() == "href" && a.namespace().is_none())
-        .or_else(|| {
-            node.attributes()
-                .find(|a| a.name() == "href" && a.namespace() == Some(XLINK_NS))
-        })
-        .map(|a| a.value().trim());
+    let href = usvg_attr(node, "href").map(|a| a.value().trim());
     href.is_some_and(|v| !v.is_empty() && !v.starts_with('#'))
 }
 
@@ -1477,8 +1473,8 @@ fn effect_inherits(node: roxmltree::Node, rules: &[&simplecss::Rule<'_>]) -> [bo
             }
         }
     }
-    if let Some(style) = node.attribute("style") {
-        for decl in simplecss::DeclarationTokenizer::from(style) {
+    if let Some(style) = usvg_attr(node, "style") {
+        for decl in simplecss::DeclarationTokenizer::from(style.value()) {
             note(decl.name, decl.value);
         }
     }
@@ -2858,8 +2854,8 @@ fn check_expanded_segments<'a, 'input>(
             }
 
             // 3. Inline `style="..."` declarations parsed by `simplecss::DeclarationTokenizer`.
-            if let Some(style_val) = node.attribute("style") {
-                for decl in simplecss::DeclarationTokenizer::from(style_val) {
+            if let Some(style) = usvg_attr(node, "style") {
+                for decl in simplecss::DeclarationTokenizer::from(style.value()) {
                     self.apply_prop(
                         decl.name,
                         decl.value,
@@ -2899,10 +2895,8 @@ fn check_expanded_segments<'a, 'input>(
             node: roxmltree::Node<'a, 'input>,
             name: &str,
         ) -> Option<Option<String>> {
-            let mut value: Option<(String, bool)> = node
-                .attributes()
-                .find(|a| a.name() == name && is_usvg_attr_ns(a.namespace()))
-                .map(|a| (a.value().to_owned(), false));
+            let mut value: Option<(String, bool)> =
+                usvg_attr(node, name).map(|a| (a.value().to_owned(), false));
             let mut set = |v: &str, important: bool| {
                 if !value.as_ref().is_some_and(|(_, held)| *held) {
                     value = Some((v.to_owned(), important));
@@ -2923,8 +2917,8 @@ fn check_expanded_segments<'a, 'input>(
                     }
                 }
             }
-            if let Some(style) = node.attribute("style") {
-                for decl in simplecss::DeclarationTokenizer::from(style) {
+            if let Some(style) = usvg_attr(node, "style") {
+                for decl in simplecss::DeclarationTokenizer::from(style.value()) {
                     if decl.name == name {
                         set(decl.value, decl.important);
                     }
@@ -7767,6 +7761,306 @@ mod tests {
         let mut failures = Vec::new();
         for (label, svg, read) in cases {
             check_as_read(&label, &svg, &read, &mut failures);
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    /// What usvg makes of an attribute in a namespace it does not read, next to one of the same
+    /// local name that it does read.
+    #[derive(Clone, Copy)]
+    enum ForeignRead {
+        /// It skips it (`svgtree/parse.rs` `parse_svg_element`).
+        Skipped,
+        /// It reads whichever comes first, whatever its namespace: the inline `style` it splits
+        /// and the attributes its style-sheet selectors match.
+        First,
+    }
+
+    /// For each attribute the estimate, the cycle pass or the decision to decline depends on, an
+    /// attribute of the same local name in a namespace usvg does not read, written before and
+    /// after the one it reads. The estimate is never lower than usvg's count, and equals the
+    /// estimate of the document usvg reads in its place: the same document without it where usvg
+    /// skips it, or with it in no namespace in place of the other where usvg reads it first.
+    #[test]
+    fn attributes_in_a_foreign_namespace_are_read_as_usvg_reads_them() {
+        let long = format!("M0 0{}", " L1 1".repeat(50));
+        let tile = "width='10' height='10' patternUnits='userSpaceOnUse'";
+        let defs = format!(
+            "<g id='big'><path d='{long}'/></g><g id='small'><rect width='1' height='1'/></g>\
+             <pattern id='pbig' {tile}><path d='{long}'/></pattern>\
+             <pattern id='psmall' {tile}><rect width='1' height='1'/></pattern>\
+             <marker id='mbig' overflow='visible'><path d='{long}'/></marker>\
+             <mask id='kbig'><path d='{long}' fill='white'/></mask>\
+             <clipPath id='cbig'><path d='{long}'/></clipPath>\
+             <filter id='fbig'><feImage href='#big'/></filter>\
+             <filter id='fsmall'><feFlood/></filter>\
+             <style>.big {{ fill: url(#pbig) }} .small {{ fill: none }}</style>"
+        );
+        let rects = "<rect width='20' height='20' {A}/>".repeat(20);
+        let lines = "<polyline points='0,0 10,5 20,0' fill='none' stroke='#123' {A}/>".repeat(20);
+        let marked = "<polyline points='0,0 10,5 20,0 30,8' fill='none' stroke='#123' \
+                      marker-start='url(#m)' marker-mid='url(#m)' marker-end='url(#m)'/>"
+            .repeat(10);
+        let png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYPgPAAEDAQAIicLsAAAAAElFTkSuQmCC";
+        let filtered = "<rect width='10' height='10' filter='url(#f)'/>".repeat(20);
+        use ForeignRead::{First, Skipped};
+        // Label, extra definitions, body (`{A}` marks the attributes), the attribute usvg reads,
+        // the foreign one, and what usvg makes of the foreign one.
+        let rows: Vec<(&str, String, String, &str, &str, ForeignRead)> = vec![
+            (
+                "href on use",
+                String::new(),
+                "<use {A}/>".repeat(20),
+                "href='#big'",
+                "x:href='#small'",
+                Skipped,
+            ),
+            (
+                "xlink:href on use",
+                String::new(),
+                "<use {A}/>".repeat(20),
+                "xlink:href='#big'",
+                "x:href='#small'",
+                Skipped,
+            ),
+            (
+                "href on a pattern template",
+                "<pattern id='p' {A}/>".to_string(),
+                "<rect width='20' height='20' fill='url(#p)'/>".repeat(20),
+                "href='#pbig'",
+                "x:href='#psmall'",
+                Skipped,
+            ),
+            (
+                "xlink:href on a pattern template",
+                "<pattern id='p' {A}/>".to_string(),
+                "<rect width='20' height='20' fill='url(#p)'/>".repeat(20),
+                "xlink:href='#pbig'",
+                "x:href='#psmall'",
+                Skipped,
+            ),
+            (
+                "href on a filter template",
+                "<filter id='f' {A}><title>t</title></filter>".to_string(),
+                filtered.clone(),
+                "href='#fbig'",
+                "x:href='#fsmall'",
+                Skipped,
+            ),
+            (
+                "href on feImage",
+                "<filter id='f'><feImage {A}/></filter>".to_string(),
+                filtered.clone(),
+                "href='#big'",
+                "x:href='#small'",
+                Skipped,
+            ),
+            (
+                "xlink:href on feImage",
+                "<filter id='f'><feImage {A}/></filter>".to_string(),
+                filtered.clone(),
+                "xlink:href='#big'",
+                "x:href='#small'",
+                Skipped,
+            ),
+            (
+                "fill",
+                String::new(),
+                rects.clone(),
+                "fill='url(#pbig)'",
+                "x:fill='none'",
+                Skipped,
+            ),
+            (
+                "stroke",
+                String::new(),
+                rects.clone(),
+                "stroke='url(#pbig)'",
+                "x:stroke='none'",
+                Skipped,
+            ),
+            (
+                "marker-start",
+                String::new(),
+                lines.clone(),
+                "marker-start='url(#mbig)'",
+                "x:marker-start='none'",
+                Skipped,
+            ),
+            (
+                "marker-mid",
+                String::new(),
+                lines.clone(),
+                "marker-mid='url(#mbig)'",
+                "x:marker-mid='none'",
+                Skipped,
+            ),
+            (
+                "marker-end",
+                String::new(),
+                lines.clone(),
+                "marker-end='url(#mbig)'",
+                "x:marker-end='none'",
+                Skipped,
+            ),
+            (
+                "mask",
+                String::new(),
+                rects.clone(),
+                "mask='url(#kbig)'",
+                "x:mask='none'",
+                Skipped,
+            ),
+            (
+                "clip-path",
+                String::new(),
+                rects.clone(),
+                "clip-path='url(#cbig)'",
+                "x:clip-path='none'",
+                Skipped,
+            ),
+            (
+                "filter",
+                String::new(),
+                rects.clone(),
+                "filter='url(#fbig)'",
+                "x:filter='none'",
+                Skipped,
+            ),
+            (
+                "style",
+                String::new(),
+                rects.clone(),
+                "style='fill: url(#pbig)'",
+                "x:style='fill: none'",
+                First,
+            ),
+            (
+                "class",
+                String::new(),
+                rects.clone(),
+                "class='big'",
+                "x:class='small'",
+                First,
+            ),
+            (
+                "id of a pattern",
+                format!("<pattern {{A}} {tile}><path d='{long}'/></pattern>"),
+                "<rect width='20' height='20' fill='url(#p)'/>".repeat(20),
+                "id='p'",
+                "x:id='q'",
+                Skipped,
+            ),
+            (
+                "overflow of a marker",
+                format!("<marker id='m' {{A}}><path d='{long}'/></marker>"),
+                marked.clone(),
+                "overflow='hidden'",
+                "x:overflow='visible'",
+                Skipped,
+            ),
+            (
+                "overflow of a nested svg",
+                String::new(),
+                "<svg width='10' height='10' {A}><rect width='5' height='5'/></svg>".repeat(20),
+                "overflow='hidden'",
+                "x:overflow='visible'",
+                Skipped,
+            ),
+            (
+                "overflow of a symbol",
+                "<symbol id='s' viewBox='0 0 10 10' {A}><rect width='5' height='5'/></symbol>"
+                    .to_string(),
+                "<use href='#s' width='10' height='10'/>".repeat(20),
+                "overflow='hidden'",
+                "x:overflow='visible'",
+                Skipped,
+            ),
+            (
+                "preserveAspectRatio of an image",
+                String::new(),
+                format!("<image href='{png}' width='20' height='10' {{A}}/>").repeat(20),
+                "preserveAspectRatio='xMidYMid slice'",
+                "x:preserveAspectRatio='none'",
+                Skipped,
+            ),
+            (
+                "preserveAspectRatio of an feImage",
+                format!("<filter id='f'><feImage href='{png}' {{A}}/></filter>"),
+                filtered.clone(),
+                "preserveAspectRatio='xMidYMid slice'",
+                "x:preserveAspectRatio='none'",
+                Skipped,
+            ),
+            (
+                "width of a nested svg",
+                String::new(),
+                "<svg {A} height='10' overflow='hidden'><rect width='5' height='5'/></svg>"
+                    .repeat(20),
+                "width='10'",
+                "x:width='0'",
+                Skipped,
+            ),
+            (
+                "height of a nested svg",
+                String::new(),
+                "<svg width='10' {A} overflow='hidden'><rect width='5' height='5'/></svg>"
+                    .repeat(20),
+                "height='10'",
+                "x:height='0'",
+                Skipped,
+            ),
+            (
+                "markerWidth of a marker",
+                format!("<marker id='m' markerHeight='4' {{A}}><path d='{long}'/></marker>"),
+                marked.clone(),
+                "markerWidth='4'",
+                "x:markerWidth='0'",
+                Skipped,
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, extra, body, real, foreign, read) in rows {
+            let doc = |attrs: &str| {
+                format!(
+                    "{NS_ROOT}><defs>{defs}{}</defs>{}</svg>",
+                    extra.replace("{A}", attrs),
+                    body.replace("{A}", attrs)
+                )
+            };
+            let unprefixed = foreign.trim_start_matches("x:");
+            let read_before = match read {
+                Skipped => real,
+                First => unprefixed,
+            };
+            check_as_read(
+                &format!("{label}, foreign before"),
+                &doc(&format!("{foreign} {real}")),
+                &doc(read_before),
+                &mut failures,
+            );
+            check_as_read(
+                &format!("{label}, foreign after"),
+                &doc(&format!("{real} {foreign}")),
+                &doc(real),
+                &mut failures,
+            );
+        }
+        // The root's background colour, which usvg draws as a rectangle of its own.
+        let root = |attrs: &str| format!("{NS_ROOT} {attrs}><rect width='9' height='9'/></svg>");
+        for (order, attrs) in [
+            (
+                "before",
+                "x:background-color='none' background-color='#eee'",
+            ),
+            ("after", "background-color='#eee' x:background-color='none'"),
+        ] {
+            check_as_read(
+                &format!("background-color of the root, foreign {order}"),
+                &root(attrs),
+                &root("background-color='#eee'"),
+                &mut failures,
+            );
         }
         assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
