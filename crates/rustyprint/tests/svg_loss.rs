@@ -602,3 +602,47 @@ fn an_explicit_inherit_is_judged_by_the_value_it_inherits() {
         "<g fill='#2E8B57'><rect x='20' width='5' height='5' fill='inherit'/></g>",
     ));
 }
+
+#[test]
+fn the_branch_of_a_switch_the_svg_library_takes_is_checked() {
+    // The first child whose tests pass is drawn: the SVG library's language list is `en`.
+    let blue = "fill='color(srgb 0 0 1)'";
+    for body in [
+        format!(
+            "<switch><g systemLanguage='en'><rect x='20' width='5' height='5' {blue}/></g>\
+             <rect x='20' width='5' height='5' fill='#2E8B57'/></switch>"
+        ),
+        format!(
+            "<switch><g systemLanguage='fr, en-GB'><rect x='20' width='5' height='5' {blue}/></g>\
+             <rect x='20' width='5' height='5' fill='#2E8B57'/></switch>"
+        ),
+        // A required extension is never supported, so the next child is drawn.
+        format!(
+            "<switch><g requiredExtensions='urn:unavailable'><rect x='20' width='5' height='5' fill='#2E8B57'/></g>\
+             <rect x='20' width='5' height='5' {blue}/></switch>"
+        ),
+        format!(
+            "<switch><g systemLanguage='de'><rect x='20' width='5' height='5' fill='#2E8B57'/></g>\
+             <g requiredFeatures='http://www.w3.org/TR/SVG11/feature#Shape'><rect x='20' width='5' height='5' {blue}/></g></switch>"
+        ),
+    ] {
+        one_warning(&svg(&body), UNREADABLE, &["file", "data"]);
+    }
+    // What is in a child it does not take is not drawn.
+    for body in [
+        format!(
+            "<switch><g systemLanguage='en'><rect x='20' width='5' height='5' fill='#2E8B57'/></g>\
+             <rect x='20' width='5' height='5' {blue}/></switch>"
+        ),
+        format!(
+            "<switch><g requiredExtensions='urn:unavailable'><rect x='20' width='5' height='5' {blue}/></g>\
+             <rect x='20' width='5' height='5' fill='#2E8B57'/></switch>"
+        ),
+        format!(
+            "<switch><g systemLanguage='fr'><rect x='20' width='5' height='5' {blue}/></g>\
+             <rect x='20' width='5' height='5' fill='#2E8B57'/></switch>"
+        ),
+    ] {
+        no_warning(&svg(&body));
+    }
+}
