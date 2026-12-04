@@ -1,0 +1,751 @@
+//! Tests for the unified SVG pixel fallback route: single preparation identity across routes,
+//! resolution rule, image/document pixel bounds, intermediate memory and filter cost ceilings,
+//! per-rasterisation glyph charging, renderer failure warnings, and `overflow: visible`.
+
+mod common;
+
+use std::io::Cursor;
+use std::time::Instant;
+
+use common::image_count;
+use rustyprint::{RenderOptions, render};
+
+const MARK: &str = "<div style='width:10px;height:10px;background:#123456'></div>";
+const MARK_COLOR: [u8; 3] = [0x12, 0x34, 0x56];
+
+fn fill_colors(pdf: &[u8]) -> Vec<[u8; 3]> {
+    let doc = lopdf::Document::load_mem(pdf).expect("valid PDF");
+    let mut colors = Vec::new();
+    for page in doc.get_pages().values() {
+        let content = doc.get_page_content(*page);
+        let content = lopdf::content::Content::decode(&content).expect("operations");
+        for operation in content.operations {
+            if operation.operator == "rg" && operation.operands.len() == 3 {
+                let channel = |i: usize| {
+                    let value = operation.operands[i].as_float().unwrap_or(-1.0);
+                    (value * 255.0).round() as u8
+                };
+                colors.push([channel(0), channel(1), channel(2)]);
+            }
+        }
+    }
+    colors
+}
+
+fn count_color(pdf: &[u8], color: [u8; 3]) -> usize {
+    fill_colors(pdf).into_iter().filter(|&c| c == color).count()
+}
+
+/// Dimensions `(width, height)` of every non-SMask Image XObject in `pdf`.
+fn primary_image_dimensions(pdf: &[u8]) -> Vec<(i64, i64)> {
+    let doc = lopdf::Document::load_mem(pdf).expect("valid PDF");
+    let mut smasks = std::collections::HashSet::new();
+    for object in doc.objects.values() {
+        if let Ok(stream) = object.as_stream()
+            && stream
+                .dict
+                .get(b"Subtype")
+                .and_then(|s| s.as_name())
+                .is_ok_and(|n| n == b"Image")
+            && let Ok(lopdf::Object::Reference(smask_id)) = stream.dict.get(b"SMask")
+        {
+            smasks.insert(*smask_id);
+        }
+    }
+    let mut dims = Vec::new();
+    for (id, object) in &doc.objects {
+        if smasks.contains(id) {
+            continue;
+        }
+        if let Ok(stream) = object.as_stream()
+            && stream
+                .dict
+                .get(b"Subtype")
+                .and_then(|s| s.as_name())
+                .is_ok_and(|n| n == b"Image")
+        {
+            let w = stream
+                .dict
+                .get(b"Width")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
+            let h = stream
+                .dict
+                .get(b"Height")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
+            dims.push((w, h));
+        }
+    }
+    dims
+}
+
+/// First RGB pixel triple from each non-SMask RGB Image XObject in `pdf`.
+fn primary_image_first_pixels(pdf: &[u8]) -> Vec<[u8; 3]> {
+    let doc = lopdf::Document::load_mem(pdf).expect("valid PDF");
+    let mut smasks = std::collections::HashSet::new();
+    for object in doc.objects.values() {
+        if let Ok(stream) = object.as_stream()
+            && stream
+                .dict
+                .get(b"Subtype")
+                .and_then(|s| s.as_name())
+                .is_ok_and(|n| n == b"Image")
+            && let Ok(lopdf::Object::Reference(smask_id)) = stream.dict.get(b"SMask")
+        {
+            smasks.insert(*smask_id);
+        }
+    }
+    let mut pixels = Vec::new();
+    for (id, object) in &doc.objects {
+        if smasks.contains(id) {
+            continue;
+        }
+        if let Ok(stream) = object.as_stream()
+            && stream
+                .dict
+                .get(b"Subtype")
+                .and_then(|s| s.as_name())
+                .is_ok_and(|n| n == b"Image")
+        {
+            let mut decoded = stream.clone();
+            let _ = decoded.decompress();
+            if decoded.content.len() >= 3 {
+                pixels.push([decoded.content[0], decoded.content[1], decoded.content[2]]);
+            }
+        }
+    }
+    pixels
+}
+
+fn solid_png(width: u32, height: u32, rgb: [u8; 3]) -> Vec<u8> {
+    let img = image::RgbImage::from_pixel(width, height, image::Rgb(rgb));
+    let mut out = Vec::new();
+    img.write_to(&mut Cursor::new(&mut out), image::ImageFormat::Png)
+        .expect("PNG encodes");
+    out
+}
+
+fn two_half_png(width: u32, height: u32, left: [u8; 3], right: [u8; 3]) -> Vec<u8> {
+    let mut img = image::RgbImage::new(width, height);
+    for y in 0..height {
+        for x in 0..width {
+            let rgb = if x < width / 2 { left } else { right };
+            img.put_pixel(x, y, image::Rgb(rgb));
+        }
+    }
+    let mut out = Vec::new();
+    img.write_to(&mut Cursor::new(&mut out), image::ImageFormat::Png)
+        .expect("PNG encodes");
+    out
+}
+
+fn base64_encode(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = u32::from(chunk.get(1).copied().unwrap_or(0));
+        let b2 = u32::from(chunk.get(2).copied().unwrap_or(0));
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((n >> 6) & 63) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(n & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+fn gradient_svg(w: u32, h: u32, color: &str, id: &str) -> Vec<u8> {
+    format!(
+        "<svg xmlns='http://www.w3.org/2000/svg' width='{w}' height='{h}'>\
+         <defs><linearGradient id='{id}'><stop offset='0' stop-color='{color}'/>\
+         <stop offset='1' stop-color='#000000'/></linearGradient></defs>\
+         <rect width='{w}' height='{h}' fill='url(#{id})'/></svg>"
+    )
+    .into_bytes()
+}
+
+// ---------------------------------------------------------------------------
+// 1. One route & preparation identity (S6, L6)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn cropped_css_and_img_share_preparation_in_either_order() {
+    let svg = b"<svg xmlns='http://www.w3.org/2000/svg' width='40' height='20'>\
+        <rect width='20' height='20' fill='#D02020'/>\
+        <rect x='20' width='20' height='20' fill='#2040D0'/></svg>"
+        .to_vec();
+    let mut opts = RenderOptions::default();
+    // Exact byte allowance for ONE preparation only.
+    opts.limits.max_svg_bytes = svg.len();
+    opts.assets.files.insert("first.svg".into(), svg.clone());
+    opts.assets.files.insert("second.svg".into(), svg);
+
+    // Order A: cropped CSS image first, then uncropped CSS image under another URL (both
+    // resolved during painting, so the cropped route runs strictly before the ordinary route).
+    let crop_then_plain = format!(
+        "<div style=\"width:20px;height:20px;\
+         background-image:url('first.svg#xywh=0,0,20,20');background-repeat:no-repeat\"></div>\
+         <div style=\"width:40px;height:20px;\
+         background-image:url('second.svg');background-repeat:no-repeat\"></div>{MARK}"
+    );
+    let out_a = render(&crop_then_plain, &opts).unwrap();
+    assert!(
+        out_a.warnings.is_empty(),
+        "crop-then-plain must prepare and charge once: {:?}",
+        out_a.warnings
+    );
+    assert_eq!(count_color(&out_a.pdf, MARK_COLOR), 1);
+    assert_eq!(primary_image_dimensions(&out_a.pdf).len(), 1);
+    // The uncropped use draws as vector shapes, so both vector fills appear.
+    assert!(count_color(&out_a.pdf, [0xD0, 0x20, 0x20]) >= 1);
+    assert!(count_color(&out_a.pdf, [0x20, 0x40, 0xD0]) >= 1);
+
+    // Order B: <img> first, then cropped CSS image under another URL.
+    let img_then_crop = format!(
+        "<img src='first.svg' width='40' height='20'>\
+         <div style=\"width:20px;height:20px;\
+         background-image:url('second.svg#xywh=20,0,20,20');background-repeat:no-repeat\"></div>\
+         {MARK}"
+    );
+    let out_b = render(&img_then_crop, &opts).unwrap();
+    assert!(
+        out_b.warnings.is_empty(),
+        "img-then-crop must prepare and charge once: {:?}",
+        out_b.warnings
+    );
+    assert_eq!(count_color(&out_b.pdf, MARK_COLOR), 1);
+    assert_eq!(primary_image_dimensions(&out_b.pdf).len(), 1);
+
+    // Order C: cropped CSS image first, then <img> under another URL.
+    let crop_then_img = format!(
+        "<div style=\"width:20px;height:20px;\
+         background-image:url('first.svg#xywh=0,0,20,20');background-repeat:no-repeat\"></div>\
+         <img src='second.svg' width='40' height='20'>{MARK}"
+    );
+    let out_c = render(&crop_then_img, &opts).unwrap();
+    assert!(
+        out_c.warnings.is_empty(),
+        "crop-then-img must prepare and charge once: {:?}",
+        out_c.warnings
+    );
+    assert_eq!(count_color(&out_c.pdf, MARK_COLOR), 1);
+    assert_eq!(primary_image_dimensions(&out_c.pdf).len(), 1);
+}
+
+#[test]
+fn two_different_same_size_crops_give_two_distinct_images() {
+    let svg = b"<svg xmlns='http://www.w3.org/2000/svg' width='40' height='20'>\
+        <rect width='20' height='20' fill='#D02020'/>\
+        <rect x='20' width='20' height='20' fill='#2040D0'/></svg>"
+        .to_vec();
+    let mut opts = RenderOptions::default();
+    opts.assets.files.insert("sprite.svg".into(), svg);
+
+    let html = "<div style=\"width:20px;height:20px;\
+        background-image:url('sprite.svg#xywh=0,0,20,20');background-repeat:no-repeat\"></div>\
+        <div style=\"width:20px;height:20px;\
+        background-image:url('sprite.svg#xywh=20,0,20,20');background-repeat:no-repeat\"></div>";
+    let out = render(html, &opts).unwrap();
+    assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+    let dims = primary_image_dimensions(&out.pdf);
+    assert_eq!(
+        dims.len(),
+        2,
+        "two distinct crops must produce two images: {dims:?}"
+    );
+    let pixels = primary_image_first_pixels(&out.pdf);
+    assert!(
+        pixels.contains(&[0xD0, 0x20, 0x20]) && pixels.contains(&[0x20, 0x40, 0xD0]),
+        "crops must render distinct halves: {pixels:?}"
+    );
+}
+
+#[test]
+fn svg_and_cropped_png_in_one_document_behave_as_before() {
+    let mut opts = RenderOptions::default();
+    opts.assets
+        .files
+        .insert("grad.svg".into(), gradient_svg(40, 20, "#20A030", "g"));
+    opts.assets.files.insert(
+        "split.png".into(),
+        two_half_png(20, 10, [0xE0, 0x10, 0x10], [0x10, 0x10, 0xE0]),
+    );
+
+    let html = format!(
+        "<img src='grad.svg' width='40' height='20'>\
+         <div style=\"width:10px;height:10px;\
+         background-image:url('split.png#xywh=10,0,10,10');background-repeat:no-repeat\"></div>\
+         {MARK}"
+    );
+    let out = render(&html, &opts).unwrap();
+    assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+    let dims = primary_image_dimensions(&out.pdf);
+    assert!(
+        dims.contains(&(160, 80)) && dims.contains(&(20, 10)),
+        "expected SVG fallback 160x80 and PNG 20x10, got {dims:?}"
+    );
+    assert_eq!(count_color(&out.pdf, MARK_COLOR), 1);
+}
+
+// ---------------------------------------------------------------------------
+// 2. Resolution rule (B3)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn fallback_resolution_follows_documented_rule_across_routes_and_sizes() {
+    let mut opts = RenderOptions::default();
+    opts.assets
+        .files
+        .insert("g.svg".into(), gradient_svg(40, 20, "#D02020", "g1"));
+    opts.assets.files.insert(
+        "split.svg".into(),
+        b"<svg xmlns='http://www.w3.org/2000/svg' width='40' height='20'>\
+          <rect width='20' height='20' fill='#D02020'/>\
+          <rect x='20' width='20' height='20' fill='#2040D0'/></svg>"
+            .to_vec(),
+    );
+
+    // 40x10 -> 160x40 (scale 4.0); 1200x600 -> 4096x2048 (capped at MAX_LONG_SIDE = 4096).
+    let html = "<img src='g.svg' width='40' height='10'>\
+                <img src='g.svg' width='1200' height='600'>";
+    let out = render(html, &opts).unwrap();
+    assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+    let dims = primary_image_dimensions(&out.pdf);
+    assert!(dims.contains(&(160, 40)), "40x10 at 4x -> 160x40: {dims:?}");
+    assert!(
+        dims.contains(&(4096, 2048)),
+        "1200x600 capped at 4096 -> 4096x2048: {dims:?}"
+    );
+
+    // Cropped CSS image uses the same rule derived from its displayed size (30x30 -> 120x120),
+    // not the old MIN_LONG_SIDE=1024 rule.
+    let cropped_html = "<div style=\"width:30px;height:30px;\
+        background-image:url('split.svg#xywh=0,0,20,20');\
+        background-size:30px 30px;background-repeat:no-repeat\"></div>";
+    let cropped = render(cropped_html, &opts).unwrap();
+    assert!(cropped.warnings.is_empty(), "{:?}", cropped.warnings);
+    assert_eq!(primary_image_dimensions(&cropped.pdf), vec![(120, 120)]);
+}
+
+#[test]
+fn same_svg_at_same_size_at_different_page_positions_renders_once() {
+    let mut opts = RenderOptions::default();
+    opts.assets
+        .files
+        .insert("g.svg".into(), gradient_svg(40, 10, "#20A030", "g2"));
+    // Exactly enough pixels for one 160x40 rendering.
+    opts.limits.max_svg_pixels = 160 * 40;
+
+    let html = "<div style='position:relative;height:200px'>\
+        <img src='g.svg' width='40' height='10' style='position:absolute;left:0px;top:0px'>\
+        <img src='g.svg' width='40' height='10' style='position:absolute;left:13.3px;top:47.7px'>\
+        <img src='g.svg' width='40' height='10' style='position:absolute;left:90.5px;top:120.25px'>\
+        </div>";
+    let out = render(html, &opts).unwrap();
+    assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+    assert_eq!(primary_image_dimensions(&out.pdf), vec![(160, 40)]);
+}
+
+// ---------------------------------------------------------------------------
+// 3. Bounds: max_image_pixels (L1), max_svg_pixels (L3/L4), glyphs, ceilings
+// ---------------------------------------------------------------------------
+
+#[test]
+fn image_pixel_limit_refuses_100x1_under_10_and_any_fallback_under_0() {
+    let mut opts = RenderOptions::default();
+    opts.assets
+        .files
+        .insert("thin.svg".into(), gradient_svg(100, 1, "#D02020", "t"));
+
+    // 100x1 under max_image_pixels=10: after rounding down and clamping to >=1, 31x1 = 31 > 10.
+    opts.limits.max_image_pixels = 10;
+    let thin = render(
+        &format!("<img src='thin.svg' width='100' height='1'>{MARK}"),
+        &opts,
+    )
+    .unwrap();
+    assert_eq!(thin.warnings.len(), 1, "{:?}", thin.warnings);
+    assert!(
+        thin.warnings[0].contains("max_image_pixels"),
+        "warning must name max_image_pixels: {:?}",
+        thin.warnings
+    );
+    assert_eq!(image_count(&thin.pdf), 0);
+    assert_eq!(count_color(&thin.pdf, MARK_COLOR), 1);
+
+    // max_image_pixels=0 refuses every fallback.
+    opts.limits.max_image_pixels = 0;
+    opts.assets
+        .files
+        .insert("small.svg".into(), gradient_svg(10, 10, "#20A030", "s"));
+    let zero = render(
+        &format!("<img src='small.svg' width='10' height='10'>{MARK}"),
+        &opts,
+    )
+    .unwrap();
+    assert_eq!(zero.warnings.len(), 1, "{:?}", zero.warnings);
+    assert!(
+        zero.warnings[0].contains("max_image_pixels"),
+        "warning must name max_image_pixels: {:?}",
+        zero.warnings
+    );
+    assert_eq!(image_count(&zero.pdf), 0);
+    assert_eq!(count_color(&zero.pdf, MARK_COLOR), 1);
+}
+
+#[test]
+fn max_svg_pixels_warning_names_each_refused_url_once() {
+    let mut opts = RenderOptions::default();
+    opts.limits.max_svg_pixels = 0;
+    opts.assets
+        .files
+        .insert("alpha.svg".into(), gradient_svg(40, 10, "#D02020", "a"));
+    opts.assets
+        .files
+        .insert("beta.svg".into(), gradient_svg(40, 10, "#20A030", "b"));
+
+    let html = format!("<img src='alpha.svg'><img src='alpha.svg'><img src='beta.svg'>{MARK}");
+    let out = render(&html, &opts).unwrap();
+    assert_eq!(out.warnings.len(), 2, "{:?}", out.warnings);
+    assert!(
+        out.warnings
+            .iter()
+            .any(|w| w.contains("max_svg_pixels") && w.contains("alpha.svg")),
+        "{:?}",
+        out.warnings
+    );
+    assert!(
+        out.warnings
+            .iter()
+            .any(|w| w.contains("max_svg_pixels") && w.contains("beta.svg")),
+        "{:?}",
+        out.warnings
+    );
+    assert_eq!(image_count(&out.pdf), 0);
+    assert_eq!(count_color(&out.pdf, MARK_COLOR), 1);
+}
+
+#[test]
+fn per_rasterisation_glyph_charging_charges_each_distinct_size_and_rolls_back() {
+    // A filtered SVG with 5 glyphs ("Hello"): preparation covers the 1st rasterisation;
+    // a 2nd distinct pixel size charges 5 more glyphs, while repeating the same size charges 0.
+    let svg = b"<svg xmlns='http://www.w3.org/2000/svg' width='40' height='20'>\
+        <defs><filter id='f'><feGaussianBlur stdDeviation='0.5'/></filter></defs>\
+        <g filter='url(#f)'><text x='2' y='15' font-size='12'>Hello</text></g></svg>"
+        .to_vec();
+    let mut opts = RenderOptions::default();
+    opts.assets.files.insert("txt.svg".into(), svg);
+
+    // Same size twice: 5 glyphs charged once.
+    opts.limits.max_svg_glyphs = 5;
+    let repeat = render(
+        "<img src='txt.svg' width='40' height='20'><img src='txt.svg' width='40' height='20'>",
+        &opts,
+    )
+    .unwrap();
+    assert!(repeat.warnings.is_empty(), "{:?}", repeat.warnings);
+    assert_eq!(primary_image_dimensions(&repeat.pdf).len(), 1);
+
+    // Two distinct sizes: requires 10 glyphs (5 + 5). Fits at 10, refuses 2nd size at 9.
+    let two_sizes_html = format!(
+        "<img src='txt.svg' width='40' height='20'><img src='txt.svg' width='80' height='40'>{MARK}"
+    );
+    opts.limits.max_svg_glyphs = 10;
+    let fits = render(&two_sizes_html, &opts).unwrap();
+    assert!(fits.warnings.is_empty(), "{:?}", fits.warnings);
+    assert_eq!(primary_image_dimensions(&fits.pdf).len(), 2);
+
+    opts.limits.max_svg_glyphs = 9;
+    // Also verify pixel budget is released when the 2nd rasterisation fails for glyphs:
+    // 1st size takes 160*80 = 12_800 px; a later gradient SVG of 40x10 takes 6_400 px.
+    opts.limits.max_svg_pixels = 12_800 + 6_400;
+    opts.assets
+        .files
+        .insert("after.svg".into(), gradient_svg(40, 10, "#20A030", "af"));
+    let over = render(
+        &format!(
+            "<img src='txt.svg' width='40' height='20'>\
+             <img src='txt.svg' width='80' height='40'>\
+             <img src='after.svg' width='40' height='10'>{MARK}"
+        ),
+        &opts,
+    )
+    .unwrap();
+    assert_eq!(over.warnings.len(), 1, "{:?}", over.warnings);
+    assert!(
+        over.warnings[0].contains("max_svg_glyphs"),
+        "{:?}",
+        over.warnings
+    );
+    let dims = primary_image_dimensions(&over.pdf);
+    assert!(
+        dims.contains(&(160, 80)) && dims.contains(&(160, 40)),
+        "1st size and later fitting SVG must both draw (pixels released on glyph refusal): {dims:?}"
+    );
+    assert!(
+        !dims.contains(&(320, 160)),
+        "2nd size must not draw: {dims:?}"
+    );
+}
+
+#[test]
+fn expensive_patterns_and_filters_are_refused_before_rendering() {
+    let cases: &[(&str, String)] = &[
+        (
+            "huge-pattern-tile",
+            "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='40'>\
+             <defs><pattern id='p' width='10000' height='10000' patternUnits='userSpaceOnUse'>\
+             <rect width='10000' height='10000' fill='#D02020'/></pattern></defs>\
+             <rect width='40' height='40' fill='url(#p)'/></svg>"
+                .to_owned(),
+        ),
+        (
+            "huge-blur-radius",
+            "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='40'>\
+             <defs><filter id='f'><feGaussianBlur stdDeviation='5000'/></filter></defs>\
+             <rect width='40' height='40' fill='#D02020' filter='url(#f)'/></svg>"
+                .to_owned(),
+        ),
+        (
+            "huge-filter-region",
+            "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='40'>\
+             <defs><filter id='f' filterUnits='userSpaceOnUse' x='-5000' y='-5000' width='10000' height='10000'>\
+             <feFlood flood-color='#D02020'/></filter></defs>\
+             <rect width='40' height='40' filter='url(#f)'/></svg>"
+                .to_owned(),
+        ),
+        (
+            "huge-morphology-radius",
+            "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='40'>\
+             <defs><filter id='f'><feMorphology operator='dilate' radius='500'/></filter></defs>\
+             <rect width='40' height='40' fill='#D02020' filter='url(#f)'/></svg>"
+                .to_owned(),
+        ),
+        (
+            "oversized-convolve-matrix",
+            {
+                let kernel = vec!["1"; 16 * 16].join(" ");
+                format!(
+                    "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='40'>\
+                     <defs><filter id='f'><feConvolveMatrix order='16 16' kernelMatrix='{kernel}'/>\
+                     </filter></defs><rect width='40' height='40' fill='#D02020' filter='url(#f)'/></svg>"
+                )
+            },
+        ),
+        (
+            "many-turbulence-octaves",
+            "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='40'>\
+             <defs><filter id='f'><feTurbulence baseFrequency='0.05' numOctaves='50'/></filter></defs>\
+             <rect width='40' height='40' filter='url(#f)'/></svg>"
+                .to_owned(),
+        ),
+        (
+            "long-filter-chain",
+            {
+                let chain = "<feOffset dx='1' dy='1'/>".repeat(20);
+                format!(
+                    "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='40'>\
+                     <defs><filter id='f'>{chain}</filter></defs>\
+                     <rect width='40' height='40' fill='#D02020' filter='url(#f)'/></svg>"
+                )
+            },
+        ),
+    ];
+
+    for (name, svg) in cases {
+        let mut opts = RenderOptions::default();
+        opts.assets
+            .files
+            .insert(format!("{name}.svg"), svg.as_bytes().to_vec());
+        let started = Instant::now();
+        let out = render(&format!("<img src='{name}.svg'>{MARK}"), &opts).unwrap();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed.as_secs() < 5,
+            "{name} took too long ({elapsed:?}); should refuse before rendering"
+        );
+        assert!(!out.warnings.is_empty(), "{name} must emit a named warning");
+        assert_eq!(
+            image_count(&out.pdf),
+            0,
+            "{name} must not draw an image: {:?}",
+            out.warnings
+        );
+        assert_eq!(
+            count_color(&out.pdf, MARK_COLOR),
+            1,
+            "{name}: rest of page must still render"
+        );
+    }
+}
+
+#[test]
+fn multiple_individually_legal_embedded_rasters_exceeding_max_svg_pixels_are_refused() {
+    let p1 = base64_encode(&solid_png(50, 50, [0xD0, 0x20, 0x20]));
+    let p2 = base64_encode(&solid_png(50, 50, [0x20, 0xA0, 0x30]));
+    let p3 = base64_encode(&solid_png(50, 50, [0x20, 0x40, 0xD0]));
+    let p4 = base64_encode(&solid_png(50, 50, [0xA0, 0xA0, 0x10]));
+    // 3 distinct 50x50 rasters = 7,500 px total; each is under max_image_pixels=10,000.
+    let over_svg = format!(
+        "<svg xmlns='http://www.w3.org/2000/svg' width='60' height='20'>\
+         <image href='data:image/png;base64,{p1}' x='0' y='0' width='20' height='20'/>\
+         <image href='data:image/png;base64,{p2}' x='20' y='0' width='20' height='20'/>\
+         <image href='data:image/png;base64,{p3}' x='40' y='0' width='20' height='20'/></svg>"
+    )
+    .into_bytes();
+    // 1 distinct 50x50 raster = 2,500 px <= 5,000.
+    let fits_svg = format!(
+        "<svg xmlns='http://www.w3.org/2000/svg' width='20' height='20'>\
+         <image href='data:image/png;base64,{p4}' width='20' height='20'/></svg>"
+    )
+    .into_bytes();
+
+    let mut opts = RenderOptions::default();
+    opts.limits.max_image_pixels = 10_000;
+    opts.limits.max_svg_pixels = 5_000;
+    opts.assets.files.insert("over.svg".into(), over_svg);
+    opts.assets.files.insert("fits.svg".into(), fits_svg);
+
+    let out = render(
+        &format!("<img src='over.svg'><img src='fits.svg'>{MARK}"),
+        &opts,
+    )
+    .unwrap();
+    assert_eq!(out.warnings.len(), 1, "{:?}", out.warnings);
+    assert!(
+        out.warnings[0].contains("max_svg_pixels") && out.warnings[0].contains("over.svg"),
+        "{:?}",
+        out.warnings
+    );
+    // Only fits.svg's single 50x50 image should be emitted (over.svg rolled back completely).
+    assert_eq!(primary_image_dimensions(&out.pdf), vec![(50, 50)]);
+    assert_eq!(count_color(&out.pdf, MARK_COLOR), 1);
+}
+
+// ---------------------------------------------------------------------------
+// 4. Renderer failures (B1) and transparent control
+// ---------------------------------------------------------------------------
+
+#[test]
+fn renderer_failures_warn_and_deliberately_transparent_control_does_not() {
+    let cases: &[(&str, &str)] = &[
+        (
+            "zero-size-pattern-tile",
+            "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='40'>\
+             <defs><pattern id='p' width='0.001' height='0.001' patternUnits='userSpaceOnUse'>\
+             <rect width='1' height='1' fill='#D02020'/></pattern></defs>\
+             <rect width='40' height='40' fill='url(#p)'/></svg>",
+        ),
+        (
+            "filter-no-primitives",
+            "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='40'>\
+             <defs><filter id='f'/></defs>\
+             <rect width='40' height='40' fill='#D02020' filter='url(#f)'/></svg>",
+        ),
+        (
+            "filter-missing-result-ref",
+            "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='40'>\
+             <defs><filter id='f'><feGaussianBlur in='doesNotExist' stdDeviation='1'/></filter></defs>\
+             <rect width='40' height='40' fill='#D02020' filter='url(#f)'/></svg>",
+        ),
+        (
+            "filter-zero-region",
+            "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='40'>\
+             <defs><filter id='f' width='0' height='0'><feGaussianBlur stdDeviation='1'/></filter></defs>\
+             <rect width='40' height='40' fill='#D02020' filter='url(#f)'/></svg>",
+        ),
+        (
+            "filter-outside-image",
+            "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='40'>\
+             <defs><filter id='f' filterUnits='userSpaceOnUse' x='500' y='500' width='40' height='40'>\
+             <feFlood flood-color='#D02020'/></filter></defs>\
+             <rect width='40' height='40' fill='#D02020' filter='url(#f)'/></svg>",
+        ),
+    ];
+
+    for (name, svg) in cases {
+        let mut opts = RenderOptions::default();
+        opts.assets
+            .files
+            .insert(format!("{name}.svg"), svg.as_bytes().to_vec());
+        let out = render(&format!("<img src='{name}.svg'>{MARK}"), &opts).unwrap();
+        assert!(
+            !out.warnings.is_empty(),
+            "renderer failure case `{name}` must emit a warning"
+        );
+        assert_eq!(count_color(&out.pdf, MARK_COLOR), 1, "{name}");
+    }
+
+    // Control: deliberately transparent results give NO warning.
+    let transparent_controls = [
+        "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='40'>\
+         <defs><filter id='f'><feGaussianBlur stdDeviation='1'/></filter></defs>\
+         <rect width='40' height='40' fill='#D02020' opacity='0' filter='url(#f)'/></svg>",
+        "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='40'>\
+         <defs><filter id='f'><feFlood flood-color='#D02020' flood-opacity='0'/></filter></defs>\
+         <rect width='40' height='40' filter='url(#f)'/></svg>",
+    ];
+    for (i, svg) in transparent_controls.iter().enumerate() {
+        let mut opts = RenderOptions::default();
+        opts.assets
+            .files
+            .insert("ctrl.svg".into(), svg.as_bytes().to_vec());
+        let out = render(&format!("<img src='ctrl.svg'>{MARK}"), &opts).unwrap();
+        assert!(
+            out.warnings.is_empty(),
+            "transparent control {i} must give no warning: {:?}",
+            out.warnings
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Inline <svg> with overflow: visible drawn as pixels (Phase 9 owed)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn inline_svg_overflow_visible_drawn_as_pixels_paints_outside_viewport() {
+    // A 40x40 inline SVG with overflow:visible whose gradient rect extends to 80x40.
+    let html = format!(
+        "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='40' style='overflow:visible'>\
+         <defs><linearGradient id='ov'><stop offset='0' stop-color='#D02020'/>\
+         <stop offset='1' stop-color='#2040D0'/></linearGradient></defs>\
+         <rect x='0' y='0' width='80' height='40' fill='url(#ov)'/></svg>{MARK}"
+    );
+    let out = render(&html, &RenderOptions::default()).unwrap();
+    assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+    // Painted extent is 80x40 -> 320x160 pixels (not clipped to 160x160).
+    let dims = primary_image_dimensions(&out.pdf);
+    assert_eq!(
+        dims,
+        vec![(320, 160)],
+        "overflow:visible pixel fallback must rasterise painted extent 80x40 -> 320x160: {dims:?}"
+    );
+
+    // Charged according to painted extent (51,200 px): fits at 51,200, refused at 51,199.
+    let mut opts = RenderOptions::default();
+    opts.limits.max_svg_pixels = 320 * 160;
+    let fits = render(&html, &opts).unwrap();
+    assert!(fits.warnings.is_empty(), "{:?}", fits.warnings);
+    assert_eq!(primary_image_dimensions(&fits.pdf), vec![(320, 160)]);
+
+    opts.limits.max_svg_pixels = 320 * 160 - 1;
+    let over = render(&html, &opts).unwrap();
+    assert_eq!(over.warnings.len(), 1, "{:?}", over.warnings);
+    assert!(
+        over.warnings[0].contains("max_svg_pixels"),
+        "{:?}",
+        over.warnings
+    );
+    assert_eq!(image_count(&over.pdf), 0);
+}
