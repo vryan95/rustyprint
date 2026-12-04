@@ -597,8 +597,13 @@ pub(crate) fn parse_document_within(
         let loaded =
             fonts::load_svg_font_faces(&sheets, fonts::max_decoded_bytes(configured.bytes), &fonts);
         let has_local_faces = !loaded.faces.is_empty();
+        let has_host_faces = !base_style.font_rules.faces.is_empty();
         let merged = fonts::with_svg_faces(base_style, loaded.faces);
-        let parse_fonts = if has_local_faces { fonts.fork() } else { fonts };
+        let parse_fonts = if has_local_faces || has_host_faces {
+            fonts.fork()
+        } else {
+            fonts
+        };
         (merged, loaded.ignored, parse_fonts)
     } else {
         (base_style, false, fonts)
