@@ -216,8 +216,58 @@ pub(crate) fn scan(xml: &roxmltree::Document) -> Vec<SvgWarning> {
 }
 
 /// The values of [`PROPERTIES`] an element has of its own, with whether each is
-/// `!important`.
-type Values = Vec<(&'static str, String, bool)>;
+/// `!important`, as the SVG library sets them; and, apart, the geometry its style sheets and
+/// `style` attribute give it, which the SVG library does not read but browsers do.
+#[derive(Clone, Default)]
+struct Values {
+    read: Vec<(&'static str, String, bool)>,
+    css_geometry: Vec<(&'static str, String, bool)>,
+}
+
+/// Sets `name` in `values` to `value`, replacing a value that is not `!important` when
+/// `replace` is set (`svgtree/parse.rs`, `insert_attribute`), and keeping the first otherwise.
+fn set(
+    values: &mut Vec<(&'static str, String, bool)>,
+    name: &str,
+    value: &str,
+    important: bool,
+    replace: bool,
+) {
+    let Some(property) = PROPERTIES.iter().find(|p| **p == name) else {
+        return;
+    };
+    match values.iter_mut().find(|(known, _, _)| known == property) {
+        Some(known) if replace && !known.2 => {
+            *known = (property, value.to_owned(), important);
+        }
+        Some(_) => {}
+        None => values.push((property, value.to_owned(), important)),
+    }
+}
+
+/// Whether the SVG library takes `property` from CSS: only presentation properties
+/// (`svgtree/mod.rs`, `is_presentation`). Geometry it takes from attributes alone.
+fn from_css(property: &str) -> bool {
+    !is_geometry(property)
+}
+
+fn is_geometry(property: &str) -> bool {
+    matches!(
+        property,
+        "x" | "y"
+            | "width"
+            | "height"
+            | "rx"
+            | "ry"
+            | "cx"
+            | "cy"
+            | "r"
+            | "x1"
+            | "y1"
+            | "x2"
+            | "y2"
+    )
+}
 
 struct Scan<'s, 'a, 'input> {
     sheet: simplecss::StyleSheet<'s>,
@@ -282,7 +332,7 @@ impl<'s, 'a, 'input> Scan<'s, 'a, 'input> {
                 self.referenced.insert(href.to_owned());
             }
             if let Some(Some(values)) = self.own(node).cloned() {
-                for (name, value, _) in &values {
+                for (name, value, _) in &values.read {
                     for id in reference_ids(name, value) {
                         self.referenced.insert(id.to_owned());
                     }
@@ -335,31 +385,21 @@ impl<'s, 'a, 'input> Scan<'s, 'a, 'input> {
     }
 
     fn cascade(&mut self, node: Node<'a, 'input>) -> Option<Values> {
-        fn set(values: &mut Values, name: &str, value: &str, important: bool, replace: bool) {
-            let Some(property) = PROPERTIES.iter().find(|p| **p == name) else {
-                return;
-            };
-            match values.iter_mut().find(|(known, _, _)| known == property) {
-                Some(known) if replace && !known.2 => {
-                    *known = (property, value.to_owned(), important);
-                }
-                Some(_) => {}
-                None => values.push((property, value.to_owned(), important)),
-            }
-        }
         let declare = |values: &mut Values, name: &str, value: &str, important: bool| {
             if name == "marker" {
                 for marker in ["marker-start", "marker-mid", "marker-end"] {
-                    set(values, marker, value, important, true);
+                    set(&mut values.read, marker, value, important, true);
                 }
+            } else if from_css(name) {
+                set(&mut values.read, name, value, important, true);
             } else {
-                set(values, name, value, important, true);
+                set(&mut values.css_geometry, name, value, important, true);
             }
         };
-        let mut values = Values::new();
+        let mut values = Values::default();
         for attr in node.attributes() {
             if refs::is_usvg_attr_ns(attr.namespace()) {
-                set(&mut values, attr.name(), attr.value(), false, false);
+                set(&mut values.read, attr.name(), attr.value(), false, false);
             }
         }
         for rule in &self.sheet.rules {
@@ -399,6 +439,7 @@ impl<'s, 'a, 'input> Scan<'s, 'a, 'input> {
     fn value(&mut self, node: Node<'a, 'input>, property: &str) -> Result<Option<String>, ()> {
         match self.own(node) {
             Some(Some(values)) => Ok(values
+                .read
                 .iter()
                 .find(|(name, _, _)| *name == property)
                 .map(|(_, value, _)| value.clone())),
@@ -453,7 +494,7 @@ impl<'s, 'a, 'input> Scan<'s, 'a, 'input> {
                 continue;
             }
             if !KNOWN.contains(&tag) {
-                if live && visible {
+                if live && visible && self.drawn(node) {
                     self.warn(SvgWarning::UnknownElement);
                 }
                 continue;
@@ -477,19 +518,17 @@ impl<'s, 'a, 'input> Scan<'s, 'a, 'input> {
             } else {
                 live || referenced
             };
+            // A definition is drawn where it is referred to, whatever its own `display`.
+            let shown = live && (TEMPLATES.contains(&tag) || self.drawn(node));
             // What is not visible is not drawn, so nothing of it is lost; a group may still
             // hold what is.
-            if live && visible {
+            if shown && visible {
                 self.check(node, tag);
             }
             // A `<tref>` draws the text it names, not its own content.
             if tag == "tref" {
                 continue;
             }
-            let shown = live
-                && self
-                    .value(node, "display")
-                    .is_ok_and(|display| display.as_deref().map(str::trim) != Some("none"));
             let children: Vec<Node<'a, 'input>> =
                 node.children().filter(Node::is_element).collect();
             let chosen = (tag == "switch")
@@ -507,6 +546,21 @@ impl<'s, 'a, 'input> Scan<'s, 'a, 'input> {
             }
         }
         self.hidden_unless_animated(&animations);
+    }
+
+    /// Whether `node` and what it holds are drawn as far as its own values say: not with
+    /// `display: none`, nor with a zero `opacity`, which draws nothing (`draw.rs`). Not where
+    /// its values are not known.
+    fn drawn(&mut self, node: Node<'a, 'input>) -> bool {
+        let shown = self
+            .value(node, "display")
+            .is_ok_and(|display| display.as_deref().map(str::trim) != Some("none"));
+        let opaque = self.value(node, "opacity").is_ok_and(|opacity| {
+            opacity.is_none_or(|opacity| {
+                svgtypes::Number::from_str(&opacity).map_or(true, |n| n.0 != 0.0)
+            })
+        });
+        shown && opaque
     }
 
     /// Warns where an animation is all that would show an element hidden as the file stands.
@@ -575,11 +629,28 @@ impl<'s, 'a, 'input> Scan<'s, 'a, 'input> {
             }
         }
         for property in geometry(tag) {
-            if let Ok(Some(value)) = self.value(node, property)
-                && svgtypes::Length::from_str(&value).is_err()
-                && css_reads(SvgValueKind::Length, &value)
+            let attribute = self.value(node, property);
+            if let Ok(Some(value)) = &attribute
+                && svgtypes::Length::from_str(value).is_err()
+                && css_reads(SvgValueKind::Length, value)
             {
                 self.warn(SvgWarning::UnreadableValue);
+            }
+            // Geometry given in CSS, which the SVG library does not read: a loss where a
+            // browser reads it and it differs from the attribute the library draws with.
+            let css = match self.own(node) {
+                Some(Some(values)) => values
+                    .css_geometry
+                    .iter()
+                    .find(|(name, _, _)| name == property)
+                    .map(|(_, value, _)| value.clone()),
+                Some(None) | None => None,
+            };
+            if let (Some(css), Ok(attribute)) = (css, attribute) {
+                let same = attribute.is_some_and(|attribute| same_length(&attribute, &css));
+                if !same && css_reads(SvgValueKind::Length, &css) {
+                    self.warn(SvgWarning::UnreadableValue);
+                }
             }
         }
         for property in ["stop-color", "flood-color", "lighting-color"] {
@@ -811,6 +882,28 @@ fn reference_ids<'v>(property: &str, value: &'v str) -> Vec<&'v str> {
             refs::func_iri_id(value).into_iter().collect()
         }
         _ => Vec::new(),
+    }
+}
+
+/// Whether two lengths are the same as SVG reads them: a number in user units is one in
+/// pixels.
+fn same_length(a: &str, b: &str) -> bool {
+    let px = |length: svgtypes::Length| match length.unit {
+        svgtypes::LengthUnit::None | svgtypes::LengthUnit::Px => {
+            svgtypes::Length::new(length.number, svgtypes::LengthUnit::Px)
+        }
+        svgtypes::LengthUnit::Em
+        | svgtypes::LengthUnit::Ex
+        | svgtypes::LengthUnit::In
+        | svgtypes::LengthUnit::Cm
+        | svgtypes::LengthUnit::Mm
+        | svgtypes::LengthUnit::Pt
+        | svgtypes::LengthUnit::Pc
+        | svgtypes::LengthUnit::Percent => length,
+    };
+    match (svgtypes::Length::from_str(a), svgtypes::Length::from_str(b)) {
+        (Ok(a), Ok(b)) => px(a) == px(b),
+        (Ok(_) | Err(_), _) => false,
     }
 }
 
