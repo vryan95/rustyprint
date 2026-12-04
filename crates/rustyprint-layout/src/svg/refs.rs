@@ -1890,7 +1890,7 @@ fn check_expanded_segments<'a, 'input>(
             };
             let cost = match self.unfollowed.cap {
                 Some(cap) if matches!(expected_tag, "pattern" | "marker") => cost.min(cap),
-                _ => cost,
+                Some(_) | None => cost,
             };
             if let Some((&key, _)) = self.duplicates.get_key_value(id)
                 && let Some(kind) = resource_kind(expected_tag)
