@@ -1359,6 +1359,82 @@ fn max_svg_glyphs_counts_text_in_markers() {
     assert_effect_glyphs_counted("marker", svg, |pdf| count_color(pdf, COLOR_B) >= 1);
 }
 
+/// An SVG drawn to pixels (a gradient) with a shape that is not drawn, `hidden`, painted
+/// with a pattern of five glyphs, which is therefore never drawn either.
+fn hidden_pattern_svg(hidden: &str) -> String {
+    format!(
+        "<svg xmlns='http://www.w3.org/2000/svg' width='80' height='20'><defs>\
+         <pattern id='p' patternUnits='userSpaceOnUse' width='80' height='20'>{HELLO}</pattern>\
+         <linearGradient id='g'><stop offset='0' stop-color='#2040D0'/>\
+         <stop offset='1' stop-color='#000000'/></linearGradient></defs>\
+         <rect width='80' height='20' fill='url(#g)'/>{hidden}</svg>"
+    )
+}
+
+#[test]
+fn max_svg_glyphs_skips_patterns_of_shapes_that_are_not_drawn() {
+    let hidden_shapes = [
+        "<rect width='80' height='20' visibility='hidden' fill='url(#p)'/>",
+        "<rect width='80' height='20' visibility='hidden' fill='none' stroke='url(#p)'/>",
+        "<text x='2' y='15' font-size='12' visibility='hidden' fill='url(#p)'>Hi</text>",
+    ];
+    // Five glyphs in a mask, drawn to pixels.
+    let mask = effect_glyph_svg(
+        &format!(
+            "<mask id='m' maskUnits='userSpaceOnUse' x='0' y='0' width='80' height='20'>{HELLO}</mask>"
+        ),
+        "mask='url(#m)'",
+    );
+    for hidden in hidden_shapes {
+        let mut opts = RenderOptions::default();
+        opts.limits.max_svg_glyphs = 5;
+        opts.assets
+            .files
+            .insert("hidden.svg".into(), hidden_pattern_svg(hidden).into_bytes());
+        opts.assets
+            .files
+            .insert("mask.svg".into(), mask.clone().into_bytes());
+
+        // Drawn to pixels as an image: the first takes no glyphs, the second its five.
+        let out = render(
+            &format!("<img src='hidden.svg'><img src='mask.svg'>{MARK}"),
+            &opts,
+        )
+        .unwrap();
+        assert!(out.warnings.is_empty(), "{hidden}: {:?}", out.warnings);
+        assert_eq!(image_draws(&out.pdf), 2, "{hidden}");
+
+        // Drawn to pixels for a media fragment, with no glyphs left.
+        opts.limits.max_svg_glyphs = 0;
+        let out = render(
+            &format!(
+                "<div style=\"width:80px;height:20px;\
+                 background-image:url('hidden.svg#xywh=0,0,80,20')\"></div>{MARK}"
+            ),
+            &opts,
+        )
+        .unwrap();
+        assert!(out.warnings.is_empty(), "{hidden}: {:?}", out.warnings);
+        assert_eq!(image_draws(&out.pdf), 1, "{hidden}");
+    }
+
+    // A pattern on a shape that is drawn is still counted.
+    let mut opts = RenderOptions::default();
+    opts.limits.max_svg_glyphs = 4;
+    opts.assets.files.insert(
+        "shown.svg".into(),
+        hidden_pattern_svg("<rect width='80' height='20' fill='url(#p)'/>").into_bytes(),
+    );
+    let out = render(&format!("<img src='shown.svg'>{MARK}"), &opts).unwrap();
+    assert_eq!(out.warnings.len(), 1, "{:?}", out.warnings);
+    assert!(
+        out.warnings[0].contains("max_svg_glyphs"),
+        "{:?}",
+        out.warnings
+    );
+    assert_eq!(image_draws(&out.pdf), 0);
+}
+
 // ---------------------------------------------------------------------------
 // 12. A refused raster request leaves the ordinary use of the same file alone
 // ---------------------------------------------------------------------------

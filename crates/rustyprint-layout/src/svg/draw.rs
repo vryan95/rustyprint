@@ -128,13 +128,17 @@ pub(crate) fn items(tree: &usvg::Tree, context: &Context) -> Result<Drawing, Ref
 /// Counts glyphs across all `<text>` nodes in `group`, for enforcing `max_svg_glyphs` on
 /// trees drawn to pixels: those of its children, and those of every subtree that drawing it
 /// draws besides: its clip paths, masks and the images of its filters, each with the clip
-/// paths and masks applied to them in turn, and the patterns its shapes are painted with.
+/// paths and masks applied to them in turn, and the patterns its shapes, those of its text
+/// among them, are painted with, unless the shape is not drawn.
 /// Markers are already among the children, where the SVG library puts them.
 pub(crate) fn count_tree_glyphs(group: &usvg::Group) -> u64 {
     let mut count = effect_glyphs(group);
     for child in group.children() {
         let glyphs = match child {
             usvg::Node::Group(inner) => count_tree_glyphs(inner),
+            // A shape that is not drawn, as one with `visibility: hidden`, is passed over
+            // with its paints, which the SVG renderer then never reads.
+            usvg::Node::Path(path) if !path.is_visible() => 0,
             usvg::Node::Path(path) => paint_glyphs(path.fill().map(usvg::Fill::paint))
                 .saturating_add(paint_glyphs(path.stroke().map(usvg::Stroke::paint))),
             usvg::Node::Image(image) => match image.kind() {
