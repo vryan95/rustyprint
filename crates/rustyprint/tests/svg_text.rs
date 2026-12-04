@@ -187,6 +187,9 @@ fn inspect_pdf_text(pdf_bytes: &[u8]) -> PdfTextInfo {
         let mut tm = [1.0f32, 0.0, 0.0, 1.0, 0.0, 0.0];
         let mut run_text = String::new();
         let mut actual_text_depth = 0usize;
+        let mut outer_actual_depth = 0usize;
+        let mut outer_actual_text: Option<String> = None;
+        let mut outer_first_pos: Option<(f32, f32, i64)> = None;
 
         for op in &content.operations {
             match op.operator.as_str() {
@@ -245,12 +248,18 @@ fn inspect_pdf_text(pdf_bytes: &[u8]) -> PdfTextInfo {
                     actual_text_depth = 0;
                 }
                 "ET" => {
-                    if in_text && !run_text.is_empty() {
+                    if in_text {
                         let px = cur_ctm[0] * tm[4] + cur_ctm[2] * tm[5] + cur_ctm[4];
                         let py = cur_ctm[1] * tm[4] + cur_ctm[3] * tm[5] + cur_ctm[5];
-                        state
-                            .runs
-                            .push((std::mem::take(&mut run_text), px, py, tr_mode));
+                        if outer_actual_depth > 0 {
+                            if outer_first_pos.is_none() {
+                                outer_first_pos = Some((px, py, tr_mode));
+                            }
+                        } else if !run_text.is_empty() {
+                            state
+                                .runs
+                                .push((std::mem::take(&mut run_text), px, py, tr_mode));
+                        }
                     }
                     in_text = false;
                 }
@@ -281,22 +290,50 @@ fn inspect_pdf_text(pdf_bytes: &[u8]) -> PdfTextInfo {
                         let d = o.as_dict().ok()?;
                         d.get(b"ActualText").ok()
                     });
-                    if let Some(Object::String(bytes, _)) = actual {
+                    if !in_text {
+                        if let Some(Object::String(bytes, _)) = actual {
+                            let decoded = if bytes.starts_with(&[0xFE, 0xFF]) {
+                                utf16(&bytes[2..])
+                            } else {
+                                String::from_utf8_lossy(bytes).into_owned()
+                            };
+                            if outer_actual_depth == 0 {
+                                outer_actual_text = Some(decoded);
+                                outer_first_pos = None;
+                            }
+                            outer_actual_depth += 1;
+                        } else if outer_actual_depth > 0 {
+                            outer_actual_depth += 1;
+                        }
+                    } else if let Some(Object::String(bytes, _)) = actual {
                         let decoded = if bytes.starts_with(&[0xFE, 0xFF]) {
                             utf16(&bytes[2..])
                         } else {
                             String::from_utf8_lossy(bytes).into_owned()
                         };
-                        run_text.push_str(&decoded);
+                        if outer_actual_depth == 0 {
+                            run_text.push_str(&decoded);
+                        }
                         actual_text_depth += 1;
                     } else if actual_text_depth > 0 {
                         actual_text_depth += 1;
                     }
                 }
-                "EMC" if actual_text_depth > 0 => {
-                    actual_text_depth -= 1;
+                "EMC" => {
+                    if in_text && actual_text_depth > 0 {
+                        actual_text_depth -= 1;
+                    } else if !in_text && outer_actual_depth > 0 {
+                        outer_actual_depth -= 1;
+                        if outer_actual_depth == 0
+                            && let Some(text) = outer_actual_text.take()
+                            && !text.is_empty()
+                        {
+                            let (px, py, tr) = outer_first_pos.take().unwrap_or((0.0, 0.0, 0));
+                            state.runs.push((text, px, py, tr));
+                        }
+                    }
                 }
-                "TJ" | "Tj" if actual_text_depth == 0 => {
+                "TJ" | "Tj" if actual_text_depth == 0 && outer_actual_depth == 0 => {
                     if let Some(arg) = op.operands.first() {
                         let strings: Vec<&Object> = match arg {
                             Object::Array(items) => items.iter().collect(),
@@ -393,32 +430,36 @@ fn make_temp_dir(tag: &str) -> Option<std::path::PathBuf> {
     Some(dir)
 }
 
-/// Extracts logical text via `pdftotext -enc UTF-8 -raw` when `pdftotext` is on PATH.
-/// Strips only Poppler's outer/span `\u{202B}`/`\u{202C}`/`\u{202A}` wrappers and form feeds.
-fn pdftotext_raw(pdf_bytes: &[u8]) -> Option<String> {
+/// Extracts text via `pdftotext -enc UTF-8` (in `-raw` or default mode) when `pdftotext`
+/// is on PATH, stripping only Poppler's directional controls and trailing line/page breaks
+/// without collapsing or trimming leading/trailing spaces.
+fn pdftotext_exact(pdf_bytes: &[u8], raw_mode: bool) -> Option<String> {
     let dir = make_temp_dir("txt")?;
     let path = dir.join("out.pdf");
     std::fs::File::create(&path)
         .ok()?
         .write_all(pdf_bytes)
         .ok()?;
-    let output = Command::new("pdftotext")
-        .args(["-enc", "UTF-8", "-raw"])
-        .arg(&path)
-        .arg("-")
-        .output()
-        .ok();
+    let mut cmd = Command::new("pdftotext");
+    cmd.args(["-enc", "UTF-8"]);
+    if raw_mode {
+        cmd.arg("-raw");
+    }
+    let output = cmd.arg(&path).arg("-").output().ok();
     let _ = std::fs::remove_dir_all(&dir);
     let output = output?;
     if !output.status.success() {
         return None;
     }
-    let raw = String::from_utf8_lossy(&output.stdout).into_owned();
-    Some(
-        raw.replace(['\u{202A}', '\u{202B}', '\u{202C}', '\x0c'], "")
-            .trim()
-            .to_owned(),
-    )
+    let text = String::from_utf8_lossy(&output.stdout).into_owned();
+    let cleaned = text.replace(['\u{202A}', '\u{202B}', '\u{202C}', '\x0c'], "");
+    Some(cleaned.trim_end_matches(['\n', '\r']).to_owned())
+}
+
+/// Extracts logical text via `pdftotext -enc UTF-8 -raw` when `pdftotext` is on PATH.
+/// Strips only Poppler's outer/span `\u{202B}`/`\u{202C}`/`\u{202A}` wrappers and form feeds.
+fn pdftotext_raw(pdf_bytes: &[u8]) -> Option<String> {
+    pdftotext_exact(pdf_bytes, true).map(|s| s.trim().to_owned())
 }
 
 /// Rasterises page 1 of a PDF with `pdftoppm -png -r 96` (1 pixel = 1 CSS pixel) when
@@ -1737,4 +1778,98 @@ fn edge_cases_display_none_tspan_multi_xy_indented_precheck_fill_none_and_host_d
         info_host.runs[0].1,
         info_host.runs[1].1
     );
+}
+
+#[test]
+fn logical_text_extraction_for_arabic_overrides_shifts_and_whitespace() {
+    // 1. Arabic word with raised dots (`العربية`) must extract intact in both pdftotext modes.
+    let arabic_svg = "<svg xmlns='http://www.w3.org/2000/svg' width='440' height='145' \
+        font-family='sans-serif' font-size='24'>\
+        <text x='95' y='62'>العربية</text>\
+    </svg>";
+    for (mode, output) in [
+        ("file", render_file(arabic_svg, &RenderOptions::default())),
+        (
+            "inline",
+            render_inline(arabic_svg, &RenderOptions::default()),
+        ),
+        ("data", render_data(arabic_svg, &RenderOptions::default())),
+    ] {
+        assert!(output.warnings.is_empty(), "{mode}: {:?}", output.warnings);
+        assert_eq!(image_count(&output.pdf), 0, "{mode}");
+        let info = inspect_pdf_text(&output.pdf);
+        assert_eq!(info.path_fills, 0, "{mode}");
+        assert_all_runs_visible(&info, mode);
+        if let Some(raw) = pdftotext_exact(&output.pdf, true) {
+            assert_eq!(raw, "العربية", "{mode}: pdftotext -raw");
+        }
+        if let Some(default) = pdftotext_exact(&output.pdf, false) {
+            assert_eq!(default, "العربية", "{mode}: pdftotext default");
+        }
+    }
+
+    // 2. Non-RTL chunks with directional overrides, tspan shifts, and preserved/default
+    //    whitespace must extract the exact logical source string in both pdftotext modes
+    //    and in our own PDF text reader.
+    let cases: &[(&str, &str, &str)] = &[
+        (
+            "override-root",
+            "<text x='95' y='62' direction='rtl' unicode-bidi='bidi-override'>ABCDE</text>",
+            "ABCDE",
+        ),
+        (
+            "override-span",
+            "<text x='95' y='62'>A <tspan direction='rtl' unicode-bidi='bidi-override'>BCDE</tspan> F</text>",
+            "A BCDE F",
+        ),
+        (
+            "shift-dx-dy",
+            "<text x='95' y='62'>A<tspan dx='18' dy='9'>B</tspan>C</text>",
+            "ABC",
+        ),
+        (
+            "ws-preserve",
+            "<text x='95' y='62' xml:space='preserve'>  A   B <tspan> C</tspan>   D </text>",
+            "  A   B  C   D ",
+        ),
+        (
+            "spaces-between",
+            "<text x='95' y='62' xml:space='preserve'>Units<tspan>   </tspan>sold</text>",
+            "Units   sold",
+        ),
+        (
+            "ws-default",
+            "<text x='95' y='62'>  A \n   B <tspan> C</tspan>   D </text>",
+            "A B C D",
+        ),
+    ];
+
+    for &(name, body, expected) in cases {
+        let svg = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='440' height='145' \
+             font-family='sans-serif' font-size='24'>{body}</svg>"
+        );
+        for (mode, output) in [
+            ("file", render_file(&svg, &RenderOptions::default())),
+            ("inline", render_inline(&svg, &RenderOptions::default())),
+        ] {
+            assert!(
+                output.warnings.is_empty(),
+                "{name}/{mode}: {:?}",
+                output.warnings
+            );
+            assert_eq!(image_count(&output.pdf), 0, "{name}/{mode}");
+            let info = inspect_pdf_text(&output.pdf);
+            assert_eq!(info.path_fills, 0, "{name}/{mode}");
+            assert_all_runs_visible(&info, &format!("{name}/{mode}"));
+            let joined: String = info.runs.iter().map(|(t, ..)| t.as_str()).collect();
+            assert_eq!(joined, expected, "{name}/{mode}: inspect_pdf_text");
+            if let Some(raw) = pdftotext_exact(&output.pdf, true) {
+                assert_eq!(raw, expected, "{name}/{mode}: pdftotext -raw");
+            }
+            if let Some(default) = pdftotext_exact(&output.pdf, false) {
+                assert_eq!(default, expected, "{name}/{mode}: pdftotext default");
+            }
+        }
+    }
 }
