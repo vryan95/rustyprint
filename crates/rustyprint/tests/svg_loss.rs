@@ -668,3 +668,52 @@ fn geometry_restated_in_css_in_another_absolute_unit_gives_no_warning() {
         &["file", "data"],
     );
 }
+
+#[test]
+fn hidden_unless_animated_reads_inherited_visibility_and_percentage_opacity() {
+    let both = |body: &str, ways: &[&str]| {
+        for (how, _, out) in three_ways(&svg(body)) {
+            if !ways.contains(&how) {
+                continue;
+            }
+            for class in [ANIMATION, HIDDEN] {
+                assert_eq!(
+                    out.warnings.iter().filter(|w| w.contains(class)).count(),
+                    1,
+                    "{how}: {class} in {:?}",
+                    out.warnings
+                );
+            }
+        }
+    };
+    // Hidden by a group it inherits from.
+    both(
+        "<g visibility='hidden'><rect x='20' width='5' height='5'>\
+         <set attributeName='visibility' to='visible' begin='1s'/></rect></g>",
+        ALL,
+    );
+    // An opacity of 0%, which the SVG library reads as 0.
+    both(
+        "<rect opacity='0%' x='20' width='5' height='5'>\
+         <set attributeName='opacity' to='1' begin='1s'/></rect>",
+        ALL,
+    );
+    // Visible: the first warning only.
+    for (how, _, out) in three_ways(&svg(
+        "<rect x='20' width='5' height='5'><set attributeName='visibility' to='visible' begin='1s'/></rect>",
+    )) {
+        assert!(out.warnings.iter().any(|w| w.contains(ANIMATION)), "{how}");
+        assert!(
+            !out.warnings.iter().any(|w| w.contains(HIDDEN)),
+            "{how}: {:?}",
+            out.warnings
+        );
+    }
+}
+
+#[test]
+fn a_group_of_zero_percent_opacity_is_not_drawn() {
+    no_warning(&svg(
+        "<g opacity='0%'><rect x='20' width='5' height='5' fill='url(#missing)'/></g>",
+    ));
+}
