@@ -1329,8 +1329,10 @@ fn compressed_font_bombs_truncated_fonts_and_malformed_ttc_are_bounded() {
             SIMPLE_TTF[..SIMPLE_TTF.len() - 40].to_vec(),
         ),
         (
-            "truncated-ttf-1-byte",
-            SIMPLE_TTF[..SIMPLE_TTF.len() - 1].to_vec(),
+            "truncated-ttf-post-table",
+            // `simple.ttf` ends with 2 trailing 4-byte alignment padding bytes after `post`
+            // (end = 830, file length = 832); slicing off 3 bytes truncates `post` by 1 byte.
+            SIMPLE_TTF[..SIMPLE_TTF.len() - 3].to_vec(),
         ),
         (
             "truncated-woff1",
