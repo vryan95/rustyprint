@@ -121,6 +121,11 @@ fn each_class_of_loss_fails_a_strict_render() {
             "<style>@keyframes a { to { opacity: 0 } }</style>",
             "animation in an SVG was ignored",
         ),
+        (
+            "style-rule",
+            "<style>@media print { rect { fill: red } }</style>",
+            "a style rule in an SVG was ignored",
+        ),
     ] {
         let [(code, stderr), _] = strict(&d, name, &svg(body));
         assert_eq!(code, WARNINGS, "{name}: {stderr}");
