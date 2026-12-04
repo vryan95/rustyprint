@@ -906,10 +906,40 @@ fn style_rules_whose_selector_the_svg_library_cannot_read_are_named() {
         "<style>\
          rect.s {{ stroke: none }} #nothing {{ fill: blue }} g > .s {{ stroke: none }}\
          g + .s {{ fill: blue }} [class~=\"s\"] {{ stroke: none }} [data-k=\"ab\"] {{ stroke: none }}\
-         .s:first-child {{ stroke: none }} .s:hover {{ fill: blue }} .s:lang(fr) {{ fill: blue }}\
+         .s:first-child {{ stroke: none }} .s:hover {{ fill: blue }}\
          .s:focus-visible {{ fill: blue }} .s:target, .s:active:focus-within {{ fill: blue }}\
          .s:not(.x) {{ cursor: pointer; pointer-events: none }}\
          .s::-x-vendor {{ fill: blue }} rect:no-such-class {{ fill: blue }}\
+         </style>{status}"
+    )));
+}
+
+#[test]
+fn style_rules_whose_selector_the_svg_library_reads_but_never_matches_are_named() {
+    let status = "<g xml:lang='fr'><a href='#x'><rect class='s' x='20' width='5' height='5' \
+                  fill='#AA2222'/></a></g>";
+    for sheet in [
+        ".s:lang(en) { fill: blue }",
+        "g:lang(fr) .s { fill: blue }",
+        "a:link .s { fill: blue }",
+        // Lost in a list, whether before or after a selector that applies.
+        ".s:lang(fr), rect.s { stroke: blue }",
+        "rect.s, .s:lang(fr) { stroke: blue }",
+    ] {
+        one_warning(
+            &svg(&format!("<style>{sheet}</style>{status}")),
+            STYLE_RULE,
+            ALL,
+        );
+    }
+    // With a state no static rendering has, or no effect on a drawing, they give none. A
+    // selector the library reads but never matches leaves the rest of its list read, unlike
+    // one it cannot read.
+    no_warning(&svg(&format!(
+        "<style>\
+         .s:lang(fr):hover {{ fill: blue }} a:link:focus .s {{ fill: blue }}\
+         .s:lang(fr) {{ cursor: pointer }}\
+         .s:lang(fr):hover, rect.s {{ stroke: none }}\
          </style>{status}"
     )));
 }
