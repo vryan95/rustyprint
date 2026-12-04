@@ -973,3 +973,32 @@ fn style_rules_in_print_media_queries_on_a_size_are_named() {
          </style>{status}"
     )));
 }
+
+#[test]
+fn style_rules_nested_in_a_style_rule_are_named() {
+    let status = "<g><rect class='s' x='20' width='5' height='5' fill='#AA2222'/></g>";
+    for sheet in [
+        "g { & > .s { fill: blue } }",
+        "g { .s { fill: blue } }",
+        "g { @media print { & > .s { fill: blue } } }",
+        "g { @media print { fill: blue } }",
+        "g { stroke: none; @supports (fill: blue) { & .s { fill: blue } } }",
+    ] {
+        one_warning(
+            &svg(&format!("<style><![CDATA[{sheet}]]></style>{status}")),
+            STYLE_RULE,
+            ALL,
+        );
+    }
+    // Nested rules that cannot apply to a static print rendering, or have no effect on one,
+    // give none.
+    no_warning(&svg(&format!(
+        "<style><![CDATA[\
+         g {{ @media screen {{ & > .s {{ fill: blue }} }} }}\
+         g:hover {{ & > .s {{ fill: blue }} }}\
+         g {{ & > .s:hover {{ fill: blue }} }}\
+         g {{ & .s {{ cursor: pointer }} }}\
+         g {{ @media (prefers-color-scheme: dark) {{ fill: blue }} }}\
+         ]]></style>{status}"
+    )));
+}
