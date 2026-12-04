@@ -307,7 +307,7 @@ impl Picture {
     /// Paints the image filling `rect`. An SVG image keeps its shape in it as its
     /// `preserveAspectRatio` says.
     pub fn paint(&self, style: &ComputedValues, rect: Rect, items: &mut Vec<DisplayItem>) {
-        self.paint_faded(style, rect, 1.0, true, items);
+        self.paint_faded(style, rect, 1.0, true, None, items);
     }
 
     /// Paints the image stretched to `rect` along each axis, an SVG image too: for a rect
@@ -318,7 +318,19 @@ impl Picture {
         rect: Rect,
         items: &mut Vec<DisplayItem>,
     ) {
-        self.paint_faded(style, rect, 1.0, false, items);
+        self.paint_faded(style, rect, 1.0, false, None, items);
+    }
+
+    /// Paints the image stretched from its chosen `source_size` viewport into `rect`, so an
+    /// unsized, viewBox-less SVG sliced by `border-image` maps each slice with both scales.
+    pub(crate) fn paint_stretched_from(
+        &self,
+        style: &ComputedValues,
+        source_size: (f32, f32),
+        rect: Rect,
+        items: &mut Vec<DisplayItem>,
+    ) {
+        self.paint_faded(style, rect, 1.0, false, Some(source_size), items);
     }
 
     /// Paints an inline `<svg>` element directly into its used content box `rect`. A
@@ -364,6 +376,7 @@ impl Picture {
         rect: Rect,
         opacity: f32,
         fit: bool,
+        source_size: Option<(f32, f32)>,
         items: &mut Vec<DisplayItem>,
     ) {
         if rect.width <= 0.0 || rect.height <= 0.0 || opacity <= 0.0 {
@@ -465,7 +478,14 @@ impl Picture {
                 let clip = !svg.is_element()
                     || style.overflow_x != Overflow::Visible
                     || style.overflow_y != Overflow::Visible;
-                svg.paint(rect, fit, clip, style.image_rendering.smooth(), items);
+                svg.paint_from_area(
+                    rect,
+                    source_size,
+                    fit,
+                    clip,
+                    style.image_rendering.smooth(),
+                    items,
+                );
                 if opacity < 1.0 {
                     for item in &mut items[start..] {
                         fade(item, opacity);
@@ -484,7 +504,14 @@ impl Picture {
                     } else {
                         1.0
                     };
-                    picture.paint_faded(style, rect, opacity * layer_opacity, fit, items);
+                    picture.paint_faded(
+                        style,
+                        rect,
+                        opacity * layer_opacity,
+                        fit,
+                        source_size,
+                        items,
+                    );
                 }
             }
         }

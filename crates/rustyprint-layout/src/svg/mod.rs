@@ -1393,6 +1393,20 @@ impl SvgPicture {
         smooth: bool,
         items: &mut Vec<DisplayItem>,
     ) {
+        self.paint_from_area(rect, None, apply_fit, clip, smooth, items);
+    }
+
+    /// Paints the picture in `rect`, mapping an unsized, viewBox-less SVG from `source_size`
+    /// (such as a border-image area chosen for nine-slice painting) to `rect` with both scales.
+    pub(crate) fn paint_from_area(
+        &self,
+        rect: Rect,
+        source_size: Option<(f32, f32)>,
+        apply_fit: bool,
+        clip: bool,
+        smooth: bool,
+        items: &mut Vec<DisplayItem>,
+    ) {
         if rect.width <= 0.0 || rect.height <= 0.0 {
             return;
         }
@@ -1400,7 +1414,12 @@ impl SvgPicture {
         // cache key and local transform never depend on fractional page placement offsets.
         let origin_rect = Rect::new(0.0, 0.0, rect.width, rect.height);
         let (scale_x, scale_y, dx, dy) = match self.content_space {
-            ContentSpace::Unscaled => (1.0, 1.0, 0.0, 0.0),
+            ContentSpace::Unscaled => match source_size {
+                Some((sw, sh)) if sw > 0.0 && sh > 0.0 => {
+                    (rect.width / sw, rect.height / sh, 0.0, 0.0)
+                }
+                Some(_) | None => (1.0, 1.0, 0.0, 0.0),
+            },
             ContentSpace::Scaled(cw, ch) => {
                 if cw <= 0.0 || ch <= 0.0 {
                     return;

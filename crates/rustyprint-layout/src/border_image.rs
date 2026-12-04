@@ -208,8 +208,8 @@ fn draw_slice(
             );
             items.push(DisplayItem::PushClip(Rect::new(x, y, w, h)));
             // The rect places the whole image, scaled to the slice: an SVG image is not
-            // fitted again.
-            picture.paint_stretched(style, rect, items);
+            // fitted again, and an unsized SVG scales from the chosen border-image area `size`.
+            picture.paint_stretched_from(style, size, rect, items);
             items.push(DisplayItem::PopClip);
         }
     }
