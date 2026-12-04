@@ -854,6 +854,13 @@ impl<'s, 'a, 'input> Scan<'s, 'a, 'input> {
                 self.warn(SvgWarning::UnreadableValue);
             }
         }
+        if matches!(tag, "image" | "feImage")
+            && refs::usvg_attr(node, "href").is_some_and(|href| undecodable(href.value()))
+        {
+            self.warn(SvgWarning::InvalidImage {
+                reason: "its `data:` URI could not be decoded".into(),
+            });
+        }
         if tag.starts_with("fe") {
             for input in ["in", "in2"] {
                 if refs::usvg_attr(node, input)
@@ -1169,6 +1176,30 @@ fn transparent(opacity: &str) -> bool {
         },
         Err(_) => false,
     }
+}
+
+/// Whether `href` is a base64 `data:` URI that cannot be decoded, which the SVG library leaves
+/// out without a word (`image.rs`, `get_href_data`): read as the engine reads its own `data:`
+/// URLs, up to a `#`, after which the library reads none of it. A `data:` URI not in base64
+/// is always decoded, by either.
+fn undecodable(href: &str) -> bool {
+    let href = href.trim();
+    let Some(data) = href
+        .get(..5)
+        .filter(|scheme| scheme.eq_ignore_ascii_case("data:"))
+        .and_then(|_| href.get(5..))
+    else {
+        return false;
+    };
+    let data = data.split('#').next().unwrap_or(data);
+    let Some((header, _)) = data.split_once(',') else {
+        return false;
+    };
+    let base64 = header
+        .rsplit(';')
+        .next()
+        .is_some_and(|last| last.trim().eq_ignore_ascii_case("base64"));
+    base64 && crate::data_url::data_url(data).is_none()
 }
 
 fn is_keyframes(rule: &str) -> bool {
