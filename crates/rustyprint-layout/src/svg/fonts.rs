@@ -11,8 +11,11 @@ use rustyprint_css::font_rules::{
     FaceDescriptors, FontFace, FontRules, FontRulesRef, FontSource, SourceSpec, looks_like_font,
 };
 use rustyprint_css::properties::types::{FamilyName, FontStyle, GenericFamily};
-use skrifa::FontRef;
+use skrifa::raw::tables::gsub::{SingleSubst, SubstitutionSubtables};
+use skrifa::raw::tables::layout::{ChainedSequenceContext, SequenceContext, SequenceLookupRecord};
+use skrifa::raw::tables::morx::SubtableKind;
 use skrifa::raw::{FileRef, TableProvider};
+use skrifa::{FontRef, MetadataProvider};
 use usvg::fontdb;
 
 use crate::Font;
@@ -39,6 +42,14 @@ const MAX_FONT_TABLES: u16 = 256;
 
 /// Maximum number of distinct font trial outcomes cached per document.
 const MAX_CACHED_SUBSET_TRIALS: usize = 256;
+
+/// Maximum multiplicative `GSUB` `MultipleSubst` expansion factor allowed in an untrusted
+/// SVG `data:` `@font-face` font (X6). Real fonts (including Arabic decomposition) sit well
+/// below this, while chained exponential `MultipleSubst` bombs are rejected before shaping.
+const MAX_GSUB_EXPANSION: u64 = 16;
+
+/// Maximum number of `GSUB` lookups inspected in an untrusted SVG font before rejecting.
+const MAX_GSUB_LOOKUPS: usize = 4096;
 
 /// Callback that checks whether face `index` of decoded SFNT/TTC bytes (`data`) with
 /// `num_glyphs` glyphs can be subsetted by the PDF writer at `variations` (empty for the
@@ -394,7 +405,353 @@ fn check_sfnt_bounds(sfnt: &[u8]) -> Option<u16> {
     if let Ok(fvar) = font_ref.fvar() {
         fvar.axes().ok()?;
     }
+    if !check_shaping_bounds(&font_ref) {
+        return None;
+    }
     Some(font_ref.maxp().ok()?.num_glyphs())
+}
+
+/// Checks untrusted OpenType `GSUB` and Apple AAT `morx` tables before accepting an SVG
+/// `data:` `@font-face` font (X6):
+/// - Tracks the worst-case reachable per-glyph expansion through `MultipleSubst` (and
+///   intervening `SingleSubst` / `AlternateSubst` lookups) in lookup order, rejecting fonts
+///   where any glyph can expand past [`MAX_GSUB_EXPANSION`] (stopping chained exponential
+///   glyph bombs while accepting normal Arabic/Latin decomposition fonts).
+/// - Rejects any `Contextual` or `ChainContextual` rule whose `SequenceLookupRecord` chain
+///   invokes `MultipleSubst` lookups with combined expansion past [`MAX_GSUB_EXPANSION`].
+/// - Rejects fonts with Apple AAT `morx` `Insertion` subtables, which can insert arbitrary
+///   glyphs per input character.
+fn check_shaping_bounds(font_ref: &FontRef<'_>) -> bool {
+    if let Ok(gsub) = font_ref.gsub() {
+        let Ok(list) = gsub.lookup_list() else {
+            return false;
+        };
+        let lookups = list.lookups();
+        let count = lookups.len();
+        if count > MAX_GSUB_LOOKUPS {
+            return false;
+        }
+        // Reverse-order per-glyph DP: `dp[gid]` is the worst-case number of output glyphs
+        // produced from `gid` by lookups `idx..count` (absent entries have expansion 1).
+        let mut dp: HashMap<u16, u64> = HashMap::new();
+        let mut multiple_max = vec![1u64; count];
+        for idx in (0..count).rev() {
+            if idx % 256 == 0 {
+                rustyprint_dom::budget::check_deadline();
+            }
+            let Ok(lookup) = lookups.get(idx) else {
+                return false;
+            };
+            let Ok(subtables) = lookup.subtables() else {
+                return false;
+            };
+            match subtables {
+                SubstitutionSubtables::Multiple(subs) => {
+                    let mut lookup_max: u64 = 1;
+                    let mut updates: Vec<(u16, u64)> = Vec::new();
+                    for sub in subs.iter() {
+                        let Ok(sub) = sub else {
+                            return false;
+                        };
+                        let Ok(cov) = sub.coverage() else {
+                            return false;
+                        };
+                        let seqs = sub.sequences();
+                        for (s_idx, (in_gid, seq)) in cov.iter().zip(seqs.iter()).enumerate() {
+                            if s_idx % 1024 == 0 {
+                                rustyprint_dom::budget::check_deadline();
+                            }
+                            let Ok(seq) = seq else {
+                                return false;
+                            };
+                            let gids = seq.substitute_glyph_ids();
+                            let raw_len = u64::try_from(gids.len()).unwrap_or(u64::MAX);
+                            if raw_len > MAX_GSUB_EXPANSION {
+                                return false;
+                            }
+                            let cost = gids.iter().fold(0u64, |acc, g| {
+                                let child = dp.get(&g.get().to_u16()).copied().unwrap_or(1);
+                                acc.saturating_add(child)
+                            });
+                            if cost > MAX_GSUB_EXPANSION {
+                                return false;
+                            }
+                            lookup_max = lookup_max.max(cost);
+                            if cost > 1 {
+                                updates.push((in_gid.to_u16(), cost));
+                            }
+                        }
+                    }
+                    for (gid, cost) in updates {
+                        let slot = dp.entry(gid).or_insert(1);
+                        *slot = (*slot).max(cost);
+                    }
+                    if let Some(slot) = multiple_max.get_mut(idx) {
+                        *slot = lookup_max;
+                    }
+                }
+                SubstitutionSubtables::Single(subs) => {
+                    if !dp.is_empty() {
+                        let mut updates: Vec<(u16, u64)> = Vec::new();
+                        for sub in subs.iter() {
+                            let Ok(sub) = sub else {
+                                return false;
+                            };
+                            match sub {
+                                SingleSubst::Format1(f1) => {
+                                    let Ok(cov) = f1.coverage() else {
+                                        return false;
+                                    };
+                                    let delta = f1.delta_glyph_id();
+                                    for (s_idx, gid) in cov.iter().enumerate() {
+                                        if s_idx % 1024 == 0 {
+                                            rustyprint_dom::budget::check_deadline();
+                                        }
+                                        let out = gid.to_u16().wrapping_add_signed(delta);
+                                        if let Some(&cost) = dp.get(&out)
+                                            && cost > 1
+                                        {
+                                            updates.push((gid.to_u16(), cost));
+                                        }
+                                    }
+                                }
+                                SingleSubst::Format2(f2) => {
+                                    let Ok(cov) = f2.coverage() else {
+                                        return false;
+                                    };
+                                    for (s_idx, (gid, out)) in
+                                        cov.iter().zip(f2.substitute_glyph_ids().iter()).enumerate()
+                                    {
+                                        if s_idx % 1024 == 0 {
+                                            rustyprint_dom::budget::check_deadline();
+                                        }
+                                        if let Some(&cost) = dp.get(&out.get().to_u16())
+                                            && cost > 1
+                                        {
+                                            updates.push((gid.to_u16(), cost));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        for (gid, cost) in updates {
+                            let slot = dp.entry(gid).or_insert(1);
+                            *slot = (*slot).max(cost);
+                        }
+                    }
+                }
+                SubstitutionSubtables::Alternate(subs) => {
+                    if !dp.is_empty() {
+                        let mut updates: Vec<(u16, u64)> = Vec::new();
+                        for sub in subs.iter() {
+                            let Ok(sub) = sub else {
+                                return false;
+                            };
+                            let Ok(cov) = sub.coverage() else {
+                                return false;
+                            };
+                            for (s_idx, (gid, set)) in
+                                cov.iter().zip(sub.alternate_sets().iter()).enumerate()
+                            {
+                                if s_idx % 1024 == 0 {
+                                    rustyprint_dom::budget::check_deadline();
+                                }
+                                let Ok(set) = set else {
+                                    return false;
+                                };
+                                let cost = set
+                                    .alternate_glyph_ids()
+                                    .iter()
+                                    .filter_map(|g| dp.get(&g.get().to_u16()).copied())
+                                    .max()
+                                    .unwrap_or(1);
+                                if cost > 1 {
+                                    updates.push((gid.to_u16(), cost));
+                                }
+                            }
+                        }
+                        for (gid, cost) in updates {
+                            let slot = dp.entry(gid).or_insert(1);
+                            *slot = (*slot).max(cost);
+                        }
+                    }
+                }
+                SubstitutionSubtables::Ligature(_)
+                | SubstitutionSubtables::Contextual(_)
+                | SubstitutionSubtables::ChainContextual(_)
+                | SubstitutionSubtables::Reverse(_)
+                | SubstitutionSubtables::EmptyExtension => {}
+            }
+        }
+        if multiple_max.iter().any(|&m| m > 1) && !check_contextual_expansion(&list, &multiple_max)
+        {
+            return false;
+        }
+    }
+    if let Ok(morx) = font_ref.morx() {
+        for chain in morx.chains().iter() {
+            rustyprint_dom::budget::check_deadline();
+            let Ok(chain) = chain else {
+                return false;
+            };
+            for subtable in chain.subtables().iter() {
+                let Ok(subtable) = subtable else {
+                    return false;
+                };
+                match subtable.kind() {
+                    Ok(SubtableKind::Insertion(_)) | Err(_) => return false,
+                    Ok(
+                        SubtableKind::Rearrangement(_)
+                        | SubtableKind::Contextual(_)
+                        | SubtableKind::Ligature(_)
+                        | SubtableKind::NonContextual(_),
+                    ) => {}
+                }
+            }
+        }
+    }
+    true
+}
+
+fn check_seq_lookup_records(records: &[SequenceLookupRecord], multiple_max: &[u64]) -> bool {
+    let mut product: u64 = 1;
+    for rec in records {
+        let factor = multiple_max
+            .get(usize::from(rec.lookup_list_index()))
+            .copied()
+            .unwrap_or(1);
+        product = product.saturating_mul(factor);
+        if product > MAX_GSUB_EXPANSION {
+            return false;
+        }
+    }
+    true
+}
+
+fn check_contextual_expansion(
+    list: &skrifa::raw::tables::gsub::SubstitutionLookupList<'_>,
+    multiple_max: &[u64],
+) -> bool {
+    for (idx, lookup) in list.lookups().iter().enumerate() {
+        if idx % 256 == 0 {
+            rustyprint_dom::budget::check_deadline();
+        }
+        let Ok(lookup) = lookup else {
+            return false;
+        };
+        let Ok(subtables) = lookup.subtables() else {
+            return false;
+        };
+        match subtables {
+            SubstitutionSubtables::Contextual(subs) => {
+                for sub in subs.iter() {
+                    let Ok(sub) = sub else {
+                        return false;
+                    };
+                    match sub {
+                        SequenceContext::Format1(f1) => {
+                            for set in f1.seq_rule_sets().iter().flatten() {
+                                let Ok(set) = set else {
+                                    return false;
+                                };
+                                for rule in set.seq_rules().iter() {
+                                    let Ok(rule) = rule else {
+                                        return false;
+                                    };
+                                    if !check_seq_lookup_records(
+                                        rule.seq_lookup_records(),
+                                        multiple_max,
+                                    ) {
+                                        return false;
+                                    }
+                                }
+                            }
+                        }
+                        SequenceContext::Format2(f2) => {
+                            for set in f2.class_seq_rule_sets().iter().flatten() {
+                                let Ok(set) = set else {
+                                    return false;
+                                };
+                                for rule in set.class_seq_rules().iter() {
+                                    let Ok(rule) = rule else {
+                                        return false;
+                                    };
+                                    if !check_seq_lookup_records(
+                                        rule.seq_lookup_records(),
+                                        multiple_max,
+                                    ) {
+                                        return false;
+                                    }
+                                }
+                            }
+                        }
+                        SequenceContext::Format3(f3) => {
+                            if !check_seq_lookup_records(f3.seq_lookup_records(), multiple_max) {
+                                return false;
+                            }
+                        }
+                    }
+                }
+            }
+            SubstitutionSubtables::ChainContextual(subs) => {
+                for sub in subs.iter() {
+                    let Ok(sub) = sub else {
+                        return false;
+                    };
+                    match sub {
+                        ChainedSequenceContext::Format1(f1) => {
+                            for set in f1.chained_seq_rule_sets().iter().flatten() {
+                                let Ok(set) = set else {
+                                    return false;
+                                };
+                                for rule in set.chained_seq_rules().iter() {
+                                    let Ok(rule) = rule else {
+                                        return false;
+                                    };
+                                    if !check_seq_lookup_records(
+                                        rule.seq_lookup_records(),
+                                        multiple_max,
+                                    ) {
+                                        return false;
+                                    }
+                                }
+                            }
+                        }
+                        ChainedSequenceContext::Format2(f2) => {
+                            for set in f2.chained_class_seq_rule_sets().iter().flatten() {
+                                let Ok(set) = set else {
+                                    return false;
+                                };
+                                for rule in set.chained_class_seq_rules().iter() {
+                                    let Ok(rule) = rule else {
+                                        return false;
+                                    };
+                                    if !check_seq_lookup_records(
+                                        rule.seq_lookup_records(),
+                                        multiple_max,
+                                    ) {
+                                        return false;
+                                    }
+                                }
+                            }
+                        }
+                        ChainedSequenceContext::Format3(f3) => {
+                            if !check_seq_lookup_records(f3.seq_lookup_records(), multiple_max) {
+                                return false;
+                            }
+                        }
+                    }
+                }
+            }
+            SubstitutionSubtables::Single(_)
+            | SubstitutionSubtables::Multiple(_)
+            | SubstitutionSubtables::Alternate(_)
+            | SubstitutionSubtables::Ligature(_)
+            | SubstitutionSubtables::Reverse(_)
+            | SubstitutionSubtables::EmptyExtension => {}
+        }
+    }
+    true
 }
 
 /// Checks that every `fvar` variation axis record is finite and ordered
@@ -452,6 +809,18 @@ struct FontSet {
     database: Arc<fontdb::Database>,
     /// The fonts given, each with its place in the database, or none if it cannot be read.
     loaded: Vec<(Font, Option<fontdb::ID>)>,
+    /// `cmap`-masked copies loaded for `unicode-range` outlined/pixel text, keyed by raw
+    /// masked SFNT bytes so identical masked faces reuse one `fontdb::ID`.
+    masked: Vec<(Arc<[u8]>, Option<fontdb::ID>)>,
+}
+
+/// Owned SFNT bytes for a `cmap`-masked copy of a font handed to `fontdb`.
+struct MaskedBytes(Arc<[u8]>);
+
+impl AsRef<[u8]> for MaskedBytes {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
 }
 
 /// A font's file, as the bytes a font database reads.
@@ -556,6 +925,190 @@ impl Fonts {
         set.database = database.clone();
         id
     }
+
+    /// Loads `font` into `database` with its `cmap` masked so only codepoints allowed by
+    /// `font.instance().unicode_range` and NOT already covered by any font in `excluded`
+    /// map to non-`.notdef` glyphs. Used so `usvg` outlined and pixel-fallback text select
+    /// declared faces per character by `unicode-range`, matching real PDF text.
+    fn load_for_usvg(
+        &self,
+        font: &Font,
+        excluded: &[Font],
+        database: &mut Arc<fontdb::Database>,
+    ) -> Option<fontdb::ID> {
+        let include = &font.instance().unicode_range;
+        if include.is_empty() && excluded.is_empty() {
+            return self.load(font, database);
+        }
+        let Some(masked_sfnt) = mask_font_cmap(font, include, excluded) else {
+            return self.load(font, database);
+        };
+        let mut set = self.set.lock().ok()?;
+        if !Arc::ptr_eq(database, &set.database) {
+            *database = set.database.clone();
+        }
+        if let Some((_, id)) = set
+            .masked
+            .iter()
+            .find(|(bytes, _)| bytes.as_ref() == masked_sfnt.as_slice())
+        {
+            return *id;
+        }
+        let shared: Arc<[u8]> = Arc::from(masked_sfnt);
+        let source = fontdb::Source::Binary(Arc::new(MaskedBytes(shared.clone())));
+        let ids = Arc::make_mut(database).load_font_source(source);
+        let id = ids.first().copied();
+        set.masked.push((shared, id));
+        set.database = database.clone();
+        id
+    }
+}
+
+/// Rebuilds a single-face SFNT copy of `font` whose `cmap` table maps only codepoints that
+/// lie in `include` (if non-empty) and are not covered by any face in `excluded`.
+fn mask_font_cmap(font: &Font, include: &[(u32, u32)], excluded: &[Font]) -> Option<Vec<u8>> {
+    let raw = font.data();
+    let font_ref = FontRef::from_index(raw, font.index()).ok()?;
+    let mut mappings: Vec<(u32, u32)> = Vec::new();
+    for (idx, (cp, gid)) in font_ref.charmap().mappings().enumerate() {
+        if idx % 4096 == 0 {
+            rustyprint_dom::budget::check_deadline();
+        }
+        let in_include =
+            include.is_empty() || include.iter().any(|&(lo, hi)| (lo..=hi).contains(&cp));
+        if !in_include {
+            continue;
+        }
+        if let Some(ch) = char::from_u32(cp)
+            && excluded.iter().any(|earlier| earlier.covers(ch))
+        {
+            continue;
+        }
+        mappings.push((cp, gid.to_u32()));
+    }
+    mappings.sort_unstable_by_key(|&(cp, _)| cp);
+    mappings.dedup_by_key(|entry| entry.0);
+
+    // Group contiguous `(cp, gid)` runs where both `cp` and `gid` step by +1 (cmap format 12).
+    let mut groups: Vec<(u32, u32, u32)> = Vec::new();
+    for (cp, gid) in mappings {
+        if let Some(last) = groups.last_mut()
+            && cp == last.1.saturating_add(1)
+            && gid == last.2.saturating_add(last.1 - last.0 + 1)
+        {
+            last.1 = cp;
+        } else {
+            groups.push((cp, cp, gid));
+        }
+    }
+
+    let num_groups = u32::try_from(groups.len()).ok()?;
+    let fmt12_len = 16u32.checked_add(num_groups.checked_mul(12)?)?;
+    // cmap header (4 bytes) + 2 encoding records (16 bytes) = 20 bytes before format 12 subtable.
+    let subtable_off: u32 = 20;
+    let mut cmap = Vec::with_capacity(usize::try_from(subtable_off.checked_add(fmt12_len)?).ok()?);
+    cmap.extend_from_slice(&0u16.to_be_bytes()); // version
+    cmap.extend_from_slice(&2u16.to_be_bytes()); // numTables: Unicode (0,4) + Windows (3,10)
+    cmap.extend_from_slice(&0u16.to_be_bytes());
+    cmap.extend_from_slice(&4u16.to_be_bytes());
+    cmap.extend_from_slice(&subtable_off.to_be_bytes());
+    cmap.extend_from_slice(&3u16.to_be_bytes());
+    cmap.extend_from_slice(&10u16.to_be_bytes());
+    cmap.extend_from_slice(&subtable_off.to_be_bytes());
+    // Format 12 subtable header (16 bytes).
+    cmap.extend_from_slice(&12u16.to_be_bytes());
+    cmap.extend_from_slice(&0u16.to_be_bytes());
+    cmap.extend_from_slice(&fmt12_len.to_be_bytes());
+    cmap.extend_from_slice(&0u32.to_be_bytes()); // language
+    cmap.extend_from_slice(&num_groups.to_be_bytes());
+    for (start_cp, end_cp, start_gid) in groups {
+        cmap.extend_from_slice(&start_cp.to_be_bytes());
+        cmap.extend_from_slice(&end_cp.to_be_bytes());
+        cmap.extend_from_slice(&start_gid.to_be_bytes());
+    }
+
+    // Reassemble single-face SFNT replacing only the `cmap` table.
+    let records = font_ref.table_directory.table_records();
+    let mut tables: Vec<([u8; 4], Vec<u8>)> = Vec::with_capacity(records.len());
+    let mut replaced_cmap = false;
+    for rec in records {
+        let tag = rec.tag().to_be_bytes();
+        if &tag == b"cmap" {
+            tables.push((tag, cmap.clone()));
+            replaced_cmap = true;
+            continue;
+        }
+        let off = usize::try_from(rec.offset()).ok()?;
+        let len = usize::try_from(rec.length()).ok()?;
+        let end = off.checked_add(len)?;
+        let mut slice = raw.get(off..end)?.to_vec();
+        if &tag == b"head"
+            && let Some(adj) = slice.get_mut(8..12)
+        {
+            adj.copy_from_slice(&[0, 0, 0, 0]);
+        }
+        tables.push((tag, slice));
+    }
+    if !replaced_cmap {
+        tables.push((*b"cmap", cmap));
+    }
+    tables.sort_by_key(|(tag, _)| *tag);
+
+    let sfnt_version = font_ref.table_directory.sfnt_version();
+    let num_tables = u16::try_from(tables.len()).ok()?;
+    if num_tables == 0 {
+        return None;
+    }
+    let entry_selector = u16::try_from(num_tables.ilog2()).ok()?;
+    let search_range = 16u16.checked_mul(1u16.checked_shl(u32::from(entry_selector))?)?;
+    let range_shift = num_tables.checked_mul(16)?.checked_sub(search_range)?;
+
+    let sfnt_checksum = |data: &[u8]| -> u32 {
+        let mut sum = 0u32;
+        for chunk in data.chunks(4) {
+            let mut b = [0u8; 4];
+            if let Some(dst) = b.get_mut(..chunk.len()) {
+                dst.copy_from_slice(chunk);
+            }
+            sum = sum.wrapping_add(u32::from_be_bytes(b));
+        }
+        sum
+    };
+
+    let dir_size = 12usize.checked_add(tables.len().checked_mul(16)?)?;
+    let mut out = Vec::with_capacity(dir_size);
+    out.extend_from_slice(&sfnt_version.to_be_bytes());
+    out.extend_from_slice(&num_tables.to_be_bytes());
+    out.extend_from_slice(&search_range.to_be_bytes());
+    out.extend_from_slice(&entry_selector.to_be_bytes());
+    out.extend_from_slice(&range_shift.to_be_bytes());
+
+    let mut offset = dir_size;
+    let mut head_offset: Option<usize> = None;
+    for (tag, data) in &tables {
+        if tag == b"head" {
+            head_offset = Some(offset);
+        }
+        out.extend_from_slice(tag);
+        out.extend_from_slice(&sfnt_checksum(data).to_be_bytes());
+        out.extend_from_slice(&u32::try_from(offset).ok()?.to_be_bytes());
+        out.extend_from_slice(&u32::try_from(data.len()).ok()?.to_be_bytes());
+        let padded = data.len().checked_add(3)? & !3;
+        offset = offset.checked_add(padded)?;
+    }
+    for (_, data) in &tables {
+        out.extend_from_slice(data);
+        while !out.len().is_multiple_of(4) {
+            out.push(0);
+        }
+    }
+    if let Some(head_off) = head_offset {
+        let adj = 0xB1B0_AFBAu32.wrapping_sub(sfnt_checksum(&out));
+        if let Some(slot) = out.get_mut(head_off + 8..head_off + 12) {
+            slot.copy_from_slice(&adj.to_be_bytes());
+        }
+    }
+    Some(out)
 }
 
 /// The style of page text in the font an SVG asks for, where `style` is the style of the
@@ -672,7 +1225,8 @@ pub(super) fn font_resolver(
 ) -> usvg::FontResolver<'static> {
     let (select_style, select_fonts, select_warnings) =
         (style.clone(), fonts.clone(), warnings.clone());
-    let fallbacks_by_id: Arc<Mutex<HashMap<fontdb::ID, Vec<Font>>>> =
+    type FallbackEntries = Vec<(Font, Vec<Font>)>;
+    let fallbacks_by_id: Arc<Mutex<HashMap<fontdb::ID, FallbackEntries>>> =
         Arc::new(Mutex::new(HashMap::new()));
     let record_fallbacks = fallbacks_by_id.clone();
     let record_ignored = |list: &Arc<Mutex<Vec<SvgWarning>>>| {
@@ -684,35 +1238,61 @@ pub(super) fn font_resolver(
     };
     usvg::FontResolver {
         select_font: Box::new(move |font, database| {
+            rustyprint_dom::budget::check_deadline();
             let wanted = font_style(&select_style.style, font);
             let (choice, ignored) = select_guarded(&select_style, wanted, &select_fonts);
             if ignored {
                 record_ignored(&select_warnings);
             }
-            let id = select_fonts.load(&choice.font, database)?;
+            let id = select_fonts.load_for_usvg(&choice.font, &[], database)?;
+            // Track earlier `unicode-range`-restricted faces so each fallback face in `fontdb`
+            // excludes codepoints already claimed by an earlier `unicode-range` face, ensuring
+            // `usvg` never lets an unrestricted fallback clobber a `unicode-range` face.
+            let mut claimed: Vec<Font> = Vec::new();
+            if !choice.font.instance().unicode_range.is_empty() {
+                claimed.push(choice.font.clone());
+            }
+            let mut fallback_entries: Vec<(Font, Vec<Font>)> =
+                Vec::with_capacity(choice.fallbacks.len());
+            for fb in choice.fallbacks {
+                let excludes = claimed.clone();
+                if !fb.instance().unicode_range.is_empty() {
+                    claimed.push(fb.clone());
+                }
+                fallback_entries.push((fb, excludes));
+            }
             if let Ok(mut map) = record_fallbacks.lock() {
-                map.insert(id, choice.fallbacks);
+                map.insert(id, fallback_entries);
             }
             Some(id)
         }),
         select_fallback: Box::new(move |c, used, database| {
+            rustyprint_dom::budget::check_deadline();
             let span_fallbacks = used
                 .first()
                 .and_then(|first| fallbacks_by_id.lock().ok()?.get(first).cloned())
                 .unwrap_or_default();
-            let base = if span_fallbacks.is_empty() {
+            let base: Vec<(Font, Vec<Font>)> = if span_fallbacks.is_empty() {
                 let (choice, ignored) = select_guarded(&style, (*style.style).clone(), &fonts);
                 if ignored {
                     record_ignored(&warnings);
                 }
-                choice.fallbacks
+                choice
+                    .fallbacks
+                    .into_iter()
+                    .map(|f| (f, Vec::new()))
+                    .collect()
             } else {
                 span_fallbacks
             };
             base.into_iter()
-                .chain(crate::fonts::script_fallback(&style.style, c))
-                .filter(|font| font.covers(c))
-                .filter_map(|font| fonts.load(&font, database))
+                .chain(
+                    crate::fonts::script_fallback(&style.style, c)
+                        .into_iter()
+                        .map(|f| (f, Vec::new())),
+                )
+                .filter(|(font, _)| font.covers(c))
+                .filter_map(|(font, excludes)| fonts.load_for_usvg(&font, &excludes, database))
                 .find(|id| !used.contains(id))
         }),
     }
@@ -980,6 +1560,110 @@ mod tests {
         assert!(
             families.iter().all(|name| name.starts_with("Noto")),
             "standalone SVG fontdb leaked non-bundled faces: {families:?}"
+        );
+    }
+
+    #[test]
+    fn shaping_bounds_accept_bundled_fonts_and_reject_morx_insertion() {
+        let bundled: &[(&str, &[u8])] = &[
+            (
+                "NotoSans-Regular",
+                include_bytes!("../../../../fonts/NotoSans-Regular.ttf"),
+            ),
+            (
+                "NotoSerif-Regular",
+                include_bytes!("../../../../fonts/NotoSerif-Regular.ttf"),
+            ),
+            (
+                "NotoSansMono-Regular",
+                include_bytes!("../../../../fonts/NotoSansMono-Regular.ttf"),
+            ),
+            (
+                "NotoNaskhArabic",
+                include_bytes!("../../../../fonts/NotoNaskhArabic.ttf"),
+            ),
+            (
+                "NotoSansArabic",
+                include_bytes!("../../../../fonts/NotoSansArabic.ttf"),
+            ),
+        ];
+        for (name, bytes) in bundled {
+            let font_ref = FontRef::from_index(bytes, 0).expect("bundled font parses");
+            assert!(
+                check_shaping_bounds(&font_ref),
+                "bundled font {name} was unexpectedly rejected by check_shaping_bounds"
+            );
+        }
+
+        // Build a copy of simple.ttf with a minimal valid AAT `morx` table containing an
+        // `Insertion` subtable (type = 5) and verify `check_shaping_bounds` rejects it.
+        let base = include_bytes!("../../../../tests/fixtures/css-at-rules/assets/simple.ttf");
+        let base_ref = FontRef::from_index(base, 0).expect("simple.ttf parses");
+        assert!(check_shaping_bounds(&base_ref));
+
+        // Minimal morx v2 with 1 chain, 0 features, 1 Insertion subtable (coverage = 5).
+        // Header (8B) + Chain header (16B) + Subtable header (12B) + empty extended state table (36B).
+        let subtable_len: u32 = 12 + 36;
+        let chain_len: u32 = 16 + subtable_len;
+        let mut morx = Vec::new();
+        morx.extend_from_slice(&2u16.to_be_bytes()); // version 2
+        morx.extend_from_slice(&0u16.to_be_bytes()); // unused
+        morx.extend_from_slice(&1u32.to_be_bytes()); // nChains = 1
+        morx.extend_from_slice(&1u32.to_be_bytes()); // defaultFlags
+        morx.extend_from_slice(&chain_len.to_be_bytes()); // chainLength
+        morx.extend_from_slice(&0u32.to_be_bytes()); // nFeatureEntries = 0
+        morx.extend_from_slice(&1u32.to_be_bytes()); // nSubtables = 1
+        morx.extend_from_slice(&subtable_len.to_be_bytes()); // subtable length
+        morx.extend_from_slice(&5u32.to_be_bytes()); // coverage: low byte 5 = Insertion
+        morx.extend_from_slice(&1u32.to_be_bytes()); // subFeatureFlags
+        // Extended state table (20B header) + 1 class table (4B) + 1 state row (4B) + 1 entry (8B) = 36B
+        morx.extend_from_slice(&1u32.to_be_bytes()); // nClasses
+        morx.extend_from_slice(&20u32.to_be_bytes()); // classTableOffset
+        morx.extend_from_slice(&24u32.to_be_bytes()); // stateArrayOffset
+        morx.extend_from_slice(&28u32.to_be_bytes()); // entryTableOffset
+        morx.extend_from_slice(&36u32.to_be_bytes()); // insertionActionOffset
+        morx.extend_from_slice(&[0u8; 16]);
+
+        let mut tables: Vec<([u8; 4], Vec<u8>)> = base_ref
+            .table_directory
+            .table_records()
+            .iter()
+            .map(|r| {
+                let off = r.offset() as usize;
+                let len = r.length() as usize;
+                (r.tag().to_be_bytes(), base[off..off + len].to_vec())
+            })
+            .collect();
+        tables.push((*b"morx", morx));
+        tables.sort_by_key(|(tag, _)| *tag);
+        let num = tables.len() as u16;
+        let es = num.ilog2() as u16;
+        let sr = 16 * (1u16 << es);
+        let rs = num * 16 - sr;
+        let mut out = Vec::new();
+        out.extend_from_slice(&base_ref.table_directory.sfnt_version().to_be_bytes());
+        out.extend_from_slice(&num.to_be_bytes());
+        out.extend_from_slice(&sr.to_be_bytes());
+        out.extend_from_slice(&es.to_be_bytes());
+        out.extend_from_slice(&rs.to_be_bytes());
+        let mut off = 12 + tables.len() * 16;
+        for (tag, data) in &tables {
+            out.extend_from_slice(tag);
+            out.extend_from_slice(&0u32.to_be_bytes());
+            out.extend_from_slice(&(off as u32).to_be_bytes());
+            out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            off += (data.len() + 3) & !3;
+        }
+        for (_, data) in &tables {
+            out.extend_from_slice(data);
+            while !out.len().is_multiple_of(4) {
+                out.push(0);
+            }
+        }
+        let morx_ref = FontRef::from_index(&out, 0).expect("morx font parses");
+        assert!(
+            !check_shaping_bounds(&morx_ref),
+            "AAT morx Insertion font must be rejected by check_shaping_bounds"
         );
     }
 }

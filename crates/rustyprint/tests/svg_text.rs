@@ -1075,11 +1075,13 @@ fn may_unicode_range_applies_to_outlined_and_pixel_fallback_text() {
         }
     }
 
-    // 3) Fallback from unicode-range face to an unrestricted face (must NOT clobber 'A'!).
+    // 3) Fallback from unicode-range face to an unrestricted face (in CSS Fonts, later
+    //    `@font-face` rules take precedence, so the base `simple` face comes first and
+    //    `narrow` with `unicode-range: U+0041` overrides `'A'`; `simple` must not clobber `'A'`).
     let mixed_style = format!(
         "<style>\
-            @font-face {{ font-family: 'Mix'; src: url('{narrow_uri}') format('truetype'); unicode-range: U+0041; }}\
             @font-face {{ font-family: 'Mix'; src: url('{simple_uri}') format('truetype'); }}\
+            @font-face {{ font-family: 'Mix'; src: url('{narrow_uri}') format('truetype'); unicode-range: U+0041; }}\
          </style>"
     );
     let mix_outlined = format!(
