@@ -1836,6 +1836,7 @@ dependencies = [
  "rustyprint-dom",
  "simplecss",
  "skrifa 0.48.0",
+ "svgtypes",
  "thiserror",
  "tiny-skia",
  "unicode-bidi",

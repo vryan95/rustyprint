@@ -116,12 +116,16 @@ fn scan_pass1<'a, 'input>(
                 let is_unprefixed = attr.namespace().is_none();
                 let is_xlink = attr.namespace() == Some(XLINK_NS);
                 if !val.is_empty() {
-                    if let Some(fragment) = val.strip_prefix('#') {
+                    if val.starts_with('#') {
                         // Mirror `usvg`: only unprefixed `href` and `xlink:href` resolve, and
-                        // unprefixed `href` takes precedence regardless of attribute order.
-                        if !fragment.is_empty() && (is_unprefixed || (is_xlink && !href_unprefixed))
+                        // unprefixed `href` takes precedence regardless of attribute order. The
+                        // `id` is the one `svgtypes::IRI` reads from the value as written
+                        // ([`href_id`]); it can only succeed on a value whose trimmed form
+                        // starts with `#`.
+                        if let Some(id) = href_id(attr.value())
+                            && (is_unprefixed || (is_xlink && !href_unprefixed))
                         {
-                            refs.href = Some(fragment.to_owned());
+                            refs.href = Some(id.to_owned());
                             if is_unprefixed {
                                 href_unprefixed = true;
                             }
@@ -147,18 +151,19 @@ fn scan_pass1<'a, 'input>(
                 }
             } else if name == "style" {
                 // The style usvg reads, and any other in a namespace it reads attributes from,
-                // which can only add references.
-                let svg_ns = usvg_style == Some(attr) || is_usvg_attr_ns(attr.namespace());
-                for css_ref in scan_declarations(attr.value()) {
-                    if css_ref.url.is_empty() {
-                        continue;
-                    }
-                    if let Some(fragment) = css_ref.url.strip_prefix('#') {
-                        if svg_ns && !fragment.is_empty() {
-                            style_attr_refs
-                                .push((css_ref.property.unwrap_or_default(), fragment.to_owned()));
+                // which can only add references. Each declaration is split as usvg splits it
+                // (`simplecss`), and its references are parsed as usvg parses that property
+                // ([`property_ids`]).
+                if usvg_style == Some(attr) || is_usvg_attr_ns(attr.namespace()) {
+                    for decl in simplecss::DeclarationTokenizer::from(attr.value()) {
+                        for id in property_ids(decl.name, decl.value) {
+                            style_attr_refs.push((decl.name.to_owned(), id.to_owned()));
                         }
-                    } else {
+                    }
+                }
+                // External references, for the warnings only.
+                for css_ref in scan_declarations(attr.value()) {
+                    if !css_ref.url.is_empty() && !css_ref.url.starts_with('#') {
                         warnings.push(SvgWarning::ExternalReference {
                             kind: ExternalRefKind::StyleUrl,
                             target: css_ref.url,
@@ -166,16 +171,15 @@ fn scan_pass1<'a, 'input>(
                     }
                 }
             } else if is_url_presentation_attr(name) {
-                let svg_ns = is_usvg_attr_ns(attr.namespace());
-                for url in scan_value(attr.value()) {
-                    if url.is_empty() {
-                        continue;
+                // References, parsed as usvg parses this property ([`property_ids`]).
+                if is_usvg_attr_ns(attr.namespace()) {
+                    for id in property_ids(name, attr.value()) {
+                        refs.record_property(name, id);
                     }
-                    if let Some(fragment) = url.strip_prefix('#') {
-                        if svg_ns && !fragment.is_empty() {
-                            refs.record_property(name, fragment);
-                        }
-                    } else {
+                }
+                // External references, for the warnings only.
+                for url in scan_value(attr.value()) {
+                    if !url.is_empty() && !url.starts_with('#') {
                         warnings.push(SvgWarning::ExternalReference {
                             kind: ExternalRefKind::PresentationUrl,
                             target: url,
@@ -185,8 +189,8 @@ fn scan_pass1<'a, 'input>(
             }
         }
         // Inline `style="..."` overrides presentation attributes in `usvg` regardless of order.
-        for (prop, fragment) in style_attr_refs {
-            refs.record_property(&prop, &fragment);
+        for (prop, id) in style_attr_refs {
+            refs.record_property(&prop, &id);
         }
 
         if strip_this {
@@ -796,68 +800,76 @@ fn is_relevant_css_prop(name: &str) -> bool {
     )
 }
 
-fn is_svg_space(c: char) -> bool {
-    matches!(c, ' ' | '\t' | '\n' | '\r')
+/// The `id` a same-document `href` names, as usvg reads it: `svgtypes::IRI` on the value as
+/// written. It skips ASCII spaces before the `#`, takes everything up to the next U+0020 as the
+/// `id` (tabs, newlines and other spaces included), and then allows only ASCII spaces
+/// (`svgtree/parse.rs` `resolve_href`,
+/// `svgtree/mod.rs` `node_attribute`). `None` where it rejects the value: then usvg follows
+/// nothing.
+pub(super) fn href_id(value: &str) -> Option<&str> {
+    svgtypes::IRI::from_str(value).ok().map(|iri| iri.0)
 }
 
-/// Extracts a same-document `#id` from `url(#id)` / `url('#id')` / `url("#id")`, mirroring
-/// `svgtypes::Stream::parse_func_iri` (with `allow_trailing = true` for `fill`/`stroke` fallback
-/// paints, matching `svgtypes::Paint::from_str`, and `false` for `FuncIRI::from_str`).
-fn extract_func_iri(text: &str, allow_trailing: bool) -> Option<&str> {
-    let rest = text
-        .trim()
-        .strip_prefix("url(")?
-        .trim_start_matches(is_svg_space);
-    let quote = rest.chars().next().filter(|&c| matches!(c, '\'' | '"'));
-    let (id, after_paren) = if let Some(q) = quote {
-        let rest = rest
-            .strip_prefix(q)?
-            .trim_start_matches(is_svg_space)
-            .strip_prefix('#')?;
-        let (raw_id, after_q) = rest.split_once(q)?;
-        let id = raw_id.trim_end();
-        if id.is_empty() || id.contains('\'') || id.contains('"') {
-            return None;
-        }
-        let after_paren = after_q.trim_start_matches(is_svg_space).strip_prefix(')')?;
-        (id, after_paren)
-    } else {
-        let rest = rest.strip_prefix('#')?;
-        let end = rest.find([' ', ')'])?;
-        let id = rest.get(..end)?;
-        if id.is_empty() || id.contains('\'') || id.contains('"') {
-            return None;
-        }
-        let after_id = rest.get(end..)?;
-        let after_paren = after_id
-            .trim_start_matches(is_svg_space)
-            .strip_prefix(')')?;
-        (id, after_paren)
-    };
-    if !allow_trailing && !after_paren.trim_start_matches(is_svg_space).is_empty() {
-        return None;
-    }
-    Some(id)
+/// The `id` a `url()` in `clip-path`, `mask` or a marker property names, as usvg reads it:
+/// `svgtypes::FuncIRI` on the value as written (`svgtree/mod.rs` `node_attribute` and the
+/// `FromValue` for `SvgNode`). `None` where it rejects the value.
+fn func_iri_id(value: &str) -> Option<&str> {
+    svgtypes::FuncIRI::from_str(value).ok().map(|iri| iri.0)
 }
 
-/// Extracts all same-document `#id` targets from a `filter` value list (such as
-/// `blur(1px) url(#f1) url(#f2)`), mirroring `svgtypes::FilterValueListParser`.
-fn extract_filter_iris(text: &str) -> Vec<&str> {
-    let mut out = Vec::new();
-    let mut rest = text;
-    while let Some(at) = rest.find("url(") {
-        let Some(slice) = rest.get(at..) else {
-            break;
-        };
-        if let Some(id) = extract_func_iri(slice, true) {
-            out.push(id);
-        }
-        let Some(next) = slice.get(4..) else {
-            break;
-        };
-        rest = next;
+/// The `id` the `url()` of a `fill` or `stroke` names, as usvg reads it: `svgtypes::Paint` on
+/// the value as written, which also takes a fallback after the `url()` (`style.rs`
+/// `convert_paint`). `None` where it rejects the value: usvg then paints black or nothing.
+fn paint_id(value: &str) -> Option<&str> {
+    match svgtypes::Paint::from_str(value) {
+        Ok(svgtypes::Paint::FuncIRI(id, _)) => Some(id),
+        Ok(
+            svgtypes::Paint::None
+            | svgtypes::Paint::Inherit
+            | svgtypes::Paint::CurrentColor
+            | svgtypes::Paint::Color(_)
+            | svgtypes::Paint::ContextFill
+            | svgtypes::Paint::ContextStroke,
+        )
+        | Err(_) => None,
     }
-    out
+}
+
+/// Every `id` a `filter` value list names, as usvg reads it: each `url()` that
+/// `svgtypes::FilterValueListParser` yields before the first value it rejects. usvg converts
+/// those in turn and, at a rejected value, drops the whole list (`filter.rs` `convert`); its
+/// cycle check takes the same ones (`svgtree/parse.rs`, `flatten`). So charging each of them is
+/// never lower than what it converts.
+fn filter_ids(value: &str) -> impl Iterator<Item = &str> {
+    svgtypes::FilterValueListParser::from(value)
+        .map_while(Result::ok)
+        .filter_map(|filter| match filter {
+            svgtypes::FilterValue::Url(id) => Some(id),
+            svgtypes::FilterValue::Blur(_)
+            | svgtypes::FilterValue::DropShadow { .. }
+            | svgtypes::FilterValue::Brightness(_)
+            | svgtypes::FilterValue::Contrast(_)
+            | svgtypes::FilterValue::Grayscale(_)
+            | svgtypes::FilterValue::HueRotate(_)
+            | svgtypes::FilterValue::Invert(_)
+            | svgtypes::FilterValue::Opacity(_)
+            | svgtypes::FilterValue::Saturate(_)
+            | svgtypes::FilterValue::Sepia(_) => None,
+        })
+}
+
+/// Every `id` the value of `property` names, each parsed as usvg parses that property:
+/// [`paint_id`] for `fill` and `stroke`, [`filter_ids`] for `filter`, and [`func_iri_id`] for
+/// `clip-path`, `mask`, `marker` and the marker properties. Nothing for any other property.
+fn property_ids<'v>(property: &str, value: &'v str) -> Vec<&'v str> {
+    match property {
+        "fill" | "stroke" => paint_id(value).into_iter().collect(),
+        "filter" => filter_ids(value).collect(),
+        "clip-path" | "mask" | "marker" | "marker-start" | "marker-mid" | "marker-end" => {
+            func_iri_id(value).into_iter().collect()
+        }
+        _ => Vec::new(),
+    }
 }
 
 const SVG_NS: &str = "http://www.w3.org/2000/svg";
@@ -1174,11 +1186,13 @@ fn slices(node: roxmltree::Node) -> bool {
 }
 
 /// Whether the `href` usvg reads on an `<feImage>` (an unprefixed `href` over `xlink:href`) is
-/// present and is not a same-document fragment: usvg then draws it as a raster or held image
-/// (`filter.rs` `convert_image_inner`), or draws nothing when it cannot load it.
+/// present, not blank, and not a fragment `svgtypes::IRI` reads ([`href_id`]): usvg then draws
+/// it as a raster or held image (`filter.rs` `convert_image_inner`), or draws nothing when it
+/// cannot load it. A blank one is left out as before; usvg can load nothing from it.
 fn fe_image_href_is_not_fragment(node: roxmltree::Node) -> bool {
-    let href = usvg_attr(node, "href").map(|a| a.value().trim());
-    href.is_some_and(|v| !v.is_empty() && !v.starts_with('#'))
+    usvg_attr(node, "href")
+        .map(|a| a.value())
+        .is_some_and(|v| !v.trim().is_empty() && href_id(v).is_none())
 }
 
 /// Whether usvg keeps any child of `node` in its tree. A `<pattern>` or `<filter>` without such
@@ -1495,20 +1509,11 @@ fn style_sheet_refs<'v>(
             continue;
         }
         for decl in &rule.declarations {
-            match decl.name {
-                "fill" | "stroke" => {
-                    out.extend(extract_func_iri(decl.value, true).map(|id| (decl.name, id)))
-                }
-                "marker" | "marker-start" | "marker-mid" | "marker-end" | "clip-path" | "mask" => {
-                    out.extend(extract_func_iri(decl.value, false).map(|id| (decl.name, id)));
-                }
-                "filter" => out.extend(
-                    extract_filter_iris(decl.value)
-                        .into_iter()
-                        .map(|id| (decl.name, id)),
-                ),
-                _ => {}
-            }
+            out.extend(
+                property_ids(decl.name, decl.value)
+                    .into_iter()
+                    .map(|id| (decl.name, id)),
+            );
         }
     }
     out
@@ -2485,7 +2490,6 @@ fn check_expanded_segments<'a, 'input>(
             raw_val: &str,
             important: bool,
             expected_tag: &str,
-            allow_trailing: bool,
             inherited_slot: Option<PropSlot>,
             is_pres_attr: bool,
             is_paint: bool,
@@ -2524,7 +2528,12 @@ fn check_expanded_segments<'a, 'input>(
                     self.keyword_cost()
                 }
             } else {
-                match extract_func_iri(raw_val, allow_trailing) {
+                let target = if is_paint {
+                    paint_id(raw_val)
+                } else {
+                    func_iri_id(raw_val)
+                };
+                match target {
                     Some(target_id) if expected_tag == "marker" && !self.symbolic => {
                         let charge = self.resource_segs(target_id, expected_tag)?;
                         context = charge.context;
@@ -2573,7 +2582,6 @@ fn check_expanded_segments<'a, 'input>(
                     value,
                     important,
                     "pattern",
-                    true,
                     inherited.fill,
                     is_pres_attr,
                     true,
@@ -2583,7 +2591,6 @@ fn check_expanded_segments<'a, 'input>(
                     value,
                     important,
                     "pattern",
-                    true,
                     inherited.stroke,
                     is_pres_attr,
                     true,
@@ -2596,7 +2603,6 @@ fn check_expanded_segments<'a, 'input>(
                         value,
                         important,
                         "marker",
-                        false,
                         inherited.marker_start,
                         false,
                         false,
@@ -2606,7 +2612,6 @@ fn check_expanded_segments<'a, 'input>(
                         value,
                         important,
                         "marker",
-                        false,
                         inherited.marker_mid,
                         false,
                         false,
@@ -2616,7 +2621,6 @@ fn check_expanded_segments<'a, 'input>(
                         value,
                         important,
                         "marker",
-                        false,
                         inherited.marker_end,
                         false,
                         false,
@@ -2627,7 +2631,6 @@ fn check_expanded_segments<'a, 'input>(
                     value,
                     important,
                     "marker",
-                    false,
                     inherited.marker_start,
                     is_pres_attr,
                     false,
@@ -2637,7 +2640,6 @@ fn check_expanded_segments<'a, 'input>(
                     value,
                     important,
                     "marker",
-                    false,
                     inherited.marker_mid,
                     is_pres_attr,
                     false,
@@ -2647,7 +2649,6 @@ fn check_expanded_segments<'a, 'input>(
                     value,
                     important,
                     "marker",
-                    false,
                     inherited.marker_end,
                     is_pres_attr,
                     false,
@@ -2657,7 +2658,6 @@ fn check_expanded_segments<'a, 'input>(
                     value,
                     important,
                     "clipPath",
-                    false,
                     parent_effects.clip_path,
                     is_pres_attr,
                     false,
@@ -2667,7 +2667,6 @@ fn check_expanded_segments<'a, 'input>(
                     value,
                     important,
                     "mask",
-                    false,
                     parent_effects.mask,
                     is_pres_attr,
                     false,
@@ -2688,7 +2687,7 @@ fn check_expanded_segments<'a, 'input>(
                         return Ok(());
                     }
                     let mut cost = 0u64;
-                    for target_id in extract_filter_iris(value) {
+                    for target_id in filter_ids(value) {
                         cost = cost.saturating_add(self.reference_cost(target_id, "filter")?);
                     }
                     own_effects.filter = Some(PropSlot {
@@ -2726,7 +2725,7 @@ fn check_expanded_segments<'a, 'input>(
                     if context_keyword(value).is_some() {
                         c = self.keyword_cost();
                     }
-                    if let Some(target_id) = extract_func_iri(value, true) {
+                    if let Some(target_id) = paint_id(value) {
                         c = c.max(self.reference_cost(target_id, "pattern")?);
                     }
                     if name == "fill" {
@@ -2736,7 +2735,7 @@ fn check_expanded_segments<'a, 'input>(
                     }
                 }
                 "marker" => {
-                    if let Some(target_id) = extract_func_iri(value, false) {
+                    if let Some(target_id) = func_iri_id(value) {
                         let c = self.reference_cost(target_id, "marker")?;
                         uncertain_paint[2] = uncertain_paint[2].max(c);
                         uncertain_paint[3] = uncertain_paint[3].max(c);
@@ -2744,38 +2743,38 @@ fn check_expanded_segments<'a, 'input>(
                     }
                 }
                 "marker-start" => {
-                    if let Some(target_id) = extract_func_iri(value, false) {
+                    if let Some(target_id) = func_iri_id(value) {
                         let c = self.reference_cost(target_id, "marker")?;
                         uncertain_paint[2] = uncertain_paint[2].max(c);
                     }
                 }
                 "marker-mid" => {
-                    if let Some(target_id) = extract_func_iri(value, false) {
+                    if let Some(target_id) = func_iri_id(value) {
                         let c = self.reference_cost(target_id, "marker")?;
                         uncertain_paint[3] = uncertain_paint[3].max(c);
                     }
                 }
                 "marker-end" => {
-                    if let Some(target_id) = extract_func_iri(value, false) {
+                    if let Some(target_id) = func_iri_id(value) {
                         let c = self.reference_cost(target_id, "marker")?;
                         uncertain_paint[4] = uncertain_paint[4].max(c);
                     }
                 }
                 "clip-path" => {
-                    if let Some(target_id) = extract_func_iri(value, false) {
+                    if let Some(target_id) = func_iri_id(value) {
                         let c = self.reference_cost(target_id, "clipPath")?;
                         uncertain_effects[0] = uncertain_effects[0].max(c);
                     }
                 }
                 "mask" => {
-                    if let Some(target_id) = extract_func_iri(value, false) {
+                    if let Some(target_id) = func_iri_id(value) {
                         let c = self.reference_cost(target_id, "mask")?;
                         uncertain_effects[1] = uncertain_effects[1].max(c);
                     }
                 }
                 "filter" => {
                     let mut c = 0u64;
-                    for target_id in extract_filter_iris(value) {
+                    for target_id in filter_ids(value) {
                         c = c.saturating_add(self.reference_cost(target_id, "filter")?);
                     }
                     uncertain_effects[2] = uncertain_effects[2].max(c);
@@ -8064,5 +8063,392 @@ mod tests {
             );
         }
         assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    /// `value` written for XML, in an attribute or in text: markup characters, quotes and
+    /// every character outside printable ASCII are written as character references, so the
+    /// parser reads tabs, newlines and other spaces as written instead of normalising them.
+    fn xml_escaped(value: &str) -> String {
+        let mut out = String::new();
+        for c in value.chars() {
+            if matches!(c, '&' | '<' | '>' | '\'' | '"') || !(' '..='~').contains(&c) {
+                out.push_str(&format!("&#x{:X};", u32::from(c)));
+            } else {
+                out.push(c);
+            }
+        }
+        out
+    }
+
+    /// The shape count of the pre-check that leaves an SVG blank (`MAX_SHAPES`).
+    fn shape_count(svg: &str) -> u64 {
+        super::super::expanded_shapes(&roxmltree::Document::parse(svg).unwrap())
+    }
+
+    /// The reviewed case: an `id` ending in U+1680 and four `<use>` of it. `svgtypes::IRI` keeps
+    /// the U+1680 in the fragment, so usvg draws the path four times. The estimate and the shape
+    /// count must be those of the same document with the U+1680 removed from both.
+    #[test]
+    fn a_fragment_ending_in_a_unicode_space_is_resolved_as_usvg_resolves_it() {
+        let doc = |id: &str| {
+            let id = xml_escaped(id);
+            format!(
+                "<svg xmlns='http://www.w3.org/2000/svg' xmlns:xlink='http://www.w3.org/1999/xlink' \
+                 width='40' height='30'><defs><path id='{id}' d='M0 0 L10.000 10.000 L20.000 \
+                 0.000 Z'/></defs>{}</svg>",
+                format!("<use xlink:href='#{id}'/>").repeat(4)
+            )
+        };
+        let case = doc("p\u{1680}");
+        let control = doc("p");
+        let actual = usvg_segments_with_effects(&case);
+        assert_eq!(actual, usvg_segments_with_effects(&control));
+        let est = estimated_segments(&case);
+        let control_est = estimated_segments(&control);
+        let shapes = shape_count(&case);
+        let control_shapes = shape_count(&control);
+        assert!(
+            est >= actual && est == control_est && shapes == control_shapes,
+            "estimate {est} (control {control_est}), usvg {actual}; shapes {shapes} \
+             (control {control_shapes})"
+        );
+    }
+
+    /// How one spelling of a reference is written: the `id` of the target, the `href` value
+    /// naming it and the `url()` values naming it.
+    struct Spelling {
+        label: String,
+        id: String,
+        href: String,
+        urls: Vec<String>,
+    }
+
+    /// Every spelling the table compares: spaces of every kind at either end of the `id` and of
+    /// the value, quotes, CSS escapes, an empty fragment, a `#` in the `id`, percent-encoding,
+    /// the case of `url(` and what may follow `url()`.
+    fn spellings() -> Vec<Spelling> {
+        let mut out = Vec::new();
+        let mut add = |label: String, id: &str, href: String, urls: Vec<String>| {
+            out.push(Spelling {
+                label,
+                id: id.to_owned(),
+                href,
+                urls,
+            });
+        };
+        add(
+            "plain".into(),
+            "p",
+            "#p".into(),
+            vec!["url(#p)".into(), "url('#p')".into(), "url(\"#p\")".into()],
+        );
+        for (name, c) in [
+            ("space", ' '),
+            ("tab", '\t'),
+            ("newline", '\n'),
+            ("U+00A0", '\u{a0}'),
+            ("U+1680", '\u{1680}'),
+            ("U+2003", '\u{2003}'),
+            ("U+3000", '\u{3000}'),
+            ("U+FEFF", '\u{feff}'),
+        ] {
+            let id = format!("p{c}");
+            add(
+                format!("id ending in {name}"),
+                &id,
+                format!("#{id}"),
+                vec![
+                    format!("url(#{id})"),
+                    format!("url('#{id}')"),
+                    format!("url(\"#{id}\")"),
+                ],
+            );
+            let id = format!("{c}p");
+            add(
+                format!("id starting with {name}"),
+                &id,
+                format!("#{id}"),
+                vec![format!("url(#{id})"), format!("url('#{id}')")],
+            );
+            add(
+                format!("value framed by {name}"),
+                "p",
+                format!("{c}#p{c}"),
+                vec![
+                    format!("{c}url(#p){c}"),
+                    format!("url({c}#p{c})"),
+                    format!("url('{c}#p{c}')"),
+                    format!("url(\"{c}#p{c}\")"),
+                ],
+            );
+            add(
+                format!("fragment ending in {name}, plain id"),
+                "p",
+                format!("#p{c}"),
+                vec![format!("url(#p{c})"), format!("url('#p{c}')")],
+            );
+        }
+        add(
+            "quotes".into(),
+            "p",
+            "'#p'".into(),
+            vec![
+                "url(\"#p')".into(),
+                "url('#p\")".into(),
+                "url(\"#p)".into(),
+                "url(#p')".into(),
+            ],
+        );
+        add(
+            "quote in the id".into(),
+            "p'q",
+            "#p'q".into(),
+            vec!["url(\"#p'q\")".into(), "url(#p'q)".into()],
+        );
+        add(
+            "CSS escape naming p".into(),
+            "p",
+            "#\\70".into(),
+            vec![
+                "url(#\\70)".into(),
+                "url('#\\70')".into(),
+                "url(#\\70 )".into(),
+            ],
+        );
+        add(
+            "CSS escape in the id".into(),
+            "\\70",
+            "#\\70".into(),
+            vec!["url(#\\70)".into(), "url('#\\70')".into()],
+        );
+        add(
+            "empty fragment".into(),
+            "p",
+            "#".into(),
+            vec!["url(#)".into(), "url('#')".into(), "url( # )".into()],
+        );
+        add(
+            "# in the id".into(),
+            "p#q",
+            "#p#q".into(),
+            vec!["url(#p#q)".into(), "url('#p#q')".into()],
+        );
+        add(
+            "percent-encoded space, id with a space".into(),
+            "p q",
+            "#p%20q".into(),
+            vec!["url(#p%20q)".into(), "url('#p q')".into()],
+        );
+        add(
+            "percent-encoding in the id".into(),
+            "p%20q",
+            "#p%20q".into(),
+            vec!["url(#p%20q)".into()],
+        );
+        add(
+            "upper and mixed case".into(),
+            "p",
+            "#p".into(),
+            vec!["URL(#p)".into(), "Url(#p)".into(), "uRl('#p')".into()],
+        );
+        add(
+            "after url()".into(),
+            "p",
+            "#p".into(),
+            vec![
+                "url(#p) red".into(),
+                "url(#p) none".into(),
+                "url(#p) currentColor".into(),
+                "url(#p)red".into(),
+                "url(#p) bogus".into(),
+                "url(#p) url(#p)".into(),
+                "url(#p) #123".into(),
+            ],
+        );
+        out
+    }
+
+    /// Every way the estimate reads a reference to an element by `id`, compared with what usvg
+    /// converts for the same document: `href` on `<use>` (unprefixed and `xlink:`), a
+    /// `<pattern>` and a `<filter>` template and `<feImage>`, and `url()` in `fill`, `stroke`,
+    /// each marker property, `mask`, `clip-path` and `filter` (alone and in a list), each by
+    /// attribute, style sheet and inline style, in every spelling of [`spellings`]. The estimate
+    /// is never lower than usvg's count, and the shape count of a `<use>` that usvg draws is
+    /// never lower than that of the plain spelling.
+    #[test]
+    fn references_are_resolved_as_usvg_resolves_them() {
+        let long = format!("M0 0{}", " L1 1".repeat(40));
+        let tile = "width='10' height='10' patternUnits='userSpaceOnUse'";
+        // The target of each kind, with `{I}` for its `id`.
+        let path = format!("<path id='{{I}}' d='{long}'/>");
+        let pattern = format!("<pattern id='{{I}}' {tile}><path d='{long}'/></pattern>");
+        let marker = format!("<marker id='{{I}}' overflow='visible'><path d='{long}'/></marker>");
+        let mask = format!("<mask id='{{I}}'><path d='{long}' fill='white'/></mask>");
+        let clip = format!("<clipPath id='{{I}}'><path d='{long}'/></clipPath>");
+        let filter = format!(
+            "<g id='drawn'><path d='{long}'/></g><filter id='{{I}}'><feImage href='#drawn'/></filter>"
+        );
+        let rects = "<rect class='r' width='20' height='20' {A}/>".repeat(4);
+        let lines = "<polyline class='r' points='0,0 10,5 20,0 30,8' fill='none' stroke='#123' \
+                     {A}/>"
+            .repeat(4);
+        // The `href` kinds: label, the attribute's name, definitions and body, where `{A}`
+        // marks the `href` and `{I}` the target's `id`.
+        let hrefs: Vec<(&str, &str, String, String)> = vec![
+            ("use", "href", path.clone(), "<use {A}/>".repeat(4)),
+            ("use", "xlink:href", path.clone(), "<use {A}/>".repeat(4)),
+            (
+                "pattern template",
+                "href",
+                format!("{pattern}<pattern id='uses' {{A}}/>"),
+                "<rect width='20' height='20' fill='url(#uses)'/>".repeat(4),
+            ),
+            (
+                "pattern template",
+                "xlink:href",
+                format!("{pattern}<pattern id='uses' {{A}}/>"),
+                "<rect width='20' height='20' fill='url(#uses)'/>".repeat(4),
+            ),
+            (
+                "filter template",
+                "href",
+                format!("{filter}<filter id='uses' {{A}}/>"),
+                "<rect width='20' height='20' filter='url(#uses)'/>".repeat(4),
+            ),
+            (
+                "feImage",
+                "href",
+                format!("{path}<filter id='uses'><feImage {{A}}/></filter>"),
+                "<rect width='20' height='20' filter='url(#uses)'/>".repeat(4),
+            ),
+            (
+                "feImage",
+                "xlink:href",
+                format!("{path}<filter id='uses'><feImage {{A}}/></filter>"),
+                "<rect width='20' height='20' filter='url(#uses)'/>".repeat(4),
+            ),
+        ];
+        // The `url()` kinds: property, target and body.
+        let urls: Vec<(&str, &String, &String)> = vec![
+            ("fill", &pattern, &rects),
+            ("stroke", &pattern, &rects),
+            ("marker-start", &marker, &lines),
+            ("marker-mid", &marker, &lines),
+            ("marker-end", &marker, &lines),
+            ("marker", &marker, &lines),
+            ("mask", &mask, &rects),
+            ("clip-path", &clip, &rects),
+            ("filter", &filter, &rects),
+        ];
+        let doc = |defs: &str, body: &str, sheet: &str| {
+            format!("{NS_ROOT}><defs>{defs}<style>{sheet}</style></defs>{body}</svg>")
+        };
+        let mut failures = Vec::new();
+        let mut checked = 0usize;
+        let mut drawn = 0usize;
+        let mut compare = |label: String, svg: String, failures: &mut Vec<String>| {
+            checked += 1;
+            let actual = usvg_segments_with_effects(&svg);
+            if actual > 0 {
+                drawn += 1;
+            }
+            match check_svg(&svg) {
+                Ok(report) if report.expanded_segments < actual => failures.push(format!(
+                    "{label}: estimate {} < usvg {actual}",
+                    report.expanded_segments
+                )),
+                Ok(_) => {}
+                Err(e) => failures.push(format!("{label}: declined: {e}")),
+            }
+            actual
+        };
+        for spelling in spellings() {
+            let id = xml_escaped(&spelling.id);
+            for (kind, attr, defs, body) in &hrefs {
+                let written = |part: &str, id: &str, href: &str| {
+                    part.replace("{A}", &format!("{attr}='{}'", xml_escaped(href)))
+                        .replace("{I}", id)
+                };
+                let label = format!("{attr} of {kind}, {}: {:?}", spelling.label, spelling.href);
+                let svg = doc(
+                    &written(defs, &id, &spelling.href),
+                    &written(body, &id, &spelling.href),
+                    "",
+                );
+                let actual = compare(label.clone(), svg.clone(), &mut failures);
+                if *kind == "use" && actual > 0 {
+                    // usvg draws the target, so the shape count must not be lower than for
+                    // the plain spelling of the same document.
+                    let plain = doc(
+                        &written(defs, "plain", "#plain"),
+                        &written(body, "plain", "#plain"),
+                        "",
+                    );
+                    let (shapes, plain_shapes) = (shape_count(&svg), shape_count(&plain));
+                    if shapes < plain_shapes {
+                        failures.push(format!(
+                            "{label}: shape count {shapes} < {plain_shapes} for the plain spelling"
+                        ));
+                    }
+                }
+            }
+            for (property, target, body) in &urls {
+                let defs = target.replace("{I}", &id);
+                let mut values: Vec<String> = spelling.urls.clone();
+                if *property == "filter" {
+                    for url in &spelling.urls {
+                        values.push(format!("blur(1) {url}"));
+                        values.push(format!("{url} {url}"));
+                    }
+                }
+                for value in &values {
+                    let escaped = xml_escaped(value);
+                    // `marker` is a shorthand only in CSS, so it has no attribute row.
+                    if *property != "marker" {
+                        let svg = doc(
+                            &defs,
+                            &body.replace("{A}", &format!("{property}='{escaped}'")),
+                            "",
+                        );
+                        compare(
+                            format!("{property} attribute, {}: {value:?}", spelling.label),
+                            svg,
+                            &mut failures,
+                        );
+                    }
+                    let svg = doc(
+                        &defs,
+                        &body.replace("{A}", ""),
+                        &format!(".r {{ {property}: {escaped} }}"),
+                    );
+                    compare(
+                        format!("{property} in a style sheet, {}: {value:?}", spelling.label),
+                        svg,
+                        &mut failures,
+                    );
+                    let inline = xml_escaped(&format!("{property}: {value}"));
+                    let svg = doc(
+                        &defs,
+                        &body.replace("{A}", &format!("style='{inline}'")),
+                        "",
+                    );
+                    compare(
+                        format!("{property} in inline style, {}: {value:?}", spelling.label),
+                        svg,
+                        &mut failures,
+                    );
+                }
+            }
+        }
+        assert!(
+            drawn > checked / 4,
+            "only {drawn} of {checked} documents draw anything"
+        );
+        assert!(
+            failures.is_empty(),
+            "{} of {checked}:\n{}",
+            failures.len(),
+            failures.join("\n")
+        );
     }
 }

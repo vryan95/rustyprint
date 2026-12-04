@@ -20,6 +20,7 @@ image.workspace = true
 resvg.workspace = true
 simplecss.workspace = true
 skrifa.workspace = true
+svgtypes.workspace = true
 tiny-skia.workspace = true
 rustyprint-css.workspace = true
 rustyprint-dom.workspace = true

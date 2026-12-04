@@ -562,10 +562,11 @@ fn expanded_shapes(xml: &usvg::roxmltree::Document) -> u64 {
             };
             if node.tag_name().name() == "use" {
                 // The `href` usvg follows: the unprefixed one over `xlink:href`, and none in
-                // another namespace (`refs::usvg_attr`).
+                // another namespace (`refs::usvg_attr`). Its `id` is the one `svgtypes::IRI`
+                // reads from the value as written (`refs::href_id`).
                 let link = refs::usvg_attr(node, "href");
                 let target = link
-                    .and_then(|link| link.value().trim().strip_prefix('#'))
+                    .and_then(|link| refs::href_id(link.value()))
                     .and_then(|id| self.by_id.get(id).copied());
                 if let Some(target) = target {
                     count = count.saturating_add(self.of(target));
@@ -1651,5 +1652,39 @@ mod shape_count_tests {
         let duplicated = doc("t");
         assert_eq!(shapes(&duplicated), shapes(&unique));
         assert_eq!(blanked(&duplicated), blanked(&unique));
+    }
+
+    /// usvg reads the fragment of a `<use>` with `svgtypes::IRI`, which keeps a U+1680, a tab
+    /// or a newline at its end in the `id` it looks up. The count follows the same element: an
+    /// `id` and a link both ending in one are counted as the plain `id`, and the document is
+    /// left blank as that one is.
+    #[test]
+    fn use_fragment_is_counted_as_usvg_reads_it() {
+        let text = "a".repeat(1_000);
+        let doc = |id: &str| {
+            let uses = format!("<use xlink:href='#{id}'/>").repeat(5_000);
+            format!("{ROOT}><defs><text id='{id}'>{text}</text></defs>{uses}</svg>")
+        };
+        let plain = doc("t");
+        let count = shapes(&plain);
+        assert!(count > MAX_SHAPES, "{count}");
+        assert!(blanked(&plain));
+        let mut failures = Vec::new();
+        for (label, id) in [
+            ("U+1680", "t&#x1680;"),
+            ("U+3000", "t&#x3000;"),
+            ("U+FEFF", "t&#xFEFF;"),
+            ("tab", "t&#x9;"),
+            ("newline", "t&#xA;"),
+        ] {
+            let svg = doc(id);
+            let seen = shapes(&svg);
+            if seen != count {
+                failures.push(format!("{label}: counted {seen}, {count} for the plain id"));
+            } else if !blanked(&svg) {
+                failures.push(format!("{label}: not left blank"));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 }
