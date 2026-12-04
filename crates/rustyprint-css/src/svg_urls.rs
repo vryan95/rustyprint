@@ -311,6 +311,9 @@ pub struct CssFeatures {
     pub properties: Vec<String>,
     /// The byte range of each `rebeccapurple` keyword in a property value, as written.
     pub rebeccapurple: Vec<std::ops::Range<usize>>,
+    /// Each selector of each style rule outside an at-rule, as written, and whether the
+    /// engine's CSS reads it.
+    pub selectors: Vec<(String, bool)>,
 }
 
 /// Reads `css`, which is `kind` of CSS text, for its at-rules, its properties and the
@@ -338,9 +341,15 @@ fn read_features(
     let mut expect_property = kind == CssText::Declarations;
     // In a style sheet, the at-rule whose prelude is being read.
     let mut at_rule: Option<String> = None;
+    // In a style sheet, where the prelude being read starts.
+    let mut prelude: Option<cssparser::SourcePosition> = None;
     loop {
         parser.skip_whitespace();
-        let start = parser.position().byte_index();
+        let position = parser.position();
+        let start = position.byte_index();
+        if kind == CssText::Sheet && prelude.is_none() {
+            prelude = Some(position);
+        }
         let Ok(token) = parser.next() else {
             break;
         };
@@ -356,6 +365,7 @@ fn read_features(
             }
             Token::Semicolon => {
                 at_rule = None;
+                prelude = None;
                 in_value = kind == CssText::Value;
                 expect_property = kind == CssText::Declarations;
             }
@@ -378,6 +388,11 @@ fn read_features(
                 });
             }
             Token::CurlyBracketBlock if kind == CssText::Sheet => {
+                if let (None, Some(prelude), 0) = (&at_rule, prelude, depth) {
+                    let text = parser.slice(prelude..position);
+                    out.selectors.extend(selectors(text));
+                }
+                prelude = None;
                 // Rules hold rules in the at-rules that group them, and declarations
                 // anywhere else, as in a style rule, `@font-face` or `@page`.
                 let inner = match at_rule.take().as_deref() {
@@ -426,6 +441,26 @@ fn read_features(
             | Token::CloseCurlyBracket => {}
         }
     }
+}
+
+/// Each selector of the selector list `text`, as written, and whether the engine's CSS reads
+/// it as a selector.
+fn selectors(text: &str) -> Vec<(String, bool)> {
+    use crate::selector::{Namespaces, SelectorList};
+    let mut parser = Parser::new(text);
+    let written = parser.parse_comma_separated(|input| {
+        let start = input.position();
+        while input.next_including_whitespace_and_comments().is_ok() {}
+        Ok::<_, cssparser::ParseError<()>>(input.slice_from(start).trim().to_owned())
+    });
+    written
+        .unwrap_or_default()
+        .into_iter()
+        .map(|selector| {
+            let read = SelectorList::parse(&selector, &Namespaces::default()).is_ok();
+            (selector, read)
+        })
+        .collect()
 }
 
 /// The kinds of SVG value whose reading by CSS is compared with an SVG renderer's.
@@ -493,6 +528,27 @@ mod tests {
             .map(|r| &css[r.clone()])
             .collect();
         assert_eq!(written, ["RebeccaPurple", "rebeccapurple"]);
+        let selectors: Vec<(&str, bool)> = found
+            .selectors
+            .iter()
+            .map(|(text, read)| (text.as_str(), *read))
+            .collect();
+        assert_eq!(
+            selectors,
+            [(".rebeccapurple", true), ("[fill=rebeccapurple]", true)]
+        );
+        let found = features(
+            "rect:nth-child(2) , g > a, :bogus(x) { fill: red } /* c */ @media x { b { } }",
+            CssText::Sheet,
+        );
+        assert_eq!(
+            found.selectors,
+            [
+                ("rect:nth-child(2)".to_owned(), true),
+                ("g > a".to_owned(), true),
+                (":bogus(x)".to_owned(), false)
+            ]
+        );
 
         let style = "fill:rebeccapurple;/* rebeccapurple */stroke : rebeccapurple";
         let found = features(style, CssText::Declarations);
