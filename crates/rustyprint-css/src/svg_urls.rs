@@ -437,6 +437,8 @@ pub enum SvgValueKind {
     Color,
     /// A `<length-percentage>`, as of a shape's `width` or `r`.
     Length,
+    /// A `clip-path`, as a basic shape.
+    ClipPath,
 }
 
 /// Whether CSS reads the whole of `value` as a value of `kind`, as the engine reads it for
@@ -452,9 +454,10 @@ pub fn css_reads(kind: SvgValueKind, value: &str) -> bool {
         SvgValueKind::Color => parser
             .parse_entirely(|input| LonghandId::Color.parse(input))
             .is_ok(),
-        SvgValueKind::Length => parser
-            .parse_entirely(|input| LengthPercentageValue::parse(input).map_err(Into::into))
+        SvgValueKind::ClipPath => parser
+            .parse_entirely(|input| LonghandId::ClipPath.parse(input))
             .is_ok(),
+        SvgValueKind::Length => parser.parse_entirely(LengthPercentageValue::parse).is_ok(),
     }
 }
 
@@ -503,8 +506,11 @@ mod tests {
         );
 
         let found = features(" url(#g) rebeccapurple ", CssText::Value);
-        assert_eq!(found.rebeccapurple, [9..22]);
-        assert!(features("rebeccapurple", CssText::Value).rebeccapurple == [0..13]);
+        assert_eq!(found.rebeccapurple.len(), 1);
+        assert_eq!(found.rebeccapurple.first(), Some(&(9..22)));
+        let found = features("rebeccapurple", CssText::Value);
+        assert_eq!(found.rebeccapurple.len(), 1);
+        assert_eq!(found.rebeccapurple.first(), Some(&(0..13)));
     }
 
     #[test]
@@ -523,6 +529,8 @@ mod tests {
         }
         assert!(css_reads(SvgValueKind::Color, "lab(50% 20 30)"));
         assert!(!css_reads(SvgValueKind::Color, "nocolor"));
+        assert!(css_reads(SvgValueKind::ClipPath, "inset(2px)"));
+        assert!(!css_reads(SvgValueKind::ClipPath, "inset(two)"));
         for length in ["10px", "10vw", "2rem", "calc(1px + 2%)", "50%"] {
             assert!(css_reads(SvgValueKind::Length, length), "{length}");
         }
