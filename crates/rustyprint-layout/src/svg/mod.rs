@@ -579,10 +579,14 @@ fn expanded_shapes(xml: &usvg::roxmltree::Document) -> u64 {
             count
         }
     }
-    let by_id = xml
-        .descendants()
-        .filter_map(|node| Some((node.attribute("id")?, node)))
-        .collect();
+    // usvg's `<use>` draws the first element with an `id`, the first `id` by local name in
+    // any namespace (`svgtree/parse.rs` `parse`), and so does the count.
+    let mut by_id = HashMap::new();
+    for node in xml.descendants() {
+        if let Some(id) = node.attribute("id") {
+            by_id.entry(id).or_insert(node);
+        }
+    }
     let mut count = Count {
         by_id,
         known: HashMap::new(),
@@ -1628,5 +1632,24 @@ mod shape_count_tests {
             }
         }
         assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    /// Of two elements with one `id`, usvg's `<use>` draws the first (`svgtree/parse.rs`
+    /// `parse`, `or_insert`). The count follows the same one: it equals the count of the same
+    /// document with the second element's `id` changed, and leaves it blank as that one is.
+    #[test]
+    fn use_of_a_duplicated_id_is_counted_as_usvg_draws_it() {
+        let text = "a".repeat(1_000);
+        let uses = "<use href='#t'/>".repeat(5_000);
+        let doc = |second: &str| {
+            format!(
+                "{ROOT}><defs><text id='t'>{text}</text><text id='{second}'>a</text></defs>\
+                 {uses}</svg>"
+            )
+        };
+        let unique = doc("u");
+        let duplicated = doc("t");
+        assert_eq!(shapes(&duplicated), shapes(&unique));
+        assert_eq!(blanked(&duplicated), blanked(&unique));
     }
 }
