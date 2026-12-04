@@ -1132,6 +1132,29 @@ const USVG_ELEMENTS: [&str; 52] = [
 /// (`tiny_skia_path::PathBuilder::from_rect`: a move, three lines and a close).
 const RECT_SEGMENTS: u64 = 5;
 
+/// Whether `preserveAspectRatio` on an `<image>` or `<feImage>` slices, after which usvg clips the
+/// image to its viewport (`image.rs` `convert_inner`). A value that does not parse is charged as
+/// slicing when it names `slice`.
+fn slices(node: roxmltree::Node) -> bool {
+    node.attribute("preserveAspectRatio")
+        .is_some_and(|v| v.contains("slice"))
+}
+
+/// Whether the `href` usvg reads on an `<feImage>` (an unprefixed `href` over `xlink:href`) is
+/// present and is not a same-document fragment: usvg then draws it as a raster or held image
+/// (`filter.rs` `convert_image_inner`), or draws nothing when it cannot load it.
+fn fe_image_href_is_not_fragment(node: roxmltree::Node) -> bool {
+    let href = node
+        .attributes()
+        .find(|a| a.name() == "href" && a.namespace().is_none())
+        .or_else(|| {
+            node.attributes()
+                .find(|a| a.name() == "href" && a.namespace() == Some(XLINK_NS))
+        })
+        .map(|a| a.value().trim());
+    href.is_some_and(|v| !v.is_empty() && !v.starts_with('#'))
+}
+
 /// Whether usvg keeps any child of `node` in its tree. A `<pattern>` or `<filter>` without such
 /// a child takes the content of the one its `href` names (`paint_server.rs`
 /// `find_pattern_with_children`, `filter.rs` `find_filter_with_primitives`).
@@ -2889,7 +2912,8 @@ fn check_expanded_segments<'a, 'input>(
         /// of it: a clip path to the viewport of each marker drawing (`marker.rs`), unless the
         /// marker's `overflow` is other than `hidden` or `scroll`; a clip path to the viewport of
         /// a nested `<svg>` (`use_node.rs` `convert_svg`), unless its `overflow` is `visible`
-        /// or `auto`; a clip path to a sliced `<image>` (`image.rs`); and the background of the
+        /// or `auto`; a clip path to a sliced `<image>` (`image.rs`), or to a sliced raster an
+        /// `<feImage>` draws, on each application of its filter; and the background of the
         /// root `<svg>` (`converter.rs`). Each is one rectangle of [`RECT_SEGMENTS`] segments.
         /// Where usvg leaves one out for a reason the estimate does not follow (a nested `<svg>`
         /// without a size, a viewport that is not a valid rectangle, a marker or image that
@@ -2905,9 +2929,11 @@ fn check_expanded_segments<'a, 'input>(
                 }
                 "svg" if node.parent_element().is_some() => self.viewport_clips(node),
                 "svg" => !matches!(self.own_value(node, "background-color"), Some(None)),
-                "image" => node
-                    .attribute("preserveAspectRatio")
-                    .is_some_and(|v| v.contains("slice")),
+                "image" => slices(node),
+                // usvg converts the raster through the same routine as `<image>` (`filter.rs`
+                // `convert_image_inner`). An `href` naming an element of the document draws
+                // that element instead, costed as itself, and any other fragment draws nothing.
+                "feImage" => slices(node) && fe_image_href_is_not_fragment(node),
                 _ => false,
             };
             if clips { RECT_SEGMENTS } else { 0 }
@@ -7178,8 +7204,8 @@ mod tests {
 
     /// Documents in which usvg makes clip paths of its own, each with the number of them, and
     /// controls in which it makes none: markers by `overflow` and by viewport attributes, nested
-    /// `<svg>` by size and `overflow`, `<symbol>` through `<use>`, sliced images and the root's
-    /// background colour. The estimate is never lower than usvg's count with them.
+    /// `<svg>` by size and `overflow`, `<symbol>` through `<use>`, sliced images, `<feImage>` by
+    /// `href` and `preserveAspectRatio`, and the root's background colour. The estimate is never lower than usvg's count with them.
     fn synthesised_clip_cases() -> Vec<(String, String, u64)> {
         let mut cases = Vec::new();
         let doc = |defs: &str, body: &str| {
@@ -7362,6 +7388,93 @@ mod tests {
                 if clipped { 20 } else { 0 },
             ));
         }
+        // `<feImage>`: usvg clips a raster it draws (`filter.rs` `convert_image_inner`, through
+        // `image.rs` `convert_inner`) when the effective `href` is not an element of the
+        // document and `preserveAspectRatio` slices; an element it draws is converted as itself.
+        // Twenty filtered rectangles, unless said otherwise.
+        let fe = |href: &str, aspect: &str| {
+            format!("<filter id='f'><feImage {href} preserveAspectRatio='{aspect}'/></filter>")
+        };
+        let data = format!("href='{png}'");
+        let target = |aspect: &str| {
+            format!(
+                "<image id='t' href='{png}' width='20' height='10' preserveAspectRatio='{aspect}'/>"
+            )
+        };
+        let filtered = "<rect width='10' height='10' filter='url(#f)'/>".repeat(20);
+        for (label, defs, body, clipped) in [
+            (
+                "feImage, data, slice",
+                fe(&data, "xMidYMid slice"),
+                filtered.clone(),
+                20,
+            ),
+            (
+                "feImage, data, meet",
+                fe(&data, "xMidYMid meet"),
+                filtered.clone(),
+                0,
+            ),
+            (
+                "feImage, data, none",
+                fe(&data, "none"),
+                filtered.clone(),
+                0,
+            ),
+            (
+                "feImage, data, slice, applied once",
+                fe(&data, "xMinYMax slice"),
+                "<rect width='10' height='10' filter='url(#f)'/>".to_string(),
+                1,
+            ),
+            (
+                "feImage, data, slice, through a template",
+                fe(&data, "xMidYMid slice").replacen("id='f'", "id='f1'", 1)
+                    + "<filter id='f' href='#f1'><title>t</title></filter>",
+                filtered.clone(),
+                20,
+            ),
+            (
+                "feImage, data, slice, xlink:href under an unprefixed data href",
+                format!(
+                    "<filter id='f'><feImage xmlns:xlink='http://www.w3.org/1999/xlink' \
+                       xlink:href='#t' {data} preserveAspectRatio='xMidYMid slice'/></filter>{}",
+                    target("none")
+                ),
+                filtered.clone(),
+                20,
+            ),
+            (
+                "feImage, data, slice, in pattern content",
+                fe(&data, "xMidYMid slice")
+                    + "<pattern id='p' width='10' height='10' patternUnits='userSpaceOnUse'>\
+                         <rect width='5' height='5' filter='url(#f)'/></pattern>",
+                "<rect width='20' height='20' fill='url(#p)'/>".repeat(20),
+                20,
+            ),
+            (
+                "feImage, data, slice, in marker content",
+                fe(&data, "xMidYMid slice")
+                    + "<marker id='m' overflow='visible'>\
+                         <rect width='5' height='5' filter='url(#f)'/></marker>",
+                "<line x2='10' y2='10' stroke='#123' marker-end='url(#m)'/>".repeat(20),
+                20,
+            ),
+            (
+                "feImage, same-document image, slice on the feImage",
+                fe("href='#t'", "xMidYMid slice") + &target("none"),
+                filtered.clone(),
+                0,
+            ),
+            (
+                "feImage, same-document sliced image",
+                fe("href='#t'", "none") + &target("xMidYMid slice"),
+                filtered.clone(),
+                20,
+            ),
+        ] {
+            cases.push((label.to_string(), doc(&defs, &body), clipped));
+        }
         // The root's background colour: one rectangle drawn, not a clip.
         cases.push((
             "root background colour".to_string(),
@@ -7373,8 +7486,8 @@ mod tests {
         cases
     }
 
-    /// usvg clips each marker drawing, nested `<svg>`, `<symbol>` through `<use>` and sliced
-    /// image to its viewport with a rectangle of its own, and draws the root's background colour
+    /// usvg clips each marker drawing, nested `<svg>`, `<symbol>` through `<use>`, sliced image
+    /// and sliced raster drawn by `<feImage>` to its viewport with a rectangle of its own, and draws the root's background colour
     /// as one: the estimate counts each such rectangle, at the five segments usvg gives it, never
     /// lower than usvg's count with them. A control in which usvg makes none is estimated as
     /// before.
@@ -7431,4 +7544,5 @@ mod tests {
         }
         assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
+
 }
