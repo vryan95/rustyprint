@@ -728,8 +728,8 @@ fn media_may_match(queries: &crate::media::MediaQueryList) -> bool {
 pub enum PrintMedia {
     /// It matches print output.
     Matches,
-    /// It depends on a size, which is not known here, or on a condition the media reader
-    /// cannot evaluate, and print output does not exclude it.
+    /// It depends on a size, which is not known here, or on a condition the media evaluator
+    /// cannot decide, and print output does not exclude it.
     CannotTell,
     /// Print output excludes it, by a media type or a feature fixed for print.
     Excluded,
@@ -742,11 +742,10 @@ pub fn print_media_of(media: &str) -> PrintMedia {
     print_media(&queries)
 }
 
-/// How `queries` holds for print output, as the engine evaluates media queries for page
-/// CSS. A query on a size (`width`, `height`, `aspect-ratio`, `orientation`, `resolution`,
-/// in any form) cannot be told: the size an SVG image's queries are evaluated at is not
-/// known here, so each such feature is taken as unknown. So is a condition the media
-/// reader cannot evaluate, such as a size with a `calc()` value.
+/// How `queries` holds for print output, using the engine's three-valued media evaluator.
+/// Each size feature (`width`, `height`, `aspect-ratio`, `orientation`, `resolution`, in any
+/// form) is marked unknown because the size an SVG image's queries are evaluated at is not
+/// known here; anything else the evaluator leaves unknown is also taken as cannot-be-told.
 fn print_media(queries: &crate::media::MediaQueryList) -> PrintMedia {
     use crate::media::MediaQuery;
     if queries.0.is_empty() {
@@ -760,36 +759,25 @@ fn print_media(queries: &crate::media::MediaQueryList) -> PrintMedia {
     };
     let mut found = PrintMedia::Excluded;
     for query in &queries.0 {
-        let may_be_unknown = match query {
-            MediaQuery::Typed { condition, .. } => {
-                condition.as_ref().is_some_and(|c| may_be_unknown(c, 0))
-            }
-            MediaQuery::Condition(condition) => may_be_unknown(condition, 0),
-            MediaQuery::Invalid => false,
-        };
-        let holds = if may_be_unknown {
-            match query {
-                MediaQuery::Typed {
-                    not,
+        let holds = match query {
+            MediaQuery::Typed {
+                not,
+                media_type,
+                condition,
+            } => {
+                let typed = matches!(
                     media_type,
-                    condition,
-                } => {
-                    let typed = matches!(
-                        media_type,
-                        crate::media::MediaType::All | crate::media::MediaType::Print
-                    );
-                    let condition = match condition {
-                        Some(condition) => sizes_unknown(condition, 0).evaluate(&env, 0),
-                        None => Some(true),
-                    };
-                    let holds = if typed { condition } else { Some(false) };
-                    if *not { holds.map(|v| !v) } else { holds }
-                }
-                MediaQuery::Condition(condition) => sizes_unknown(condition, 0).evaluate(&env, 0),
-                MediaQuery::Invalid => Some(false),
+                    crate::media::MediaType::All | crate::media::MediaType::Print
+                );
+                let condition = match condition {
+                    Some(condition) => sizes_unknown(condition, 0).evaluate(&env, 0),
+                    None => Some(true),
+                };
+                let holds = if typed { condition } else { Some(false) };
+                if *not { holds.map(|v| !v) } else { holds }
             }
-        } else {
-            Some(query.matches(&env))
+            MediaQuery::Condition(condition) => sizes_unknown(condition, 0).evaluate(&env, 0),
+            MediaQuery::Invalid => Some(false),
         };
         match holds {
             Some(true) => return PrintMedia::Matches,
@@ -822,23 +810,6 @@ fn feature_name(feature: &crate::media::MediaFeature) -> &str {
         MediaFeature::Boolean(name)
         | MediaFeature::Plain { name, .. }
         | MediaFeature::Range { name, .. } => name,
-    }
-}
-
-/// Whether `condition` tests a size, or holds a condition the media reader cannot evaluate.
-fn may_be_unknown(condition: &crate::media::MediaCondition, depth: usize) -> bool {
-    use crate::media::MediaCondition;
-    if depth > MAX_BLOCK_DEPTH {
-        return true;
-    }
-    match condition {
-        MediaCondition::Not(inner) => may_be_unknown(inner, depth + 1),
-        MediaCondition::And(all) | MediaCondition::Or(all) => {
-            all.iter().any(|c| may_be_unknown(c, depth + 1))
-        }
-        MediaCondition::Feature(feature) => is_size_feature(feature_name(feature)),
-        MediaCondition::Unknown => true,
-        MediaCondition::Custom(_) => false,
     }
 }
 
