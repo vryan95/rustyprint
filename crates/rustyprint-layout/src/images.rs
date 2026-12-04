@@ -98,7 +98,7 @@ impl Image {
                     checked, max_pixels, &limits, &limits, resources, &unlimited,
                 )
                 .and_then(|drawn| drawn.ok_or(crate::svg::SvgError::NoPixels))
-                .map(|(image, _, _, _)| image)
+                .map(|rasterized| rasterized.image)
                 .map_err(|error| error.to_string())
             }
         }
@@ -873,23 +873,23 @@ impl<'a> Images<'a> {
                             ) {
                                 // Left blank, which the limit on pixels warns of.
                                 Ok(None) => None,
-                                Ok(Some((image, warnings, usage, pixels))) => {
+                                Ok(Some(rasterized)) => {
                                     let committed = if already_prepared {
                                         Ok(())
                                     } else {
-                                        self.svg_budget.commit(&usage)
+                                        self.svg_budget.commit(&rasterized.usage)
                                     };
                                     if let Err(error) = committed {
-                                        self.svg_pixels.release(pixels);
+                                        self.svg_pixels.release(rasterized.pixels);
                                         self.warn(format!(
                                             "could not decode image `{url}`: {error}"
                                         ));
                                         None
                                     } else {
-                                        for warning in warnings {
+                                        for warning in rasterized.warnings {
                                             self.warn(warning.to_string());
                                         }
-                                        let image = Arc::new(image);
+                                        let image = Arc::new(rasterized.image);
                                         self.max_cached_file_bytes
                                             .set(self.max_cached_file_bytes.get().max(bytes.len()));
                                         self.svg_raster_images

@@ -994,8 +994,10 @@ fn svg_vector_only_refuses_raster_fallbacks_and_embedded_rasters() {
     // subsequent valid vector SVG.
     let grad_strict = gradient_svg("#20A030", "strict");
     let small_vec = svg_of_exact_bytes("#D02020", 160, "v");
-    let mut budget_strict = RenderOptions::default();
-    budget_strict.svg_vector_only = true;
+    let mut budget_strict = RenderOptions {
+        svg_vector_only: true,
+        ..RenderOptions::default()
+    };
     // Enough for either SVG alone, but NOT both together (`grad_strict.len() + 160 > max`).
     budget_strict.limits.max_svg_bytes = grad_strict.len();
     budget_strict

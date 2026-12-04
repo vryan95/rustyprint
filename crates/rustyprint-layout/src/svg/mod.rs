@@ -687,6 +687,14 @@ fn expanded_shapes(xml: &usvg::roxmltree::Document) -> u64 {
     count.of(xml.root_element())
 }
 
+/// A rasterised SVG document together with its warnings, cumulative usage, and reserved pixels.
+pub(crate) struct Rasterized {
+    pub image: Image,
+    pub warnings: Vec<SvgWarning>,
+    pub usage: SvgUsage,
+    pub pixels: u64,
+}
+
 /// Draws an already-parsed SVG document with at most `max_pixels` pixels, taken from
 /// `budget`, and says what was left out of it. `None` if the budget has too few pixels left,
 /// which it warns of. Text is drawn in the fonts the engine draws page text in.
@@ -697,7 +705,7 @@ pub(crate) fn rasterize_document(
     configured: &SvgLimits,
     resources: Resources,
     budget: &PixelBudget,
-) -> Result<Option<(Image, Vec<SvgWarning>, SvgUsage, u64)>, SvgError> {
+) -> Result<Option<Rasterized>, SvgError> {
     let mut parsed = parse_document_within(checked, max_pixels, remaining, configured, resources)?;
     let glyphs = draw::count_tree_glyphs(parsed.tree.root());
     if glyphs > remaining.glyphs {
@@ -733,7 +741,12 @@ pub(crate) fn rasterize_document(
     image.natural = Some((width, height));
     image.shape_only = parsed.shape_only;
     image.fit = parsed.fit;
-    Ok(Some((image, parsed.warnings, parsed.usage, pixels)))
+    Ok(Some(Rasterized {
+        image,
+        warnings: parsed.warnings,
+        usage: parsed.usage,
+        pixels,
+    }))
 }
 
 /// The pixels a drawing `width` by `height` CSS pixels has at `scale` pixels for each, or
