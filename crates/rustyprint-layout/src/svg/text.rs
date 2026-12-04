@@ -35,6 +35,9 @@ use super::refs::{self, MatchResult};
 /// Maximum `<use>` / element recursion depth when extracting text metadata.
 const MAX_META_DEPTH: usize = 256;
 
+/// Maximum element-walk steps during pre-conversion metadata extraction.
+const MAX_META_STEPS: usize = 500_000;
+
 /// How many XML elements / steps between render deadline checks.
 const DEADLINE_STRIDE: usize = 4096;
 
@@ -111,24 +114,64 @@ pub(crate) fn precheck_text_chars(
             by_id.entry(id).or_insert(node);
         }
     }
-    let mut memo: HashMap<roxmltree::NodeId, u64> = HashMap::new();
+    let mut memo: HashMap<(roxmltree::NodeId, bool), u64> = HashMap::new();
     let mut open: Vec<roxmltree::NodeId> = Vec::new();
     let mut steps = 0usize;
 
+    /// Counts characters in `t`, collapsing consecutive ASCII whitespace when `preserve` is
+    /// false so pretty-printed indentation inside `<text>` does not trigger false rejections.
+    fn count_text_chars(t: &str, preserve: bool) -> u64 {
+        if preserve {
+            return u64::try_from(t.chars().count()).unwrap_or(u64::MAX);
+        }
+        let mut count = 0u64;
+        let mut in_ws = false;
+        for c in t.chars() {
+            match c {
+                '\n' | '\r' => {}
+                ' ' | '\t' => {
+                    if !in_ws {
+                        count = count.saturating_add(1);
+                        in_ws = true;
+                    }
+                }
+                _ => {
+                    count = count.saturating_add(1);
+                    in_ws = false;
+                }
+            }
+        }
+        count
+    }
+
+    fn has_inline_display_none(node: roxmltree::Node) -> bool {
+        let mut display: Option<&str> = refs::usvg_attr(node, "display").map(|a| a.value().trim());
+        if let Some(style_attr) = refs::usvg_attr(node, "style") {
+            for decl in simplecss::DeclarationTokenizer::from(style_attr.value()) {
+                if decl.name == "display" {
+                    display = Some(decl.value.trim());
+                }
+            }
+        }
+        display.is_some_and(|v| v.eq_ignore_ascii_case("none"))
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn count_node<'a, 'input>(
         node: roxmltree::Node<'a, 'input>,
         by_id: &HashMap<&'a str, roxmltree::Node<'a, 'input>>,
-        memo: &mut HashMap<roxmltree::NodeId, u64>,
+        memo: &mut HashMap<(roxmltree::NodeId, bool), u64>,
         open: &mut Vec<roxmltree::NodeId>,
         steps: &mut usize,
         in_text: bool,
+        preserve_space: bool,
         cap: u64,
     ) -> Option<u64> {
         *steps = steps.saturating_add(1);
         if (*steps).is_multiple_of(DEADLINE_STRIDE) {
             rustyprint_dom::budget::check_deadline();
         }
-        if !in_text && let Some(&cached) = memo.get(&node.id()) {
+        if !in_text && let Some(&cached) = memo.get(&(node.id(), preserve_space)) {
             return (cached <= cap).then_some(cached);
         }
         if open.contains(&node.id()) || open.len() > MAX_META_DEPTH {
@@ -138,20 +181,37 @@ pub(crate) fn precheck_text_chars(
         let mut total = 0u64;
         if node.is_text() {
             if in_text {
-                let chars = node.text().map_or(0u64, |t| {
-                    u64::try_from(t.chars().count()).unwrap_or(u64::MAX)
-                });
+                let chars = node
+                    .text()
+                    .map_or(0u64, |t| count_text_chars(t, preserve_space));
                 total = total.saturating_add(chars);
             }
         } else if node.is_element() {
+            if has_inline_display_none(node) {
+                open.pop();
+                return Some(0);
+            }
             let tag = node.tag_name().name();
+            let now_preserve = match node.attribute((XML_NS, "space")).map(str::trim) {
+                Some("preserve") => true,
+                Some(_) => false,
+                None => preserve_space,
+            };
             let now_in_text = in_text || tag == "text";
             if tag == "use"
                 && let Some(href_id) =
                     refs::usvg_attr(node, "href").and_then(|a| refs::href_id(a.value()))
                 && let Some(&target) = by_id.get(href_id)
             {
-                let sub = count_node(target, by_id, memo, open, steps, false, cap)?;
+                let sub = count_node(target, by_id, memo, open, steps, false, now_preserve, cap)?;
+                total = total.saturating_add(sub);
+            } else if in_text
+                && tag == "tref"
+                && let Some(href_id) =
+                    refs::usvg_attr(node, "href").and_then(|a| refs::href_id(a.value()))
+                && let Some(&target) = by_id.get(href_id)
+            {
+                let sub = count_node(target, by_id, memo, open, steps, true, now_preserve, cap)?;
                 total = total.saturating_add(sub);
             }
             if total > cap {
@@ -166,7 +226,16 @@ pub(crate) fn precheck_text_chars(
                     {
                         continue;
                     }
-                    let sub = count_node(child, by_id, memo, open, steps, now_in_text, cap)?;
+                    let sub = count_node(
+                        child,
+                        by_id,
+                        memo,
+                        open,
+                        steps,
+                        now_in_text,
+                        now_preserve,
+                        cap,
+                    )?;
                     total = total.saturating_add(sub);
                     if total > cap {
                         open.pop();
@@ -177,7 +246,7 @@ pub(crate) fn precheck_text_chars(
         }
         open.pop();
         if !in_text {
-            memo.insert(node.id(), total);
+            memo.insert((node.id(), preserve_space), total);
         }
         Some(total)
     }
@@ -188,6 +257,7 @@ pub(crate) fn precheck_text_chars(
         &mut memo,
         &mut open,
         &mut steps,
+        false,
         false,
         cap,
     )
@@ -260,7 +330,11 @@ impl<'a, 'input> MetaExtractor<'a, 'input> {
         depth: usize,
     ) {
         self.step();
-        if depth > MAX_META_DEPTH || !node.is_element() || !in_svg_ns(node) {
+        if self.steps > MAX_META_STEPS
+            || depth > MAX_META_DEPTH
+            || !node.is_element()
+            || !in_svg_ns(node)
+        {
             return;
         }
         let tag = node.tag_name().name();
@@ -384,10 +458,13 @@ impl<'a, 'input> MetaExtractor<'a, 'input> {
                 if tag == "textPath" && parent.tag_name().name() != "text" {
                     continue;
                 }
+                let props = extractor.element_props(child);
+                if props.display_none {
+                    continue;
+                }
                 if element_has_multi_shift(child) {
                     *has_multi_shift = true;
                 }
-                let props = extractor.element_props(child);
                 let child_dir = props.direction.unwrap_or(parent_dir);
                 let child_space = props.xml_space.unwrap_or(parent_space);
                 let child_bidi = props.unicode_bidi;
@@ -399,9 +476,7 @@ impl<'a, 'input> MetaExtractor<'a, 'input> {
                 }
 
                 if tag == "tref" {
-                    let href = child
-                        .attribute((XLINK_NS, "href"))
-                        .or_else(|| child.attribute("href"));
+                    let href = refs::usvg_attr(child, "href").map(|a| a.value());
                     if let Some(id) = href.and_then(refs::href_id)
                         && let Some(&target) = extractor.by_id.get(id)
                     {
@@ -688,7 +763,6 @@ struct ElemProps {
 }
 
 const XML_NS: &str = "http://www.w3.org/XML/1998/namespace";
-const XLINK_NS: &str = "http://www.w3.org/1999/xlink";
 
 fn in_svg_ns(node: roxmltree::Node) -> bool {
     matches!(node.tag_name().namespace(), None | Some(refs::SVG_NS))
@@ -742,10 +816,10 @@ fn parse_unicode_bidi(value: &str) -> Option<UnicodeBidi> {
     }
 }
 
-/// Checks whether `node` specifies more than one coordinate value in `dx` or `dy`, using
-/// `usvg::svgtypes::LengthListParser` (the SVG library's own coordinate-list parser).
+/// Checks whether `node` specifies more than one coordinate value in `x`, `y`, `dx`, or `dy`,
+/// using `svgtypes::LengthListParser` (the SVG library's own coordinate-list parser).
 fn element_has_multi_shift(node: roxmltree::Node) -> bool {
-    for attr_name in ["dx", "dy"] {
+    for attr_name in ["x", "y", "dx", "dy"] {
         if let Some(attr) = refs::usvg_attr(node, attr_name) {
             let mut count = 0usize;
             for item in svgtypes::LengthListParser::from(attr.value()) {
@@ -1172,8 +1246,10 @@ pub(crate) fn layout_real_text<E>(
                     features: &features,
                 };
                 let mut glyphs = shape_range(&font, size, chunk_text, range.clone(), &shape_opts);
-                // Charge glyphs as they are shaped (stopping immediately at `max_svg_glyphs`).
-                if span.is_visible() && span.fill().is_some() && !fill_color.is_transparent() {
+                // Charge glyphs as they are shaped (stopping immediately at `max_svg_glyphs`),
+                // matching `count_text_glyphs` so `fill="none"` or transparent text cannot
+                // bypass the shaping budget.
+                if span.is_visible() {
                     charge_glyphs(glyphs.len())?;
                 }
                 // Rebase glyph byte ranges to be relative to the piece's own substring.

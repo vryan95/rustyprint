@@ -1636,3 +1636,105 @@ fn must_font_family_list_sizes_weights_styles_and_fill_opacity() {
         }
     }
 }
+
+#[test]
+fn edge_cases_display_none_tspan_multi_xy_indented_precheck_fill_none_and_host_dir() {
+    // 1. `display: none` <tspan> inside RTL <text> must not break bidi metadata matching.
+    let rtl_hidden_tspan = "<svg xmlns='http://www.w3.org/2000/svg' width='220' height='50'>\
+        <text x='200' y='30' font-size='16' direction='rtl' text-anchor='start'>مرحبا <tspan display='none'>SKIP</tspan>عالم</text>\
+    </svg>";
+    let out = render_file(rtl_hidden_tspan, &RenderOptions::default());
+    assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+    let info = inspect_pdf_text(&out.pdf);
+    assert_eq!(info.path_fills, 0);
+    let joined: String = info.runs.iter().map(|(t, ..)| t.as_str()).collect();
+    assert_eq!(joined, "ابحرم ملاع");
+    if let Some(raw) = pdftotext_raw(&out.pdf) {
+        assert_eq!(raw.trim(), "مرحبا عالم");
+    }
+    assert!(
+        info.runs[0].1 > info.runs[2].1 && info.runs[0].1 < 206.0,
+        "RTL text-anchor=start with display:none tspan must right-align at x=200 (206.7pt with 2cm margin): {:?}",
+        info.runs
+    );
+
+    // 2. Multi-valued `x` routes to outlines (MAY list), visibly drawn.
+    let multi_x = "<svg xmlns='http://www.w3.org/2000/svg' width='140' height='50'>\
+        <text x='10 40 70' y='30' font-size='18' fill='#000'>ABC</text>\
+    </svg>";
+    let out = render_file(multi_x, &RenderOptions::default());
+    assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+    let info = inspect_pdf_text(&out.pdf);
+    assert!(
+        info.runs.is_empty() && info.path_fills > 0,
+        "multi-valued x should stay on outline route: runs={:?}, fills={}",
+        info.runs,
+        info.path_fills
+    );
+
+    // 3. Pretty-printed XML indentation inside `<text>` must not trigger a false glyph-limit error,
+    //    while `fill='none'` text must still be charged against `max_svg_glyphs`.
+    let pad = " ".repeat(400);
+    let indented = format!(
+        "<svg xmlns='http://www.w3.org/2000/svg' width='120' height='40'>\
+            <text x='10' y='25' font-size='16'>{pad}Hello{pad}</text>\
+        </svg>"
+    );
+    let mut opts5 = RenderOptions::default();
+    opts5.limits.max_svg_glyphs = 5;
+    let out_indented = render_file(&indented, &opts5);
+    assert!(
+        out_indented.warnings.is_empty(),
+        "indented 5-glyph text must fit in max_svg_glyphs=5: {:?}",
+        out_indented.warnings
+    );
+
+    let fill_none_over = "<svg xmlns='http://www.w3.org/2000/svg' width='160' height='40'>\
+        <text x='10' y='25' font-size='16' fill='none'>TenLetters</text>\
+    </svg>";
+    let out_none = render_file(fill_none_over, &opts5);
+    assert!(
+        out_none
+            .warnings
+            .iter()
+            .any(|w| w.contains("max_svg_glyphs")),
+        "fill=none text exceeding max_svg_glyphs must still be refused: {:?}",
+        out_none.warnings
+    );
+
+    // 4. Empty `<textPath>` with negative `startOffset` must not emit a false warning.
+    let empty_tp = "<svg xmlns='http://www.w3.org/2000/svg' width='120' height='120'>\
+        <defs><circle id='c' cx='60' cy='60' r='30'/></defs>\
+        <text font-size='12'><textPath href='#c' startOffset='-10'></textPath></text>\
+    </svg>";
+    let out_empty = render_file(empty_tp, &RenderOptions::default());
+    assert!(
+        out_empty.warnings.is_empty(),
+        "empty textPath should not warn: {:?}",
+        out_empty.warnings
+    );
+
+    // 5. Inline `<svg>` inside `<div dir='rtl'>` inherits host RTL direction for `text-anchor`
+    //    (so `text-anchor='start'` lies to the LEFT of `text-anchor='end'` at the same `x`).
+    let rtl_host = "<!DOCTYPE html><meta charset='utf-8'><body><div dir='rtl'>\
+        <svg xmlns='http://www.w3.org/2000/svg' width='220' height='70'>\
+            <text x='110' y='25' font-size='16' text-anchor='start'>مرحبا</text>\
+            <text x='110' y='55' font-size='16' text-anchor='end'>مرحبا</text>\
+        </svg></div></body>";
+    let out_host = render(rtl_host, &RenderOptions::default()).expect("renders");
+    assert!(out_host.warnings.is_empty(), "{:?}", out_host.warnings);
+    let info_host = inspect_pdf_text(&out_host.pdf);
+    assert_eq!(info_host.path_fills, 0);
+    assert_eq!(info_host.runs.len(), 2);
+    assert_eq!(info_host.runs[0].0, "ابحرم");
+    if let Some(raw) = pdftotext_raw(&out_host.pdf) {
+        let lines: Vec<&str> = raw.lines().map(str::trim).collect();
+        assert_eq!(lines, vec!["مرحبا", "مرحبا"]);
+    }
+    assert!(
+        info_host.runs[0].1 < info_host.runs[1].1 - 10.0,
+        "RTL host inline SVG should inherit direction=rtl: start_x={} vs end_x={}",
+        info_host.runs[0].1,
+        info_host.runs[1].1
+    );
+}

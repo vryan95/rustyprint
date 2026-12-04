@@ -1229,6 +1229,13 @@ impl<'s, 'a, 'input> Scan<'s, 'a, 'input> {
         if length.number.is_nan() || length.number >= 0.0 {
             return;
         }
+        let has_content = node.descendants().any(|d| {
+            (d.is_text() && d.text().is_some_and(|t| !t.trim().is_empty()))
+                || (d.is_element() && in_svg(d) && d.tag_name().name() == "tref")
+        });
+        if !has_content {
+            return;
+        }
         let closed = if let Some(path_data) = refs::usvg_attr(node, "path") {
             path_data_is_closed(path_data.value())
         } else if let Some(target) = refs::usvg_attr(node, "href")
