@@ -1513,4 +1513,18 @@ mod tests {
             ]
         );
     }
+
+    #[test]
+    fn strip_stylesheet_declarations_handles_nested_blocks_and_keeps_others() {
+        let css = "g { & .a { clip-path: url(#c); } fill: red !important; clip-path: url(#d); }";
+        let stripped = strip_stylesheet_declarations(css, &|name| name == "fill");
+        assert!(
+            !stripped.contains("fill"),
+            "fill after nested block must be stripped: {stripped}"
+        );
+        assert!(
+            stripped.contains("clip-path: url(#d)"),
+            "non-carried declaration must stay: {stripped}"
+        );
+    }
 }
