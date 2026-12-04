@@ -1396,16 +1396,19 @@ impl SvgPicture {
         if rect.width <= 0.0 || rect.height <= 0.0 {
             return;
         }
-        let (scale_x, scale_y, tx, ty) = match self.content_space {
-            ContentSpace::Unscaled => (1.0, 1.0, rect.x, rect.y),
+        // Compute the local content fit with the destination at the origin so the raster
+        // cache key and local transform never depend on fractional page placement offsets.
+        let origin_rect = Rect::new(0.0, 0.0, rect.width, rect.height);
+        let (scale_x, scale_y, dx, dy) = match self.content_space {
+            ContentSpace::Unscaled => (1.0, 1.0, 0.0, 0.0),
             ContentSpace::Scaled(cw, ch) => {
                 if cw <= 0.0 || ch <= 0.0 {
                     return;
                 }
                 let placed = if apply_fit {
                     match self.fit {
-                        Some(fit) => fit.place((cw, ch), rect),
-                        None => rect,
+                        Some(fit) => fit.place((cw, ch), origin_rect),
+                        None => origin_rect,
                     }
                 } else if let (Some(fit), Some((nw, nh))) = (self.fit, self.intrinsic.resolved())
                     && nw > 0.0
@@ -1413,13 +1416,13 @@ impl SvgPicture {
                 {
                     let base = fit.place((cw, ch), Rect::new(0.0, 0.0, nw, nh));
                     Rect::new(
-                        rect.x + base.x * rect.width / nw,
-                        rect.y + base.y * rect.height / nh,
+                        base.x * rect.width / nw,
+                        base.y * rect.height / nh,
                         base.width * rect.width / nw,
                         base.height * rect.height / nh,
                     )
                 } else {
-                    rect
+                    origin_rect
                 };
                 (placed.width / cw, placed.height / ch, placed.x, placed.y)
             }
@@ -1433,7 +1436,14 @@ impl SvgPicture {
                 first_paint_charged,
             } => {
                 let clip_item = DisplayItem::PushClip(rect);
-                let transform = DisplayItem::PushTransform([scale_x, 0.0, 0.0, scale_y, tx, ty]);
+                let transform = DisplayItem::PushTransform([
+                    scale_x,
+                    0.0,
+                    0.0,
+                    scale_y,
+                    rect.x + dx,
+                    rect.y + dy,
+                ]);
                 if !clip_item.is_drawable() || !transform.is_drawable() {
                     return;
                 }
@@ -1457,8 +1467,7 @@ impl SvgPicture {
                 self.note_painted();
             }
             Content::Pixels { .. } => {
-                if let Some(image) = self.pixels(rect, (scale_x, scale_y, tx - rect.x, ty - rect.y))
-                {
+                if let Some(image) = self.pixels(rect, (scale_x, scale_y, dx, dy)) {
                     let item = DisplayItem::Image {
                         image,
                         rect,
@@ -1496,10 +1505,10 @@ impl SvgPicture {
         let key = (
             size,
             [
-                local.0.to_bits(),
-                local.1.to_bits(),
-                local.2.to_bits(),
-                local.3.to_bits(),
+                (local.0 + 0.0).to_bits(),
+                (local.1 + 0.0).to_bits(),
+                (local.2 + 0.0).to_bits(),
+                (local.3 + 0.0).to_bits(),
             ],
         );
         let mut drawn = drawn.lock().ok()?;
