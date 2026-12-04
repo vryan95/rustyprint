@@ -1751,3 +1751,100 @@ fn stretch_percent_uppercase_space_unicode_range_viewboxless_and_ref_fixture() {
         );
     }
 }
+
+/// Finds a table's `(directory_entry_offset, table_data_offset)` inside `ttf`.
+fn find_sfnt_table(ttf: &[u8], tag: &[u8; 4]) -> (usize, usize) {
+    let num_tables = u16::from_be_bytes([ttf[4], ttf[5]]) as usize;
+    for i in 0..num_tables {
+        let entry = 12 + i * 16;
+        if &ttf[entry..entry + 4] == tag {
+            let offset = u32::from_be_bytes([
+                ttf[entry + 8],
+                ttf[entry + 9],
+                ttf[entry + 10],
+                ttf[entry + 11],
+            ]) as usize;
+            return (entry, offset);
+        }
+    }
+    panic!("table {:?} not found", std::str::from_utf8(tag));
+}
+
+fn ttf_bad_index_to_loc_format() -> Vec<u8> {
+    let mut ttf = SIMPLE_TTF.to_vec();
+    let (_, head_off) = find_sfnt_table(&ttf, b"head");
+    ttf[head_off + 50..head_off + 52].copy_from_slice(&2u16.to_be_bytes());
+    ttf
+}
+
+fn ttf_short_hmtx_record() -> Vec<u8> {
+    let mut ttf = SIMPLE_TTF.to_vec();
+    let (hmtx_entry, _) = find_sfnt_table(&ttf, b"hmtx");
+    ttf[hmtx_entry + 12..hmtx_entry + 16].copy_from_slice(&2u32.to_be_bytes());
+    ttf
+}
+
+fn ttf_zero_number_of_hmetrics() -> Vec<u8> {
+    let mut ttf = SIMPLE_TTF.to_vec();
+    let (_, hhea_off) = find_sfnt_table(&ttf, b"hhea");
+    ttf[hhea_off + 34..hhea_off + 36].copy_from_slice(&0u16.to_be_bytes());
+    ttf
+}
+
+#[test]
+fn subsetter_rejected_tables_are_ignored_with_warning_and_fallback() {
+    let cases: [(&str, Vec<u8>); 3] = [
+        ("bad-index-to-loc-format", ttf_bad_index_to_loc_format()),
+        ("short-hmtx-record", ttf_short_hmtx_record()),
+        ("zero-number-of-hmetrics", ttf_zero_number_of_hmetrics()),
+    ];
+    let mut opts = RenderOptions::default();
+    opts.limits.timeout = Some(Duration::from_secs(5));
+
+    for (label, bytes) in cases {
+        let uri = format!("data:font/ttf;base64,{}", base64(&bytes));
+        let doc = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='80' height='40' viewBox='0 0 80 40'>\
+             {SAFE}\
+             <style>@font-face {{ font-family: 'Damaged'; src: url('{uri}'); }}</style>\
+             <text x='15' y='25' font-family='Damaged' font-size='18'>A</text>\
+             </svg>"
+        );
+        for (how, name, out) in three_ways_with(&doc, &opts) {
+            let ff: Vec<&String> = out
+                .warnings
+                .iter()
+                .filter(|w| w.contains("`@font-face` rule in an SVG was ignored"))
+                .collect();
+            assert_eq!(
+                ff.len(),
+                1,
+                "{label} ({how}): expected 1 FontFaceIgnored warning in {:?}",
+                out.warnings
+            );
+            assert!(
+                ff[0].contains(&name),
+                "{label} ({how}): {:?} does not name {name}",
+                ff[0]
+            );
+            let drawn = colors(&out.pdf);
+            assert!(
+                near(&drawn, SAFE_COLOR),
+                "{label} ({how}): safe rect not drawn"
+            );
+            assert!(
+                near(&drawn, MARK_COLOR),
+                "{label} ({how}): page marker not drawn"
+            );
+            let fonts = embedded_fonts(&out.pdf);
+            assert!(
+                fonts.iter().any(|f| f.contains("Noto")),
+                "{label} ({how}): expected fallback Noto font: {fonts:?}"
+            );
+            assert!(
+                !fonts.iter().any(|f| f.contains("TestSimple")),
+                "{label} ({how}): damaged font must not be embedded: {fonts:?}"
+            );
+        }
+    }
+}
