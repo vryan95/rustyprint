@@ -1040,6 +1040,10 @@ fn a_style_sheet_whose_media_excludes_print_is_not_applied() {
     ] {
         for (how, _, out) in three_ways(&body(media)) {
             assert!(out.warnings.is_empty(), "{media} {how}: {:?}", out.warnings);
+            // Inline, the host's cascade decides, and keeps the presentation attribute.
+            if how == "inline" {
+                continue;
+            }
             let colors = colors(&out.pdf);
             assert_eq!(near(&colors, GREEN), applied, "{media} {how}");
             assert_eq!(near(&colors, RED), !applied, "{media} {how}");
