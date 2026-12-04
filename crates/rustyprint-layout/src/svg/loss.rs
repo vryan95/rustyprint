@@ -15,7 +15,7 @@ use std::str::FromStr;
 
 use resvg::usvg::roxmltree::{self, Node, NodeId};
 use rustyprint_css::svg_urls::{
-    CssText, SvgValueKind, css_reads, features, scan_value, skips_rule_for_print,
+    CssText, SvgValueKind, css_reads, features, scan_value, skips_rule_for_print, top_level_rules,
 };
 
 use super::error::SvgWarning;
@@ -383,6 +383,17 @@ impl<'s, 'a, 'input> Scan<'s, 'a, 'input> {
             // `consume_at_rule`), and the style rules inside it.
             if !found.at_rules.is_empty() && skips_rule_for_print(text) {
                 self.warn(SvgWarning::StyleRuleIgnored);
+            }
+            // It also skips a rule's selector it cannot read, and every selector after it in
+            // the list (`simplecss` `lib.rs`, `consume_rule_set`, with `Selector::parse`).
+            for rule in top_level_rules(text) {
+                let mut read = true;
+                for (selector, dynamic) in &rule.selectors {
+                    read = read && simplecss::Selector::parse(selector).is_some();
+                    if !read && !dynamic && rule.has_effect {
+                        self.warn(SvgWarning::StyleRuleIgnored);
+                    }
+                }
             }
         }
     }
