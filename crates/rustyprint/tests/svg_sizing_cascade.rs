@@ -2695,3 +2695,72 @@ fn inline_svg_style_attr_with_custom_unknown_vendor_or_invalid_decl_keeps_comput
         );
     }
 }
+
+#[test]
+fn fallback_svg_cache_hits_across_fractional_offsets_without_recharging() {
+    let fallback_svg = "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='40' \
+                        viewBox='0 0 40 39'>\
+                        <defs><linearGradient id='g'>\
+                          <stop stop-color='red'/><stop offset='1' stop-color='red'/>\
+                        </linearGradient></defs>\
+                        <rect width='40' height='39' fill='url(#g)'/></svg>";
+    let html = "<!doctype html><style>@page { size: 200px 340px; margin: 0; } body { margin: 0; } \
+         div { width: 120px; height: 40px; background: url(fallback.svg) repeat-x 0 0 / 41px 40px; }\
+         </style><div></div><div style='margin-top: 200.3px'></div>";
+    let mut assets = Assets::default();
+    assets
+        .files
+        .insert("fallback.svg".to_owned(), fallback_svg.as_bytes().to_vec());
+    let mut opts = RenderOptions {
+        assets,
+        ..RenderOptions::default()
+    };
+    opts.limits.max_svg_pixels = 26_240;
+    let out = render(html, &opts).expect("render");
+    assert!(
+        out.warnings.is_empty(),
+        "fractional offset cache hit must not exceed max_svg_pixels: {:?}",
+        out.warnings
+    );
+    let geom = page_geometry(&out.pdf, 1);
+    let images = geom.union_images().expect("both tiled backgrounds painted");
+    assert!(
+        images.y0 <= 1.0 && images.y1 >= 279.0,
+        "expected both backgrounds painted from y=0 to y=280.3, got {images:?}"
+    );
+
+    // Stretched draw and fitted draw of the same pixel size must remain distinct cache entries.
+    let rect_svg = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 40 20'>\
+                    <defs><linearGradient id='g'>\
+                      <stop stop-color='red'/><stop offset='1' stop-color='red'/>\
+                    </linearGradient></defs>\
+                    <rect width='40' height='20' fill='url(#g)'/></svg>";
+    // Both boxes paint the SVG at 40×40 CSS px (160×160 = 25,600 px each): the first fitted
+    // (background-size: 40px 40px, letterboxed 40×20) and the second stretched (border-image
+    // corner 40×40). With a 25,600 pixel budget, the distinct stretched draw must NOT reuse
+    // the fitted entry.
+    let distinct_html = "<!doctype html><style>@page { size: 200px 200px; margin: 0; } \
+         body { margin: 0; } \
+         .fit { width: 40px; height: 40px; background: url(r.svg) no-repeat 0 0 / 40px 40px; } \
+         .stretch { box-sizing: border-box; width: 40px; height: 40px; border: 20px solid transparent; \
+                    border-image: url(r.svg) 50% / 20px / 0 stretch; }</style>\
+         <div class='fit'></div><div class='stretch'></div>";
+    let mut assets = Assets::default();
+    assets
+        .files
+        .insert("r.svg".to_owned(), rect_svg.as_bytes().to_vec());
+    let mut opts_one = RenderOptions {
+        assets,
+        ..RenderOptions::default()
+    };
+    opts_one.limits.max_svg_pixels = 25_600;
+    let out_one = render(distinct_html, &opts_one).expect("render");
+    assert!(
+        out_one
+            .warnings
+            .iter()
+            .any(|w| w.contains("max_svg_pixels")),
+        "stretched and fitted draws at the same pixel size must not collide in cache: {:?}",
+        out_one.warnings
+    );
+}
