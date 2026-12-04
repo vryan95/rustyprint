@@ -3140,11 +3140,32 @@ mod tests {
                                              ({est} vs {control_est} without it)"
                                         ));
                                     }
-                                } else if est <= control_est {
-                                    failures.push(format!(
-                                        "{label}: inherited value not charged \
-                                         ({est} vs {control_est} without it)"
-                                    ));
+                                } else {
+                                    if est <= control_est {
+                                        failures.push(format!(
+                                            "{label}: inherited value not charged \
+                                             ({est} vs {control_est} without it)"
+                                        ));
+                                    }
+                                    if matches!(prop, "fill" | "stroke") {
+                                        // usvg draws the tile once for each path the
+                                        // inherited pattern paints: the converted count must
+                                        // see it, and the charge must cover all of it.
+                                        let tiles = actual.saturating_sub(control_actual);
+                                        if tiles == 0 {
+                                            failures.push(format!(
+                                                "{label}: usvg count did not rise \
+                                                 ({actual} vs {control_actual})"
+                                            ));
+                                        }
+                                        let charge = est.saturating_sub(control_est);
+                                        if charge < tiles {
+                                            failures.push(format!(
+                                                "{label}: charge {charge} below the \
+                                                 {tiles} segments of tile applications"
+                                            ));
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -3198,5 +3219,76 @@ mod tests {
             "pattern charged under an important inherited fill ({est_important} vs {est_normal})"
         );
         assert!(est_important >= usvg_segments_with_patterns(&important));
+    }
+
+    /// One target reached in the same SVG through `<use>` elements carrying `!important` and
+    /// ordinary values is charged, for each `<use>`, what that `<use>` is charged alone.
+    #[test]
+    fn one_target_under_important_and_normal_values_is_charged_per_use() {
+        let uses = [
+            " style='fill: #123456 !important'",
+            " fill='#123456'",
+            " style='fill: url(#pat) !important'",
+            " style='fill: url(#pat)'",
+        ];
+        let svg_with = |chosen: &[&str]| {
+            let uses: String = chosen
+                .iter()
+                .enumerate()
+                .map(|(i, attrs)| format!("<use href='#t' y='{}'{attrs}/>", i * 20))
+                .collect();
+            format!(
+                "<svg xmlns='http://www.w3.org/2000/svg' width='60' height='100'>\
+                   <style>.own {{ fill: url(#pat) }}</style>\
+                   <defs>\
+                     <pattern id='pat' width='10' height='10' patternUnits='userSpaceOnUse'>\
+                       <path d='M0 0 L5 5 L10 0 L5 10 Z' fill='none' stroke='#aa3344'/>\
+                     </pattern>\
+                     <g id='t'><path class='own' fill='inherit' d='M0 0 H18 V18 H0 Z'/></g>\
+                   </defs>\
+                   {uses}\
+                 </svg>"
+            )
+        };
+        let none = svg_with(&[]);
+        let (est_none, actual_none) = (
+            estimated_segments(&none),
+            usvg_segments_with_patterns(&none),
+        );
+        // The tile `M0 0 L5 5 L10 0 L5 10 Z` has five segments.
+        let tile = 5;
+        let mut charges = Vec::new();
+        for attrs in uses {
+            let alone = svg_with(&[attrs]);
+            let charge = estimated_segments(&alone) - est_none;
+            let converted = usvg_segments_with_patterns(&alone) - actual_none;
+            assert!(
+                charge >= converted,
+                "{attrs}: charge {charge} < converted {converted}"
+            );
+            charges.push(charge);
+        }
+        // Only the important solid fill keeps the target path from the pattern.
+        for (attrs, &charge) in uses.iter().zip(&charges).skip(1) {
+            assert!(
+                charge >= charges[0] + tile,
+                "{attrs}: pattern not charged ({charge} vs {} for the path alone)",
+                charges[0]
+            );
+        }
+        let total: u64 = charges.iter().sum();
+        let forward: Vec<&str> = uses.to_vec();
+        let backward: Vec<&str> = uses.iter().rev().copied().collect();
+        let interleaved = [uses[2], uses[0], uses[3], uses[1]];
+        for order in [&forward[..], &backward[..], &interleaved[..]] {
+            let svg = svg_with(order);
+            let est = estimated_segments(&svg);
+            assert_eq!(
+                est - est_none,
+                total,
+                "uses {order:?}: each use must be charged as alone ({charges:?})"
+            );
+            assert!(est >= usvg_segments_with_patterns(&svg));
+        }
     }
 }
