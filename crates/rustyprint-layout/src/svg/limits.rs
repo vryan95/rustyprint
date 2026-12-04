@@ -343,8 +343,8 @@ enum Charge {
     Charged,
     /// Charged, and drawn.
     Drawn,
-    /// Given back, and its charges did not fit when it was to be drawn after all: why, to
-    /// warn of.
+    /// Not charged (given back, or not taken for want of pixels), and its charges did not
+    /// fit when it was to be drawn after all: why, to warn of.
     Refused(String),
 }
 
@@ -389,7 +389,8 @@ impl FallbackCharge {
         }
     }
 
-    /// Notes that the SVG is to be drawn, charging it again if its charges were given back.
+    /// Notes that the SVG is to be drawn, charging it now if it is not charged: its charges
+    /// were given back, or not taken for want of pixels.
     /// `Err` with the reason, the same each time, if they no longer fit.
     pub fn draw(&self) -> Result<(), String> {
         let mut state = self.state();

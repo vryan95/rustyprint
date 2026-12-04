@@ -1215,8 +1215,7 @@ impl<'a> Images<'a> {
     /// Commits what preparing `picture` used. A picture drawn to pixels may give it back if
     /// it is left blank for want of pixels, and is charged again if it is drawn after all;
     /// each URL a placement is refused at, if that does not fit, is warned of. One prepared
-    /// when no pixels are left can never be drawn, so it is left blank at once and charged
-    /// nothing.
+    /// when no pixels are left can never be drawn, so it is charged nothing.
     fn charge_prepared(&self, picture: &SvgPicture, usage: &SvgUsage) -> Result<(), SvgError> {
         match picture.fallback_charge() {
             Some(charge) => {

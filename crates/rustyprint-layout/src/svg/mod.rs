@@ -1079,8 +1079,8 @@ impl SvgPicture {
         if let Some((_, Some(image))) = known {
             return Some(image.clone());
         }
-        // Its charges, given back, did not fit when it was to be drawn after all: this
-        // placement is refused for that, under its own URL.
+        // Its charges, not held when it was to be drawn, did not fit then: this placement is
+        // refused for that, under its own URL.
         if charge.refused().is_some() {
             charge.refuse_at(self.url.clone());
             return None;
@@ -1099,9 +1099,9 @@ impl SvgPicture {
                 sx * (placed.x - rect.x),
                 sy * (placed.y - rect.y),
             );
-            // Charges given back are taken again, once there is room to draw it in and
-            // before it is drawn; if they no longer fit, it is not drawn and gives its pixels
-            // back.
+            // Charges not held (given back, or not taken for want of pixels) are taken now,
+            // once there is room to draw it in and before it is drawn; if they no longer fit,
+            // it is not drawn and gives its pixels back.
             match tiny_skia::Pixmap::new(size.0, size.1) {
                 Some(pixmap) if charge.draw().is_ok() => {
                     rustyprint_dom::budget::check_deadline();
