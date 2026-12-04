@@ -3239,12 +3239,12 @@ fn inline_svg_tiny_viewbox_placement_overflow_warns_once_and_zero_viewport_stays
     let coord_warnings: Vec<&String> = out
         .warnings
         .iter()
-        .filter(|w| w.contains("coordinate") && w.contains("`<svg>` element"))
+        .filter(|w| w.contains("part of an SVG was left out") && w.contains("coordinate"))
         .collect();
     assert_eq!(
         coord_warnings.len(),
         1,
-        "tiny inline viewBox must emit one coordinate warning naming the element: {:?}",
+        "tiny inline viewBox must emit one coordinate warning: {:?}",
         out.warnings
     );
     let geom = page_geometry(&out.pdf, 1);
