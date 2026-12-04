@@ -2599,7 +2599,7 @@ fn inline_svg_style_element_applies_document_wide_in_document_order() {
              body {{ margin: 0; }} img {{ display: block; }} \
              .host-only {{ fill: #ff0000; }} \
              .swatch {{ width: 40px; height: 20px; background: #0000ff; }}</style>\
-             <img src='{src}'><div class='swatch'></div>"
+             <svg width='1' height='1'></svg><img src='{src}'><div class='swatch'></div>"
         );
         let out = render_with_files(&html, &files);
         assert!(
