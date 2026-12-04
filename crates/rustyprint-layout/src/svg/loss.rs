@@ -10,6 +10,7 @@
 //! branch of `<switch>` not taken), nor for what the engine draws to pixels instead.
 
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::str::FromStr;
 
 use resvg::usvg::roxmltree::{self, Node, NodeId};
@@ -206,7 +207,9 @@ pub(crate) fn scan(xml: &roxmltree::Document) -> Vec<SvgWarning> {
         id_map: HashMap::new(),
         values: HashMap::new(),
         inherited: HashMap::new(),
-        referenced: HashSet::new(),
+        pending: Vec::new(),
+        reached: HashSet::new(),
+        in_place: HashSet::new(),
         warnings: Vec::new(),
         steps: 0,
     };
@@ -270,6 +273,50 @@ fn is_geometry(property: &str) -> bool {
     )
 }
 
+/// A value an element inherits: `Err` where it is not known.
+type Known = Result<Option<Rc<str>>, ()>;
+
+/// What an element inherits that decides what is checked, as the SVG library resolves it:
+/// the paints and markers it draws with, and whether it is visible.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct Context {
+    fill: Known,
+    stroke: Known,
+    marker_start: Known,
+    marker_mid: Known,
+    marker_end: Known,
+    visible: bool,
+}
+
+impl Default for Context {
+    /// What the root element inherits: nothing set, and visible.
+    fn default() -> Self {
+        Self {
+            fill: Ok(None),
+            stroke: Ok(None),
+            marker_start: Ok(None),
+            marker_mid: Ok(None),
+            marker_end: Ok(None),
+            visible: true,
+        }
+    }
+}
+
+impl Context {
+    /// What an element inherits whose own values are not known: nothing is known, and it is
+    /// not taken as visible, so nothing of it is warned of.
+    fn unknown() -> Self {
+        Self {
+            fill: Err(()),
+            stroke: Err(()),
+            marker_start: Err(()),
+            marker_mid: Err(()),
+            marker_end: Err(()),
+            visible: false,
+        }
+    }
+}
+
 struct Scan<'s, 'a, 'input> {
     sheet: simplecss::StyleSheet<'s>,
     /// The element each `id` names for a paint, clip path, mask, filter or marker: the last
@@ -280,11 +327,17 @@ struct Scan<'s, 'a, 'input> {
     id_map: HashMap<&'a str, Node<'a, 'input>>,
     /// Each element's own values, or `None` where a style sheet's selector could not be
     /// matched within its budget, so they are not known.
-    values: HashMap<NodeId, Option<Values>>,
+    values: HashMap<NodeId, Option<Rc<Values>>>,
     /// Each element's value of an inherited property, as [`Scan::inherited`] finds it.
     inherited: HashMap<(NodeId, &'static str), Result<Option<String>, ()>>,
-    /// Every `id` something refers to.
-    referenced: HashSet<String>,
+    /// Definitions that what is drawn refers to, each with what it inherits where it is drawn,
+    /// not yet walked.
+    pending: Vec<(Node<'a, 'input>, Rc<Context>)>,
+    /// Every definition walked or to be walked, with what it inherits there: each is walked
+    /// once for each context it is drawn in.
+    reached: HashSet<(NodeId, Rc<Context>)>,
+    /// Every definition reached where it is written.
+    in_place: HashSet<NodeId>,
     warnings: Vec<SvgWarning>,
     steps: usize,
 }
@@ -319,7 +372,7 @@ impl<'s, 'a, 'input> Scan<'s, 'a, 'input> {
         }
     }
 
-    /// Finds what each `id` names, and every `id` something refers to.
+    /// Finds what each `id` names.
     fn index(&mut self, xml: &'a roxmltree::Document<'input>) {
         for node in xml.descendants().filter(Node::is_element) {
             self.step();
@@ -328,20 +381,6 @@ impl<'s, 'a, 'input> Scan<'s, 'a, 'input> {
             }
         }
         self.index_links(xml.root_element());
-        for node in xml.descendants().filter(Node::is_element) {
-            self.step();
-            if let Some(href) = refs::usvg_attr(node, "href").and_then(|a| refs::href_id(a.value()))
-            {
-                self.referenced.insert(href.to_owned());
-            }
-            if let Some(Some(values)) = self.own(node).cloned() {
-                for (name, value, _) in &values.read {
-                    for id in reference_ids(name, value) {
-                        self.referenced.insert(id.to_owned());
-                    }
-                }
-            }
-        }
     }
 
     /// The elements the SVG library reads, by `id`, as it reads them: from `node` down, past
@@ -379,9 +418,9 @@ impl<'s, 'a, 'input> Scan<'s, 'a, 'input> {
     /// attributes, then the rules of the style sheets that match it in order of specificity,
     /// then its `style` attribute, each replacing what came before unless that is
     /// `!important` (`svgtree/parse.rs`, `parse_svg_element`).
-    fn own(&mut self, node: Node<'a, 'input>) -> Option<&Option<Values>> {
+    fn own(&mut self, node: Node<'a, 'input>) -> Option<&Option<Rc<Values>>> {
         if !self.values.contains_key(&node.id()) {
-            let values = self.cascade(node);
+            let values = self.cascade(node).map(Rc::new);
             self.values.insert(node.id(), values);
         }
         self.values.get(&node.id())
@@ -438,6 +477,14 @@ impl<'s, 'a, 'input> Scan<'s, 'a, 'input> {
         Some(values)
     }
 
+    /// `node`'s own values. `Err` where they are not known.
+    fn own_values(&mut self, node: Node<'a, 'input>) -> Result<Rc<Values>, ()> {
+        match self.own(node) {
+            Some(Some(values)) => Ok(values.clone()),
+            Some(None) | None => Err(()),
+        }
+    }
+
     /// `node`'s own value of `property`. `Err` where it is not known.
     fn value(&mut self, node: Node<'a, 'input>, property: &str) -> Result<Option<String>, ()> {
         match self.own(node) {
@@ -451,8 +498,9 @@ impl<'s, 'a, 'input> Scan<'s, 'a, 'input> {
     }
 
     /// The value of `property` that `node` has or inherits from the nearest element that sets
-    /// it, as the SVG library finds an inherited value. `Err` where it is not known, and
-    /// `Ok(None)` for `inherit`, which the SVG library resolves itself.
+    /// it, as the SVG library finds an inherited value: an explicit `inherit` takes the value
+    /// of the nearest ancestor that sets one (`svgtree/parse.rs`, `resolve_inherit`). `Err`
+    /// where it is not known.
     ///
     /// What each element on the way inherits is kept, so that each element is looked at once
     /// for each property however deep the SVG is.
@@ -470,12 +518,12 @@ impl<'s, 'a, 'input> Scan<'s, 'a, 'input> {
                 break;
             }
             match self.value(element, property) {
-                Ok(Some(value)) => {
-                    found = Ok((value.trim() != "inherit").then_some(value));
+                Ok(Some(value)) if value.trim() != "inherit" => {
+                    found = Ok(Some(value));
                     passed.push(element.id());
                     break;
                 }
-                Ok(None) => passed.push(element.id()),
+                Ok(Some(_) | None) => passed.push(element.id()),
                 Err(()) => {
                     found = Err(());
                     passed.push(element.id());
@@ -489,47 +537,77 @@ impl<'s, 'a, 'input> Scan<'s, 'a, 'input> {
         found
     }
 
-    /// Walks the SVG, warning of what is left out of what is drawn.
+    /// Walks the SVG, warning of what is left out of what is drawn: the document's own
+    /// content, then each definition that what is drawn refers to, in the context it is drawn
+    /// in, until no new one is reached.
+    ///
+    /// Each definition is walked once for each distinct context it inherits where it is
+    /// drawn. A `<use>` reaches its target once for each context the SVG library draws it in,
+    /// which the `<use>` expansion limit already bounds, as it bounds the library's own
+    /// expansion; any other definition is walked in the context of where it is written, once.
     fn walk(&mut self, xml: &'a roxmltree::Document<'input>) {
         let mut animations: Vec<Node<'a, 'input>> = Vec::new();
-        // Each element with whether it is drawn where it is, whether what it inherits is
-        // visible, and whether it is inside text.
-        let mut stack = vec![(xml.root_element(), true, true, false)];
-        while let Some((node, live, visible, in_text)) = stack.pop() {
+        let root = xml.root_element();
+        self.walk_from(root, Rc::new(Context::default()), true, &mut animations);
+        while let Some((node, context)) = self.pending.pop() {
+            self.walk_from(node, context, false, &mut animations);
+        }
+        self.hidden_unless_animated(&animations);
+    }
+
+    /// Walks from `start`, which inherits `context`. The document's own walk (`document`)
+    /// finds what warns wherever it appears and passes over definitions; a walk of a
+    /// definition, from where something drawn refers to it, checks only what it draws.
+    fn walk_from(
+        &mut self,
+        start: Node<'a, 'input>,
+        context: Rc<Context>,
+        document: bool,
+        animations: &mut Vec<Node<'a, 'input>>,
+    ) {
+        // Each element with what it inherits, whether it is drawn where it is, and whether it
+        // is inside text.
+        let mut stack = vec![(start, context, true, false)];
+        while let Some((node, inherited, live, in_text)) = stack.pop() {
             self.step();
             if !node.is_element() || !in_svg(node) {
                 continue;
             }
             let tag = node.tag_name().name();
-            // `visibility` inherits, and a descendant may set it back to `visible`.
-            let visible = match self.value(node, "visibility") {
-                Ok(Some(value)) => match value.trim() {
-                    "hidden" | "collapse" => false,
-                    "visible" => true,
-                    _ => visible,
-                },
-                Ok(None) => visible,
-                Err(()) => false,
+            // What a definition draws is drawn only where it is referred to.
+            let definition = node == start && !document;
+            let live = live && (definition || !TEMPLATES.contains(&tag));
+            if !live && !document {
+                continue;
+            }
+            let context = if live {
+                self.context(node, &inherited)
+            } else {
+                inherited
             };
             if NOT_DRAWN.contains(&tag) {
                 continue;
             }
             if ANIMATION.contains(&tag) {
-                self.warn(SvgWarning::AnimationIgnored);
-                animations.push(node);
+                if document {
+                    self.warn(SvgWarning::AnimationIgnored);
+                    animations.push(node);
+                }
                 continue;
             }
             if SVG_FONTS.contains(&tag) {
-                self.warn(SvgWarning::SvgFontIgnored);
+                if document {
+                    self.warn(SvgWarning::SvgFontIgnored);
+                }
                 continue;
             }
             if !KNOWN.contains(&tag) {
-                if live && visible && self.drawn(node) {
+                if live && context.visible && self.drawn(node) {
                     self.warn(SvgWarning::UnknownElement);
                 }
                 continue;
             }
-            if let Some(style) = node.attribute_node("style") {
+            if document && let Some(style) = node.attribute_node("style") {
                 let found = features(style.value(), CssText::Declarations);
                 if found.properties.iter().any(|p| is_animation(p)) {
                     self.warn(SvgWarning::AnimationIgnored);
@@ -539,24 +617,15 @@ impl<'s, 'a, 'input> Scan<'s, 'a, 'input> {
             if in_text && !matches!(tag, "tspan" | "tref" | "textPath" | "a") {
                 continue;
             }
-            let referenced =
-                refs::usvg_attr(node, "id").is_some_and(|id| self.referenced.contains(id.value()));
-            // A definition is drawn where it is referred to, and anything referred to is
-            // drawn there.
-            let live = if TEMPLATES.contains(&tag) {
-                referenced
-            } else {
-                live || referenced
-            };
             // A definition is drawn where it is referred to, whatever its own `display`.
-            let shown = live && (TEMPLATES.contains(&tag) || self.drawn(node));
+            let shown = live && ((definition && TEMPLATES.contains(&tag)) || self.drawn(node));
             // What is not visible is not drawn, so nothing of it is lost; a group may still
             // hold what is.
-            if shown && visible {
-                self.check(node, tag);
+            if shown && context.visible {
+                self.check(node, tag, &context);
             }
             // A `<tref>` draws the text it names, not its own content.
-            if tag == "tref" {
+            if tag == "tref" || (!shown && !document) {
                 continue;
             }
             let children: Vec<Node<'a, 'input>> =
@@ -572,10 +641,94 @@ impl<'s, 'a, 'input> Scan<'s, 'a, 'input> {
                     "switch" => shown && chosen.is_some_and(|branch| branch == child),
                     _ => shown,
                 };
-                stack.push((child, child_live, visible, in_text));
+                stack.push((child, context.clone(), child_live, in_text));
             }
         }
-        self.hidden_unless_animated(&animations);
+    }
+
+    /// What `node` inherits for its descendants, given what it inherits itself: its own
+    /// values over `inherited`, an explicit `inherit` keeping what is inherited.
+    fn context(&mut self, node: Node<'a, 'input>, inherited: &Rc<Context>) -> Rc<Context> {
+        let Ok(values) = self.own_values(node) else {
+            return Rc::new(Context::unknown());
+        };
+        if values.read.is_empty() {
+            return inherited.clone();
+        }
+        let own = |property: &str| {
+            values
+                .read
+                .iter()
+                .find(|(name, _, _)| *name == property)
+                .map(|(_, value, _)| value.trim())
+                .filter(|value| *value != "inherit")
+        };
+        let pick = |property: &str, parent: &Known| match own(property) {
+            Some(value) => Ok(Some(Rc::from(value))),
+            None => parent.clone(),
+        };
+        let visible = match own("visibility") {
+            Some("hidden" | "collapse") => false,
+            Some("visible") => true,
+            Some(_) | None => inherited.visible,
+        };
+        let context = Context {
+            fill: pick("fill", &inherited.fill),
+            stroke: pick("stroke", &inherited.stroke),
+            marker_start: pick("marker-start", &inherited.marker_start),
+            marker_mid: pick("marker-mid", &inherited.marker_mid),
+            marker_end: pick("marker-end", &inherited.marker_end),
+            visible,
+        };
+        if context == **inherited {
+            inherited.clone()
+        } else {
+            Rc::new(context)
+        }
+    }
+
+    /// What `node` inherits where it is written, from its ancestors in the XML.
+    fn context_in_place(&mut self, node: Node<'a, 'input>) -> Rc<Context> {
+        let Some(parent) = node.parent_element() else {
+            return Rc::new(Context::default());
+        };
+        let mut known = |property: &'static str| -> Known {
+            self.inherited(parent, property).map(|v| v.map(Rc::from))
+        };
+        let fill = known("fill");
+        let stroke = known("stroke");
+        let marker_start = known("marker-start");
+        let marker_mid = known("marker-mid");
+        let marker_end = known("marker-end");
+        let visible = match self.inherited(parent, "visibility") {
+            Ok(Some(value)) => !matches!(value.trim(), "hidden" | "collapse"),
+            Ok(None) => true,
+            Err(()) => false,
+        };
+        Rc::new(Context {
+            fill,
+            stroke,
+            marker_start,
+            marker_mid,
+            marker_end,
+            visible,
+        })
+    }
+
+    /// Notes that what is drawn refers to the definition `node`, drawn where it is written:
+    /// once, however often it is referred to.
+    fn reach(&mut self, node: Node<'a, 'input>) {
+        if self.in_place.insert(node.id()) {
+            let context = self.context_in_place(node);
+            self.reach_in(node, context);
+        }
+    }
+
+    /// Notes that `node` is drawn inheriting `context`, as a `<use>` draws what it names.
+    fn reach_in(&mut self, node: Node<'a, 'input>, context: Rc<Context>) {
+        if self.reached.insert((node.id(), context.clone())) {
+            self.pending.push((node, context));
+        }
     }
 
     /// Whether `node` and what it holds are drawn as far as its own values say: not with
@@ -631,20 +784,27 @@ impl<'s, 'a, 'input> Scan<'s, 'a, 'input> {
         }
     }
 
-    /// Checks the references and values of `node`, a `tag` element that is drawn.
-    fn check(&mut self, node: Node<'a, 'input>, tag: &str) {
+    /// Checks the references and values of `node`, a `tag` element that is drawn, which
+    /// inherits, with its own values, `context`. What it refers to is drawn, and is checked in
+    /// turn.
+    fn check(&mut self, node: Node<'a, 'input>, tag: &str, context: &Rc<Context>) {
         if SHAPES.contains(&tag) || TEXT_CONTENT.contains(&tag) {
-            for property in ["fill", "stroke"] {
-                if let Ok(Some(value)) = self.inherited(node, property) {
-                    self.check_paint(&value);
-                }
+            for value in [&context.fill, &context.stroke]
+                .into_iter()
+                .flatten()
+                .flatten()
+            {
+                self.check_paint(value);
             }
         }
         if matches!(tag, "path" | "line" | "polyline" | "polygon") {
-            for property in ["marker-start", "marker-mid", "marker-end"] {
-                if let Ok(Some(value)) = self.inherited(node, property) {
-                    self.check_link(&value, &["marker"], None);
-                }
+            let markers = [
+                &context.marker_start,
+                &context.marker_mid,
+                &context.marker_end,
+            ];
+            for value in markers.into_iter().flatten().flatten() {
+                self.check_link(value, &["marker"], None);
             }
         }
         if GRAPHICS.contains(&tag) {
@@ -700,7 +860,7 @@ impl<'s, 'a, 'input> Scan<'s, 'a, 'input> {
                 }
             }
         }
-        self.check_href(node, tag);
+        self.check_href(node, tag, context);
     }
 
     /// A `fill` or `stroke`: a `url()` must name a paint server, unless it gives a fallback,
@@ -708,14 +868,16 @@ impl<'s, 'a, 'input> Scan<'s, 'a, 'input> {
     fn check_paint(&mut self, value: &str) {
         match svgtypes::Paint::from_str(value) {
             Ok(svgtypes::Paint::FuncIRI(id, fallback)) => {
-                let server = self.links.get(id).is_some_and(|link| {
+                let server = self.links.get(id).copied().filter(|link| {
                     matches!(
                         link.tag_name().name(),
                         "linearGradient" | "radialGradient" | "pattern"
                     )
                 });
-                if !server && fallback.is_none() {
-                    self.warn(SvgWarning::BrokenReference);
+                match server {
+                    Some(server) => self.reach(server),
+                    None if fallback.is_none() => self.warn(SvgWarning::BrokenReference),
+                    None => {}
                 }
             }
             Ok(
@@ -741,9 +903,11 @@ impl<'s, 'a, 'input> Scan<'s, 'a, 'input> {
                 let found = self
                     .links
                     .get(id)
-                    .is_some_and(|link| tags.contains(&link.tag_name().name()));
-                if !found {
-                    self.warn(SvgWarning::BrokenReference);
+                    .copied()
+                    .filter(|link| tags.contains(&link.tag_name().name()));
+                match found {
+                    Some(found) => self.reach(found),
+                    None => self.warn(SvgWarning::BrokenReference),
                 }
             }
             None if !scan_value(value).is_empty() => self.warn(SvgWarning::BrokenReference),
@@ -767,9 +931,11 @@ impl<'s, 'a, 'input> Scan<'s, 'a, 'input> {
                     let found = self
                         .links
                         .get(id)
-                        .is_some_and(|link| link.tag_name().name() == "filter");
-                    if !found {
-                        self.warn(SvgWarning::BrokenReference);
+                        .copied()
+                        .filter(|link| link.tag_name().name() == "filter");
+                    match found {
+                        Some(found) => self.reach(found),
+                        None => self.warn(SvgWarning::BrokenReference),
                     }
                 }
                 Ok(
@@ -808,8 +974,10 @@ impl<'s, 'a, 'input> Scan<'s, 'a, 'input> {
 
     /// The `href` of `<use>`, `<textPath>`, `<tref>`, `<feImage>` and the templates of
     /// gradients, patterns and filters must name an element of the SVG, written so that the
-    /// SVG library reads it. One to a file or URL is warned of before conversion.
-    fn check_href(&mut self, node: Node<'a, 'input>, tag: &str) {
+    /// SVG library reads it. One to a file or URL is warned of before conversion. What a
+    /// `<use>` names is drawn in the `<use>`'s `context`; what an `<feImage>` names, and a
+    /// template, where it is written.
+    fn check_href(&mut self, node: Node<'a, 'input>, tag: &str, context: &Rc<Context>) {
         let wanted: Option<&[&str]> = match tag {
             "use" | "tref" | "feImage" => Some(&[]),
             "textPath" if refs::usvg_attr(node, "path").is_none() => Some(SHAPES),
@@ -847,10 +1015,21 @@ impl<'s, 'a, 'input> Scan<'s, 'a, 'input> {
             "use" | "tref" => self.id_map.get(id).copied(),
             _ => self.links.get(id).copied(),
         });
-        let found = target
-            .is_some_and(|target| wanted.is_empty() || wanted.contains(&target.tag_name().name()));
-        if !found {
-            self.warn(SvgWarning::BrokenReference);
+        let found =
+            target.filter(|target| wanted.is_empty() || wanted.contains(&target.tag_name().name()));
+        match (found, tag) {
+            (None, _) => self.warn(SvgWarning::BrokenReference),
+            // A `<use>` of a definition other than a `<symbol>` draws nothing
+            // (`use_node.rs`, `convert`, which converts only what is drawn).
+            (Some(target), "use") => {
+                let name = target.tag_name().name();
+                if name == "symbol" || !TEMPLATES.contains(&name) {
+                    self.reach_in(target, context.clone());
+                }
+            }
+            // A `<textPath>` takes only the shape's geometry, and a `<tref>` only its text.
+            (Some(_), "textPath" | "tref") => {}
+            (Some(target), _) => self.reach(target),
         }
     }
 }
@@ -875,44 +1054,6 @@ fn switch_branch<'a, 'input>(children: &[Node<'a, 'input>]) -> Option<Node<'a, '
         .iter()
         .find(|node| in_svg(**node) && KNOWN.contains(&node.tag_name().name()))?;
     (!tested(first)).then_some(*first)
-}
-
-/// Every `id` the value of `property` refers to, as the SVG library reads it.
-fn reference_ids<'v>(property: &str, value: &'v str) -> Vec<&'v str> {
-    match property {
-        "fill" | "stroke" => match svgtypes::Paint::from_str(value) {
-            Ok(svgtypes::Paint::FuncIRI(id, _)) => vec![id],
-            Ok(
-                svgtypes::Paint::None
-                | svgtypes::Paint::Inherit
-                | svgtypes::Paint::CurrentColor
-                | svgtypes::Paint::Color(_)
-                | svgtypes::Paint::ContextFill
-                | svgtypes::Paint::ContextStroke,
-            )
-            | Err(_) => Vec::new(),
-        },
-        "filter" => svgtypes::FilterValueListParser::from(value)
-            .map_while(Result::ok)
-            .filter_map(|filter| match filter {
-                svgtypes::FilterValue::Url(id) => Some(id),
-                svgtypes::FilterValue::Blur(_)
-                | svgtypes::FilterValue::DropShadow { .. }
-                | svgtypes::FilterValue::Brightness(_)
-                | svgtypes::FilterValue::Contrast(_)
-                | svgtypes::FilterValue::Grayscale(_)
-                | svgtypes::FilterValue::HueRotate(_)
-                | svgtypes::FilterValue::Invert(_)
-                | svgtypes::FilterValue::Opacity(_)
-                | svgtypes::FilterValue::Saturate(_)
-                | svgtypes::FilterValue::Sepia(_) => None,
-            })
-            .collect(),
-        "clip-path" | "mask" | "marker-start" | "marker-mid" | "marker-end" => {
-            refs::func_iri_id(value).into_iter().collect()
-        }
-        _ => Vec::new(),
-    }
 }
 
 /// Whether two lengths are the same as SVG reads them: a number in user units is one in
