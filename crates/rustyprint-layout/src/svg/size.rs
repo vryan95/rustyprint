@@ -170,6 +170,16 @@ pub(crate) enum ViewBoxReading {
     Invalid,
 }
 
+/// Whether a root `<svg>` `viewBox` attribute establishes an effective (valid, zero, or huge)
+/// `viewBox` rather than being absent or invalid (which SVG 2 ignores, falling back to the
+/// element's viewport with 1:1 user units).
+pub(crate) fn has_effective_view_box(value: Option<&str>) -> bool {
+    match read_view_box(value) {
+        ViewBoxReading::Valid { .. } | ViewBoxReading::Zero | ViewBoxReading::Huge => true,
+        ViewBoxReading::Absent | ViewBoxReading::Invalid => false,
+    }
+}
+
 fn read_view_box(value: Option<&str>) -> ViewBoxReading {
     let Some(raw) = value else {
         return ViewBoxReading::Absent;

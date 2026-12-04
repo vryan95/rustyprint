@@ -1084,7 +1084,12 @@ pub fn filter_style_declarations(css: &str, keep_prop: &dyn Fn(&str) -> bool) ->
         let mut seen_bang = false;
         let mut seen_important = false;
 
-        while let Ok(token) = parser.next_including_whitespace_and_comments() {
+        loop {
+            let tok_start = parser.position();
+            let token = match parser.next_including_whitespace_and_comments() {
+                Ok(t) => t.clone(),
+                Err(_) => break,
+            };
             steps = steps.saturating_add(1);
             if steps.is_multiple_of(4096) {
                 rustyprint_dom::budget::check_deadline();
@@ -1101,10 +1106,7 @@ pub fn filter_style_declarations(css: &str, keep_prop: &dyn Fn(&str) -> bool) ->
                 invalid = true;
                 break;
             }
-            if matches!(token, Token::WhiteSpace(_) | Token::Comment(_)) {
-                continue;
-            }
-            if invalid {
+            if matches!(token, Token::WhiteSpace(_) | Token::Comment(_)) || invalid {
                 continue;
             }
             if !seen_colon {
@@ -1160,10 +1162,10 @@ pub fn filter_style_declarations(css: &str, keep_prop: &dyn Fn(&str) -> bool) ->
             if seen_bang {
                 if let Token::Ident(kw) = token
                     && kw.eq_ignore_ascii_case("important")
+                    && !parser.slice(tok_start..parser.position()).contains('\\')
                 {
                     seen_bang = false;
                     seen_important = true;
-                    value_end = Some(parser.position());
                 } else {
                     invalid = true;
                 }
@@ -1173,27 +1175,35 @@ pub fn filter_style_declarations(css: &str, keep_prop: &dyn Fn(&str) -> bool) ->
                 invalid = true;
                 continue;
             }
+            let has_escape = parser.slice(tok_start..parser.position()).contains('\\');
             match token {
                 Token::Delim('!') if has_value => {
                     seen_bang = true;
                 }
-                Token::Ident(id) if !id.starts_with("--") => {
+                Token::Ident(id) if !id.starts_with("--") && !has_escape => {
                     has_value = true;
                     value_end = Some(parser.position());
                 }
-                Token::Number { .. }
+                Token::QuotedString(_)
+                | Token::Number { .. }
                 | Token::Percentage { .. }
-                | Token::Dimension { .. }
-                | Token::Hash(_)
-                | Token::IDHash(_)
-                | Token::QuotedString(_)
-                | Token::UnquotedUrl(_)
                 | Token::Comma => {
                     has_value = true;
                     value_end = Some(parser.position());
                 }
+                Token::Dimension { .. }
+                | Token::Hash(_)
+                | Token::IDHash(_)
+                | Token::UnquotedUrl(_)
+                    if !has_escape =>
+                {
+                    has_value = true;
+                    value_end = Some(parser.position());
+                }
                 Token::Function(fn_name)
-                    if !fn_name.starts_with("--") && !fn_name.eq_ignore_ascii_case("var") =>
+                    if !fn_name.starts_with("--")
+                        && !fn_name.eq_ignore_ascii_case("var")
+                        && !has_escape =>
                 {
                     let mut ok = true;
                     let res = parser.parse_nested_block(|nested| {
@@ -1236,7 +1246,7 @@ pub fn filter_style_declarations(css: &str, keep_prop: &dyn Fn(&str) -> bool) ->
                             }
                         }
                         let body = nested.slice_from(start);
-                        if body.contains('(') || body.contains(')') {
+                        if body.contains('(') || body.contains(')') || body.contains('\\') {
                             ok = false;
                         }
                         Ok::<(), cssparser::ParseError<()>>(())
@@ -1249,6 +1259,10 @@ pub fn filter_style_declarations(css: &str, keep_prop: &dyn Fn(&str) -> bool) ->
                     }
                 }
                 Token::Ident(_)
+                | Token::Dimension { .. }
+                | Token::Hash(_)
+                | Token::IDHash(_)
+                | Token::UnquotedUrl(_)
                 | Token::Function(_)
                 | Token::AtKeyword(_)
                 | Token::Delim(_)
@@ -1289,6 +1303,9 @@ pub fn filter_style_declarations(css: &str, keep_prop: &dyn Fn(&str) -> bool) ->
                 out.push_str(&name);
                 out.push(':');
                 out.push_str(value);
+                if seen_important {
+                    out.push_str(" !important");
+                }
                 out.push(';');
             }
         }

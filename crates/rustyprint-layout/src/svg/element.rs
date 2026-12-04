@@ -106,7 +106,7 @@ pub(crate) fn picture(
     }
     let has_view_box = document
         .element(node)
-        .is_some_and(|el| el.has_attr("viewBox"));
+        .is_some_and(|el| crate::svg::size::has_effective_view_box(el.attr("viewBox")));
     if !has_view_box {
         return Some(Arc::new(SvgPicture::deferred(
             writer.out,
