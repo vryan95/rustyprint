@@ -1697,7 +1697,7 @@ impl InheritedCosts {
     }
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
 struct ParentEffects {
     clip_path: Option<PropSlot>,
     mask: Option<PropSlot>,
@@ -1862,7 +1862,7 @@ fn check_expanded_segments<'a, 'input>(
     /// What [`SegCounter::enter`] leaves for the walk into a node's children.
     struct Entered {
         /// The context to cache the node's metrics under, when they can be cached.
-        cache_key: Option<(InheritedCosts, Option<roxmltree::NodeId>)>,
+        cache_key: Option<(InheritedCosts, ParentEffects, Option<roxmltree::NodeId>)>,
         total: u64,
         outer: OuterCounts,
         child_costs: InheritedCosts,
@@ -1891,7 +1891,16 @@ fn check_expanded_segments<'a, 'input>(
         unfollowed: Unfollowed,
         /// Each node's metrics per inherited context and, for an element that is not itself a
         /// resource, the resource it is costed within (see [`Self::enclosing`]).
-        memo: HashMap<(roxmltree::NodeId, InheritedCosts, Option<roxmltree::NodeId>), SegMetrics>,
+        #[allow(clippy::type_complexity)]
+        memo: HashMap<
+            (
+                roxmltree::NodeId,
+                InheritedCosts,
+                ParentEffects,
+                Option<roxmltree::NodeId>,
+            ),
+            SegMetrics,
+        >,
         /// The largest cost among the candidates of a duplicated `id`, per resource kind, and the
         /// candidate left out as a self-reference, if any.
         duplicate_memo: HashMap<(&'a str, CyclicRefKind, Option<roxmltree::NodeId>), u64>,
@@ -1905,6 +1914,12 @@ fn check_expanded_segments<'a, 'input>(
         /// While set, references are resolved to whether they name a pattern or marker, without
         /// costing it (see `lexical`).
         symbolic: bool,
+        /// While set, only these of `clip-path`, `mask` and `filter` are resolved, and nothing
+        /// else (see [`Self::parent_effects`]).
+        effect_scope: Option<[bool; 3]>,
+        /// For each element reached by reference that sets one of those to `inherit`, the
+        /// values its parent gives it.
+        parent_effects_memo: HashMap<roxmltree::NodeId, ParentEffects>,
         open: HashSet<roxmltree::NodeId>,
         /// The resource elements being costed on the walk's path, innermost last. A reference
         /// from within the innermost to itself is the one usvg always leaves out.
@@ -1966,6 +1981,91 @@ fn check_expanded_segments<'a, 'input>(
             result.map(|()| values)
         }
 
+        /// Which of `clip-path`, `mask` and `filter` a declaration for `node` sets to `inherit`:
+        /// a presentation attribute, its inline style, or a matching (or step-capped)
+        /// style-sheet rule.
+        fn effect_inherits(&self, node: roxmltree::Node<'a, 'input>) -> [bool; 3] {
+            let mut inherits = [false; 3];
+            let mut note = |name: &str, value: &str| {
+                if value.trim() == "inherit" {
+                    match name {
+                        "clip-path" => inherits[0] = true,
+                        "mask" => inherits[1] = true,
+                        "filter" => inherits[2] = true,
+                        _ => {}
+                    }
+                }
+            };
+            for attr in node.attributes() {
+                if is_usvg_attr_ns(attr.namespace()) {
+                    note(attr.name(), attr.value());
+                }
+            }
+            for rule in self.relevant_rules {
+                if selector_matches(node, &rule.selector) != MatchResult::NotMatched {
+                    for decl in &rule.declarations {
+                        note(decl.name, decl.value);
+                    }
+                }
+            }
+            if let Some(style) = node.attribute("style") {
+                for decl in simplecss::DeclarationTokenizer::from(style) {
+                    note(decl.name, decl.value);
+                }
+            }
+            inherits
+        }
+
+        /// The `clip-path`, `mask` and `filter` values `node`'s parent gives it where it is
+        /// written, for those `node` sets to `inherit` (usvg resolves `inherit` on these from
+        /// the parent element, `svgtree/parse.rs` `resolve_inherit`); none when it sets none.
+        /// Only those properties are resolved, up the ancestors for as long as each sets them to
+        /// `inherit` in turn.
+        #[inline(never)]
+        fn parent_effects(
+            &mut self,
+            node: roxmltree::Node<'a, 'input>,
+        ) -> Result<ParentEffects, SvgError> {
+            let wanted = self.effect_inherits(node);
+            if wanted == [false; 3] {
+                return Ok(ParentEffects::default());
+            }
+            if let Some(&known) = self.parent_effects_memo.get(&node.id()) {
+                return Ok(known);
+            }
+            // The parent, and each ancestor above it that the one below inherits from.
+            let mut chain: Vec<(roxmltree::Node<'a, 'input>, [bool; 3])> = Vec::new();
+            let mut scope = wanted;
+            let mut next = node.parent_element();
+            while let Some(ancestor) = next {
+                self.step();
+                chain.push((ancestor, scope));
+                let own = self.effect_inherits(ancestor);
+                scope = [scope[0] && own[0], scope[1] && own[1], scope[2] && own[2]];
+                if scope == [false; 3] {
+                    break;
+                }
+                next = ancestor.parent_element();
+            }
+            let mut effects = ParentEffects::default();
+            let outer_scope = self.effect_scope;
+            let mut result = Ok(());
+            for &(ancestor, scope) in chain.iter().rev() {
+                self.effect_scope = Some(scope);
+                match self.resolve_element_props(ancestor, InheritedCosts::default(), effects) {
+                    Ok((_, resolved)) => effects = resolved,
+                    Err(e) => {
+                        result = Err(e);
+                        break;
+                    }
+                }
+            }
+            self.effect_scope = outer_scope;
+            result?;
+            self.parent_effects_memo.insert(node.id(), effects);
+            Ok(effects)
+        }
+
         /// The cost of `target`, converted by usvg where it is written: a resource, or the
         /// element an `<feImage>` draws. Its content is costed under placeholders for the
         /// values its ancestors give it. Each shape taking a pattern value (or a keyword) from
@@ -1980,12 +2080,8 @@ fn check_expanded_segments<'a, 'input>(
             } else {
                 lexical.as_outer()
             };
-            let metrics = self.visit(
-                target,
-                &inherited,
-                &ParentEffects::default(),
-                Reached::Reference,
-            )?;
+            let parent_effects = self.parent_effects(target)?;
+            let metrics = self.visit(target, &inherited, &parent_effects, Reached::Reference)?;
             let bounded = |slot: Option<PropSlot>, charge: u64| {
                 Some(PropSlot {
                     cost: if PropSlot::cost(slot) > 0 { charge } else { 0 },
@@ -2188,6 +2284,17 @@ fn check_expanded_segments<'a, 'input>(
             own_paint: &mut InheritedCosts,
             own_effects: &mut ParentEffects,
         ) -> Result<(), SvgError> {
+            if let Some(scope) = self.effect_scope {
+                let wanted = match name {
+                    "clip-path" => scope[0],
+                    "mask" => scope[1],
+                    "filter" => scope[2],
+                    _ => false,
+                };
+                if !wanted {
+                    return Ok(());
+                }
+            }
             match name {
                 "fill" => self.apply_slot(
                     &mut own_paint.fill,
@@ -2330,6 +2437,17 @@ fn check_expanded_segments<'a, 'input>(
             uncertain_paint: &mut [u64; 5],
             uncertain_effects: &mut [u64; 3],
         ) -> Result<(), SvgError> {
+            if let Some(scope) = self.effect_scope {
+                let wanted = match name {
+                    "clip-path" => scope[0],
+                    "mask" => scope[1],
+                    "filter" => scope[2],
+                    _ => false,
+                };
+                if !wanted {
+                    return Ok(());
+                }
+            }
             match name {
                 "fill" | "stroke" => {
                     let mut c = 0u64;
@@ -2584,8 +2702,9 @@ fn check_expanded_segments<'a, 'input>(
                 segments: total,
                 outer,
             };
-            if let Some((inherited, within)) = cache_key {
-                self.memo.insert((node.id(), inherited, within), metrics);
+            if let Some((inherited, effects, within)) = cache_key {
+                self.memo
+                    .insert((node.id(), inherited, effects, within), metrics);
             }
             Ok(metrics)
         }
@@ -2618,14 +2737,19 @@ fn check_expanded_segments<'a, 'input>(
             };
             // Costs under placeholder contexts depend only on the node and the context, so they
             // are cached by both: a target is costed once per distinct context however many
-            // `<use>` elements or references reach it.
-            let cacheable =
-                inherited.is_outer_placeholder() && parent_effects == ParentEffects::default();
+            // `<use>` elements or references reach it. A `<use>` target or an element reached by
+            // reference is also cached by the effects its parent gives it.
+            let cacheable = inherited.is_outer_placeholder()
+                && (reached != Reached::InPlace || parent_effects == ParentEffects::default());
             // A resource's cost does not depend on where it is reached from; any other element's
             // may leave out a reference to the resource it is costed within.
             let is_resource = resource_kind(tag).is_some();
             let within = if is_resource { None } else { self.innermost() };
-            if cacheable && let Some(cached) = self.memo.get(&(node.id(), inherited, within)) {
+            if cacheable
+                && let Some(cached) = self
+                    .memo
+                    .get(&(node.id(), inherited, parent_effects, within))
+            {
                 return Ok(Entry::Cached(*cached));
             }
 
@@ -2678,12 +2802,9 @@ fn check_expanded_segments<'a, 'input>(
                     && let Some(href_id) = refs.href.as_deref()
                     && let Some(&target) = self.id_map.get(href_id)
                 {
-                    let tm = self.visit(
-                        target,
-                        &costs.as_outer(),
-                        &ParentEffects::default(),
-                        Reached::UseTarget,
-                    )?;
+                    // usvg places the copy under the `<use>`: an `inherit` on its `clip-path`,
+                    // `mask` or `filter` takes the `<use>`'s.
+                    let tm = self.visit(target, &costs.as_outer(), &effects, Reached::UseTarget)?;
                     // Each value of this `<use>` reaches only the target shapes inheriting it;
                     // values this `<use>` itself takes from outside pass on further.
                     let (charged, passed) = tm.outer.apply(&costs);
@@ -2704,7 +2825,7 @@ fn check_expanded_segments<'a, 'input>(
                 (costs, effects)
             };
             Ok(Entry::Entered(Entered {
-                cache_key: cacheable.then_some((inherited, within)),
+                cache_key: cacheable.then_some((inherited, parent_effects, within)),
                 total,
                 outer,
                 child_costs,
@@ -2730,6 +2851,8 @@ fn check_expanded_segments<'a, 'input>(
         image_memo: HashMap::new(),
         lexical: HashMap::new(),
         symbolic: false,
+        effect_scope: None,
+        parent_effects_memo: HashMap::new(),
         open: HashSet::new(),
         enclosing: Vec::new(),
         steps: 0,
@@ -5993,6 +6116,70 @@ mod tests {
                 failures.push(format!(
                     "{kind} with a drawing child: {with}, without href {without}"
                 ));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    /// `mask`, `clip-path` and `filter` set to `inherit` on an element drawn by reference (an
+    /// `<feImage>` target) or as a `<use>` target take the value of its parent there, as usvg
+    /// resolves them: by attribute, inline style and style sheet.
+    #[test]
+    fn effects_inherited_into_referenced_targets_never_undercount_usvg() {
+        let big = " L1 1".repeat(50);
+        let defs = format!(
+            "<mask id='bigm'><path d='M0 0{big}' fill='white'/></mask>\
+             <clipPath id='bigc'><path d='M0 0{big}'/></clipPath>\
+             <path id='bp' d='M0 0{big}'/>\
+             <filter id='bigf'><feImage href='#bp'/></filter>"
+        );
+        let mut failures = Vec::new();
+        for (prop, value) in [
+            ("mask", "url(#bigm)"),
+            ("clip-path", "url(#bigc)"),
+            ("filter", "url(#bigf)"),
+        ] {
+            for (by, target_decl, style) in [
+                ("attribute", format!("{prop}='inherit'"), String::new()),
+                (
+                    "inline style",
+                    format!("style='{prop}: inherit'"),
+                    String::new(),
+                ),
+                (
+                    "style sheet",
+                    "class='inh'".to_string(),
+                    format!("<style>.inh {{ {prop}: inherit }}</style>"),
+                ),
+            ] {
+                let fe_image = format!(
+                    "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='100'>{style}\
+                       <defs>{defs}<filter id='f'><feImage href='#src'/></filter>\
+                       <g {prop}='{value}'><rect id='src' width='10' height='10' fill='red' \
+                         {target_decl}/></g></defs>{}</svg>",
+                    "<rect width='20' height='20' filter='url(#f)'/>".repeat(20)
+                );
+                let use_target = format!(
+                    "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='100'>{style}\
+                       <defs>{defs}<rect id='src' width='10' height='10' fill='red' \
+                         {target_decl}/></defs>{}</svg>",
+                    format!("<use href='#src' {prop}='{value}'/>").repeat(20)
+                );
+                for (via, svg) in [("feImage", fe_image), ("use", use_target)] {
+                    match check_svg(&svg) {
+                        Ok(report) => {
+                            let actual = usvg_segments_with_effects(&svg);
+                            if report.expanded_segments < actual {
+                                failures.push(format!(
+                                    "{prop} by {by} through {via}: estimate {} < usvg actual \
+                                     {actual}",
+                                    report.expanded_segments
+                                ));
+                            }
+                        }
+                        Err(e) => failures.push(format!("{prop} by {by} through {via}: {e}")),
+                    }
+                }
             }
         }
         assert!(failures.is_empty(), "{}", failures.join("\n"));
