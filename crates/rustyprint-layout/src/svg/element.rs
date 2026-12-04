@@ -11,6 +11,7 @@ use std::sync::Arc;
 use rustyprint_css::cascade::Styles;
 use rustyprint_css::properties::types::{Display, FontStyle, Overflow, Paint};
 use rustyprint_css::properties::{ComputedValues, LonghandId};
+use rustyprint_css::values::{AbsoluteColor, Color, ColorContext};
 use rustyprint_dom::{Document, Element, NodeData, NodeId, local_name, ns};
 
 use crate::images::Images;
@@ -236,16 +237,32 @@ impl Writer<'_> {
                 }
                 let authored = if id == LonghandId::OverflowX {
                     specified(LonghandId::OverflowX) || specified(LonghandId::OverflowY)
+                } else if id == LonghandId::Fill {
+                    specified(LonghandId::Fill)
+                        || (paint_is_deferred(&style.fill)
+                            && parent
+                                .is_some_and(|p| paint(p, &p.fill) != paint(style, &style.fill)))
+                } else if id == LonghandId::Stroke {
+                    specified(LonghandId::Stroke)
+                        || (paint_is_deferred(&style.stroke)
+                            && parent.is_some_and(|p| {
+                                paint(p, &p.stroke) != paint(style, &style.stroke)
+                            }))
                 } else if id == LonghandId::FillOpacity {
                     specified(LonghandId::FillOpacity)
+                        || (parent.is_none() && alpha(style, &style.fill) < 1.0)
                         || (specified(LonghandId::Fill)
                             && (alpha(style, &style.fill) < 1.0
                                 || parent.is_some_and(|p| alpha(p, &p.fill) < 1.0)))
+                        || parent.is_some_and(|p| alpha(p, &p.fill) != alpha(style, &style.fill))
                 } else if id == LonghandId::StrokeOpacity {
                     specified(LonghandId::StrokeOpacity)
+                        || (parent.is_none() && alpha(style, &style.stroke) < 1.0)
                         || (specified(LonghandId::Stroke)
                             && (alpha(style, &style.stroke) < 1.0
                                 || parent.is_some_and(|p| alpha(p, &p.stroke) < 1.0)))
+                        || parent
+                            .is_some_and(|p| alpha(p, &p.stroke) != alpha(style, &style.stroke))
                 } else {
                     specified(id)
                 };
@@ -439,15 +456,35 @@ fn hex([r, g, b, _]: [u8; 4]) -> String {
     format!("#{r:02x}{g:02x}{b:02x}")
 }
 
-/// A paint as SVG reads it, with `style`'s `color` for `currentcolor`.
+/// Resolves `color` against `style`'s `color` and `color-scheme`.
+fn resolve_color(style: &ComputedValues, color: &Color) -> AbsoluteColor {
+    color.resolve_in(&ColorContext {
+        current: style.color,
+        dark: style.color_scheme.dark(),
+    })
+}
+
+/// Whether `paint` carries a deferred color (such as `color-mix()` referencing `currentColor`
+/// or `light-dark()`) that must be resolved per element because `usvg` cannot read it directly.
+fn paint_is_deferred(paint: &Paint) -> bool {
+    matches!(
+        paint,
+        Paint::Color(Color::Deferred(_)) | Paint::Url(_, Some(Color::Deferred(_)))
+    )
+}
+
+/// A paint as SVG reads it, preserving `currentColor` as a keyword so descendants resolve it
+/// against their own `color` (CSS Color 4 § 6.4), and resolving other colors against `style`.
 fn paint(style: &ComputedValues, paint: &Paint) -> String {
     match paint {
         Paint::None => "none".to_owned(),
-        Paint::Color(color) => hex(color.resolve(&style.color).to_rgba8()),
+        Paint::Color(Color::CurrentColor) => "currentColor".to_owned(),
+        Paint::Color(color) => hex(resolve_color(style, color).to_rgba8()),
         Paint::ContextFill => "context-fill".to_owned(),
         Paint::ContextStroke => "context-stroke".to_owned(),
         Paint::Url(url, fallback) => match fallback {
-            Some(color) => format!("url({url}) {}", hex(color.resolve(&style.color).to_rgba8())),
+            Some(Color::CurrentColor) => format!("url({url}) currentColor"),
+            Some(color) => format!("url({url}) {}", hex(resolve_color(style, color).to_rgba8())),
             None => format!("url({url})"),
         },
     }
@@ -456,7 +493,7 @@ fn paint(style: &ComputedValues, paint: &Paint) -> String {
 /// A paint's own transparency, which SVG states apart from the color.
 fn alpha(style: &ComputedValues, paint: &Paint) -> f32 {
     match paint {
-        Paint::Color(color) => color.resolve(&style.color).alpha,
+        Paint::Color(color) => resolve_color(style, color).alpha,
         Paint::None | Paint::ContextFill | Paint::ContextStroke | Paint::Url(..) => 1.0,
     }
 }
