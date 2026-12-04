@@ -380,8 +380,9 @@ impl<'s, 'a, 'input> Scan<'s, 'a, 'input> {
                 self.warn(SvgWarning::FontFaceIgnored);
             }
             // The SVG library's CSS reader skips every at-rule (`simplecss`,
-            // `consume_at_rule`), and the style rules inside it.
-            if !found.at_rules.is_empty() && skips_rule_for_print(text) {
+            // `consume_at_rule`), and the style rules inside it, and does not apply a rule
+            // nested in a style rule.
+            if skips_rule_for_print(text) {
                 self.warn(SvgWarning::StyleRuleIgnored);
             }
             // It also skips a rule's selector it cannot read, and every selector after it in

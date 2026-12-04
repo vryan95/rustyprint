@@ -596,10 +596,10 @@ fn split_selectors(text: &str) -> Vec<String> {
 }
 
 /// Whether the SVG style sheet `css` holds a style rule that the SVG library does not apply,
-/// as its CSS reader skips every at-rule, and that applies to a static print rendering or
-/// may: a rule inside `@media` whose query matches print at some page size, inside
-/// `@supports` whose condition holds or that the engine cannot evaluate, or inside `@layer`,
-/// `@scope` or `@container`. A rule whose every selector needs a state no static rendering
+/// as its CSS reader skips every at-rule and every rule nested in a style rule, and that
+/// applies to a static print rendering or may: a rule inside `@media` whose query matches
+/// print or cannot be told to, inside `@supports` whose condition holds or that the engine
+/// cannot evaluate, inside `@layer`, `@scope` or `@container`, or nested in a style rule. A rule whose every selector needs a state no static rendering
 /// has (`:hover`, `:visited` and the like), and one that sets only properties with no effect
 /// on a static drawing, is not one. The sheet is read as the engine reads page CSS; what it
 /// drops is dropped by browsers too.
@@ -612,8 +612,9 @@ pub fn skips_rule_for_print(css: &str) -> bool {
 }
 
 /// Whether `rule`, a rule the SVG library skips as an at-rule, holds a style rule that
-/// applies in print. A style rule outside at-rules is not one: the library reads it, or
-/// skips it for its selector, which this does not judge.
+/// applies in print. A style rule outside at-rules is judged only by the rules nested in it,
+/// which the library does not apply: the library reads its own declarations, or skips them
+/// for its selector, which this does not judge.
 fn at_rule_applies(
     rule: &crate::stylesheet::CssRule,
     namespaces: &crate::selector::Namespaces,
@@ -636,8 +637,10 @@ fn at_rule_applies(
         CssRule::LayerBlock { rules, .. }
         | CssRule::Scope { rules, .. }
         | CssRule::Container { rules, .. } => any(rules),
-        CssRule::Style(_)
-        | CssRule::CustomMedia { .. }
+        CssRule::Style(style) => {
+            style.selectors.0.iter().any(|s| !needs_dynamic_state(s)) && any(&style.rules)
+        }
+        CssRule::CustomMedia { .. }
         | CssRule::LayerStatement(_)
         | CssRule::Import(_)
         | CssRule::Page(_)
