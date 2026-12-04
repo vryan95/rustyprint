@@ -3226,3 +3226,51 @@ fn inline_svg_invalid_or_huge_size_attr_overridden_by_css_draws_without_warning(
         "unoverridden negative width must stay blank"
     );
 }
+
+#[test]
+fn inline_svg_tiny_viewbox_placement_overflow_warns_once_and_zero_viewport_stays_silent() {
+    let tiny = page(
+        r#"<svg width="80" height="80" viewBox="0 0 0.00000000000001 0.00000000000001">
+             <rect width="100%" height="100%" fill="red"/>
+           </svg>
+           <div style="background:blue;width:20px;height:10px"></div>"#,
+    );
+    let out = render(&tiny, &RenderOptions::default()).expect("render succeeds");
+    let coord_warnings: Vec<&String> = out
+        .warnings
+        .iter()
+        .filter(|w| w.contains("coordinate") && w.contains("`<svg>` element"))
+        .collect();
+    assert_eq!(
+        coord_warnings.len(),
+        1,
+        "tiny inline viewBox must emit one coordinate warning naming the element: {:?}",
+        out.warnings
+    );
+    let geom = page_geometry(&out.pdf, 1);
+    assert!(
+        geom.union_fill(RED).is_none(),
+        "overflowed tiny viewBox must drop the shape"
+    );
+    let blue = geom
+        .union_fill(BLUE)
+        .expect("blue marker after tiny viewBox must still paint");
+    assert_bbox_near(
+        blue,
+        BBox::from_xywh(0.0, 80.0, 20.0, 10.0),
+        "marker after tiny inline viewBox",
+    );
+
+    // Zero viewport with the same tiny viewBox must emit no warning.
+    let zero_viewport = page(
+        r#"<svg width="0" height="80" viewBox="0 0 0.00000000000001 0.00000000000001">
+             <rect width="100%" height="100%" fill="red"/>
+           </svg>"#,
+    );
+    let out = render(&zero_viewport, &RenderOptions::default()).expect("render succeeds");
+    assert!(
+        out.warnings.is_empty(),
+        "zero viewport must still emit no warning: {:?}",
+        out.warnings
+    );
+}
