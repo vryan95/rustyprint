@@ -57,7 +57,11 @@ pub(super) fn load_svg_font_faces(sheets: &[String], max_decoded_bytes: usize) -
 
     for sheet in sheets {
         rustyprint_dom::budget::check_deadline();
-        for rule in rustyprint_css::svg_urls::font_face_rules(sheet) {
+        let extracted = rustyprint_css::svg_urls::font_face_rules(sheet);
+        if extracted.skipped_conditional {
+            ignored = true;
+        }
+        for rule in extracted.active {
             rustyprint_dom::budget::check_deadline();
             let mut descriptors = FaceDescriptors::default();
             for declaration in &rule.declarations {

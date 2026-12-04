@@ -610,23 +610,43 @@ fn split_selectors(text: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// `@font-face` rules extracted from an SVG stylesheet for print output.
+#[derive(Debug, Default)]
+pub struct FontFaceRules {
+    /// Rules known to apply to print output.
+    pub active: Vec<crate::stylesheet::DescriptorRule>,
+    /// True if at least one `@font-face` rule appeared inside a `@media` or `@supports`
+    /// condition that cannot be evaluated without layout context (so it was not loaded and
+    /// must not be dropped silently).
+    pub skipped_conditional: bool,
+}
+
 /// Extracts all `@font-face` rules from an SVG stylesheet `css` that apply to print output:
 /// top-level rules, plus rules inside print-matching `@media`, true `@supports`, `@layer`,
-/// `@scope`, and `@container` blocks.
-pub fn font_face_rules(css: &str) -> Vec<crate::stylesheet::DescriptorRule> {
+/// `@scope`, and `@container` blocks. Flags any `@font-face` inside an unevaluable `@media`
+/// or `@supports` block in [`FontFaceRules::skipped_conditional`].
+pub fn font_face_rules(css: &str) -> FontFaceRules {
     let sheet = crate::stylesheet::Stylesheet::parse(css);
-    let mut out = Vec::new();
+    let mut out = FontFaceRules::default();
     let mut steps = 0usize;
-    collect_font_faces(&sheet.rules, &sheet.namespaces, 0, &mut steps, &mut out);
+    collect_font_faces(
+        &sheet.rules,
+        &sheet.namespaces,
+        false,
+        0,
+        &mut steps,
+        &mut out,
+    );
     out
 }
 
 fn collect_font_faces(
     rules: &[crate::stylesheet::CssRule],
     namespaces: &crate::selector::Namespaces,
+    uncertain: bool,
     depth: usize,
     steps: &mut usize,
-    out: &mut Vec<crate::stylesheet::DescriptorRule>,
+    out: &mut FontFaceRules,
 ) {
     use crate::stylesheet::CssRule;
     if depth > MAX_BLOCK_DEPTH {
@@ -638,12 +658,22 @@ fn collect_font_faces(
             rustyprint_dom::budget::check_deadline();
         }
         match rule {
-            CssRule::FontFace(face) => out.push(face.clone()),
-            CssRule::Media { queries, rules } => {
-                if print_media(queries) == PrintMedia::Matches {
-                    collect_font_faces(rules, namespaces, depth + 1, steps, out);
+            CssRule::FontFace(face) => {
+                if uncertain {
+                    out.skipped_conditional = true;
+                } else {
+                    out.active.push(face.clone());
                 }
             }
+            CssRule::Media { queries, rules } => match print_media(queries) {
+                PrintMedia::Matches => {
+                    collect_font_faces(rules, namespaces, uncertain, depth + 1, steps, out);
+                }
+                PrintMedia::CannotTell => {
+                    collect_font_faces(rules, namespaces, true, depth + 1, steps, out);
+                }
+                PrintMedia::Excluded => {}
+            },
             CssRule::Supports { condition, rules } => {
                 let declaration = |name: &str, value: &str| {
                     crate::properties::parse_declaration_with(
@@ -654,13 +684,15 @@ fn collect_font_faces(
                     .is_ok()
                 };
                 if condition.evaluate(namespaces, &declaration) {
-                    collect_font_faces(rules, namespaces, depth + 1, steps, out);
+                    collect_font_faces(rules, namespaces, uncertain, depth + 1, steps, out);
+                } else if cannot_evaluate(condition, 0) {
+                    collect_font_faces(rules, namespaces, true, depth + 1, steps, out);
                 }
             }
             CssRule::LayerBlock { rules, .. }
             | CssRule::Scope { rules, .. }
             | CssRule::Container { rules, .. } => {
-                collect_font_faces(rules, namespaces, depth + 1, steps, out);
+                collect_font_faces(rules, namespaces, uncertain, depth + 1, steps, out);
             }
             CssRule::Style(_)
             | CssRule::CustomMedia { .. }
@@ -2078,7 +2110,9 @@ mod tests {
             @supports (not-a-prop: bogus) { @font-face { font-family: Unsupported; src: url('x.ttf'); } }\
             @layer base { @font-face { font-family: Layered; src: url('data:font/ttf;base64,AA=='); } }";
         let rules = font_face_rules(css);
+        assert!(!rules.skipped_conditional);
         let families: Vec<&str> = rules
+            .active
             .iter()
             .filter_map(|r| {
                 r.declarations
@@ -2088,5 +2122,11 @@ mod tests {
             })
             .collect();
         assert_eq!(families, ["Top", "PrintOnly", "Supported", "Layered"]);
+
+        let cond = font_face_rules(
+            "@media (min-width: 1px) { @font-face { font-family: Cond; src: url('data:font/ttf;base64,AA=='); } }",
+        );
+        assert!(cond.active.is_empty());
+        assert!(cond.skipped_conditional);
     }
 }
