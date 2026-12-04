@@ -16,6 +16,7 @@ use skrifa::raw::{FileRef, TableProvider};
 use usvg::fontdb;
 
 use crate::Font;
+use crate::font::Axis;
 
 /// The size of text that sets none, in CSS pixels: `medium`, as in a browser.
 pub(super) const MEDIUM_FONT_SIZE: f32 = 16.0;
@@ -38,8 +39,9 @@ const MAX_FONT_TABLES: u16 = 256;
 const MAX_CACHED_SUBSET_TRIALS: usize = 256;
 
 /// Callback that checks whether face `index` of decoded SFNT/TTC bytes (`data`) with
-/// `num_glyphs` glyphs can be subsetted by the PDF writer.
-pub type SvgFontValidator = fn(&[u8], u32, u16) -> bool;
+/// `num_glyphs` glyphs can be subsetted by the PDF writer at `variations` (empty for the
+/// plain subsetting path, non-empty for the variation subsetting path).
+pub type SvgFontValidator = fn(&[u8], u32, u16, &[([u8; 4], f32)]) -> bool;
 
 /// Decoded-font byte ceiling for one SVG, scaled from `max_svg_bytes` and hard-capped at
 /// [`MAX_SVG_FONT_DECODED_BYTES`].
@@ -173,12 +175,12 @@ fn load_data_font(url: &str, max_decoded_bytes: usize, fonts: &Fonts) -> Option<
     // Confirm `fontdb` (`ttf-parser`) also accepts face 0 so `usvg` outlines and pixel
     // fallbacks never drop text that `Font::new` accepted.
     let mut check_db = fontdb::Database::new();
-    let ids = check_db.load_font_source(fontdb::Source::Binary(Arc::new(FontBytes(font))));
+    let ids = check_db.load_font_source(fontdb::Source::Binary(Arc::new(FontBytes(font.clone()))));
     if ids.is_empty() {
         return None;
     }
     let shared: Arc<[u8]> = Arc::from(sfnt);
-    if !fonts.can_subset(&shared, 0, num_glyphs) {
+    if !fonts.can_subset(&shared, 0, num_glyphs, font.axes()) {
         return None;
     }
     Some(shared)
@@ -322,6 +324,52 @@ fn check_sfnt_bounds(sfnt: &[u8]) -> Option<u16> {
     Some(font_ref.maxp().ok()?.num_glyphs())
 }
 
+/// Builds non-default variation instances for a variable font so the subsetter's variation
+/// path (`subset_with_variations`) decodes every glyph outline before the font is accepted.
+///
+/// One instance moves every axis with a range above its default to `max` (or `min` when
+/// `default == max`); if any axis spans both sides of its default (`min < default < max`),
+/// a second instance moves those axes to `min`. Static fonts return an empty list.
+fn variation_trial_instances(axes: &[Axis]) -> Vec<Vec<([u8; 4], f32)>> {
+    if axes.is_empty() {
+        return Vec::new();
+    }
+    let high: Vec<([u8; 4], f32)> = axes
+        .iter()
+        .map(|axis| {
+            let value = if axis.max > axis.default {
+                axis.max
+            } else if axis.min < axis.default {
+                axis.min
+            } else {
+                axis.default
+            };
+            (axis.tag, value)
+        })
+        .collect();
+    let mut trials = vec![high];
+    if axes
+        .iter()
+        .any(|axis| axis.min < axis.default && axis.max > axis.default)
+    {
+        let low: Vec<([u8; 4], f32)> = axes
+            .iter()
+            .map(|axis| {
+                let value = if axis.min < axis.default {
+                    axis.min
+                } else if axis.max > axis.default {
+                    axis.max
+                } else {
+                    axis.default
+                };
+                (axis.tag, value)
+            })
+            .collect();
+        trials.push(low);
+    }
+    trials
+}
+
 /// The fonts given to the SVGs of one document. Each font is given once, without copying
 /// its file, and one that cannot be read is not tried again.
 #[derive(Clone, Default)]
@@ -390,7 +438,15 @@ impl Fonts {
     }
 
     /// Runs the configured PDF-subsetter validator at most once per distinct font per document.
-    pub(super) fn can_subset(&self, sfnt: &Arc<[u8]>, index: u32, num_glyphs: u16) -> bool {
+    /// For variable fonts (`!axes.is_empty()`), trials both the plain subsetting path and
+    /// non-default variation instances, accepting only if every trial succeeds.
+    pub(super) fn can_subset(
+        &self,
+        sfnt: &Arc<[u8]>,
+        index: u32,
+        num_glyphs: u16,
+        axes: &[Axis],
+    ) -> bool {
         let Some(validator) = self.subset_check.validator else {
             return true;
         };
@@ -399,7 +455,16 @@ impl Fonts {
         {
             return ok;
         }
-        let ok = validator(sfnt, index, num_glyphs);
+        let mut ok = validator(sfnt, index, num_glyphs, &[]);
+        if ok {
+            for variations in variation_trial_instances(axes) {
+                rustyprint_dom::budget::check_deadline();
+                if !validator(sfnt, index, num_glyphs, &variations) {
+                    ok = false;
+                    break;
+                }
+            }
+        }
         if let Ok(mut cache) = self.subset_check.results.lock()
             && cache.len() < MAX_CACHED_SUBSET_TRIALS
         {
@@ -570,7 +635,12 @@ mod tests {
     fn subset_validator_runs_once_per_distinct_font_across_forks() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         static CALLS: AtomicUsize = AtomicUsize::new(0);
-        fn counting_validator(_data: &[u8], _index: u32, _num_glyphs: u16) -> bool {
+        fn counting_validator(
+            _data: &[u8],
+            _index: u32,
+            _num_glyphs: u16,
+            _variations: &[([u8; 4], f32)],
+        ) -> bool {
             CALLS.fetch_add(1, Ordering::SeqCst);
             true
         }
@@ -581,14 +651,21 @@ mod tests {
         let a: Arc<[u8]> = Arc::from(&b"font-bytes-a"[..]);
         let a_copy: Arc<[u8]> = Arc::from(&b"font-bytes-a"[..]);
         let b: Arc<[u8]> = Arc::from(&b"font-bytes-b"[..]);
+        let wght = [Axis {
+            tag: *b"wght",
+            min: 100.0,
+            default: 100.0,
+            max: 900.0,
+        }];
 
-        assert!(fonts.can_subset(&a, 0, 5));
-        assert!(forked.can_subset(&a_copy, 0, 5));
+        assert!(fonts.can_subset(&a, 0, 5, &[]));
+        assert!(forked.can_subset(&a_copy, 0, 5, &[]));
         assert_eq!(CALLS.load(Ordering::SeqCst), 1);
 
-        assert!(forked.can_subset(&b, 0, 5));
-        assert!(fonts.can_subset(&b, 0, 5));
-        assert_eq!(CALLS.load(Ordering::SeqCst), 2);
+        // Variable font runs plain + non-default variation trial once, then serves from cache.
+        assert!(forked.can_subset(&b, 0, 5, &wght));
+        assert!(fonts.can_subset(&b, 0, 5, &wght));
+        assert_eq!(CALLS.load(Ordering::SeqCst), 3);
     }
 
     #[test]
