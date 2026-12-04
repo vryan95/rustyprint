@@ -805,3 +805,42 @@ fn embedded_images_whose_data_uri_cannot_be_decoded_are_named() {
         fe_image(&bad).replace("<rect", "<rect display='none'")
     )));
 }
+
+#[test]
+fn one_svg_at_two_urls_is_named_by_the_url_that_is_painted() {
+    let lossy = svg("<blob/>");
+    let mut options = RenderOptions::default();
+    for name in ["first.svg", "second.svg"] {
+        options
+            .assets
+            .files
+            .insert(name.into(), lossy.as_bytes().to_vec());
+    }
+    const UNKNOWN: &str = "an SVG element this engine does not draw";
+    // The first is hidden: the warning names the second, which is painted.
+    let out = render(
+        &format!("<img style='visibility:hidden' src='first.svg'><img src='second.svg'>{MARK}"),
+        &options,
+    )
+    .expect("renders");
+    let found: Vec<&String> = out
+        .warnings
+        .iter()
+        .filter(|w| w.contains(UNKNOWN))
+        .collect();
+    assert_eq!(found.len(), 1, "{:?}", out.warnings);
+    assert!(found[0].contains("`second.svg`"), "{:?}", found[0]);
+    // Both painted: the first painted is named, once.
+    let out = render(
+        &format!("<img src='first.svg'><img src='second.svg'>{MARK}"),
+        &options,
+    )
+    .expect("renders");
+    let found: Vec<&String> = out
+        .warnings
+        .iter()
+        .filter(|w| w.contains(UNKNOWN))
+        .collect();
+    assert_eq!(found.len(), 1, "{:?}", out.warnings);
+    assert!(found[0].contains("`first.svg`"), "{:?}", found[0]);
+}
