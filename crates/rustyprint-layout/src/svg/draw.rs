@@ -125,8 +125,8 @@ pub(crate) fn items(tree: &usvg::Tree, context: &Context) -> Result<Drawing, Ref
     })
 }
 
-/// Counts glyph outline paths across all `<text>` nodes in `group`, for enforcing
-/// `max_svg_glyphs` on trees drawn to pixels.
+/// Counts glyphs across all `<text>` nodes in `group`, for enforcing `max_svg_glyphs` on
+/// trees drawn to pixels.
 pub(crate) fn count_tree_glyphs(group: &usvg::Group) -> u64 {
     let mut count = 0u64;
     for child in group.children() {
@@ -141,24 +141,44 @@ pub(crate) fn count_tree_glyphs(group: &usvg::Group) -> u64 {
                 }
             }
             usvg::Node::Text(text) => {
-                count = count.saturating_add(count_flattened_glyphs(text.flattened()));
+                count = count.saturating_add(count_text_glyphs(text));
             }
         }
     }
     count
 }
 
-fn count_flattened_glyphs(group: &usvg::Group) -> u64 {
+/// Counts visible glyphs in a `usvg::Text` node whose runs are outlined or rasterised.
+///
+/// `usvg` merges all glyphs of a span into a single flattened `Path`, so we count the visible
+/// characters across `text.chunks()` / `chunk.spans()` (with flattened path count as a floor).
+fn count_text_glyphs(text: &usvg::Text) -> u64 {
+    let mut chars = 0u64;
+    for chunk in text.chunks() {
+        for span in chunk.spans() {
+            if !span.is_visible() {
+                continue;
+            }
+            if let Some(part) = chunk.text().get(span.start()..span.end()) {
+                chars =
+                    chars.saturating_add(u64::try_from(part.chars().count()).unwrap_or(u64::MAX));
+            }
+        }
+    }
+    chars.max(count_flattened_paths(text.flattened()))
+}
+
+fn count_flattened_paths(group: &usvg::Group) -> u64 {
     let mut count = 0u64;
     for child in group.children() {
         match child {
             usvg::Node::Group(inner) => {
-                count = count.saturating_add(count_flattened_glyphs(inner));
+                count = count.saturating_add(count_flattened_paths(inner));
             }
-            usvg::Node::Path(_) => {
+            usvg::Node::Path(path) if path.is_visible() => {
                 count = count.saturating_add(1);
             }
-            usvg::Node::Image(_) | usvg::Node::Text(_) => {}
+            usvg::Node::Path(_) | usvg::Node::Image(_) | usvg::Node::Text(_) => {}
         }
     }
     count
@@ -450,7 +470,7 @@ impl Painter<'_> {
                 Ok(())
             }
             None => {
-                let glyphs = count_flattened_glyphs(text.flattened());
+                let glyphs = count_text_glyphs(text);
                 self.take_glyphs(glyphs)?;
                 self.group(text.flattened())
             }
