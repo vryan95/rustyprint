@@ -104,12 +104,13 @@ fn scan_pass1<'a, 'input>(
             continue;
         }
         // A style sheet whose `media` print output excludes is not applied, as in page CSS.
-        // Its text is left out and the element kept, so that selectors match as before.
-        if is_style_sheet(node)
+        // Its text is left out and the element kept, so that selectors match as before; the
+        // text gives no warning and is not recoloured.
+        let sheet_left_out = is_style_sheet(node)
             && node
                 .attribute("media")
-                .is_some_and(|media| print_media_of(media) == PrintMedia::Excluded)
-        {
+                .is_some_and(|media| print_media_of(media) == PrintMedia::Excluded);
+        if sheet_left_out {
             stripped_nodes.extend(node.children().filter(|c| c.is_text()).map(|c| c.id()));
         }
 
@@ -259,7 +260,7 @@ fn scan_pass1<'a, 'input>(
             has_resources = true;
         }
 
-        if tag == "style" {
+        if tag == "style" && !sheet_left_out {
             let css: String = node
                 .children()
                 .filter(roxmltree::Node::is_text)
