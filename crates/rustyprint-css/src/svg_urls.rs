@@ -448,6 +448,135 @@ fn read_features(
     }
 }
 
+/// A style rule at the top level of an SVG style sheet, whose selectors the engine reads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TopLevelRule {
+    /// Each selector of its list, as written, in order, and whether it matches only in a
+    /// state no static rendering has (`:hover`, `::selection` and the like).
+    pub selectors: Vec<(String, bool)>,
+    /// Whether it sets a property that can change a static drawing.
+    pub has_effect: bool,
+}
+
+/// The style rules at the top level of the SVG style sheet `css`, outside at-rules, whose
+/// selector list the engine reads, as written, for comparing with what the SVG library's CSS
+/// reader reads. A rule whose list the engine cannot read is not one: browsers drop it whole.
+/// Each selector's text starts at its first token, after any comment before the rule, as the
+/// SVG library starts reading it.
+pub fn top_level_rules(css: &str) -> Vec<TopLevelRule> {
+    use crate::selector::{Namespaces, SelectorList};
+    let mut parser = Parser::new(css);
+    let mut out = Vec::new();
+    let mut steps = 0usize;
+    loop {
+        // Past white space, comments and `<!--`/`-->`, to where the rule's prelude starts.
+        loop {
+            let state = parser.state();
+            match parser.next_including_whitespace_and_comments() {
+                Ok(Token::WhiteSpace(_) | Token::Comment(_) | Token::CDO | Token::CDC) => {}
+                Ok(_) | Err(_) => {
+                    parser.reset(&state);
+                    break;
+                }
+            }
+        }
+        let start = parser.position();
+        let mut at_rule = false;
+        let mut block = None;
+        loop {
+            let Ok(token) = parser.next() else {
+                break;
+            };
+            steps = steps.saturating_add(1);
+            if steps.is_multiple_of(4096) {
+                rustyprint_dom::budget::check_deadline();
+            }
+            match token {
+                Token::AtKeyword(_) => at_rule = true,
+                Token::Semicolon if at_rule => break,
+                Token::CurlyBracketBlock => {
+                    // Up to the `{` just read.
+                    let read = parser.slice_from(start);
+                    let prelude = read.strip_suffix('{').unwrap_or(read).trim().to_owned();
+                    let body = parser
+                        .parse_nested_block(|nested| {
+                            let from = nested.position();
+                            while nested.next().is_ok() {}
+                            Ok::<_, cssparser::ParseError<()>>(nested.slice_from(from).to_owned())
+                        })
+                        .unwrap_or_default();
+                    block = Some((prelude, body));
+                    break;
+                }
+                Token::Ident(_)
+                | Token::Hash(_)
+                | Token::IDHash(_)
+                | Token::QuotedString(_)
+                | Token::UnquotedUrl(_)
+                | Token::Delim(_)
+                | Token::Number { .. }
+                | Token::Percentage { .. }
+                | Token::Dimension { .. }
+                | Token::WhiteSpace(_)
+                | Token::Comment(_)
+                | Token::Colon
+                | Token::Semicolon
+                | Token::Comma
+                | Token::IncludeMatch
+                | Token::DashMatch
+                | Token::PrefixMatch
+                | Token::SuffixMatch
+                | Token::SubstringMatch
+                | Token::CDO
+                | Token::CDC
+                | Token::Function(_)
+                | Token::ParenthesisBlock
+                | Token::SquareBracketBlock
+                | Token::BadUrl(_)
+                | Token::BadString(_)
+                | Token::CloseParenthesis
+                | Token::CloseSquareBracket
+                | Token::CloseCurlyBracket => {}
+            }
+        }
+        let Some((prelude, body)) = block else {
+            if parser.is_exhausted() {
+                break;
+            }
+            continue;
+        };
+        if at_rule || SelectorList::parse(&prelude, &Namespaces::default()).is_err() {
+            continue;
+        }
+        let selectors = split_selectors(&prelude)
+            .into_iter()
+            .map(|text| {
+                let dynamic = SelectorList::parse(&text, &Namespaces::default())
+                    .is_ok_and(|list| list.0.iter().all(needs_dynamic_state));
+                (text, dynamic)
+            })
+            .collect();
+        let (declarations, _) = crate::stylesheet::Stylesheet::parse_style_attribute(&body);
+        out.push(TopLevelRule {
+            selectors,
+            has_effect: declarations.iter().any(|d| has_effect(&d.name)),
+        });
+    }
+    out
+}
+
+/// Each selector of the selector list `text`, as written, trimmed.
+fn split_selectors(text: &str) -> Vec<String> {
+    let mut parser = Parser::new(text);
+    parser
+        .parse_comma_separated(|input| {
+            let start = input.position();
+            while input.next_including_whitespace_and_comments().is_ok() {}
+            Ok::<_, cssparser::ParseError<()>>(input.slice_from(start).trim().to_owned())
+        })
+        .unwrap_or_default()
+}
+
 /// Whether the SVG style sheet `css` holds a style rule that the SVG library does not apply,
 /// as its CSS reader skips every at-rule, and that applies to a static print rendering or
 /// may: a rule inside `@media` whose query matches print at some page size, inside
@@ -705,6 +834,39 @@ mod tests {
         let found = features(style, CssText::Declarations).rebeccapurple;
         assert_eq!(found.len(), 1);
         assert_eq!(found.first(), Some(&(32..45)));
+    }
+
+    #[test]
+    fn top_level_rules_list_selectors_as_written() {
+        assert_eq!(
+            top_level_rules(".a, rect:not(.b) { fill: red }").len(),
+            1,
+            "plain"
+        );
+        assert_eq!(
+            top_level_rules("/* c */ .a { fill: red }").len(),
+            1,
+            "comment"
+        );
+        assert_eq!(top_level_rules("<!-- .a { fill: red }").len(), 1, "cdo");
+        let css = "<!-- /* c */ .a, rect:not(.b) /* d */ { fill: red }\
+                   @media print { .x { fill: red } } @import 'y.css';\
+                   .h:hover { cursor: pointer } :bogus(1) { fill: red } g ~ .c { stroke: red } -->";
+        let rules = top_level_rules(css);
+        let selectors: Vec<Vec<(&str, bool)>> = rules
+            .iter()
+            .map(|r| r.selectors.iter().map(|(t, d)| (t.as_str(), *d)).collect())
+            .collect();
+        assert_eq!(
+            selectors,
+            [
+                vec![(".a", false), ("rect:not(.b) /* d */", false)],
+                vec![(".h:hover", true)],
+                vec![("g ~ .c", false)],
+            ]
+        );
+        let effects: Vec<bool> = rules.iter().map(|r| r.has_effect).collect();
+        assert_eq!(effects, [true, false, true]);
     }
 
     #[test]
