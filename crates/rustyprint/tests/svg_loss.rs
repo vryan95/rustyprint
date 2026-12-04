@@ -1094,3 +1094,35 @@ fn print_media_queries_on_a_value_the_engine_cannot_read_are_named() {
         "<style media='{screen}'>.s {{ fill: #2E8B57 }}</style>{status}"
     )));
 }
+
+#[test]
+fn a_style_sheet_whose_media_excludes_print_gives_no_reference_warning() {
+    const RED: [u8; 3] = [0xAA, 0x22, 0x22];
+    let status = "<rect class='s' x='20' width='5' height='5' fill='#AA2222'/>";
+    for sheet in [
+        "@import 'theme.css'; .s { fill: #2E8B57 }",
+        "@font-face { font-family: label; src: url(label.woff2) } .s { fill: #2E8B57 }",
+        ".s { fill: #2E8B57; stroke: url(paint.svg#p) }",
+    ] {
+        let image = svg(&format!("<style media='screen'>{sheet}</style>{status}"));
+        for (how, _, out) in three_ways(&image) {
+            assert!(out.warnings.is_empty(), "{sheet} {how}: {:?}", out.warnings);
+            if how != "inline" {
+                assert!(near(&colors(&out.pdf), RED), "{sheet} {how}");
+            }
+        }
+        // Applied, the same sheet still names its reference.
+        let applied = svg(&format!("<style media='print'>{sheet}</style>{status}"));
+        for (how, _, out) in three_ways(&applied) {
+            if how != "inline" {
+                assert!(
+                    out.warnings.iter().any(|w| w.contains("theme.css")
+                        || w.contains("label.woff2")
+                        || w.contains("paint.svg")),
+                    "{sheet} {how}: {:?}",
+                    out.warnings
+                );
+            }
+        }
+    }
+}
