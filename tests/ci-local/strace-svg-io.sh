@@ -112,9 +112,11 @@ echo "positive control (sentinel file): PASS (openat of /tmp/svg-io-sentinel.png
 # Reset listener hits before running negative SVG cases.
 : > /tmp/listener.hits
 
-# Helper to verify a single negative SVG case under strict allowlist.
+# Helper to verify a single SVG case under strict allowlist.
+# Pass `expect_warning=warn` (default) for negative cases or `clean` for clean valid cases.
 check_trace() {
   local label="$1"
+  local expect_warning="${2:-warn}"
   local trace_log="/tmp/case.log"
   local err_log="/tmp/case.err"
 
@@ -122,9 +124,17 @@ check_trace() {
     echo "FAIL [$label]: output is not a PDF"
     exit 1
   fi
-  if [ ! -s "$err_log" ]; then
-    echo "FAIL [$label]: expected a warning on stderr, got none"
-    exit 1
+  if [ "$expect_warning" = "warn" ]; then
+    if [ ! -s "$err_log" ]; then
+      echo "FAIL [$label]: expected a warning on stderr, got none"
+      exit 1
+    fi
+  else
+    if [ -s "$err_log" ]; then
+      echo "FAIL [$label]: expected no warnings on stderr, got:"
+      cat "$err_log"
+      exit 1
+    fi
   fi
 
   local body
@@ -167,13 +177,14 @@ check_trace() {
 run_svg_file_case() {
   local label="$1"
   local svg_content="$2"
+  local expect_warning="${3:-warn}"
   printf "%s" "$svg_content" > /render/assets/case.svg
   printf "<!doctype html><img src=\"case.svg\"><p>ok</p>\n" > /render/in.html
   rm -f /render/out.pdf
   strace -f -yy -s 256 -e "$TRACE_SET" -o /tmp/case.log \
     rustyprint in.html -o out.pdf --assets /render/assets \
       --allow-host 127.0.0.1 --allow-host probe.invalid --allow-http 2>/tmp/case.err
-  check_trace "$label"
+  check_trace "$label" "$expect_warning"
   echo "  PASS: $label"
 }
 
@@ -252,6 +263,15 @@ run_svg_file_case "font-file-parent" \
 run_svg_file_case "font-file-url" \
   "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"40\" height=\"20\"><style>@font-face{font-family:F;src:url(\"file:///tmp/svg-io-sentinel.png\");}</style><text x=\"1\" y=\"14\" font-family=\"F\">A</text></svg>"
 
+run_svg_file_case "font-pct-abs" \
+  "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"40\" height=\"20\"><style>@font-face{font-family:F;src:url(\"%2Ftmp%2Fsvg-io-sentinel.png\");}</style><text x=\"1\" y=\"14\" font-family=\"F\">A</text></svg>"
+
+run_svg_file_case "font-pct-parent" \
+  "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"40\" height=\"20\"><style>@font-face{font-family:F;src:url(\"..%2F..%2F..%2Ftmp%2Fsvg-io-sentinel.png\");}</style><text x=\"1\" y=\"14\" font-family=\"F\">A</text></svg>"
+
+run_svg_file_case "font-pct-url" \
+  "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"40\" height=\"20\"><style>@font-face{font-family:F;src:url(\"file:///%74mp/svg-io-sentinel.png\");}</style><text x=\"1\" y=\"14\" font-family=\"F\">A</text></svg>"
+
 run_svg_file_case "font-local" \
   "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"40\" height=\"20\"><style>@font-face{font-family:F;src:local(\"DejaVu Sans\"), local(\"Noto Sans\");}</style><text x=\"1\" y=\"14\" font-family=\"F\">A</text></svg>"
 
@@ -260,6 +280,13 @@ run_svg_file_case "font-unsupported-format" \
 
 run_svg_file_case "font-corrupt-data" \
   "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"40\" height=\"20\"><style>@font-face{font-family:F;src:url(\"data:font/ttf;base64,AAAA\");}</style><text x=\"1\" y=\"14\" font-family=\"F\">A</text></svg>"
+
+echo "=== clean SVG case (valid data: @font-face + system font fallback, 0 warnings, 0 font-dir opens)"
+DATA_FONT_SVG="$(cat /work/tests/svg-ref/capability/data-font-face.svg)"
+run_svg_file_case "font-valid-data-clean" "$DATA_FONT_SVG" "clean"
+run_svg_file_case "font-system-fallback-clean" \
+  "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"120\" height=\"40\"><text x=\"5\" y=\"25\" font-family=\"Arial, Helvetica, DejaVu Sans, Liberation Sans\" font-size=\"16\">Hello</text></svg>" \
+  "clean"
 
 echo "=== negative inline <svg> and <foreignObject> cases"
 run_inline_case "inline-ext-http" \
@@ -280,5 +307,5 @@ if [ -s /tmp/listener.hits ]; then
   exit 1
 fi
 
-echo "ALL 44 STRACE SVG I/O CASES PASSED (0 network syscalls, 0 sentinel opens, 0 non-baseline file accesses, 0 listener hits)"
+echo "ALL 49 STRACE SVG I/O CASES PASSED (0 network syscalls, 0 sentinel opens, 0 non-baseline file accesses, 0 listener hits)"
 '
