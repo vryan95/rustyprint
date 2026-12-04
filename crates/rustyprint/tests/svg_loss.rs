@@ -879,3 +879,36 @@ fn style_rules_in_at_rules_that_apply_in_print_are_named() {
          </style>{status}"
     )));
 }
+
+#[test]
+fn style_rules_whose_selector_the_svg_library_cannot_read_are_named() {
+    let status = "<g><rect class='s' data-k='ab' x='20' width='5' height='5' fill='#AA2222'/></g>";
+    for sheet in [
+        "rect.s:not(.x) { fill: blue }",
+        "[data-k^=\"a\"] { fill: blue }",
+        "g ~ .s, rect ~ .s { stroke: blue }",
+        ".s:nth-child(1) { fill: blue }",
+        // A selector after one it cannot read is skipped with it.
+        "#none, .s:is(rect), .s { fill: blue }",
+        // A rule restating a value already in force was still not applied.
+        ".s:not(.x) { fill: #AA2222 }",
+    ] {
+        one_warning(
+            &svg(&format!("<style>{sheet}</style>{status}")),
+            STYLE_RULE,
+            ALL,
+        );
+    }
+    // Selectors it reads, a state no static rendering has, properties with no effect on a
+    // drawing, and selectors no CSS reads give none.
+    no_warning(&svg(&format!(
+        "<style>\
+         rect.s {{ stroke: none }} #nothing {{ fill: blue }} g > .s {{ stroke: none }}\
+         g + .s {{ fill: blue }} [class~=\"s\"] {{ stroke: none }} [data-k=\"ab\"] {{ stroke: none }}\
+         .s:first-child {{ stroke: none }} .s:hover {{ fill: blue }} .s:lang(fr) {{ fill: blue }}\
+         .s:focus-visible {{ fill: blue }} .s:target, .s:active:focus-within {{ fill: blue }}\
+         .s:not(.x) {{ cursor: pointer; pointer-events: none }}\
+         .s::-x-vendor {{ fill: blue }} rect:no-such-class {{ fill: blue }}\
+         </style>{status}"
+    )));
+}

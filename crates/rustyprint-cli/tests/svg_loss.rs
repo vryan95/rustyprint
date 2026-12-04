@@ -188,3 +188,17 @@ fn a_style_rule_for_print_that_is_not_applied_fails_a_strict_render() {
         );
     }
 }
+
+#[test]
+fn a_style_rule_whose_selector_is_not_read_fails_a_strict_render() {
+    let d = dir("style-selector");
+    let svg = svg("<style>rect.s:not(.x) { fill: blue }</style>\
+         <rect class='s' x='20' width='5' height='5' fill='red'/>");
+    for (code, stderr) in strict(&d, "not", &svg) {
+        assert_eq!(code, WARNINGS, "{stderr}");
+        assert!(
+            stderr.contains("a style rule in an SVG was not applied"),
+            "{stderr}"
+        );
+    }
+}

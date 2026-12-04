@@ -2000,10 +2000,15 @@ fn heatmap_with_unsupported_prefix_selector_and_detailed_legend_renders() {
         &opts,
     )
     .unwrap();
-    assert!(
-        out.warnings.is_empty(),
-        "ordinary heatmap with unsupported prefix selector must render without warnings, got {:?}",
-        out.warnings
+    // The SVG library cannot read the `^=` selector and skips its rule, which is named once,
+    // though the rule restates the fill `.legend` gives; nothing else is warned of.
+    assert_eq!(
+        out.warnings,
+        [
+            "a style rule in an SVG was not applied, so what it styles was not drawn as written \
+          (in the SVG image `heatmap-detailed-prefix.svg`)"
+        ],
+        "the heatmap renders with only the skipped style rule named"
     );
     let cell_px = pdf_rgb_image_pixel_count(&out.pdf, cell_color, 4);
     let legend_px = pdf_rgb_image_pixel_count(&out.pdf, legend_color, 36);
