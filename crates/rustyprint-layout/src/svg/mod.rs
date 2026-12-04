@@ -768,14 +768,24 @@ fn draw(
     height: u32,
     transform: tiny_skia::Transform,
 ) -> Option<Image> {
-    let mut pixmap = tiny_skia::Pixmap::new(width, height)?;
+    let pixmap = tiny_skia::Pixmap::new(width, height)?;
+    Some(draw_into(tree, pixmap, transform))
+}
+
+/// Draws `tree`, placed by `transform`, into `pixmap`, as an image of its size.
+fn draw_into(
+    tree: &usvg::Tree,
+    mut pixmap: tiny_skia::Pixmap,
+    transform: tiny_skia::Transform,
+) -> Image {
     resvg::render(tree, transform, &mut pixmap.as_mut());
+    let rect = Rect::new(0.0, 0.0, pixmap.width() as f32, pixmap.height() as f32);
     let raster = Raster {
         pixmap,
-        rect: Rect::new(0.0, 0.0, width as f32, height as f32),
+        rect,
         scale: 1.0,
     };
-    Some(raster.into_image())
+    raster.into_image()
 }
 
 /// The picture of an `<svg>` element, or of an SVG file.
@@ -1055,7 +1065,6 @@ impl SvgPicture {
         }
         let pixels = u64::from(size.0) * u64::from(size.1);
         let image = if budget.take(pixels) {
-            rustyprint_dom::budget::check_deadline();
             let (sx, sy) = (size.0 as f32 / rect.width, size.1 as f32 / rect.height);
             let transform = tiny_skia::Transform::from_row(
                 sx * placed.width / self.size.0,
@@ -1065,10 +1074,14 @@ impl SvgPicture {
                 sx * (placed.x - rect.x),
                 sy * (placed.y - rect.y),
             );
-            // The first drawing charges what preparing it used; if that no longer fits, it is
-            // not drawn and gives its pixels back.
-            match draw(tree, size.0, size.1, transform) {
-                Some(image) if charge.charge().is_ok() => Some(Arc::new(image)),
+            // The first drawing charges what preparing it used, once there is room to draw
+            // it in and before it is drawn; if that no longer fits, it is not drawn and gives
+            // its pixels back.
+            match tiny_skia::Pixmap::new(size.0, size.1) {
+                Some(pixmap) if charge.charge().is_ok() => {
+                    rustyprint_dom::budget::check_deadline();
+                    Some(Arc::new(draw_into(tree, pixmap, transform)))
+                }
                 Some(_) | None => {
                     budget.release(pixels);
                     None
