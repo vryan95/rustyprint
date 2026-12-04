@@ -6495,6 +6495,37 @@ mod tests {
                 ),
             ));
         }
+        // A pattern past the limit first: only the cycle pass, which runs before any costing,
+        // names the cycle; the estimate's walk would stop at the limit.
+        let past_limit = |svg: &str| {
+            svg.replacen(
+                "'>",
+                &format!(
+                    "'><pattern id='huge' width='1' height='1'><g id='big'><path d='M0 0{}'/></g>\
+                       {}</pattern>",
+                    " L1 1".repeat(20_000),
+                    "<use href='#big'/>".repeat(101)
+                ),
+                1,
+            )
+        };
+        let first_two = docs
+            .iter()
+            .find(|(label, _)| label == "pattern, two, by attribute")
+            .map(|(_, svg)| past_limit(svg));
+        let inherited = docs
+            .iter()
+            .find(|(label, _)| label.starts_with("filter inherited"))
+            .map(|(_, svg)| past_limit(svg));
+        for (label, svg) in [
+            ("two patterns, after a pattern past the limit", first_two),
+            (
+                "inherited filter, after a pattern past the limit",
+                inherited,
+            ),
+        ] {
+            docs.push((label.into(), svg.unwrap_or_default()));
+        }
         let failures: Vec<String> = docs
             .iter()
             .filter(|(_, svg)| !declined_for_cycle(svg))
@@ -6503,7 +6534,7 @@ mod tests {
                 Err(e) => format!("{label}: declined otherwise: {e}"),
             })
             .collect();
-        assert_eq!(docs.len(), 5 * 2 + 2 + 5 + 1 + 1 + 3);
+        assert_eq!(docs.len(), 5 * 2 + 2 + 5 + 1 + 1 + 3 + 2);
         assert!(
             failures.is_empty(),
             "{} of {} not declined for the cycle:\n{}",
