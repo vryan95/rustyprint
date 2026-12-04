@@ -1071,6 +1071,74 @@ fn resource_kind(tag: &str) -> Option<CyclicRefKind> {
     }
 }
 
+/// The elements usvg keeps when it builds its tree (`svgtree/names.rs`), apart from `<style>`,
+/// which it drops. Text, comments, elements of other namespaces and all other tags are dropped.
+const USVG_ELEMENTS: [&str; 52] = [
+    "a",
+    "circle",
+    "clipPath",
+    "defs",
+    "ellipse",
+    "feBlend",
+    "feColorMatrix",
+    "feComponentTransfer",
+    "feComposite",
+    "feConvolveMatrix",
+    "feDiffuseLighting",
+    "feDisplacementMap",
+    "feDistantLight",
+    "feDropShadow",
+    "feFlood",
+    "feFuncA",
+    "feFuncB",
+    "feFuncG",
+    "feFuncR",
+    "feGaussianBlur",
+    "feImage",
+    "feMerge",
+    "feMergeNode",
+    "feMorphology",
+    "feOffset",
+    "fePointLight",
+    "feSpecularLighting",
+    "feSpotLight",
+    "feTile",
+    "feTurbulence",
+    "filter",
+    "g",
+    "image",
+    "line",
+    "linearGradient",
+    "marker",
+    "mask",
+    "path",
+    "pattern",
+    "polygon",
+    "polyline",
+    "radialGradient",
+    "rect",
+    "stop",
+    "svg",
+    "switch",
+    "symbol",
+    "text",
+    "textPath",
+    "tref",
+    "tspan",
+    "use",
+];
+
+/// Whether usvg keeps any child of `node` in its tree. A `<pattern>` or `<filter>` without such
+/// a child takes the content of the one its `href` names (`paint_server.rs`
+/// `find_pattern_with_children`, `filter.rs` `find_filter_with_primitives`).
+fn has_usvg_children(node: roxmltree::Node) -> bool {
+    node.children().any(|child| {
+        child.is_element()
+            && matches!(child.tag_name().namespace(), None | Some(SVG_NS))
+            && USVG_ELEMENTS.contains(&child.tag_name().name())
+    })
+}
+
 fn gradient_kind(tag: &str) -> Option<CyclicRefKind> {
     match tag {
         "linearGradient" => Some(CyclicRefKind::LinearGradient),
@@ -1473,7 +1541,10 @@ fn collect_resource_edges<'a, 'input>(
     for (property, id) in refs_of(root, root_keep) {
         push_target(Some(&id), kind_of(property));
     }
-    if let Some(refs) = node_refs.get(&root.id()) {
+    // A template is followed only where usvg takes its content.
+    if let Some(refs) = node_refs.get(&root.id())
+        && !has_usvg_children(root)
+    {
         match tag {
             "pattern" => push_target(refs.href.as_deref(), Some("pattern")),
             "filter" => push_target(refs.href.as_deref(), Some("filter")),
@@ -2596,7 +2667,7 @@ fn check_expanded_segments<'a, 'input>(
                     total = total.saturating_add(self.image_segs(href_id)?);
                 }
                 if matches!(tag, "pattern" | "filter")
-                    && node.first_element_child().is_none()
+                    && !has_usvg_children(node)
                     && let Some(href_id) = refs.href.as_deref()
                 {
                     total = total.saturating_add(self.resource_segs(href_id, tag)?);
@@ -5842,6 +5913,89 @@ mod tests {
             estimated_segments(&repeated_only),
             REPEATED_ID_ONLY_ESTIMATE
         );
+    }
+
+    /// usvg drops, while building its tree, children that are not elements it knows in the SVG
+    /// namespace (and `<style>`), so a `<pattern>` or `<filter>` with only such children takes
+    /// the content of the one its `href` names. One with a child usvg keeps does not.
+    #[test]
+    fn templates_are_followed_past_children_usvg_drops() {
+        let big = " L1 1".repeat(50);
+        let pattern_doc = |children: &str, href: bool| {
+            format!(
+                "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='100'><defs>\
+                   <pattern id='p1' width='10' height='10' patternUnits='userSpaceOnUse'>\
+                     <path d='M0 0{big}' fill='none' stroke='blue'/></pattern>\
+                   <pattern id='p2' width='10' height='10' patternUnits='userSpaceOnUse'{}>\
+                     {children}</pattern>\
+                 </defs>{}</svg>",
+                if href { " href='#p1'" } else { "" },
+                "<rect width='20' height='20' fill='url(#p2)'/>".repeat(20)
+            )
+        };
+        let filter_doc = |children: &str, href: bool| {
+            format!(
+                "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='100'><defs>\
+                   <path id='src' d='M0 0{big}'/>\
+                   <filter id='f1'><feImage href='#src'/></filter>\
+                   <filter id='f2'{}>{children}</filter>\
+                 </defs>{}</svg>",
+                if href { " href='#f1'" } else { "" },
+                "<rect width='20' height='20' filter='url(#f2)'/>".repeat(20)
+            )
+        };
+        let dropped = [
+            ("title", "<title>a pattern</title>"),
+            ("desc", "<desc>a pattern</desc>"),
+            ("metadata", "<metadata><x/></metadata>"),
+            ("comment", "<!-- a comment -->"),
+            ("whitespace", "\n    \n  "),
+            ("text", "some text"),
+            (
+                "unknown element",
+                "<unknown><rect width='1' height='1'/></unknown>",
+            ),
+            (
+                "other namespace",
+                "<o:rect xmlns:o='urn:example:other' width='1' height='1'/>",
+            ),
+            ("style", "<style>.unused { fill: red }</style>"),
+        ];
+        let mut failures = Vec::new();
+        for (label, children) in dropped {
+            let svg = pattern_doc(children, true);
+            let (est, actual) = (estimated_segments(&svg), usvg_segments_with_patterns(&svg));
+            if est < actual {
+                failures.push(format!(
+                    "pattern, {label}: estimate {est} < usvg actual {actual}"
+                ));
+            }
+            let svg = filter_doc(children, true);
+            let (est, actual) = (estimated_segments(&svg), usvg_segments_with_effects(&svg));
+            if est < actual {
+                failures.push(format!(
+                    "filter, {label}: estimate {est} < usvg actual {actual}"
+                ));
+            }
+        }
+        // A child usvg keeps: the template is not followed, as without `href`.
+        for (kind, doc, kept) in [
+            (
+                "pattern",
+                &pattern_doc as &dyn Fn(&str, bool) -> String,
+                "<rect width='1' height='1'/>",
+            ),
+            ("filter", &filter_doc, "<feFlood flood-color='red'/>"),
+        ] {
+            let with = estimated_segments(&doc(kept, true));
+            let without = estimated_segments(&doc(kept, false));
+            if with != without {
+                failures.push(format!(
+                    "{kind} with a drawing child: {with}, without href {without}"
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
     /// The 144-dot texture of the reviewed vector-field chart.
