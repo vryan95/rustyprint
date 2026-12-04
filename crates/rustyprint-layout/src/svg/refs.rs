@@ -5670,6 +5670,21 @@ mod tests {
                 "unreferenced repeated id",
                 pattern_chain(CYCLIC_X, "<g id='unused'/><g id='unused'/>"),
             ),
+            // A pattern past the limit before the cycle: the cycle pass declines the document
+            // before any of it is costed, so the cycle is named rather than the limit.
+            (
+                "earlier candidate, after a pattern past the limit",
+                pattern_chain(CYCLIC_X, PLAIN_X).replacen(
+                    "'><defs>",
+                    &format!(
+                        "'><pattern id='huge' width='1' height='1'><g id='big'>\
+                           <path d='M0 0{}'/></g>{}</pattern><defs>",
+                        " L1 1".repeat(20_000),
+                        "<use href='#big'/>".repeat(101)
+                    ),
+                    1,
+                ),
+            ),
         ] {
             assert!(
                 declined_for_cycle(&svg),
