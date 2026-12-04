@@ -2637,8 +2637,8 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_id_and_multi_filter_never_undercount_usvg() {
-        // 1. Duplicate `id`: in `usvg`, `doc.links` (used by `url(#id)`) is last-wins among
+    fn duplicate_resource_ids_never_undercount_usvg() {
+        // Duplicate `id`: in `usvg`, `doc.links` (used by `url(#id)`) is last-wins among
         // recognized SVG elements, whereas `<use>` `id_map` is first-wins.
         let dup_cases = [
             (
@@ -2688,31 +2688,6 @@ mod tests {
                 "{label}: estimate {est} < usvg actual {actual}"
             );
         }
-
-        // 2. Multi-URL filter list (`blur(...) url(#f1) url(#f2)`): `extract_filter_iris` must
-        // charge every referenced filter, not return 0 because of a leading filter primitive.
-        let big_path = "L1 1".repeat(20);
-        let multi_filter_svg = format!(
-            "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='100'>\
-               <style>.f {{ filter: blur(1px) url(#f1) url(#f2) }}</style>\
-               <defs>\
-                 <path id='big' d='M0 0{big_path}' fill='none' stroke='blue'/>\
-                 <filter id='f1'><feImage href='#big'/></filter>\
-                 <filter id='f2'><feImage href='#big'/></filter>\
-               </defs>\
-               <rect class='f' width='10' height='10'/>\
-               <rect class='f' x='20' width='10' height='10'/>\
-             </svg>"
-        );
-        let xml = roxmltree::Document::parse(&multi_filter_svg).unwrap();
-        let report = super::super::guard::check_tree_full(&xml, &SvgLimits::default()).unwrap();
-        // Two rects each reference f1 (21 segs) + f2 (21 segs) -> at least 84 filter segments
-        // beyond the single #big definition (21) and two rects (8).
-        assert!(
-            report.usage.path_segments >= 100,
-            "multi-url filter list must charge both referenced filters, got {}",
-            report.usage.path_segments
-        );
     }
 
     /// Matching `nomatch g path` against a path nested in `depth` groups tries every group
@@ -2783,5 +2758,32 @@ mod tests {
             exhausted, matched,
             "an exhausted rule must be charged as matching (absent rule: {absent})"
         );
+    }
+
+    /// Each `url()` in a filter list adds its filter's cost once per filtered element.
+    #[test]
+    fn each_filter_in_a_filter_list_is_charged() {
+        let big_path = "L1 1".repeat(20);
+        let svg_with = |filter: &str| {
+            format!(
+                "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='100'>\
+                   <style>.f {{ filter: {filter} }}</style>\
+                   <defs>\
+                     <path id='big' d='M0 0{big_path}' fill='none' stroke='blue'/>\
+                     <filter id='f1'><feImage href='#big'/></filter>\
+                     <filter id='f2'><feImage href='#big'/></filter>\
+                   </defs>\
+                   <rect class='f' width='10' height='10'/>\
+                   <rect class='f' x='20' width='10' height='10'/>\
+                 </svg>"
+            )
+        };
+        let none = estimated_segments(&svg_with("none"));
+        let one = estimated_segments(&svg_with("blur(1px) url(#f1)"));
+        let both = estimated_segments(&svg_with("blur(1px) url(#f1) url(#f2)"));
+        // Each filter draws `#big` (21 segments) for each of the two rectangles.
+        let per_filter = 2 * 21;
+        assert_eq!(one, none + per_filter, "first filter: {none} -> {one}");
+        assert_eq!(both, one + per_filter, "second filter: {one} -> {both}");
     }
 }
