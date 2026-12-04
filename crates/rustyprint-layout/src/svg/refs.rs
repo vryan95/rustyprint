@@ -866,6 +866,35 @@ fn is_usvg_attr_ns(ns: Option<&str>) -> bool {
     matches!(ns, None | Some(SVG_NS) | Some(XLINK_NS) | Some(XML_NS))
 }
 
+/// The attribute usvg reads as `name` on `node`, by its own rule for that name
+/// (`svgtree/parse.rs` `parse_svg_element`):
+/// - `style`: the first of that local name in any namespace, the one it splits into
+///   declarations;
+/// - `href`: the one in no namespace, else the one in the XLink namespace, in either order;
+/// - any other: the first of that local name in a namespace usvg reads attributes from
+///   ([`is_usvg_attr_ns`]). usvg keeps them in source order and reads the first
+///   (`svgtree/mod.rs` `attribute`).
+///
+/// An attribute of the same local name in any other namespace is skipped, as usvg skips it.
+fn usvg_attr<'a, 'input>(
+    node: roxmltree::Node<'a, 'input>,
+    name: &str,
+) -> Option<roxmltree::Attribute<'a, 'input>> {
+    match name {
+        "style" => node.attribute_node("style"),
+        "href" => node
+            .attributes()
+            .find(|a| a.name() == "href" && a.namespace().is_none())
+            .or_else(|| {
+                node.attributes()
+                    .find(|a| a.name() == "href" && a.namespace() == Some(XLINK_NS))
+            }),
+        _ => node
+            .attributes()
+            .find(|a| a.name() == name && is_usvg_attr_ns(a.namespace())),
+    }
+}
+
 fn is_data_uri(val: &str) -> bool {
     val.get(..5)
         .is_some_and(|scheme| scheme.eq_ignore_ascii_case("data:"))
@@ -1134,10 +1163,10 @@ const RECT_SEGMENTS: u64 = 5;
 
 /// Whether `preserveAspectRatio` on an `<image>` or `<feImage>` slices, after which usvg clips the
 /// image to its viewport (`image.rs` `convert_inner`). A value that does not parse is charged as
-/// slicing when it names `slice`.
+/// slicing when it names `slice`. One in a namespace usvg does not read is skipped, before or
+/// after the one it reads.
 fn slices(node: roxmltree::Node) -> bool {
-    node.attribute("preserveAspectRatio")
-        .is_some_and(|v| v.contains("slice"))
+    usvg_attr(node, "preserveAspectRatio").is_some_and(|a| a.value().contains("slice"))
 }
 
 /// Whether the `href` usvg reads on an `<feImage>` (an unprefixed `href` over `xlink:href`) is
@@ -7600,6 +7629,144 @@ mod tests {
                 Err(SvgError::CyclicReference { .. }) => {}
                 Err(e) => failures.push(format!("{label}: declined otherwise: {e}")),
             }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    /// The root element shared by the namespace tests: the SVG, XLink and an unrelated namespace
+    /// are bound to prefixes, and `xml:` is bound by XML itself.
+    const NS_ROOT: &str = "<svg xmlns='http://www.w3.org/2000/svg' \
+        xmlns:svg='http://www.w3.org/2000/svg' xmlns:xlink='http://www.w3.org/1999/xlink' \
+        xmlns:x='http://example.com/ns' width='200' height='200'";
+
+    /// Checks one document against the one usvg sees in its place: the estimate is never lower
+    /// than usvg's count, usvg counts both alike, and the two are estimated alike.
+    fn check_as_read(label: &str, svg: &str, read: &str, failures: &mut Vec<String>) {
+        let actual = usvg_segments_with_effects(svg);
+        let read_actual = usvg_segments_with_effects(read);
+        if actual != read_actual {
+            failures.push(format!(
+                "{label}: usvg counts {actual}, but {read_actual} for the document it reads"
+            ));
+        }
+        match (check_svg(svg), check_svg(read)) {
+            (Ok(report), Ok(read_report)) => {
+                let est = report.expanded_segments;
+                if est < actual {
+                    failures.push(format!("{label}: estimate {est} < usvg actual {actual}"));
+                }
+                if est != read_report.expanded_segments {
+                    failures.push(format!(
+                        "{label}: estimate {est}, but {} for the document usvg reads",
+                        read_report.expanded_segments
+                    ));
+                }
+            }
+            (Err(e), Err(read_e)) if e.to_string() == read_e.to_string() => {}
+            (result, read_result) => failures.push(format!(
+                "{label}: {:?}, but {:?} for the document usvg reads",
+                result.map(|r| r.expanded_segments),
+                read_result.map(|r| r.expanded_segments)
+            )),
+        }
+    }
+
+    /// A `preserveAspectRatio` in a namespace usvg does not read, written before or after the
+    /// one it reads, on `<image>` and `<feImage>`: usvg skips it, so the estimate must too. Each
+    /// document is estimated as the same document without it, and never lower than usvg's count.
+    #[test]
+    fn preserve_aspect_ratio_in_a_foreign_namespace_never_hides_the_one_usvg_reads() {
+        let png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYPgPAAEDAQAIicLsAAAAAElFTkSuQmCC";
+        let doc = |defs: &str, body: &str| format!("{NS_ROOT}><defs>{defs}</defs>{body}</svg>");
+        let filtered = "<rect width='10' height='10' filter='url(#f)'/>".repeat(20);
+        let fe = |aspect: &str| format!("<filter id='f'><feImage href='{png}' {aspect}/></filter>");
+        let image = |aspect: &str| {
+            format!("<image href='{png}' width='20' height='10' {aspect}/>").repeat(20)
+        };
+        let foreign = "x:preserveAspectRatio='none'";
+        let foreign_slice = "x:preserveAspectRatio='xMidYMid slice'";
+        let mut cases: Vec<(String, String, String)> = Vec::new();
+        for (spelling, real) in [
+            ("unprefixed", "preserveAspectRatio='xMidYMid slice'"),
+            ("svg:", "svg:preserveAspectRatio='xMidYMid slice'"),
+            ("xlink:", "xlink:preserveAspectRatio='xMidYMid slice'"),
+            ("xml:", "xml:preserveAspectRatio='xMidYMid slice'"),
+        ] {
+            for (order, attrs) in [
+                ("before", format!("{foreign} {real}")),
+                ("after", format!("{real} {foreign}")),
+            ] {
+                cases.push((
+                    format!("feImage, foreign {order} {spelling} slice"),
+                    doc(&fe(&attrs), &filtered),
+                    doc(&fe(real), &filtered),
+                ));
+                cases.push((
+                    format!("image, foreign {order} {spelling} slice"),
+                    doc("", &image(&attrs)),
+                    doc("", &image(real)),
+                ));
+            }
+        }
+        let attrs = format!("{foreign} preserveAspectRatio='xMidYMid slice'");
+        let real = "preserveAspectRatio='xMidYMid slice'";
+        let template = |aspect: &str| {
+            fe(aspect).replacen("id='f'", "id='f1'", 1)
+                + "<filter id='f' href='#f1'><title>t</title></filter>"
+        };
+        let in_pattern = |aspect: &str| {
+            fe(aspect)
+                + "<pattern id='p' width='10' height='10' patternUnits='userSpaceOnUse'>\
+                     <rect width='5' height='5' filter='url(#f)'/></pattern>"
+        };
+        let pattern_body = "<rect width='20' height='20' fill='url(#p)'/>".repeat(20);
+        let in_marker = |aspect: &str| {
+            fe(aspect)
+                + "<marker id='m' overflow='visible'>\
+                     <rect width='5' height='5' filter='url(#f)'/></marker>"
+        };
+        let marker_body = "<line x2='10' y2='10' stroke='#123' marker-end='url(#m)'/>".repeat(20);
+        let image_pattern = |aspect: &str| {
+            format!(
+                "<pattern id='p' width='10' height='10' patternUnits='userSpaceOnUse'>{}</pattern>",
+                image(aspect)
+            )
+        };
+        cases.extend([
+            (
+                "feImage, foreign before slice, through a template".to_string(),
+                doc(&template(&attrs), &filtered),
+                doc(&template(real), &filtered),
+            ),
+            (
+                "feImage, foreign before slice, in pattern content".to_string(),
+                doc(&in_pattern(&attrs), &pattern_body),
+                doc(&in_pattern(real), &pattern_body),
+            ),
+            (
+                "feImage, foreign before slice, in marker content".to_string(),
+                doc(&in_marker(&attrs), &marker_body),
+                doc(&in_marker(real), &marker_body),
+            ),
+            (
+                "image, foreign before slice, in pattern content".to_string(),
+                doc(&image_pattern(&attrs), &pattern_body),
+                doc(&image_pattern(real), &pattern_body),
+            ),
+            (
+                "feImage, foreign slice alone".to_string(),
+                doc(&fe(foreign_slice), &filtered),
+                doc(&fe(""), &filtered),
+            ),
+            (
+                "image, foreign slice alone".to_string(),
+                doc("", &image(foreign_slice)),
+                doc("", &image("")),
+            ),
+        ]);
+        let mut failures = Vec::new();
+        for (label, svg, read) in cases {
+            check_as_read(&label, &svg, &read, &mut failures);
         }
         assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
