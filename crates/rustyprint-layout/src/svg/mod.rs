@@ -536,15 +536,13 @@ pub(crate) fn parse_document_within(
         None => None,
     };
     let effective_xml = clean_xml.as_ref().unwrap_or(&xml);
-    // What the SVG library will leave out of it, found on the XML it is handed.
-    let left_out = loss::scan(effective_xml);
     // One that would be read into more shapes than a document may draw is not read at
     // all, since reading is what takes the time and the memory: `<use>` can repeat a
     // large path ten thousand times. It keeps its size, and is blank. Honour any caller
     // limit raised above `MAX_SHAPES`.
     let shape_cap = MAX_SHAPES.max(configured.path_segments.saturating_add(configured.glyphs));
     let too_many = expanded_shapes(effective_xml) > shape_cap;
-    let (tree, shape_only, fit) = if too_many {
+    let (tree, shape_only, fit, left_out) = if too_many {
         let blank = root_alone(text, &xml)?;
         let blank_xml = parse_xml(&blank)?;
         let tree = usvg::Tree::from_xmltree(&blank_xml, &options)?;
@@ -552,13 +550,18 @@ pub(crate) fn parse_document_within(
             tree,
             shape_only(blank_xml.root_element()),
             fit(blank_xml.root_element()),
+            Vec::new(),
         )
     } else {
+        // What the SVG library will leave out of it, found on the XML it is handed: only for
+        // one that is read, since one refused for its shapes is blank.
+        let left_out = loss::scan(effective_xml);
         let tree = usvg::Tree::from_xmltree(effective_xml, &options)?;
         (
             tree,
             shape_only(effective_xml.root_element()),
             fit(effective_xml.root_element()),
+            left_out,
         )
     };
     drop(options);
