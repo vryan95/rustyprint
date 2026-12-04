@@ -3384,3 +3384,89 @@ fn round2_edge_cases_nested_style_filter_root_override_logical_size_and_deferred
         "deferred guard image() fallback",
     );
 }
+
+#[test]
+fn byte_identical_deferred_svg_urls_at_same_viewport_convert_once() {
+    let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" ><rect width="100%" height="100%" fill="red"/></svg>"#;
+    let mut assets = Assets::default();
+    assets
+        .files
+        .insert("percent-shape.svg".to_owned(), svg.as_bytes().to_vec());
+    assets
+        .files
+        .insert("percent-copy.svg".to_owned(), svg.as_bytes().to_vec());
+    let mut opts = RenderOptions {
+        assets,
+        ..RenderOptions::default()
+    };
+    // Exact budget for a single preparation (92 bytes, 2 elements).
+    opts.limits.max_svg_bytes = svg.len();
+    opts.limits.max_svg_elements = 2;
+
+    // Background placements: second URL is acquired after the first has already been painted and
+    // spent the byte budget. Identical bytes at the same 40×30 viewport must hit the cache and
+    // draw both placements with no warning.
+    let bg_html = "<!doctype html><style>@page{size:520px 320px;margin:0}html,body{margin:0}\
+                   div{width:40px;height:30px}\
+                   .a{background:url(percent-shape.svg) 0 0 / 100% 100% no-repeat}\
+                   .b{background:url(percent-copy.svg) 0 0 / 100% 100% no-repeat}\
+                   </style><div class=a></div><div class=b></div>";
+    let out = render(bg_html, &opts).expect("render succeeds");
+    assert!(
+        out.warnings.is_empty(),
+        "aliased background URLs at same viewport must not warn: {:?}",
+        out.warnings
+    );
+    let red = page_geometry(&out.pdf, 1)
+        .union_fill(RED)
+        .expect("aliased background URLs must both paint red");
+    assert_bbox_near(
+        red,
+        BBox::from_xywh(0.0, 0.0, 40.0, 60.0),
+        "aliased background URLs at same viewport",
+    );
+
+    // `<img>` placements: both URLs are acquired during layout before either paints. Identical
+    // bytes at the same 40×30 viewport must still convert and charge once.
+    let img_html = "<!doctype html><style>@page{size:520px 320px;margin:0}html,body{margin:0}\
+                    img{display:block;width:40px;height:30px}</style>\
+                    <img src='percent-shape.svg'><img src='percent-copy.svg'>";
+    let out = render(img_html, &opts).expect("render succeeds");
+    assert!(
+        out.warnings.is_empty(),
+        "aliased img URLs at same viewport must not warn: {:?}",
+        out.warnings
+    );
+    let red = page_geometry(&out.pdf, 1)
+        .union_fill(RED)
+        .expect("aliased img URLs must both paint red");
+    assert_bbox_near(
+        red,
+        BBox::from_xywh(0.0, 0.0, 40.0, 60.0),
+        "aliased img URLs at same viewport",
+    );
+
+    // Control: a second, different viewport size of the same bytes must still miss the viewport
+    // cache and respect `max_svg_bytes`, leaving only the first tile painted and warning on the
+    // second URL.
+    let diff_html = "<!doctype html><style>@page{size:520px 320px;margin:0}html,body{margin:0}\
+                     .a{width:40px;height:30px;background:url(percent-shape.svg) 0 0 / 100% 100% no-repeat}\
+                     .b{width:60px;height:30px;background:url(percent-copy.svg) 0 0 / 100% 100% no-repeat}\
+                     </style><div class=a></div><div class=b></div>";
+    let out = render(diff_html, &opts).expect("render succeeds");
+    assert!(
+        out.warnings
+            .iter()
+            .any(|w| w.contains("percent-copy.svg") && w.contains("max_svg_bytes")),
+        "different viewport size of aliased URL must charge against max_svg_bytes: {:?}",
+        out.warnings
+    );
+    let red = page_geometry(&out.pdf, 1)
+        .union_fill(RED)
+        .expect("first tile must still paint red");
+    assert_bbox_near(
+        red,
+        BBox::from_xywh(0.0, 0.0, 40.0, 30.0),
+        "different viewport size paints only first tile",
+    );
+}
