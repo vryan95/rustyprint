@@ -2241,3 +2241,74 @@ fn variable_font_with_corrupt_glyf_contour_is_ignored_with_warning_and_fallback(
         );
     }
 }
+
+/// Builds a copy of `VAR_TTF` with `fvar` axis 0 (`wght`) bounds set to `(min, default, max)`
+/// as OpenType 16.16 fixed-point values.
+fn var_ttf_with_axis0_bounds(min: i32, default: i32, max: i32) -> Vec<u8> {
+    let mut ttf = VAR_TTF.to_vec();
+    let (_, fvar_off) = find_sfnt_table(&ttf, b"fvar");
+    let axes_off = u16::from_be_bytes([ttf[fvar_off + 4], ttf[fvar_off + 5]]) as usize;
+    let rec = fvar_off + axes_off;
+    ttf[rec + 4..rec + 8].copy_from_slice(&(min << 16).to_be_bytes());
+    ttf[rec + 8..rec + 12].copy_from_slice(&(default << 16).to_be_bytes());
+    ttf[rec + 12..rec + 16].copy_from_slice(&(max << 16).to_be_bytes());
+    ttf
+}
+
+#[test]
+fn variable_font_with_unordered_fvar_axes_is_ignored_with_warning_and_fallback() {
+    let cases: [(&str, Vec<u8>); 3] = [
+        ("min-gt-max", var_ttf_with_axis0_bounds(900, 500, 100)),
+        ("default-lt-min", var_ttf_with_axis0_bounds(400, 100, 900)),
+        ("default-gt-max", var_ttf_with_axis0_bounds(100, 900, 400)),
+    ];
+    let mut opts = RenderOptions::default();
+    opts.limits.timeout = Some(Duration::from_secs(5));
+
+    for (label, bytes) in cases {
+        let uri = format!("data:font/ttf;base64,{}", base64(&bytes));
+        let doc = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='80' height='40' viewBox='0 0 80 40'>\
+             {SAFE}\
+             <style>@font-face {{ font-family: 'BadAxis'; src: url('{uri}'); }}</style>\
+             <text x='15' y='25' font-family='BadAxis' font-size='18'>A</text>\
+             </svg>"
+        );
+        for (how, name, out) in three_ways_with(&doc, &opts) {
+            let ff: Vec<&String> = out
+                .warnings
+                .iter()
+                .filter(|w| w.contains("`@font-face` rule in an SVG was ignored"))
+                .collect();
+            assert_eq!(
+                ff.len(),
+                1,
+                "{label} ({how}): expected 1 FontFaceIgnored warning in {:?}",
+                out.warnings
+            );
+            assert!(
+                ff[0].contains(&name),
+                "{label} ({how}): {:?} does not name {name}",
+                ff[0]
+            );
+            let drawn = colors(&out.pdf);
+            assert!(
+                near(&drawn, SAFE_COLOR),
+                "{label} ({how}): safe rect not drawn"
+            );
+            assert!(
+                near(&drawn, MARK_COLOR),
+                "{label} ({how}): page marker not drawn"
+            );
+            let fonts = embedded_fonts(&out.pdf);
+            assert!(
+                fonts.iter().any(|f| f.contains("Noto")),
+                "{label} ({how}): expected fallback Noto font: {fonts:?}"
+            );
+            assert!(
+                !fonts.iter().any(|f| f.contains("TestVar")),
+                "{label} ({how}): unordered-axis font must not be embedded: {fonts:?}"
+            );
+        }
+    }
+}
