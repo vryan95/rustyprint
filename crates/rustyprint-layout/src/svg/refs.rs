@@ -2167,9 +2167,13 @@ fn check_expanded_segments<'a, 'input>(
                 lexical.as_outer()
             };
             let parent_effects = self.parent_effects(target)?;
+            // Whatever `target` is reached from, its content is costed in full: no property is
+            // left out, as `effect_scope` leaves them out while resolving a parent's values.
+            let outer_scope = self.effect_scope.take();
             let outer_counted = std::mem::replace(&mut self.keywords_counted, counted);
             let metrics = self.visit(target, &inherited, &parent_effects, Reached::Reference);
             self.keywords_counted = outer_counted;
+            self.effect_scope = outer_scope;
             let metrics = metrics?;
             let bounded = |slot: Option<PropSlot>, charge: u64| {
                 Some(PropSlot {
@@ -6783,6 +6787,26 @@ mod tests {
                     }
                 }
             }
+        }
+        // A mask whose content has a pattern, first reached as the value an `<feImage>` target
+        // inherits (the filter comes first in the document), then drawn directly by twenty
+        // rects: it is costed in full both times.
+        let pattern_mask = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='100'><defs>\
+               <filter id='f'><feImage href='#src'/></filter>\
+               <g mask='url(#pm)'><rect id='src' width='10' height='10' mask='inherit'/></g>\
+               <pattern id='p' width='8' height='8' patternUnits='userSpaceOnUse'>\
+                 <path d='M0 0{big}' fill='none' stroke='red'/></pattern>\
+               <mask id='pm'><rect width='9' height='9' fill='url(#p)'/></mask>\
+             </defs><rect width='20' height='20' filter='url(#f)'/>{}</svg>",
+            "<rect width='20' height='20' mask='url(#pm)'/>".repeat(20)
+        );
+        let est = estimated_segments(&pattern_mask);
+        let actual = usvg_segments_with_effects(&pattern_mask);
+        if est < actual {
+            failures.push(format!(
+                "mask with a pattern: estimate {est} < usvg actual {actual}"
+            ));
         }
         assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
