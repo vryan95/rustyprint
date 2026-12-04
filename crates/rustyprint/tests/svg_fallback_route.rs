@@ -1029,3 +1029,142 @@ fn dual_refusal_for_pixels_and_path_segments_emits_coherent_draw_warning() {
     assert_eq!(out.svg_fallbacks.count, 0);
     assert_eq!(out.svg_fallbacks.pixels, 0);
 }
+
+#[test]
+fn crop_excludes_offscreen_filter_pattern_warning_names_actual_limit_and_aliases_warn_glyphs() {
+    // 1. A `#xywh=` crop showing only the left half of an SVG must NOT emit a false-positive
+    //    "filter lies outside the image" warning for a valid filter in the uncropped right half.
+    let sheet = b"<svg xmlns='http://www.w3.org/2000/svg' width='100' height='50'>\
+        <defs><filter id='b'><feGaussianBlur stdDeviation='1'/></filter></defs>\
+        <rect x='0' y='0' width='40' height='50' fill='#20A030'/>\
+        <rect x='60' y='10' width='30' height='30' fill='#D02020' filter='url(#b)'/></svg>"
+        .to_vec();
+    let mut opts = RenderOptions::default();
+    opts.assets.files.insert("sheet.svg".into(), sheet);
+    let cropped = render(
+        &format!(
+            "<div style=\"width:40px;height:50px;\
+             background-image:url('sheet.svg#xywh=0,0,40,50');\
+             background-size:40px 50px;background-repeat:no-repeat\"></div>{MARK}"
+        ),
+        &opts,
+    )
+    .unwrap();
+    assert!(
+        cropped.warnings.is_empty(),
+        "valid filter outside crop window must not warn: {:?}",
+        cropped.warnings
+    );
+    assert_eq!(cropped.svg_fallbacks.count, 1);
+
+    // 2. Pattern tile warning names `pattern tile limit` when the internal 16,777,216-pixel cap
+    //    is tighter than `max_image_pixels`, and names `max_image_pixels` when that is tighter.
+    let pat_svg = "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='40'>\
+        <defs><pattern id='p' width='1500' height='1500' patternUnits='userSpaceOnUse'>\
+        <rect width='1500' height='1500' fill='#D02020'/></pattern></defs>\
+        <rect width='40' height='40' fill='url(#p)'/></svg>";
+    // At 4x scale, 1500x1500 -> 6000x6000 = 36,000,000 px: > 16,777,216 internal cap, < 100M default.
+    let under_default = render(&format!("{pat_svg}{MARK}"), &RenderOptions::default()).unwrap();
+    assert_eq!(
+        under_default.warnings.len(),
+        1,
+        "{:?}",
+        under_default.warnings
+    );
+    assert!(
+        under_default.warnings[0].contains("pattern tile limit of 16777216"),
+        "{:?}",
+        under_default.warnings
+    );
+    let mut tight_img = RenderOptions::default();
+    tight_img.limits.max_image_pixels = 1_000_000;
+    let under_tight = render(&format!("{pat_svg}{MARK}"), &tight_img).unwrap();
+    assert_eq!(under_tight.warnings.len(), 1, "{:?}", under_tight.warnings);
+    assert!(
+        under_tight.warnings[0].contains("`max_image_pixels` of 1000000"),
+        "{:?}",
+        under_tight.warnings
+    );
+
+    // 3. Aliased URLs sharing one RasterSource BOTH emit `max_svg_glyphs` warnings when a 2nd
+    //    distinct size exceeds `max_svg_glyphs`.
+    let txt_svg = b"<svg xmlns='http://www.w3.org/2000/svg' width='40' height='20'>\
+        <defs><linearGradient id='tg'><stop offset='0' stop-color='#D02020'/>\
+        <stop offset='1' stop-color='#2040D0'/></linearGradient></defs>\
+        <rect width='40' height='20' fill='url(#tg)'/>\
+        <text x='2' y='15' font-size='12' fill='#FFFFFF'>Hello</text></svg>"
+        .to_vec();
+    let mut g_opts = RenderOptions::default();
+    g_opts.limits.max_svg_glyphs = 9;
+    g_opts.assets.files.insert("a.svg".into(), txt_svg.clone());
+    g_opts.assets.files.insert("b.svg".into(), txt_svg);
+    let aliased = render(
+        &format!(
+            "<img src='a.svg' width='40' height='20'>\
+             <img src='a.svg' width='80' height='40'>\
+             <img src='b.svg' width='80' height='40'>{MARK}"
+        ),
+        &g_opts,
+    )
+    .unwrap();
+    assert!(
+        aliased
+            .warnings
+            .iter()
+            .any(|w| w.contains("`a.svg`") && w.contains("max_svg_glyphs")),
+        "{:?}",
+        aliased.warnings
+    );
+    assert!(
+        aliased
+            .warnings
+            .iter()
+            .any(|w| w.contains("`b.svg`") && w.contains("max_svg_glyphs")),
+        "{:?}",
+        aliased.warnings
+    );
+
+    // 4. Vector SVG holding an embedded 10x10 PNG (100 px) cropped via `#xywh=` at 20x20 CSS px
+    //    (80x80 = 6400 px) must NOT double-charge the 100 px embedded PNG against `max_svg_pixels`.
+    let png10 = solid_png(10, 10, [40, 160, 80]);
+    let emb_svg = format!(
+        "<svg xmlns='http://www.w3.org/2000/svg' width='20' height='20'>\
+         <image href='{}' width='20' height='20'/></svg>",
+        data_uri_png(&png10)
+    )
+    .into_bytes();
+    let mut e_opts = RenderOptions::default();
+    e_opts.limits.max_svg_pixels = 100 + 6400;
+    e_opts.assets.files.insert("emb.svg".into(), emb_svg);
+    let emb_crop = render(
+        &format!(
+            "<div style=\"width:20px;height:20px;\
+             background-image:url('emb.svg#xywh=0,0,10,10');\
+             background-size:20px 20px;background-repeat:no-repeat\"></div>{MARK}"
+        ),
+        &e_opts,
+    )
+    .unwrap();
+    assert!(
+        emb_crop.warnings.is_empty(),
+        "embedded raster must not be double-charged on #xywh= crop: {:?}",
+        emb_crop.warnings
+    );
+    assert_eq!(emb_crop.svg_fallbacks.count, 1);
+
+    // 5. Overflowing isolated `<g opacity="0.5">` whose `5w x 5h` layer exceeds 64M intermediate
+    //    pixels is refused before rendering.
+    let huge_layer = "<svg xmlns='http://www.w3.org/2000/svg' width='500' height='500'>\
+        <defs><linearGradient id='hl'><stop offset='0' stop-color='#D02020'/>\
+        <stop offset='1' stop-color='#2040D0'/></linearGradient></defs>\
+        <g opacity='0.5'><rect x='-2000' y='-2000' width='5000' height='5000' fill='url(#hl)'/></g></svg>";
+    let layer_out = render(&format!("{huge_layer}{MARK}"), &RenderOptions::default()).unwrap();
+    assert_eq!(layer_out.warnings.len(), 1, "{:?}", layer_out.warnings);
+    assert!(
+        layer_out.warnings[0].contains("intermediate rendering buffers"),
+        "{:?}",
+        layer_out.warnings
+    );
+    assert_eq!(image_count(&layer_out.pdf), 0);
+    assert_eq!(count_color(&layer_out.pdf, MARK_COLOR), 1);
+}

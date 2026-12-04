@@ -297,10 +297,16 @@ impl FallbackKey {
 
 #[derive(Debug, Clone)]
 enum CachedEntry {
-    Drawn(Arc<Image>),
+    Drawn {
+        image: Arc<Image>,
+        /// Non-fatal B1 warnings waiting to be emitted once a render with `images = Some(..)`
+        /// occurs (e.g. if the first call came from `shape-outside` with `images = None`).
+        pending_warnings: Vec<SvgWarning>,
+    },
     PixelsUsedUp,
     RefusedLimit(SvgWarning),
     RefusedCharge,
+    RefusedGlyphs,
     NotDrawable,
 }
 
@@ -406,11 +412,13 @@ impl RasterSource {
     /// per-rasterisation `max_svg_glyphs`, intermediate-memory and filter/pattern ceilings,
     /// renderer-failure warnings, and render deadlines. Reserves before allocating and rolls
     /// back all reservations on any refusal.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn render(
         &self,
         display_size: (f32, f32),
         local: (f32, f32, f32, f32),
         already_used: bool,
+        cropped: bool,
         url: Option<&Arc<str>>,
         images: Option<&Images>,
     ) -> Option<Arc<Image>> {
@@ -422,6 +430,19 @@ impl RasterSource {
         let warn = |warning: &SvgWarning| {
             if let Some(images) = images {
                 images.warn(warning.text_in(source));
+            }
+        };
+        let warn_glyphs = || {
+            if let Some(images) = images {
+                let err = SvgError::LimitExceeded {
+                    limit: SvgLimit::Glyphs,
+                    max: self.svg_budget.configured().glyphs,
+                };
+                let message = match url {
+                    Some(url) => format!("could not draw image `{url}`: {err}"),
+                    None => format!("could not draw an `<svg>` element: {err}"),
+                };
+                images.warn(message);
             }
         };
         let (pw, ph, pixels) = match compute_pixel_size(width, height, self.max_pixels) {
@@ -442,9 +463,19 @@ impl RasterSource {
         };
         let key = FallbackKey::new((pw, ph), local);
         let mut drawn = self.drawn.lock().ok()?;
-        if let Some((_, entry)) = drawn.iter().find(|(known, _)| *known == key) {
+        if let Some((_, entry)) = drawn.iter_mut().find(|(known, _)| *known == key) {
             match entry {
-                CachedEntry::Drawn(image) => return Some(image.clone()),
+                CachedEntry::Drawn {
+                    image,
+                    pending_warnings,
+                } => {
+                    if images.is_some() && !pending_warnings.is_empty() {
+                        for warning in pending_warnings.drain(..) {
+                            warn(&warning);
+                        }
+                    }
+                    return Some(image.clone());
+                }
                 CachedEntry::PixelsUsedUp => {
                     self.pixel_budget.note_refused_at(url.cloned());
                     return None;
@@ -457,6 +488,10 @@ impl RasterSource {
                     if let Some(charge) = &self.charge {
                         charge.refuse_at(url.cloned());
                     }
+                    return None;
+                }
+                CachedEntry::RefusedGlyphs => {
+                    warn_glyphs();
                     return None;
                 }
                 CachedEntry::NotDrawable => return None,
@@ -476,20 +511,30 @@ impl RasterSource {
         // Step 1: Pre-render inspection (pattern tiles, filter regions/parameters/chains,
         // intermediate buffers, embedded rasters, and renderer-failure warnings) BEFORE
         // allocating any pixmap or charging document budgets.
-        let inspection = match inspect_tree(&self.tree, (pw, ph), transform, self.max_pixels) {
-            Ok(info) => info,
-            Err(limit_warning) => {
-                if let Some(charge) = &self.charge {
-                    charge.give_back();
+        let inspection =
+            match inspect_tree(&self.tree, (pw, ph), transform, self.max_pixels, cropped) {
+                Ok(info) => info,
+                Err(limit_warning) => {
+                    if let Some(charge) = &self.charge {
+                        charge.give_back();
+                    }
+                    warn(&limit_warning);
+                    drawn.push((key, CachedEntry::RefusedLimit(limit_warning)));
+                    return None;
                 }
-                warn(&limit_warning);
-                drawn.push((key, CachedEntry::RefusedLimit(limit_warning)));
-                return None;
-            }
-        };
-        // Step 2: Atomically reserve output pixels (plus any distinct embedded rasters inside
-        // the fallback tree) against `max_svg_pixels` BEFORE allocating.
-        let total_needed = pixels.saturating_add(inspection.embedded_raster_pixels);
+            };
+        // Step 2: Atomically reserve output pixels against `max_svg_pixels` BEFORE allocating.
+        // For `Content::Pixels` (`charge.is_some()`), embedded rasters inside the fallback tree
+        // were rolled back during preparation and are charged on the first rasterisation; for
+        // `Content::Items` (`charge.is_none()`), embedded rasters were already committed on
+        // preparation so they are not double-charged here.
+        let embedded_pixels =
+            if self.charge.is_some() && !self.first_raster_done.load(Ordering::Acquire) {
+                inspection.embedded_raster_pixels
+            } else {
+                0
+            };
+        let total_needed = pixels.saturating_add(embedded_pixels);
         if !self.pixel_budget.take_for(total_needed, url.cloned()) {
             if let Some(charge) = &self.charge {
                 charge.give_back();
@@ -523,18 +568,8 @@ impl RasterSource {
         let extra_glyphs = if needs_extra_glyphs { self.glyphs } else { 0 };
         if extra_glyphs > 0 && !self.svg_budget.take_raster_glyphs(extra_glyphs) {
             self.pixel_budget.release(total_needed);
-            if let Some(images) = images {
-                let err = SvgError::LimitExceeded {
-                    limit: SvgLimit::Glyphs,
-                    max: self.svg_budget.configured().glyphs,
-                };
-                let message = match url {
-                    Some(url) => format!("could not draw image `{url}`: {err}"),
-                    None => format!("could not draw an `<svg>` element: {err}"),
-                };
-                images.warn(message);
-            }
-            drawn.push((key, CachedEntry::NotDrawable));
+            warn_glyphs();
+            drawn.push((key, CachedEntry::RefusedGlyphs));
             return None;
         }
         // Step 5: Render with deadline checks before and after.
@@ -546,10 +581,21 @@ impl RasterSource {
         let image = Arc::new(rendered);
         rustyprint_dom::budget::check_deadline();
         self.first_raster_done.store(true, Ordering::Release);
-        for warning in inspection.warnings {
-            warn(&warning);
-        }
-        drawn.push((key, CachedEntry::Drawn(image.clone())));
+        let pending_warnings = if images.is_some() {
+            for warning in &inspection.warnings {
+                warn(warning);
+            }
+            Vec::new()
+        } else {
+            inspection.warnings
+        };
+        drawn.push((
+            key,
+            CachedEntry::Drawn {
+                image: image.clone(),
+                pending_warnings,
+            },
+        ));
         Some(image)
     }
 }
@@ -568,8 +614,8 @@ pub(crate) fn render_standalone(
     let (sx, sy) = (pw as f32 / width, ph as f32 / height);
     let (lx, ly, dx, dy) = local;
     let transform = tiny_skia::Transform::from_row(sx * lx, 0.0, 0.0, sy * ly, sx * dx, sy * dy);
-    if inspect_tree(tree, (pw, ph), transform, max_pixels).is_err() {
-        return Err(SvgError::NotDrawable { width, height });
+    if let Err(warning) = inspect_tree(tree, (pw, ph), transform, max_pixels, false) {
+        return Err(SvgError::FallbackRefused(warning));
     }
     let Some(pixmap) = tiny_skia::Pixmap::new(pw, ph) else {
         return Err(SvgError::NotDrawable { width, height });
@@ -619,12 +665,14 @@ fn inspect_tree(
     output_size: (u32, u32),
     root_transform: tiny_skia::Transform,
     max_image_pixels: u64,
+    cropped: bool,
 ) -> Result<Inspection, SvgWarning> {
     let output_pixels = u64::from(output_size.0).saturating_mul(u64::from(output_size.1));
     let mut inspector = TreeInspector {
         output_size,
         output_pixels,
         max_image_pixels,
+        cropped,
         total_filter_primitives: 0,
         filter_ops: 0,
         live_intermediate: output_pixels,
@@ -644,6 +692,7 @@ struct TreeInspector {
     output_size: (u32, u32),
     output_pixels: u64,
     max_image_pixels: u64,
+    cropped: bool,
     total_filter_primitives: usize,
     filter_ops: u64,
     live_intermediate: u64,
@@ -685,6 +734,27 @@ impl TreeInspector {
         Ok(())
     }
 
+    /// Estimates the pixel area of an isolated group's `sub_pixmap` in `resvg`
+    /// (`resvg/src/render.rs:106-152`, clamped to `max_bbox` = `5w × 5h`).
+    fn layer_pixels(&self, group: &usvg::Group, transform: tiny_skia::Transform) -> u64 {
+        let max_w = f64::from(self.output_size.0) * 5.0;
+        let max_h = f64::from(self.output_size.1) * 5.0;
+        let Some(bbox) = group
+            .layer_bounding_box()
+            .and_then(|r| r.transform(transform))
+        else {
+            return self.output_pixels;
+        };
+        let w = (f64::from(bbox.width()).ceil() + 4.0).clamp(1.0, max_w);
+        let h = (f64::from(bbox.height()).ceil() + 4.0).clamp(1.0, max_h);
+        let area = w * h;
+        if area.is_finite() && area > 0.0 {
+            (area as u64).max(1)
+        } else {
+            self.output_pixels.saturating_mul(25)
+        }
+    }
+
     fn group(
         &mut self,
         group: &usvg::Group,
@@ -695,14 +765,18 @@ impl TreeInspector {
         let transform = parent_transform.pre_concat(group.transform());
         let visible = visible && group.opacity().get() > 0.0;
         let isolated_layer = if group.should_isolate() {
-            // `resvg` clamps group layers to `max_filter_bbox` (5w × 5h).
-            let layer_px = self.output_pixels.min(MAX_INTERMEDIATE_PIXELS);
+            let layer_px = self.layer_pixels(group, transform);
             self.push_intermediate(layer_px)?;
             layer_px
         } else {
             0
         };
-        let result = self.group_inner(group, transform, visible);
+        let target_px = if isolated_layer > 0 {
+            isolated_layer
+        } else {
+            self.output_pixels
+        };
+        let result = self.group_inner(group, transform, target_px, visible);
         if isolated_layer > 0 {
             self.pop_intermediate(isolated_layer);
         }
@@ -713,6 +787,7 @@ impl TreeInspector {
         &mut self,
         group: &usvg::Group,
         transform: tiny_skia::Transform,
+        target_px: u64,
         visible: bool,
     ) -> Result<(), SvgWarning> {
         if group.filters().len() > MAX_FILTERS_PER_GROUP {
@@ -724,10 +799,10 @@ impl TreeInspector {
             self.filter(filter, transform, visible)?;
         }
         if let Some(clip) = group.clip_path() {
-            self.clip_path(clip, transform, visible)?;
+            self.clip_path(clip, transform, target_px, visible)?;
         }
         if let Some(mask) = group.mask() {
-            self.mask(mask, transform, visible)?;
+            self.mask(mask, transform, target_px, visible)?;
         }
         for child in group.children() {
             match child {
@@ -744,16 +819,17 @@ impl TreeInspector {
         &mut self,
         clip: &usvg::ClipPath,
         transform: tiny_skia::Transform,
+        target_px: u64,
         visible: bool,
     ) -> Result<(), SvgWarning> {
         rustyprint_dom::budget::check_deadline();
-        // `resvg/src/clip.rs:11,25`: clip_pixmap (4 B/px) + alpha mask (1 B/px) ≈ 1.25x layer.
-        let clip_px = self.output_pixels;
+        // `resvg/src/clip.rs:11,25`: clip_pixmap (4 B/px) + alpha mask (1 B/px) ≈ 1.25x target.
+        let clip_px = target_px.saturating_add(target_px / 4);
         self.push_intermediate(clip_px)?;
         let res = (|| {
             self.group(clip.root(), transform.pre_concat(clip.transform()), visible)?;
             if let Some(nested) = clip.clip_path() {
-                self.clip_path(nested, transform, visible)?;
+                self.clip_path(nested, transform, target_px, visible)?;
             }
             Ok(())
         })();
@@ -765,16 +841,17 @@ impl TreeInspector {
         &mut self,
         mask: &usvg::Mask,
         transform: tiny_skia::Transform,
+        target_px: u64,
         visible: bool,
     ) -> Result<(), SvgWarning> {
         rustyprint_dom::budget::check_deadline();
-        // `resvg/src/mask.rs:17,22,44`: mask_pixmap (4 B/px) + 2 masks (2 B/px) ≈ 1.5x layer.
-        let mask_px = self.output_pixels.saturating_add(self.output_pixels / 2);
+        // `resvg/src/mask.rs:17,22,44`: mask_pixmap (4 B/px) + 2 masks (2 B/px) ≈ 1.5x target.
+        let mask_px = target_px.saturating_add(target_px / 2);
         self.push_intermediate(mask_px)?;
         let res = (|| {
             self.group(mask.root(), transform, visible)?;
             if let Some(nested) = mask.mask() {
-                self.mask(nested, transform, visible)?;
+                self.mask(nested, transform, target_px, visible)?;
             }
             Ok(())
         })();
@@ -846,6 +923,7 @@ impl TreeInspector {
         let rect = pattern.rect();
         let tw = (f64::from(rect.width()) * f64::from(sx)).round();
         let th = (f64::from(rect.height()) * f64::from(sy)).round();
+        let over_image_limit = self.max_image_pixels <= MAX_PATTERN_TILE_PIXELS;
         let tile_cap = self.max_image_pixels.min(MAX_PATTERN_TILE_PIXELS);
         if !tw.is_finite()
             || !th.is_finite()
@@ -856,6 +934,7 @@ impl TreeInspector {
                 width: u32::MAX,
                 height: u32::MAX,
                 max_pixels: tile_cap,
+                over_image_limit,
             });
         }
         if tw < 1.0 || th < 1.0 {
@@ -869,10 +948,16 @@ impl TreeInspector {
         let ih = th as u32;
         let tile_pixels = u64::from(iw).checked_mul(u64::from(ih));
         if tile_pixels.is_none_or(|p| p > tile_cap) {
+            let over_image = tile_pixels.is_none_or(|p| p > self.max_image_pixels);
             return Err(SvgWarning::PatternTileOverLimit {
                 width: iw,
                 height: ih,
-                max_pixels: tile_cap,
+                max_pixels: if over_image {
+                    self.max_image_pixels
+                } else {
+                    MAX_PATTERN_TILE_PIXELS
+                },
+                over_image_limit: over_image,
             });
         }
         let tile_pixels = tile_pixels.unwrap_or(u64::MAX);
@@ -936,7 +1021,7 @@ impl TreeInspector {
             });
         }
         let region_pixels = (region_area as u64).max(1);
-        if visible {
+        if visible && !self.cropped {
             let canvas_w = self.output_size.0 as f32;
             let canvas_h = self.output_size.1 as f32;
             let outside = match frect.transform(transform) {

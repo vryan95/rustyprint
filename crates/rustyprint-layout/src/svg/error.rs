@@ -33,6 +33,9 @@ pub(crate) enum SvgError {
     /// No pixels could be made to draw it to.
     #[error("an SVG image of {width}×{height} cannot be drawn")]
     NotDrawable { width: f32, height: f32 },
+    /// A pre-render safety or memory ceiling refused the fallback.
+    #[error("{0}")]
+    FallbackRefused(SvgWarning),
     /// The positions the XML parser gives for the outermost element and its first child do
     /// not mark out that element's start tag in the text, as for a child that an entity
     /// declared before it expands to.
@@ -309,6 +312,7 @@ pub(crate) enum SvgWarning {
         width: u32,
         height: u32,
         max_pixels: u64,
+        over_image_limit: bool,
     },
     /// A filter in an SVG exceeds a rendering ceiling (primitive count, parameter bound, region
     /// size, intermediate buffer memory, or operation count) and the SVG was refused before
@@ -557,11 +561,22 @@ impl fmt::Display for SvgWarning {
                 width,
                 height,
                 max_pixels,
-            } => write!(
-                f,
-                "an SVG was left blank: a pattern tile is {width}×{height} pixels, more than the \
-                 limit `max_image_pixels` of {max_pixels}"
-            ),
+                over_image_limit,
+            } => {
+                if *over_image_limit {
+                    write!(
+                        f,
+                        "an SVG was left blank: a pattern tile is {width}×{height} pixels, more \
+                         than the limit `max_image_pixels` of {max_pixels}"
+                    )
+                } else {
+                    write!(
+                        f,
+                        "an SVG was left blank: a pattern tile is {width}×{height} pixels, more \
+                         than the pattern tile limit of {max_pixels}"
+                    )
+                }
+            }
             Self::FilterLimitExceeded { reason } => write!(
                 f,
                 "an SVG was left blank: a filter exceeds rendering limits ({reason})"
