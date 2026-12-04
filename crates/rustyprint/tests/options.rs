@@ -249,6 +249,7 @@ fn schema_describes_every_option() {
             "page_size",
             "remote",
             "stylesheet",
+            "svg_vector_only",
             "title"
         ])
     );
@@ -260,7 +261,13 @@ fn schema_describes_every_option() {
             "max_input_bytes",
             "max_nodes",
             "max_pages",
+            "max_svg_bytes",
+            "max_svg_depth",
+            "max_svg_elements",
+            "max_svg_glyphs",
+            "max_svg_path_segments",
             "max_svg_pixels",
+            "max_svg_use_elements",
             "timeout_ms"
         ])
     );

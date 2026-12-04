@@ -60,6 +60,7 @@ curl -F index.html=@invoice.html -F img/logo.png=@brand/logo.png \
 The options are those of [render-options.schema.json](../../schema/render-options.schema.json), the same as the CLI's `--options` and the Ruby and .NET packages take. The server's configuration decides what a request may ask for:
 
 - **`limits`:** each limit the request leaves out is the server's (`RUSTYPRINT_LIMITS`). A request may lower a limit but not raise it: each limit is the lower of the request's and the server's, and a request's `"timeout_ms": null` does not lift the server's deadline.
+- **`svg_vector_only`:** when `RUSTYPRINT_SVG_VECTOR_ONLY=true`, every render enforces strict vector-only SVG output even if a request sets `"svg_vector_only": false`.
 - **`remote`:** every host in `allowed_hosts` must be one the server allows (`RUSTYPRINT_ALLOWED_HOSTS`): one listed, or a subdomain of a listed `*.example.com`. A request may ask for `*.example.com` only if the server lists exactly that. `allow_http` needs `RUSTYPRINT_ALLOW_HTTP=true`. The fetch limits (`timeout_ms`, `max_bytes`, `max_redirects`, `max_fetches`) are at most their defaults. Without `remote`, nothing is fetched.
 - **Files:** relative and root-relative URLs resolve against the request's own files first, then the server's shared files (`RUSTYPRINT_ASSETS_DIR`).
 
@@ -112,6 +113,7 @@ Environment variables configure the server, and set what requests may do. An inv
 | `RUSTYPRINT_MAX_BODY_BYTES` | `52428800` (50 MB) | The largest request body |
 | `RUSTYPRINT_ALLOWED_HOSTS` | none | Hosts requests may fetch images and stylesheets from, comma-separated, such as `cdn.example.com,*.example.org` |
 | `RUSTYPRINT_ALLOW_HTTP` | `false` | Whether requests may fetch plain `http` URLs from those hosts |
+| `RUSTYPRINT_SVG_VECTOR_ONLY` | `false` | Whether SVG features requiring rasterisation are refused with a warning rather than drawn to pixels |
 | `RUSTYPRINT_ASSETS_DIR` | none | A directory of shared files, such as fonts and logos, that relative and root-relative URLs resolve against |
 | `RUSTYPRINT_LIMITS` | the defaults of the `limits` option | The highest limits, as the `limits` JSON option: `{"max_pages": 200, "timeout_ms": 30000}` |
 | `RUST_LOG` | `info` | How much to log, such as `debug` or `rustyprint_server=debug` |

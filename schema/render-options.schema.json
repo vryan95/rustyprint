@@ -41,6 +41,10 @@
       "description": "A stylesheet applied after the document's own styles.",
       "type": "string"
     },
+    "svg_vector_only": {
+      "description": "Refuse SVG features that require rasterisation, with a warning, rather than drawing them to pixels. Default: false.",
+      "type": "boolean"
+    },
     "remote": {
       "description": "Hosts that absolute URLs may be fetched from. Without it, nothing is fetched from the network.",
       "type": "object",
@@ -108,6 +112,36 @@
           "type": "integer",
           "minimum": 0
         },
+        "max_svg_bytes": {
+          "description": "Cumulative SVG bytes across distinct SVGs in a document. Default: 8388608 (8 MiB).",
+          "type": "integer",
+          "minimum": 0
+        },
+        "max_svg_depth": {
+          "description": "Maximum nesting depth of elements (including nested <svg> and <use> chains) within a single SVG; capped at 256 internally. Default: 256.",
+          "type": "integer",
+          "minimum": 0
+        },
+        "max_svg_elements": {
+          "description": "Cumulative XML elements across distinct SVGs in a document. Default: 100000.",
+          "type": "integer",
+          "minimum": 0
+        },
+        "max_svg_use_elements": {
+          "description": "Cumulative elements instantiated by <use> expansion across distinct SVGs in a document. Default: 100000.",
+          "type": "integer",
+          "minimum": 0
+        },
+        "max_svg_path_segments": {
+          "description": "Cumulative path segments across SVGs in a document. Default: 2000000.",
+          "type": "integer",
+          "minimum": 0
+        },
+        "max_svg_glyphs": {
+          "description": "Cumulative glyphs across SVGs in a document. Default: 500000.",
+          "type": "integer",
+          "minimum": 0
+        },
         "max_svg_pixels": {
           "description": "Pixels drawn, in all, for the svg elements and SVG image files that cannot be drawn as shapes, such as ones with gradients or filters, of a document. One that needs more than are left is left blank with a warning. A pixel takes 4 bytes of memory until its page is written, and as much again for each filter, mask or transparent group it is drawn through. Default: 64000000.",
           "type": "integer",
@@ -143,6 +177,7 @@
       "remote": { "allowed_hosts": ["cdn.example.com", "*.images.example.com"] },
       "limits": { "max_pages": 50, "timeout_ms": 10000 }
     },
-    { "limits": { "timeout_ms": null } }
+    { "limits": { "timeout_ms": null } },
+    { "svg_vector_only": true }
   ]
 }

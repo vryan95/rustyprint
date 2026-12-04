@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 use rustyprint_css::StyleOptions;
 use rustyprint_dom::Document;
 use rustyprint_dom::budget::{self, Budget, Exceeded};
-use rustyprint_layout::{Images, PageOptions, layout};
+use rustyprint_layout::{Images, PageOptions, SvgLimits, layout};
 
 pub use assets::Assets;
 pub use options::{page_size, parse_length, parse_margin};
@@ -41,6 +41,9 @@ pub struct RenderOptions {
     pub margin: Sides,
     /// Files the document can refer to, such as linked stylesheets and images.
     pub assets: Assets,
+    /// When `true`, refuse SVG features that require rasterisation (emitting a warning) rather
+    /// than drawing them to pixels. Default: `false`.
+    pub svg_vector_only: bool,
     /// Bounds on the work a render may do.
     pub limits: Limits,
 }
@@ -53,6 +56,7 @@ impl Default for RenderOptions {
             page_size: Size::A4,
             margin: Sides::all(2.0 * options::CM),
             assets: Assets::default(),
+            svg_vector_only: false,
             limits: Limits::default(),
         }
     }
@@ -84,6 +88,20 @@ pub struct Limits {
     pub max_pages: usize,
     /// Width times height of an image.
     pub max_image_pixels: u64,
+    /// Cumulative SVG bytes across distinct SVGs in a document. Default: 8 MiB (8,388,608).
+    pub max_svg_bytes: usize,
+    /// Maximum nesting depth of elements (including nested `<svg>` and `<use>` chains) within
+    /// a single SVG; capped at 256 internally. Default: 256.
+    pub max_svg_depth: usize,
+    /// Cumulative XML elements across distinct SVGs in a document. Default: 100,000.
+    pub max_svg_elements: usize,
+    /// Cumulative elements instantiated by `<use>` expansion across distinct SVGs in a
+    /// document. Default: 100,000.
+    pub max_svg_use_elements: u64,
+    /// Cumulative path segments across SVGs in a document. Default: 2,000,000.
+    pub max_svg_path_segments: u64,
+    /// Cumulative glyphs across SVGs in a document. Default: 500,000.
+    pub max_svg_glyphs: u64,
     /// Pixels drawn, in all, for the `<svg>` elements and SVG image files that cannot be
     /// drawn as shapes, such as ones with gradients or filters, of a document. One that
     /// needs more than are left is left blank with a warning.
@@ -106,6 +124,12 @@ impl Default for Limits {
             max_depth: 512,
             max_pages: 2_000,
             max_image_pixels: 100_000_000,
+            max_svg_bytes: SvgLimits::DEFAULT.bytes,
+            max_svg_depth: SvgLimits::DEFAULT.depth,
+            max_svg_elements: SvgLimits::DEFAULT.elements,
+            max_svg_use_elements: SvgLimits::DEFAULT.use_elements,
+            max_svg_path_segments: SvgLimits::DEFAULT.path_segments,
+            max_svg_glyphs: SvgLimits::DEFAULT.glyphs,
             max_svg_pixels: 64_000_000,
             timeout: Some(Duration::from_secs(60)),
         }
@@ -257,7 +281,16 @@ fn render_on_this_thread(html: &str, options: &RenderOptions) -> Result<Output, 
     let images = Images::new(&load_file)
         .with_image_loader(&load_image)
         .with_max_pixels(options.limits.max_image_pixels)
-        .with_max_svg_pixels(options.limits.max_svg_pixels);
+        .with_max_svg_pixels(options.limits.max_svg_pixels)
+        .with_svg_limits(SvgLimits {
+            bytes: options.limits.max_svg_bytes,
+            depth: options.limits.max_svg_depth,
+            elements: options.limits.max_svg_elements,
+            use_elements: options.limits.max_svg_use_elements,
+            path_segments: options.limits.max_svg_path_segments,
+            glyphs: options.limits.max_svg_glyphs,
+        })
+        .with_svg_vector_only(options.svg_vector_only);
     let styles = rustyprint_layout::style(
         &document,
         &StyleOptions {

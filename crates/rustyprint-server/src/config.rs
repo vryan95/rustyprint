@@ -15,6 +15,7 @@ use rustyprint::{Limits, RenderOptions};
 /// | `RUSTYPRINT_MAX_BODY_BYTES` | 52428800 (50 MB) | Largest request body |
 /// | `RUSTYPRINT_ALLOWED_HOSTS` | none | Hosts requests may fetch from, comma-separated |
 /// | `RUSTYPRINT_ALLOW_HTTP` | `false` | Whether requests may fetch plain `http` URLs |
+/// | `RUSTYPRINT_SVG_VECTOR_ONLY` | `false` | Whether SVG features requiring rasterisation are refused |
 /// | `RUSTYPRINT_ASSETS_DIR` | none | Directory relative URLs resolve against |
 /// | `RUSTYPRINT_LIMITS` | the defaults | The highest limits, as the `limits` JSON option |
 #[derive(Debug, Clone)]
@@ -24,6 +25,7 @@ pub struct Config {
     pub max_body_bytes: usize,
     pub allowed_hosts: Vec<String>,
     pub allow_http: bool,
+    pub svg_vector_only: bool,
     pub assets_dir: Option<PathBuf>,
     pub limits: Limits,
 }
@@ -83,6 +85,17 @@ impl Config {
                 return Err(invalid("RUSTYPRINT_ALLOW_HTTP", value, "not true or false"));
             }
         };
+        let svg_vector_only = match var("RUSTYPRINT_SVG_VECTOR_ONLY").as_deref() {
+            None | Some("false" | "0") => false,
+            Some("true" | "1") => true,
+            Some(value) => {
+                return Err(invalid(
+                    "RUSTYPRINT_SVG_VECTOR_ONLY",
+                    value,
+                    "not true or false",
+                ));
+            }
+        };
         let assets_dir = var("RUSTYPRINT_ASSETS_DIR").map(PathBuf::from);
         let limits = match var("RUSTYPRINT_LIMITS") {
             Some(value) => {
@@ -98,6 +111,7 @@ impl Config {
             max_body_bytes,
             allowed_hosts,
             allow_http,
+            svg_vector_only,
             assets_dir,
             limits,
         })

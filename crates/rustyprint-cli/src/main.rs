@@ -65,6 +65,10 @@ struct Args {
     /// Also fetch plain `http` URLs from the allowed hosts.
     #[arg(long)]
     allow_http: bool,
+    /// Refuse SVG features that require rasterisation, with a warning, rather than drawing
+    /// them to pixels.
+    #[arg(long)]
+    svg_vector_only: bool,
     /// Fail, without writing the PDF, if rendering gives any warnings.
     #[arg(long)]
     fail_on_warnings: bool,
@@ -199,6 +203,9 @@ fn options(args: &Args) -> Result<RenderOptions, Failure> {
         && let Some(remote) = &mut options.assets.remote
     {
         remote.allow_http = true;
+    }
+    if args.svg_vector_only {
+        options.svg_vector_only = true;
     }
     let directory = args.assets.clone().or_else(|| {
         (!is_std(&args.input)).then(|| {
