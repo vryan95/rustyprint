@@ -2109,3 +2109,88 @@ fn status_chart_symbols_overriding_use_pattern_class_render() {
         "the class on `<use>` never reaches the symbol shapes, so both must render the same"
     );
 }
+
+/// The definitions shared by the chart and icon sheets below: a hatch whose line takes the
+/// stroke of its context, a dot pattern, a legend and an arrow marker.
+const HATCH_CHART_DEFS: &str = r##"
+    <pattern id="hatch" width="9" height="9" patternUnits="userSpaceOnUse">
+      <path d="M0 9L9 0" fill="none" stroke="context-stroke" stroke-width="2"/>
+    </pattern>
+    <pattern id="dots" width="6" height="6" patternUnits="userSpaceOnUse">
+      <rect width="6" height="6" fill="#bfdbfe"/>
+      <circle cx="3" cy="3" r="1" fill="#1d4ed8"/>
+    </pattern>
+    <g id="legend">
+      <rect width="24" height="15" fill="#f1f5f9" stroke="none"/>
+      <rect width="24" height="15" fill="url(#hatch)" stroke="none"/>
+    </g>
+    <marker id="arrow" markerWidth="6" markerHeight="6" refX="5" refY="3" orient="auto">
+      <path d="M0 0L6 3L0 6Z" fill="#1d4ed8"/>
+    </marker>"##;
+
+/// A chart whose legend hatch takes the stroke of the legend's `<use>` with `context-stroke`,
+/// and icon sheets whose icons take the fill of their `<use>` with `context-fill`, some of them
+/// a dot pattern. All render, with their own marks.
+#[test]
+fn chart_and_icon_sheets_with_context_paint_beside_patterns_render() {
+    let dots: [u8; 3] = [0xBF, 0xDB, 0xFE];
+    let hatch: [u8; 3] = [0x47, 0x55, 0x69];
+    let teal: [u8; 3] = [0x0F, 0x76, 0x6E];
+    let violet: [u8; 3] = [0x7C, 0x3A, 0xED];
+    let chart = format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="420" height="220" viewBox="0 0 420 220">
+  <defs>{HATCH_CHART_DEFS}
+  </defs>
+  <rect width="420" height="220" fill="white"/>
+  <path d="M40 25V180H395" fill="none" stroke="#475569"/>
+  <path d="M50 155L117 118L184 128L251 77L311 88L376 46" fill="none"
+        stroke="url(#dots)" stroke-width="5" marker-end="url(#arrow)"/>
+  <use href="#legend" x="48" y="191" stroke="#475569"/>
+  <text x="80" y="202" font-size="13">Forecast</text>
+</svg>"##
+    );
+    let icons = |count: usize| {
+        let colors = ["#0f766e", "#7c3aed", "#0369a1"];
+        let uses: String = (0..count)
+            .map(|i| {
+                let fill = if i % 9 == 0 {
+                    "url(#dots)"
+                } else {
+                    colors[(i - 1) % 3]
+                };
+                format!(
+                    "<use href=\"#icon\" x=\"{}\" y=\"{}\" fill=\"{fill}\"/>\n",
+                    5 + 8 * (i % 70),
+                    5 + 10 * (i / 70)
+                )
+            })
+            .collect::<String>();
+        format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="600" height="480" viewBox="0 0 600 480"><defs>{HATCH_CHART_DEFS}
+  <g id="icon"><rect width="8" height="8" rx="1" fill="context-fill"/><path d="M2 4h4" stroke="white"/></g></defs>
+{uses}<use href="#legend" x="12" y="428" stroke="#475569"/><text x="44" y="440" font-size="13">Forecast</text></svg>"##
+        )
+    };
+    for (label, svg, marks) in [
+        ("chart", chart, vec![dots, hatch]),
+        ("70 icons", icons(70), vec![dots, hatch, teal, violet]),
+        ("2,800 icons", icons(2_800), vec![dots, hatch, teal, violet]),
+    ] {
+        let mut opts = RenderOptions::default();
+        opts.assets
+            .files
+            .insert("drawing.svg".into(), svg.into_bytes());
+        let out = render(&format!("<img src='drawing.svg'>{MARK}"), &opts).unwrap();
+        assert!(
+            out.warnings.is_empty(),
+            "{label}: must render without warnings, got {:?}",
+            out.warnings
+        );
+        assert!(image_count(&out.pdf) > 0, "{label}: expected the drawing");
+        for color in marks {
+            let px = pdf_rgb_image_pixel_count(&out.pdf, color, 8);
+            assert!(px >= 10, "{label}: expected pixels of {color:?}, got {px}");
+        }
+        assert!(fill_colors(&out.pdf).contains(&MARK_COLOR));
+    }
+}

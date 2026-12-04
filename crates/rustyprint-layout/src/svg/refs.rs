@@ -1435,107 +1435,55 @@ fn collect_resource_edges<'a, 'input>(
 // Pass 4: Path segments after `<use>`, `<marker>`, and `<pattern>` repetition
 // ---------------------------------------------------------------------------
 
-/// One of the two paints, used for `context-fill` / `context-stroke` and for the paint of a
-/// context that a placeholder stands for.
+/// Which of the two paints a placeholder stands for.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum PaintRef {
     Fill,
     Stroke,
 }
 
-impl PaintRef {
-    fn other(self) -> Self {
-        match self {
-            Self::Fill => Self::Stroke,
-            Self::Stroke => Self::Fill,
-        }
-    }
-
-    /// `context-fill` or `context-stroke`, trimmed as `svgtypes` trims a paint.
-    fn of_keyword(value: &str) -> Option<Self> {
-        match value.trim() {
-            "context-fill" => Some(Self::Fill),
-            "context-stroke" => Some(Self::Stroke),
-            _ => None,
-        }
-    }
-}
-
-/// What `context-fill` and `context-stroke` resolve to where an element is costed. usvg
-/// resolves them against the paint of the nearest context element: the nearest `<use>`, or,
-/// inside a marker, the shape the marker is drawn on (`use_node.rs`, `converter.rs`,
-/// `style.rs` `convert_paint`).
-#[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
-enum ContextPaint {
-    /// No context element: the keywords paint nothing.
-    #[default]
-    Absent,
-    /// The paint of the context element being costed: `context-fill` is a placeholder for
-    /// its fill and `context-stroke` for its stroke, charged by that element.
-    Placeholder,
-    /// Inside a pattern, mask or filter: usvg converts the content once, under the context
-    /// of wherever it is first used, which the estimate does not follow.
-    Unknown,
+/// `context-fill` or `context-stroke`, trimmed as `svgtypes` trims a paint.
+fn is_context_paint(value: &str) -> bool {
+    matches!(value.trim(), "context-fill" | "context-stroke")
 }
 
 /// A resolved property value on an element (or inherited from an ancestor), mirroring `usvg`'s
 /// stored attribute + `important` flag so `inherit` and `!important` precedence agree exactly.
 ///
-/// `outer` marks a placeholder for a value of the context element being costed (the `<use>`
-/// whose target this is, or for `context-fill` / `context-stroke` inside a marker, the marked
-/// shape). Its resource cost is not known while costing the target (and is left out of
-/// `cost`), so the shapes it reaches are counted in [`OuterCounts`] and the context element
-/// multiplies that count by its own value's cost.
+/// `outer` marks a placeholder for a value of the element whose content is being costed: the
+/// `<use>` whose target this is, or an ancestor outside a resource definition reached by
+/// reference. Its cost is not known while costing that content (and is left out of `cost`), so
+/// the shapes it reaches are counted in [`OuterCounts`] and the value's cost is charged for that
+/// count afterwards.
 #[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
 struct PropSlot {
     cost: u64,
     important: bool,
     outer: bool,
-    /// For a fill or stroke placeholder: it stands for the context element's other paint
-    /// (`fill: context-stroke`, `stroke: context-fill`).
-    swapped: bool,
-    /// The declared value is `context-fill` or `context-stroke`. A target inheriting it from
-    /// a `<use>` resolves it against that `<use>`, so it is kept across the boundary.
-    keyword: Option<PaintRef>,
-    /// For a marker: the shapes inside it taking the marked shape's fill and stroke, per
-    /// marker drawn.
-    context_fill: u64,
-    context_stroke: u64,
 }
 
 impl PropSlot {
-    /// The value a `<use>` target inherits, as seen while costing the target: a placeholder
-    /// that keeps `important` (which decides whether a later `inherit` sticks) and drops the
-    /// cost. An absent value behaves as a non-important value with no cost. A
-    /// `context-fill` / `context-stroke` value stands for that paint of the `<use>`. So a paint
-    /// has six placeholder states and a marker two, and a target has at most
-    /// 6 × 6 × 2³ = 288 placeholder contexts.
-    fn as_outer(slot: Option<Self>, paint: Option<PaintRef>) -> Option<Self> {
-        let keyword = slot.and_then(|s| s.keyword);
+    /// The value content sees in place of `slot`: a placeholder that keeps `important` (which
+    /// decides whether a later `inherit` sticks) and drops the cost. An absent value behaves as
+    /// a non-important value with no cost. So a target has at most 2⁵ placeholder contexts.
+    fn as_outer(slot: Option<Self>) -> Option<Self> {
         Some(Self {
             cost: 0,
             important: slot.is_some_and(|s| s.important),
             outer: true,
-            swapped: matches!((paint, keyword), (Some(p), Some(k)) if p != k),
-            keyword,
-            context_fill: 0,
-            context_stroke: 0,
         })
     }
 
     fn is_outer_placeholder(slot: Option<Self>) -> bool {
-        slot.is_none_or(|s| s.outer && s.cost == 0 && s.context_fill == 0 && s.context_stroke == 0)
+        slot.is_none_or(|s| s.outer && s.cost == 0)
     }
 
     fn cost(slot: Option<Self>) -> u64 {
         slot.map_or(0, |s| s.cost)
     }
 
-    /// For a fill or stroke value `slot` of property `paint`: the context paint it stands for,
-    /// when it is a placeholder.
-    fn paint_ref(slot: Option<Self>, paint: PaintRef) -> Option<PaintRef> {
-        slot.filter(|s| s.outer)
-            .map(|s| if s.swapped { paint.other() } else { paint })
+    fn is_outer(slot: Option<Self>) -> bool {
+        slot.is_some_and(|s| s.outer)
     }
 }
 
@@ -1546,29 +1494,31 @@ struct InheritedCosts {
     marker_start: Option<PropSlot>,
     marker_mid: Option<PropSlot>,
     marker_end: Option<PropSlot>,
-    context: ContextPaint,
 }
 
 impl InheritedCosts {
-    /// The values a `<use>` target sees: placeholders for each value of the `<use>`, and the
-    /// `<use>` as the context element.
+    /// Placeholders for each of these values.
     fn as_outer(&self) -> Self {
         Self {
-            fill: PropSlot::as_outer(self.fill, Some(PaintRef::Fill)),
-            stroke: PropSlot::as_outer(self.stroke, Some(PaintRef::Stroke)),
-            marker_start: PropSlot::as_outer(self.marker_start, None),
-            marker_mid: PropSlot::as_outer(self.marker_mid, None),
-            marker_end: PropSlot::as_outer(self.marker_end, None),
-            context: ContextPaint::Placeholder,
+            fill: PropSlot::as_outer(self.fill),
+            stroke: PropSlot::as_outer(self.stroke),
+            marker_start: PropSlot::as_outer(self.marker_start),
+            marker_mid: PropSlot::as_outer(self.marker_mid),
+            marker_end: PropSlot::as_outer(self.marker_end),
         }
     }
 
-    /// No inherited values, under the given context.
-    fn in_context(context: ContextPaint) -> Self {
-        Self {
-            context,
-            ..Self::default()
-        }
+    /// Whether no value has a cost.
+    fn costs_nothing(&self) -> bool {
+        [
+            self.fill,
+            self.stroke,
+            self.marker_start,
+            self.marker_mid,
+            self.marker_end,
+        ]
+        .iter()
+        .all(|&slot| PropSlot::cost(slot) == 0)
     }
 
     /// Whether every value is absent or an outer placeholder, so that the costs computed under
@@ -1589,130 +1539,33 @@ struct ParentEffects {
     filter: Option<PropSlot>,
 }
 
-/// The cost of a resource, and for a marker, the shapes inside it taking the marked shape's
-/// fill and stroke. Where several resources may apply, the largest of each is kept.
-#[derive(Clone, Copy, Default)]
-struct ResourceCost {
-    segments: u64,
-    context_fill: u64,
-    context_stroke: u64,
-}
-
-impl ResourceCost {
-    fn max(self, other: Self) -> Self {
-        Self {
-            segments: self.segments.max(other.segments),
-            context_fill: self.context_fill.max(other.context_fill),
-            context_stroke: self.context_stroke.max(other.context_stroke),
-        }
-    }
-}
-
 fn merge_slot(
     own: Option<PropSlot>,
     inherited: Option<PropSlot>,
-    uncertain: ResourceCost,
+    uncertain: u64,
 ) -> Option<PropSlot> {
     let base = own.or(inherited);
-    if uncertain.segments == 0 && uncertain.context_fill == 0 && uncertain.context_stroke == 0 {
+    if uncertain == 0 {
         base
     } else {
         // An uncertain rule may or may not apply: keep the base (including an outer value, still
         // counted) and charge the uncertain cost on top as a floor.
         let mut slot = base.unwrap_or_default();
-        slot.cost = slot.cost.max(uncertain.segments);
-        slot.context_fill = slot.context_fill.max(uncertain.context_fill);
-        slot.context_stroke = slot.context_stroke.max(uncertain.context_stroke);
+        slot.cost = slot.cost.max(uncertain);
         Some(slot)
     }
 }
 
-/// A sum over marked shapes of their fill or stroke, per marker drawn: a known cost, plus
-/// counts of the context element's fill and stroke.
-#[derive(Clone, Copy, Default)]
-struct PaintTerms {
-    known: u64,
-    from_fill: u64,
-    from_stroke: u64,
-}
-
-impl PaintTerms {
-    fn add(&mut self, other: &Self) {
-        self.known = self.known.saturating_add(other.known);
-        self.from_fill = self.from_fill.saturating_add(other.from_fill);
-        self.from_stroke = self.from_stroke.saturating_add(other.from_stroke);
-    }
-
-    fn scaled(&self, n: u64) -> Self {
-        Self {
-            known: self.known.saturating_mul(n),
-            from_fill: self.from_fill.saturating_mul(n),
-            from_stroke: self.from_stroke.saturating_mul(n),
-        }
-    }
-
-    /// The same terms one context element further out, where the context element's own fill
-    /// and stroke are `costs.fill` and `costs.stroke`.
-    fn through(&self, costs: &InheritedCosts) -> Self {
-        let mut out = Self {
-            known: self.known,
-            ..Self::default()
-        };
-        for (n, slot, paint) in [
-            (self.from_fill, costs.fill, PaintRef::Fill),
-            (self.from_stroke, costs.stroke, PaintRef::Stroke),
-        ] {
-            out.known = out
-                .known
-                .saturating_add(n.saturating_mul(PropSlot::cost(slot)));
-            match PropSlot::paint_ref(slot, paint) {
-                Some(PaintRef::Fill) => out.from_fill = out.from_fill.saturating_add(n),
-                Some(PaintRef::Stroke) => out.from_stroke = out.from_stroke.saturating_add(n),
-                None => {}
-            }
-        }
-        out
-    }
-}
-
-/// The fill and stroke of the shapes a marker property is drawn on, summed over markers drawn.
-#[derive(Clone, Copy, Default)]
-struct MarkedPaint {
-    fill: PaintTerms,
-    stroke: PaintTerms,
-}
-
-impl MarkedPaint {
-    fn add(&mut self, other: &Self) {
-        self.fill.add(&other.fill);
-        self.stroke.add(&other.stroke);
-    }
-}
-
-/// The paint of the shapes each marker property is drawn on, for markers taken from the
-/// context element.
-#[derive(Clone, Copy, Default)]
-struct MarkedCounts {
-    start: MarkedPaint,
-    mid: MarkedPaint,
-    end: MarkedPaint,
-}
-
 /// How many shapes (fill, stroke), subpaths (marker-start, marker-end) and vertices
-/// (marker-mid) of a `<use>` target take each value from the context element: the `<use>`,
-/// or for `context-fill` and `context-stroke` inside a marker, the marked shape. For markers
-/// taken from the context element, it also keeps the paint of the shapes they are drawn on,
-/// which shapes inside the marker may take with `context-fill` or `context-stroke`. That part
-/// is boxed, and present only when such markers are counted, to keep the recursive walk's
-/// frame small.
-#[derive(Clone, Default)]
+/// (marker-mid) of costed content take each value from outside it: from the `<use>` whose
+/// target it is, or from the ancestors of a resource definition reached by reference.
+#[derive(Clone, Copy, Default)]
 struct OuterCounts {
     fill: u64,
     stroke: u64,
     marker_start: u64,
     marker_mid: u64,
     marker_end: u64,
-    marked: Option<Box<MarkedCounts>>,
 }
 
 impl OuterCounts {
@@ -1722,177 +1575,83 @@ impl OuterCounts {
         self.marker_start = self.marker_start.saturating_add(other.marker_start);
         self.marker_mid = self.marker_mid.saturating_add(other.marker_mid);
         self.marker_end = self.marker_end.saturating_add(other.marker_end);
-        if let Some(other) = other.marked.as_deref() {
-            let mine = self.marked.get_or_insert_with(Box::default);
-            mine.start.add(&other.start);
-            mine.mid.add(&other.mid);
-            mine.end.add(&other.end);
-        }
     }
 
-    /// Charges `n` uses of the paint `slot` (property `paint`) of the context element, and
-    /// passes them further out when that paint is itself a placeholder.
+    /// Charges `n` uses of the paint `slot` (property `paint`), and passes them further out
+    /// when that paint is itself a placeholder.
     fn take_paint(&mut self, charged: &mut u64, n: u64, slot: Option<PropSlot>, paint: PaintRef) {
         *charged = charged.saturating_add(n.saturating_mul(PropSlot::cost(slot)));
-        match PropSlot::paint_ref(slot, paint) {
-            Some(PaintRef::Fill) => self.fill = self.fill.saturating_add(n),
-            Some(PaintRef::Stroke) => self.stroke = self.stroke.saturating_add(n),
-            None => {}
-        }
-    }
-
-    /// Charges `n` markers drawn with the marker value `slot` of the context element on shapes
-    /// whose paint is `marked`, and returns what passes further out when that marker value is
-    /// itself a placeholder. Sets `pattern_context` when a marker is drawn on a shape whose
-    /// paint has a cost here: shapes inside the marker may take it.
-    fn take_marker(
-        &mut self,
-        charged: &mut u64,
-        pattern_context: &mut bool,
-        n: u64,
-        marked: &MarkedPaint,
-        slot: Option<PropSlot>,
-        costs: &InheritedCosts,
-    ) -> (u64, MarkedPaint) {
-        let s = slot.unwrap_or_default();
-        *charged = charged.saturating_add(n.saturating_mul(s.cost));
-        if n > 0 && s.cost > 0 {
-            let fill_cost = PropSlot::cost(costs.fill);
-            let stroke_cost = PropSlot::cost(costs.stroke);
-            let from_fill = marked
-                .fill
-                .from_fill
-                .saturating_add(marked.stroke.from_fill);
-            let from_stroke = marked
-                .fill
-                .from_stroke
-                .saturating_add(marked.stroke.from_stroke);
-            if marked.fill.known > 0
-                || marked.stroke.known > 0
-                || (from_fill > 0 && fill_cost > 0)
-                || (from_stroke > 0 && stroke_cost > 0)
-            {
-                *pattern_context = true;
+        if PropSlot::is_outer(slot) {
+            match paint {
+                PaintRef::Fill => self.fill = self.fill.saturating_add(n),
+                PaintRef::Stroke => self.stroke = self.stroke.saturating_add(n),
             }
         }
-        let mut demand = marked.fill.scaled(s.context_fill);
-        demand.add(&marked.stroke.scaled(s.context_stroke));
-        *charged = charged.saturating_add(demand.known);
-        self.take_paint(charged, demand.from_fill, costs.fill, PaintRef::Fill);
-        self.take_paint(charged, demand.from_stroke, costs.stroke, PaintRef::Stroke);
-        if s.outer {
-            (
-                n,
-                MarkedPaint {
-                    fill: marked.fill.through(costs),
-                    stroke: marked.stroke.through(costs),
-                },
-            )
-        } else {
-            (0, MarkedPaint::default())
-        }
     }
 
-    /// The cost of `fill` and `stroke` uses and of markers (`(count, marked paint)` for start,
-    /// mid and end) under the context element's values `costs`, and the counts that pass
-    /// further out because those values are themselves placeholders.
-    fn charge(
-        fill: u64,
-        stroke: u64,
-        markers: &[(u64, MarkedPaint); 3],
-        costs: &InheritedCosts,
-        pattern_context: &mut bool,
-    ) -> (u64, Self) {
+    /// Charges `n` markers drawn with the marker value `slot`, and returns how many pass
+    /// further out because that value is itself a placeholder.
+    fn take_marker(charged: &mut u64, n: u64, slot: Option<PropSlot>) -> u64 {
+        *charged = charged.saturating_add(n.saturating_mul(PropSlot::cost(slot)));
+        if PropSlot::is_outer(slot) { n } else { 0 }
+    }
+
+    /// The cost of `fill` and `stroke` uses and of `markers` (start, mid, end) under the values
+    /// `costs`, and the counts that pass further out because those values are themselves
+    /// placeholders.
+    fn charge(fill: u64, stroke: u64, markers: [u64; 3], costs: &InheritedCosts) -> (u64, Self) {
         let mut charged = 0u64;
         let mut passed = Self::default();
         passed.take_paint(&mut charged, fill, costs.fill, PaintRef::Fill);
         passed.take_paint(&mut charged, stroke, costs.stroke, PaintRef::Stroke);
-        let [(n_start, m_start), (n_mid, m_mid), (n_end, m_end)] = markers;
-        let pc = pattern_context;
-        let (start, marked_start) = passed.take_marker(
-            &mut charged,
-            pc,
-            *n_start,
-            m_start,
-            costs.marker_start,
-            costs,
-        );
-        let (mid, marked_mid) =
-            passed.take_marker(&mut charged, pc, *n_mid, m_mid, costs.marker_mid, costs);
-        let (end, marked_end) =
-            passed.take_marker(&mut charged, pc, *n_end, m_end, costs.marker_end, costs);
-        passed.marker_start = start;
-        passed.marker_mid = mid;
-        passed.marker_end = end;
-        if start > 0 || mid > 0 || end > 0 {
-            passed.marked = Some(Box::new(MarkedCounts {
-                start: marked_start,
-                mid: marked_mid,
-                end: marked_end,
-            }));
-        }
+        let [start, mid, end] = markers;
+        passed.marker_start = Self::take_marker(&mut charged, start, costs.marker_start);
+        passed.marker_mid = Self::take_marker(&mut charged, mid, costs.marker_mid);
+        passed.marker_end = Self::take_marker(&mut charged, end, costs.marker_end);
         (charged, passed)
     }
 
-    /// The cost of these counts under the context element's values `costs`, and the counts
-    /// that pass further out because those values are themselves placeholders.
-    // Kept out of line so that the recursive walk's frame stays small.
-    #[inline(never)]
-    fn apply(&self, costs: &InheritedCosts, pattern_context: &mut bool) -> (u64, Self) {
-        let marked = self.marked.as_deref().copied().unwrap_or_default();
+    /// The cost of these counts under the values `costs`, and the counts that pass further out
+    /// because those values are themselves placeholders.
+    fn apply(&self, costs: &InheritedCosts) -> (u64, Self) {
         Self::charge(
             self.fill,
             self.stroke,
-            &[
-                (self.marker_start, marked.start),
-                (self.marker_mid, marked.mid),
-                (self.marker_end, marked.end),
-            ],
+            [self.marker_start, self.marker_mid, self.marker_end],
             costs,
-            pattern_context,
-        )
-    }
-
-    /// One shape with `subpaths` subpaths and `vertices` vertices, filled, stroked and, when
-    /// `marked`, marked with its own values `costs`: what it charges, and what passes further
-    /// out.
-    #[inline(never)]
-    fn shape(
-        subpaths: u64,
-        vertices: u64,
-        marked: bool,
-        costs: &InheritedCosts,
-        pattern_context: &mut bool,
-    ) -> (u64, Self) {
-        let paint = |n: u64| MarkedPaint {
-            fill: PaintTerms {
-                from_fill: n,
-                ..PaintTerms::default()
-            },
-            stroke: PaintTerms {
-                from_stroke: n,
-                ..PaintTerms::default()
-            },
-        };
-        let (subpaths, vertices) = if marked { (subpaths, vertices) } else { (0, 0) };
-        Self::charge(
-            1,
-            1,
-            &[
-                (subpaths, paint(subpaths)),
-                (vertices, paint(vertices)),
-                (subpaths, paint(subpaths)),
-            ],
-            costs,
-            pattern_context,
         )
     }
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Copy, Default)]
 struct SegMetrics {
     segments: u64,
     outer: OuterCounts,
+}
+
+/// How an element is reached by the walk in [`check_expanded_segments`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reached {
+    /// Where it is written in the document.
+    InPlace,
+    /// As the target of a `<use>`, which usvg copies under the `<use>`.
+    UseTarget,
+    /// As a resource, or the element an `<feImage>` draws, which usvg converts where it is
+    /// written, inheriting from its ancestors there.
+    Reference,
+}
+
+/// What a shape is charged where its paint or marker is not followed: `context-fill` and
+/// `context-stroke`, which take the paint of whatever context usvg draws the shape in, and a
+/// value a shape inside a resource definition inherits from outside it.
+#[derive(Clone, Copy)]
+struct Unfollowed {
+    /// The charge for each such paint, or each marker drawn with such a value.
+    charge: u64,
+    /// Whether the shapes' own segments are counted, or only these charges, one each.
+    count_own: bool,
+    /// The most a pattern application or a marker drawing is charged.
+    cap: Option<u64>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1955,17 +1714,21 @@ fn check_expanded_segments<'a, 'input>(
         stripped_nodes: &'m HashSet<roxmltree::NodeId>,
         broken_edges: &'m HashSet<(roxmltree::NodeId, roxmltree::NodeId)>,
         limits: &'m SvgLimits,
+        unfollowed: Unfollowed,
         memo: HashMap<(roxmltree::NodeId, InheritedCosts), SegMetrics>,
         /// The largest cost among the candidates of a duplicated `id`, per resource kind.
-        duplicate_memo: HashMap<(&'a str, CyclicRefKind), ResourceCost>,
+        duplicate_memo: HashMap<(&'a str, CyclicRefKind), u64>,
         /// The largest cost among the candidates of a duplicated `id` drawn by `<feImage>`.
         image_memo: HashMap<&'a str, u64>,
+        /// For each element whose children's inherited values have been resolved where it is
+        /// written: those values, with `cost` 1 for a pattern or marker reference or a
+        /// `context-fill` / `context-stroke`, and 0 otherwise.
+        lexical: HashMap<roxmltree::NodeId, InheritedCosts>,
+        /// While set, references are resolved to whether they name a pattern or marker, without
+        /// costing it (see `lexical`).
+        symbolic: bool,
         open: HashSet<roxmltree::NodeId>,
         steps: usize,
-        /// A `context-fill` or `context-stroke` was met where its context is not followed.
-        context_unknown: bool,
-        /// A context element (`<use>`, or a shape with markers) has a pattern paint.
-        context_pattern: bool,
     }
 
     impl<'a, 'input> SegCounter<'a, 'input, '_, '_> {
@@ -1976,6 +1739,89 @@ fn check_expanded_segments<'a, 'input>(
             }
         }
 
+        /// The values `node`'s ancestors give it where it is written, as usvg resolves them by
+        /// walking the ancestors in the document: through `<defs>`, `<symbol>` and resource
+        /// definitions alike. Each value has `cost` 1 when it names a pattern (fill, stroke) or a
+        /// marker, or is `context-fill` / `context-stroke`, and 0 otherwise.
+        #[inline(never)]
+        fn ancestor_values(
+            &mut self,
+            node: roxmltree::Node<'a, 'input>,
+        ) -> Result<InheritedCosts, SvgError> {
+            if let Some(parent) = node.parent_element()
+                && let Some(values) = self.lexical.get(&parent.id())
+            {
+                return Ok(*values);
+            }
+            let ancestors: Vec<roxmltree::Node<'a, 'input>> = node
+                .ancestors()
+                .skip(1)
+                .filter(roxmltree::Node::is_element)
+                .collect();
+            let known = ancestors
+                .iter()
+                .position(|a| self.lexical.contains_key(&a.id()));
+            let mut values = known
+                .and_then(|i| ancestors.get(i))
+                .and_then(|a| self.lexical.get(&a.id()).copied())
+                .unwrap_or_default();
+            let unknown = known.unwrap_or(ancestors.len());
+            let was_symbolic = std::mem::replace(&mut self.symbolic, true);
+            let mut result = Ok(());
+            for &ancestor in ancestors.iter().take(unknown).rev() {
+                self.step();
+                match self.resolve_element_props(ancestor, values, ParentEffects::default()) {
+                    Ok((costs, _)) => {
+                        values = costs;
+                        self.lexical.insert(ancestor.id(), values);
+                    }
+                    Err(e) => {
+                        result = Err(e);
+                        break;
+                    }
+                }
+            }
+            self.symbolic = was_symbolic;
+            result.map(|()| values)
+        }
+
+        /// The cost of `target`, converted by usvg where it is written: a resource, or the
+        /// element an `<feImage>` draws. Its content is costed under placeholders for the
+        /// values its ancestors give it, and each shape taking a pattern or marker value from
+        /// outside it is charged as unfollowed.
+        #[inline(never)]
+        fn referenced(&mut self, target: roxmltree::Node<'a, 'input>) -> Result<u64, SvgError> {
+            let lexical = self.ancestor_values(target)?;
+            // With no such value outside it, the content is costed as where it is written.
+            let inherited = if lexical.costs_nothing() {
+                InheritedCosts::default()
+            } else {
+                lexical.as_outer()
+            };
+            let metrics = self.visit(
+                target,
+                &inherited,
+                &ParentEffects::default(),
+                Reached::Reference,
+            )?;
+            let charge = self.unfollowed.charge;
+            let bounded = |slot: Option<PropSlot>| {
+                Some(PropSlot {
+                    cost: if PropSlot::cost(slot) > 0 { charge } else { 0 },
+                    ..PropSlot::default()
+                })
+            };
+            let charges = InheritedCosts {
+                fill: bounded(lexical.fill),
+                stroke: bounded(lexical.stroke),
+                marker_start: bounded(lexical.marker_start),
+                marker_mid: bounded(lexical.marker_mid),
+                marker_end: bounded(lexical.marker_end),
+            };
+            let (charged, _) = metrics.outer.apply(&charges);
+            Ok(metrics.segments.saturating_add(charged))
+        }
+
         /// The cost of one resource reached from `from`, or `None` when the reference is left
         /// out because it closes a cycle.
         #[inline(never)]
@@ -1983,45 +1829,47 @@ fn check_expanded_segments<'a, 'input>(
             &mut self,
             from: roxmltree::NodeId,
             target: roxmltree::Node<'a, 'input>,
-        ) -> Result<Option<ResourceCost>, SvgError> {
+        ) -> Result<Option<u64>, SvgError> {
             if self.stripped_nodes.contains(&target.id()) {
-                return Ok(Some(ResourceCost::default()));
+                return Ok(Some(0));
             }
             if self.broken_edges.contains(&(from, target.id())) || self.open.contains(&target.id())
             {
                 return Ok(None);
             }
-            let metrics = self.visit(
-                target,
-                &InheritedCosts::default(),
-                &ParentEffects::default(),
-                false,
-            )?;
-            Ok(Some(ResourceCost {
-                segments: metrics.segments,
-                context_fill: metrics.outer.fill,
-                context_stroke: metrics.outer.stroke,
-            }))
+            self.referenced(target).map(Some)
+        }
+
+        /// Whether a resource of kind `expected_tag` carries `id`.
+        fn names_resource(&self, id: &str, expected_tag: &str) -> bool {
+            self.resource_map.contains_key(&(id, expected_tag))
+                || self.duplicates.get(id).is_some_and(|candidates| {
+                    candidates.iter().any(|c| {
+                        c.tag_name().name() == expected_tag
+                            && matches!(c.tag_name().namespace(), None | Some(SVG_NS))
+                    })
+                })
         }
 
         /// The cost of the resource `url(#id)` names, of kind `expected_tag`.
         ///
         /// When more than one element carries `id`, the estimate does not try to follow
         /// usvg's choice among them: it charges the costliest candidate of the expected kind,
-        /// wherever it is in the document.
+        /// wherever it is in the document. A pattern or marker is charged at most the cap of
+        /// [`Unfollowed`], which bounds every pattern application and marker drawing.
         #[inline(never)]
         fn resource_segs(
             &mut self,
             from: roxmltree::NodeId,
             id: &str,
             expected_tag: &str,
-        ) -> Result<ResourceCost, SvgError> {
-            if let Some((&key, candidates)) = self.duplicates.get_key_value(id) {
+        ) -> Result<u64, SvgError> {
+            let cost = if let Some((&key, candidates)) = self.duplicates.get_key_value(id) {
                 let memo_key = resource_kind(expected_tag).map(|kind| (key, kind));
                 if let Some(cached) = memo_key.and_then(|k| self.duplicate_memo.get(&k)) {
                     return Ok(*cached);
                 }
-                let mut best = ResourceCost::default();
+                let mut best = 0u64;
                 for &candidate in candidates {
                     self.step();
                     if candidate.tag_name().name() != expected_tag
@@ -2033,22 +1881,29 @@ fn check_expanded_segments<'a, 'input>(
                         best = best.max(cost);
                     }
                 }
-                if let Some(k) = memo_key {
-                    self.duplicate_memo.insert(k, best);
-                }
-                return Ok(best);
-            }
-            let Some(&target) = self.resource_map.get(&(id, expected_tag)) else {
-                return Ok(ResourceCost::default());
+                best
+            } else {
+                let Some(&target) = self.resource_map.get(&(id, expected_tag)) else {
+                    return Ok(0);
+                };
+                self.candidate_cost(from, target)?.unwrap_or_default()
             };
-            Ok(self.candidate_cost(from, target)?.unwrap_or_default())
+            let cost = match self.unfollowed.cap {
+                Some(cap) if matches!(expected_tag, "pattern" | "marker") => cost.min(cap),
+                _ => cost,
+            };
+            if let Some((&key, _)) = self.duplicates.get_key_value(id)
+                && let Some(kind) = resource_kind(expected_tag)
+            {
+                self.duplicate_memo.insert((key, kind), cost);
+            }
+            Ok(cost)
         }
 
         /// The cost of the element an `<feImage>` draws. When more than one element carries
         /// `id`, the costliest of them is charged.
         #[inline(never)]
         fn image_segs(&mut self, from: roxmltree::NodeId, id: &str) -> Result<u64, SvgError> {
-            let context = InheritedCosts::in_context(ContextPaint::Unknown);
             if let Some((&key, candidates)) = self.duplicates.get_key_value(id) {
                 if let Some(&cached) = self.image_memo.get(key) {
                     return Ok(cached);
@@ -2061,8 +1916,7 @@ fn check_expanded_segments<'a, 'input>(
                     {
                         continue;
                     }
-                    let tm = self.visit(candidate, &context, &ParentEffects::default(), false)?;
-                    best = best.max(tm.segments);
+                    best = best.max(self.referenced(candidate)?);
                 }
                 self.image_memo.insert(key, best);
                 return Ok(best);
@@ -2073,9 +1927,33 @@ fn check_expanded_segments<'a, 'input>(
             if self.broken_edges.contains(&(from, target.id())) {
                 return Ok(0);
             }
-            Ok(self
-                .visit(target, &context, &ParentEffects::default(), false)?
-                .segments)
+            self.referenced(target)
+        }
+
+        /// The cost of a reference to the resource `id` of kind `expected_tag`, or, while
+        /// [`Self::symbolic`], 1 when a pattern or marker carries `id` and 0 otherwise.
+        fn reference_cost(
+            &mut self,
+            from: roxmltree::NodeId,
+            id: &str,
+            expected_tag: &str,
+        ) -> Result<u64, SvgError> {
+            if self.symbolic {
+                let followed = matches!(expected_tag, "pattern" | "marker")
+                    && self.names_resource(id, expected_tag);
+                return Ok(u64::from(followed));
+            }
+            self.resource_segs(from, id, expected_tag)
+        }
+
+        /// What `context-fill` / `context-stroke` is charged: as unfollowed, or, while
+        /// [`Self::symbolic`], 1.
+        fn keyword_cost(&self) -> u64 {
+            if self.symbolic {
+                1
+            } else {
+                self.unfollowed.charge
+            }
         }
 
         #[allow(clippy::too_many_arguments)]
@@ -2089,7 +1967,7 @@ fn check_expanded_segments<'a, 'input>(
             allow_trailing: bool,
             inherited_slot: Option<PropSlot>,
             is_pres_attr: bool,
-            paint: Option<(PaintRef, ContextPaint)>,
+            is_paint: bool,
         ) -> Result<(), SvgError> {
             if is_pres_attr {
                 // `usvg` appends presentation attributes in source order; the first wins.
@@ -2108,33 +1986,19 @@ fn check_expanded_segments<'a, 'input>(
                 return Ok(());
             }
 
-            // `context-fill` / `context-stroke` take that paint of the context element.
-            if let Some((own, context)) = paint
-                && let Some(keyword) = PaintRef::of_keyword(raw_val)
-            {
-                if context == ContextPaint::Unknown {
-                    self.context_unknown = true;
+            // `context-fill` / `context-stroke` take the paint of whatever context usvg draws
+            // the shape in, which the estimate does not follow.
+            let cost = if is_paint && is_context_paint(raw_val) {
+                self.keyword_cost()
+            } else {
+                match extract_func_iri(raw_val, allow_trailing) {
+                    Some(target_id) => self.reference_cost(from, target_id, expected_tag)?,
+                    None => 0,
                 }
-                let placeholder = context == ContextPaint::Placeholder;
-                *slot = Some(PropSlot {
-                    important,
-                    outer: placeholder,
-                    swapped: placeholder && keyword != own,
-                    keyword: Some(keyword),
-                    ..PropSlot::default()
-                });
-                return Ok(());
-            }
-
-            let cost = match extract_func_iri(raw_val, allow_trailing) {
-                Some(target_id) => self.resource_segs(from, target_id, expected_tag)?,
-                None => ResourceCost::default(),
             };
             *slot = Some(PropSlot {
-                cost: cost.segments,
+                cost,
                 important,
-                context_fill: cost.context_fill,
-                context_stroke: cost.context_stroke,
                 ..PropSlot::default()
             });
             Ok(())
@@ -2163,7 +2027,7 @@ fn check_expanded_segments<'a, 'input>(
                     true,
                     inherited.fill,
                     is_pres_attr,
-                    Some((PaintRef::Fill, inherited.context)),
+                    true,
                 ),
                 "stroke" => self.apply_slot(
                     from,
@@ -2174,7 +2038,7 @@ fn check_expanded_segments<'a, 'input>(
                     true,
                     inherited.stroke,
                     is_pres_attr,
-                    Some((PaintRef::Stroke, inherited.context)),
+                    true,
                 ),
                 // `usvg` expands the `marker` shorthand only in CSS rules and inline `style`,
                 // not as a presentation attribute.
@@ -2188,7 +2052,7 @@ fn check_expanded_segments<'a, 'input>(
                         false,
                         inherited.marker_start,
                         false,
-                        None,
+                        false,
                     )?;
                     self.apply_slot(
                         from,
@@ -2199,7 +2063,7 @@ fn check_expanded_segments<'a, 'input>(
                         false,
                         inherited.marker_mid,
                         false,
-                        None,
+                        false,
                     )?;
                     self.apply_slot(
                         from,
@@ -2210,7 +2074,7 @@ fn check_expanded_segments<'a, 'input>(
                         false,
                         inherited.marker_end,
                         false,
-                        None,
+                        false,
                     )
                 }
                 "marker-start" => self.apply_slot(
@@ -2222,7 +2086,7 @@ fn check_expanded_segments<'a, 'input>(
                     false,
                     inherited.marker_start,
                     is_pres_attr,
-                    None,
+                    false,
                 ),
                 "marker-mid" => self.apply_slot(
                     from,
@@ -2233,7 +2097,7 @@ fn check_expanded_segments<'a, 'input>(
                     false,
                     inherited.marker_mid,
                     is_pres_attr,
-                    None,
+                    false,
                 ),
                 "marker-end" => self.apply_slot(
                     from,
@@ -2244,7 +2108,7 @@ fn check_expanded_segments<'a, 'input>(
                     false,
                     inherited.marker_end,
                     is_pres_attr,
-                    None,
+                    false,
                 ),
                 "clip-path" => self.apply_slot(
                     from,
@@ -2255,7 +2119,7 @@ fn check_expanded_segments<'a, 'input>(
                     false,
                     parent_effects.clip_path,
                     is_pres_attr,
-                    None,
+                    false,
                 ),
                 "mask" => self.apply_slot(
                     from,
@@ -2266,7 +2130,7 @@ fn check_expanded_segments<'a, 'input>(
                     false,
                     parent_effects.mask,
                     is_pres_attr,
-                    None,
+                    false,
                 ),
                 "filter" => {
                     if is_pres_attr {
@@ -2285,9 +2149,7 @@ fn check_expanded_segments<'a, 'input>(
                     }
                     let mut cost = 0u64;
                     for target_id in extract_filter_iris(value) {
-                        cost = cost.saturating_add(
-                            self.resource_segs(from, target_id, "filter")?.segments,
-                        );
+                        cost = cost.saturating_add(self.reference_cost(from, target_id, "filter")?);
                     }
                     own_effects.filter = Some(PropSlot {
                         cost,
@@ -2305,29 +2167,27 @@ fn check_expanded_segments<'a, 'input>(
             from: roxmltree::NodeId,
             name: &str,
             value: &str,
-            context: ContextPaint,
-            uncertain_paint: &mut [ResourceCost; 5],
-            uncertain_effects: &mut [ResourceCost; 3],
+            uncertain_paint: &mut [u64; 5],
+            uncertain_effects: &mut [u64; 3],
         ) -> Result<(), SvgError> {
             match name {
                 "fill" | "stroke" => {
-                    if PaintRef::of_keyword(value).is_some() && context != ContextPaint::Absent {
-                        // A rule that may or may not apply cannot be followed into the context
-                        // element's paint: charged like a context the estimate does not follow.
-                        self.context_unknown = true;
+                    let mut c = 0u64;
+                    if is_context_paint(value) {
+                        c = self.keyword_cost();
                     }
                     if let Some(target_id) = extract_func_iri(value, true) {
-                        let c = self.resource_segs(from, target_id, "pattern")?;
-                        if name == "fill" {
-                            uncertain_paint[0] = uncertain_paint[0].max(c);
-                        } else {
-                            uncertain_paint[1] = uncertain_paint[1].max(c);
-                        }
+                        c = c.max(self.reference_cost(from, target_id, "pattern")?);
+                    }
+                    if name == "fill" {
+                        uncertain_paint[0] = uncertain_paint[0].max(c);
+                    } else {
+                        uncertain_paint[1] = uncertain_paint[1].max(c);
                     }
                 }
                 "marker" => {
                     if let Some(target_id) = extract_func_iri(value, false) {
-                        let c = self.resource_segs(from, target_id, "marker")?;
+                        let c = self.reference_cost(from, target_id, "marker")?;
                         uncertain_paint[2] = uncertain_paint[2].max(c);
                         uncertain_paint[3] = uncertain_paint[3].max(c);
                         uncertain_paint[4] = uncertain_paint[4].max(c);
@@ -2335,40 +2195,38 @@ fn check_expanded_segments<'a, 'input>(
                 }
                 "marker-start" => {
                     if let Some(target_id) = extract_func_iri(value, false) {
-                        let c = self.resource_segs(from, target_id, "marker")?;
+                        let c = self.reference_cost(from, target_id, "marker")?;
                         uncertain_paint[2] = uncertain_paint[2].max(c);
                     }
                 }
                 "marker-mid" => {
                     if let Some(target_id) = extract_func_iri(value, false) {
-                        let c = self.resource_segs(from, target_id, "marker")?;
+                        let c = self.reference_cost(from, target_id, "marker")?;
                         uncertain_paint[3] = uncertain_paint[3].max(c);
                     }
                 }
                 "marker-end" => {
                     if let Some(target_id) = extract_func_iri(value, false) {
-                        let c = self.resource_segs(from, target_id, "marker")?;
+                        let c = self.reference_cost(from, target_id, "marker")?;
                         uncertain_paint[4] = uncertain_paint[4].max(c);
                     }
                 }
                 "clip-path" => {
                     if let Some(target_id) = extract_func_iri(value, false) {
-                        let c = self.resource_segs(from, target_id, "clipPath")?;
+                        let c = self.reference_cost(from, target_id, "clipPath")?;
                         uncertain_effects[0] = uncertain_effects[0].max(c);
                     }
                 }
                 "mask" => {
                     if let Some(target_id) = extract_func_iri(value, false) {
-                        let c = self.resource_segs(from, target_id, "mask")?;
+                        let c = self.reference_cost(from, target_id, "mask")?;
                         uncertain_effects[1] = uncertain_effects[1].max(c);
                     }
                 }
                 "filter" => {
-                    let mut c = ResourceCost::default();
+                    let mut c = 0u64;
                     for target_id in extract_filter_iris(value) {
-                        c.segments = c.segments.saturating_add(
-                            self.resource_segs(from, target_id, "filter")?.segments,
-                        );
+                        c = c.saturating_add(self.reference_cost(from, target_id, "filter")?);
                     }
                     uncertain_effects[2] = uncertain_effects[2].max(c);
                 }
@@ -2389,16 +2247,13 @@ fn check_expanded_segments<'a, 'input>(
             parent_effects: ParentEffects,
         ) -> Result<(InheritedCosts, ParentEffects), SvgError> {
             if !self.has_resources {
-                return Ok((
-                    InheritedCosts::in_context(inherited.context),
-                    ParentEffects::default(),
-                ));
+                return Ok((InheritedCosts::default(), ParentEffects::default()));
             }
             let id = node.id();
             let mut own_paint = InheritedCosts::default();
             let mut own_effects = ParentEffects::default();
-            let mut uncertain_paint = [ResourceCost::default(); 5];
-            let mut uncertain_effects = [ResourceCost::default(); 3];
+            let mut uncertain_paint = [0u64; 5];
+            let mut uncertain_effects = [0u64; 3];
 
             // 1. Presentation attributes in namespaces `usvg` reads.
             for attr in node.attributes() {
@@ -2445,7 +2300,6 @@ fn check_expanded_segments<'a, 'input>(
                                 id,
                                 decl.name,
                                 decl.value,
-                                inherited.context,
                                 &mut uncertain_paint,
                                 &mut uncertain_effects,
                             )?;
@@ -2471,36 +2325,25 @@ fn check_expanded_segments<'a, 'input>(
                 }
             }
 
+            let [u_fill, u_stroke, u_start, u_mid, u_end] = uncertain_paint;
+            let [u_clip, u_mask, u_filter] = uncertain_effects;
             let effective_paint = InheritedCosts {
-                fill: merge_slot(own_paint.fill, inherited.fill, uncertain_paint[0]),
-                stroke: merge_slot(own_paint.stroke, inherited.stroke, uncertain_paint[1]),
-                marker_start: merge_slot(
-                    own_paint.marker_start,
-                    inherited.marker_start,
-                    uncertain_paint[2],
-                ),
-                marker_mid: merge_slot(
-                    own_paint.marker_mid,
-                    inherited.marker_mid,
-                    uncertain_paint[3],
-                ),
-                marker_end: merge_slot(
-                    own_paint.marker_end,
-                    inherited.marker_end,
-                    uncertain_paint[4],
-                ),
-                context: inherited.context,
+                fill: merge_slot(own_paint.fill, inherited.fill, u_fill),
+                stroke: merge_slot(own_paint.stroke, inherited.stroke, u_stroke),
+                marker_start: merge_slot(own_paint.marker_start, inherited.marker_start, u_start),
+                marker_mid: merge_slot(own_paint.marker_mid, inherited.marker_mid, u_mid),
+                marker_end: merge_slot(own_paint.marker_end, inherited.marker_end, u_end),
             };
             let effective_effects = ParentEffects {
-                clip_path: merge_slot(own_effects.clip_path, None, uncertain_effects[0]),
-                mask: merge_slot(own_effects.mask, None, uncertain_effects[1]),
-                filter: merge_slot(own_effects.filter, None, uncertain_effects[2]),
+                clip_path: merge_slot(own_effects.clip_path, None, u_clip),
+                mask: merge_slot(own_effects.mask, None, u_mask),
+                filter: merge_slot(own_effects.filter, None, u_filter),
             };
             Ok((effective_paint, effective_effects))
         }
 
-        /// Charges a shape's own paint and markers, as a context element charges the counts
-        /// below it: a value that is a placeholder passes on to the enclosing one.
+        /// Charges a shape's own paint and markers: a value that is a placeholder passes on to
+        /// the element it stands for.
         #[inline(never)]
         fn shape_paint(
             &mut self,
@@ -2517,17 +2360,17 @@ fn check_expanded_segments<'a, 'input>(
                 (0, 0)
             };
             let (charged, passed) =
-                OuterCounts::shape(subpaths, vertices, marked, costs, &mut self.context_pattern);
+                OuterCounts::charge(1, 1, [subpaths, vertices, subpaths], costs);
             outer.add(&passed);
             charged
         }
 
         /// Costs `node` and its subtree under the inherited values `inherited`.
         ///
-        /// `via_use` is set when `node` is the target of a `<use>`: `usvg` places a copy of the
-        /// target under the `<use>`, so even a `<symbol>` target inherits from it. A `<use>`
-        /// costs its target under [`InheritedCosts::as_outer`] placeholders and charges each of
-        /// its own values only to the shapes counted as inheriting it (see [`OuterCounts`]).
+        /// A `<use>` costs its target under [`InheritedCosts::as_outer`] placeholders and charges
+        /// each of its own values only to the shapes counted as inheriting it (see
+        /// [`OuterCounts`]); `usvg` places a copy of the target under the `<use>`, so even a
+        /// `<symbol>` target inherits from it.
         ///
         /// Only the walk into children stays in this frame; the node itself is costed out of
         /// line by [`Self::enter`], which keeps deep nesting within the stack.
@@ -2536,7 +2379,7 @@ fn check_expanded_segments<'a, 'input>(
             node: roxmltree::Node<'a, 'input>,
             inherited: &InheritedCosts,
             parent_effects: &ParentEffects,
-            via_use: bool,
+            reached: Reached,
         ) -> Result<SegMetrics, SvgError> {
             self.step();
             if self.stripped_nodes.contains(&node.id()) || self.open.contains(&node.id()) {
@@ -2548,13 +2391,13 @@ fn check_expanded_segments<'a, 'input>(
                 mut outer,
                 child_costs,
                 child_effects,
-            } = match self.enter(node, inherited, parent_effects, via_use)? {
+            } = match self.enter(node, inherited, parent_effects, reached)? {
                 Entry::Cached(metrics) => return Ok(metrics),
                 Entry::Entered(entered) => entered,
             };
 
             for child in node.children().filter(roxmltree::Node::is_element) {
-                let cm = self.visit(child, &child_costs, &child_effects, false)?;
+                let cm = self.visit(child, &child_costs, &child_effects, Reached::InPlace)?;
                 total = total.saturating_add(cm.segments);
                 if resource_kind(child.tag_name().name()).is_none()
                     && !matches!(child.tag_name().name(), "defs" | "symbol")
@@ -2573,7 +2416,7 @@ fn check_expanded_segments<'a, 'input>(
                 outer,
             };
             if let Some(key) = cache_key {
-                self.memo.insert((node.id(), key), metrics.clone());
+                self.memo.insert((node.id(), key), metrics);
             }
             Ok(metrics)
         }
@@ -2587,43 +2430,30 @@ fn check_expanded_segments<'a, 'input>(
             node: roxmltree::Node<'a, 'input>,
             inherited: &InheritedCosts,
             parent_effects: &ParentEffects,
-            via_use: bool,
+            reached: Reached,
         ) -> Result<Entry, SvgError> {
             let tag = node.tag_name().name();
-            // Resource definitions and `<symbol>` do not inherit paint from their lexical parent,
-            // though their own attributes and matching CSS rules do apply to their children.
-            // Inside a marker, `context-fill` and `context-stroke` stand for the marked shape's
-            // paint; inside a pattern, mask or filter, for a context the estimate does not
-            // follow; inside a clip path, paint is not drawn.
-            let resets = resource_kind(tag).is_some() || (tag == "symbol" && !via_use);
+            // A resource definition or `<symbol>` walked where it is written is counted there as
+            // well, without the values of its ancestors, though its own attributes and matching
+            // CSS rules do apply to its children. Reached by reference, a resource takes
+            // placeholders for its ancestors' values (see `referenced`).
+            let resets = match reached {
+                Reached::InPlace => resource_kind(tag).is_some() || tag == "symbol",
+                Reached::UseTarget => resource_kind(tag).is_some(),
+                Reached::Reference => false,
+            };
             let (inherited, parent_effects) = if resets {
-                let context = match resource_kind(tag) {
-                    Some(CyclicRefKind::Marker) => ContextPaint::Placeholder,
-                    Some(CyclicRefKind::Pattern | CyclicRefKind::Mask | CyclicRefKind::Filter) => {
-                        ContextPaint::Unknown
-                    }
-                    Some(
-                        CyclicRefKind::ClipPath
-                        | CyclicRefKind::Use
-                        | CyclicRefKind::LinearGradient
-                        | CyclicRefKind::RadialGradient,
-                    )
-                    | None => ContextPaint::Absent,
-                };
-                (
-                    InheritedCosts::in_context(context),
-                    ParentEffects::default(),
-                )
+                (InheritedCosts::default(), ParentEffects::default())
             } else {
                 (*inherited, *parent_effects)
             };
             // Costs under placeholder contexts depend only on the node and the context, so they
             // are cached by both: a target is costed once per distinct context however many
-            // `<use>` elements reference it.
+            // `<use>` elements or references reach it.
             let cacheable =
                 inherited.is_outer_placeholder() && parent_effects == ParentEffects::default();
             if cacheable && let Some(cached) = self.memo.get(&(node.id(), inherited)) {
-                return Ok(Entry::Cached(cached.clone()));
+                return Ok(Entry::Cached(*cached));
             }
 
             self.open.insert(node.id());
@@ -2631,7 +2461,7 @@ fn check_expanded_segments<'a, 'input>(
             let (costs, effects) = self.resolve_element_props(node, inherited, parent_effects)?;
 
             let own = segments::of_element(node, self.bounds);
-            let mut total = own;
+            let mut total = if self.unfollowed.count_own { own } else { 0 };
             let mut outer = OuterCounts::default();
             let is_markable = matches!(
                 tag,
@@ -2664,8 +2494,7 @@ fn check_expanded_segments<'a, 'input>(
                     && node.first_element_child().is_none()
                     && let Some(href_id) = refs.href.as_deref()
                 {
-                    total =
-                        total.saturating_add(self.resource_segs(node.id(), href_id, tag)?.segments);
+                    total = total.saturating_add(self.resource_segs(node.id(), href_id, tag)?);
                 }
                 // `<use>` lookup is first-wins, exactly as usvg's (`svgtree/parse.rs`
                 // `resolve_href` over the first element with each `id`).
@@ -2673,17 +2502,17 @@ fn check_expanded_segments<'a, 'input>(
                     && let Some(href_id) = refs.href.as_deref()
                     && let Some(&target) = self.id_map.get(href_id)
                 {
-                    let tm =
-                        self.visit(target, &costs.as_outer(), &ParentEffects::default(), true)?;
-                    // Each value of this `<use>` reaches only the target shapes inheriting it
-                    // or naming it with `context-fill` / `context-stroke`; values this `<use>`
-                    // itself takes from an enclosing context element pass on to that.
-                    let (charged, passed) = tm.outer.apply(&costs, &mut self.context_pattern);
+                    let tm = self.visit(
+                        target,
+                        &costs.as_outer(),
+                        &ParentEffects::default(),
+                        Reached::UseTarget,
+                    )?;
+                    // Each value of this `<use>` reaches only the target shapes inheriting it;
+                    // values this `<use>` itself takes from outside pass on further.
+                    let (charged, passed) = tm.outer.apply(&costs);
                     total = total.saturating_add(tm.segments).saturating_add(charged);
                     outer.add(&passed);
-                    if PropSlot::cost(costs.fill) > 0 || PropSlot::cost(costs.stroke) > 0 {
-                        self.context_pattern = true;
-                    }
                 }
             }
 
@@ -2694,10 +2523,7 @@ fn check_expanded_segments<'a, 'input>(
 
             // Descend into children (`<defs>` never passes inherited paint to referenced targets).
             let (child_costs, child_effects) = if tag == "defs" {
-                (
-                    InheritedCosts::in_context(costs.context),
-                    ParentEffects::default(),
-                )
+                (InheritedCosts::default(), ParentEffects::default())
             } else {
                 (costs, effects)
             };
@@ -2711,7 +2537,7 @@ fn check_expanded_segments<'a, 'input>(
         }
     }
 
-    let mut counter = SegCounter {
+    let counter = |unfollowed: Unfollowed| SegCounter {
         bounds,
         id_map,
         link_id_map,
@@ -2723,31 +2549,118 @@ fn check_expanded_segments<'a, 'input>(
         stripped_nodes,
         broken_edges,
         limits,
+        unfollowed,
         memo: HashMap::new(),
         duplicate_memo: HashMap::new(),
         image_memo: HashMap::new(),
+        lexical: HashMap::new(),
+        symbolic: false,
         open: HashSet::new(),
         steps: 0,
-        context_unknown: false,
-        context_pattern: false,
     };
 
-    let root = counter.visit(
+    // usvg resolves `context-fill` / `context-stroke` against whatever context it draws the
+    // shape in, and a value inherited into a resource definition from outside it names some
+    // pattern or marker. The estimate follows neither: it charges each such paint, and each
+    // marker drawn with such a value, a bound on every pattern application and marker drawing.
+    let unfollowed = if has_resources {
+        let drawn: Vec<roxmltree::Node<'a, 'input>> = xml
+            .descendants()
+            .filter(|n| {
+                n.is_element()
+                    && matches!(n.tag_name().name(), "pattern" | "marker")
+                    && matches!(n.tag_name().namespace(), None | Some(SVG_NS))
+                    && !n.ancestors().any(|a| stripped_nodes.contains(&a.id()))
+            })
+            .collect();
+        // Each one's cost with those charges at 0, then how many such charges it holds.
+        let mut alone = Vec::with_capacity(drawn.len());
+        let mut walk = counter(Unfollowed {
+            charge: 0,
+            count_own: true,
+            cap: None,
+        });
+        for &node in &drawn {
+            alone.push(walk.referenced(node)?);
+        }
+        let mut charges = Vec::with_capacity(drawn.len());
+        let mut walk = counter(Unfollowed {
+            charge: 1,
+            count_own: false,
+            cap: None,
+        });
+        for &node in &drawn {
+            charges.push(walk.referenced(node)?);
+        }
+        let bound = unfollowed_bound(&drawn, &alone, &charges, limits.path_segments);
+        Unfollowed {
+            charge: bound,
+            count_own: true,
+            cap: Some(bound),
+        }
+    } else {
+        Unfollowed {
+            charge: 0,
+            count_own: true,
+            cap: None,
+        }
+    };
+    let root = counter(unfollowed).visit(
         xml.root_element(),
         &InheritedCosts::default(),
         &ParentEffects::default(),
-        false,
+        Reached::InPlace,
     )?;
-    // usvg converts a pattern, mask or filter once, under the context of wherever it is first
-    // used, and `context-fill` / `context-stroke` inside it then take that context's paint.
-    // The estimate does not follow which use is first: when such a keyword meets a document in
-    // which a context element has a pattern paint, the SVG is refused rather than estimated
-    // low. Without a pattern on any context element, the keywords can only resolve to a colour
-    // or to nothing, which adds no segments.
-    if counter.context_unknown && counter.context_pattern {
-        return Err(over(SvgLimit::PathSegments, limits.path_segments));
-    }
     Ok(root.segments)
+}
+
+/// A bound on the cost of every pattern application and marker drawing usvg makes, given each
+/// pattern and marker in `drawn` with its cost `alone` when unfollowed paints and markers inside
+/// it are charged nothing, and the number of such charges it holds, `charges`.
+///
+/// A pattern or marker converted by usvg costs at most `alone + charges × C`, where `C` is the
+/// largest cost of a pattern application or marker drawing that usvg finished converting before
+/// it: `context-fill` / `context-stroke` take the paint of a context set before the content is
+/// converted, and a value inherited from outside names a pattern or marker converted within it,
+/// never itself (usvg leaves circular references out). So the bound grows only through
+/// conversions holding such charges, and along any chain of them usvg converts each pattern
+/// once (it caches them) and each marker at most once between two patterns (a marker within
+/// itself is circular): a chain is at most `(patterns + 1) × (markers + 1) − 1` long, counting
+/// those holding charges. Past `limit` the bound no longer matters: every charge it is applied
+/// to exceeds the limit.
+fn unfollowed_bound(drawn: &[roxmltree::Node], alone: &[u64], charges: &[u64], limit: u64) -> u64 {
+    let most = alone.iter().copied().max().unwrap_or(0);
+    let mut most_holding = 0u64;
+    let mut per = 0u64;
+    let mut patterns = 0u64;
+    let mut markers = 0u64;
+    for ((node, &cost), &held) in drawn.iter().zip(alone).zip(charges) {
+        if held == 0 {
+            continue;
+        }
+        most_holding = most_holding.max(cost);
+        per = per.max(held);
+        if node.tag_name().name() == "pattern" {
+            patterns = patterns.saturating_add(1);
+        } else {
+            markers = markers.saturating_add(1);
+        }
+    }
+    let levels = patterns
+        .saturating_add(1)
+        .saturating_mul(markers.saturating_add(1))
+        .saturating_sub(1);
+    let mut bound = most;
+    let mut level = 0u64;
+    while level < levels && bound <= limit {
+        let next = most.max(most_holding.saturating_add(per.saturating_mul(bound)));
+        if next == bound {
+            break;
+        }
+        bound = next;
+        level = level.saturating_add(1);
+    }
+    bound
 }
 
 #[cfg(test)]
@@ -4043,7 +3956,8 @@ mod tests {
 
     /// `context-fill` and `context-stroke` on a `<use>` target take the paint of the nearest
     /// `<use>`, the fill and the stroke crossed as well as straight. Each case is compared with
-    /// usvg, counting pattern tiles, and with a control whose paint is a solid colour.
+    /// usvg, counting pattern tiles, and with a control that has a solid colour in place of the
+    /// keyword.
     #[test]
     fn context_paint_across_use_never_undercounts_usvg() {
         #[derive(Clone, Copy, Debug, PartialEq)]
@@ -4138,11 +4052,13 @@ mod tests {
                         cases += 1;
                         let label = format!("{prop}={keyword}, pattern on {source:?}, {target:?}");
                         let svg = build(prop, keyword, source, "url(#pat)", target);
-                        let control = build(prop, keyword, source, "#123456", target);
+                        // What the keyword adds, in usvg's count and in the estimate: over the same
+                        // SVG with a solid colour in its place.
+                        let plain = build(prop, "#123456", source, "url(#pat)", target);
                         let est = estimated_segments(&svg);
                         let actual = usvg_segments_with_patterns(&svg);
-                        let control_est = estimated_segments(&control);
-                        let control_actual = usvg_segments_with_patterns(&control);
+                        let control_est = estimated_segments(&plain);
+                        let control_actual = usvg_segments_with_patterns(&plain);
                         if est < actual {
                             failures
                                 .push(format!("{label}: estimate {est} < usvg actual {actual}"));
@@ -4182,7 +4098,9 @@ mod tests {
     }
 
     /// Shapes inside a marker that say `context-fill` or `context-stroke` take the paint of the
-    /// shape the marker is drawn on, once for each marker drawn.
+    /// shape the marker is drawn on, once for each marker drawn. Each case is compared with
+    /// usvg, counting pattern tiles, and with a control that has a solid colour in place of the
+    /// keyword.
     #[test]
     fn context_paint_inside_markers_never_undercounts_usvg() {
         #[derive(Clone, Copy, Debug, PartialEq)]
@@ -4261,41 +4179,26 @@ mod tests {
                                 ("#123456", "url(#pat)")
                             };
                             let svg = build(prop, keyword, markers, fill, stroke, placement);
-                            let control =
-                                build(prop, keyword, markers, "#123456", "#123456", placement);
+                            // What the keyword adds, in usvg's count and in the estimate: over
+                            // the same SVG with a solid colour in its place.
+                            let plain = build(prop, "#123456", markers, fill, stroke, placement);
                             let est = estimated_segments(&svg);
                             let actual = usvg_segments_with_patterns(&svg);
-                            let control_est = estimated_segments(&control);
-                            let control_actual = usvg_segments_with_patterns(&control);
                             if est < actual {
                                 failures.push(format!(
                                     "{label}: estimate {est} < usvg actual {actual}"
                                 ));
                             }
-                            // The host's own pattern tiles are charged in both readings; the
-                            // marker's share is what the keyword adds over the host alone.
-                            let tiles = actual.saturating_sub(control_actual);
-                            let charge = est.saturating_sub(control_est);
+                            let tiles = actual.saturating_sub(usvg_segments_with_patterns(&plain));
+                            let charge = est.saturating_sub(estimated_segments(&plain));
                             if charge < tiles {
                                 failures.push(format!(
                                     "{label}: charge {charge} below {tiles} segments of tiles"
                                 ));
                             }
                             let picks_pattern = (keyword == "context-fill") == patterned_fill;
-                            if picks_pattern {
-                                let host_only =
-                                    build(prop, "none", markers, fill, stroke, placement);
-                                let host_actual = usvg_segments_with_patterns(&host_only);
-                                let host_control =
-                                    build(prop, "none", markers, "#123456", "#123456", placement);
-                                let host_tiles = host_actual
-                                    .saturating_sub(usvg_segments_with_patterns(&host_control));
-                                if tiles <= host_tiles {
-                                    failures.push(format!(
-                                        "{label}: usvg drew no marker tiles \
-                                         ({tiles} vs {host_tiles} for the host alone)"
-                                    ));
-                                }
+                            if picks_pattern && tiles == 0 {
+                                failures.push(format!("{label}: usvg drew no marker tiles"));
                             }
                         }
                     }
@@ -4312,11 +4215,11 @@ mod tests {
     }
 
     /// A shape inside a pattern that says `context-fill` or `context-stroke` is drawn by usvg
-    /// with the paint of whatever context the pattern is first converted in. With no `<use>` or
-    /// marked shape carrying a pattern, that paint can only be a colour or nothing, and the
-    /// estimate is unchanged; otherwise the SVG is refused.
+    /// with the paint of whatever context the pattern is first converted in. The estimate does
+    /// not follow which one: it charges the shape as the costliest pattern, whether the context
+    /// that gets there first has a solid or a pattern stroke.
     #[test]
-    fn context_paint_inside_patterns_is_charged_or_refused() {
+    fn context_paint_inside_patterns_is_charged() {
         let svg_with = |use_fill: &str| {
             format!(
                 "<svg xmlns='http://www.w3.org/2000/svg' width='60' height='60'>\
@@ -4329,28 +4232,22 @@ mod tests {
                      </pattern>\
                      <g id='t'><rect width='10' height='10' fill='url(#hatch)'/></g>\
                    </defs>\
-                   <rect x='20' width='10' height='10' fill='url(#hatch)' stroke='#123'/>\
                    <use href='#t' stroke='{use_fill}'/>\
+                   <rect x='20' width='10' height='10' fill='url(#hatch)' stroke='#123'/>\
                  </svg>"
             )
         };
-        let solid = svg_with("#123456");
-        let est = estimated_segments(&solid);
-        assert!(est >= usvg_segments_with_patterns(&solid));
-        let patterned = svg_with("url(#zig)");
-        let xml = roxmltree::Document::parse(&patterned).unwrap();
-        let bounds = segments::Bounds::of(&xml);
-        match check(&xml, &bounds, &SvgLimits::default()) {
-            Err(SvgError::LimitExceeded {
-                limit: SvgLimit::PathSegments,
-                ..
-            }) => {}
-            Err(other) => panic!("unexpected error: {other}"),
-            Ok(report) => panic!(
-                "pattern context paint must be refused, estimated {} (usvg {})",
-                report.expanded_segments,
-                usvg_segments_with_patterns(&patterned)
-            ),
+        for (label, svg) in [
+            ("solid", svg_with("#123456")),
+            ("pattern", svg_with("url(#zig)")),
+        ] {
+            let report = check_svg(&svg).unwrap_or_else(|e| panic!("{label}: refused: {e}"));
+            let actual = usvg_segments_with_patterns(&svg);
+            assert!(
+                report.expanded_segments >= actual,
+                "{label}: estimate {} < usvg actual {actual}",
+                report.expanded_segments
+            );
         }
     }
 
@@ -4609,6 +4506,484 @@ mod tests {
         )
     }
 
+    /// The definitions shared by the reviewed chart and icon sheets: a hatch whose line takes
+    /// the stroke of its context, a dot pattern, a legend and an arrow marker.
+    const REVIEWED_CHART_DEFS: &str = r##"
+    <pattern id="hatch" width="9" height="9" patternUnits="userSpaceOnUse">
+      <path d="M0 9L9 0" fill="none" stroke="context-stroke" stroke-width="2"/>
+    </pattern>
+    <pattern id="dots" width="6" height="6" patternUnits="userSpaceOnUse">
+      <rect width="6" height="6" fill="#bfdbfe"/>
+      <circle cx="3" cy="3" r="1" fill="#1d4ed8"/>
+    </pattern>
+    <g id="legend">
+      <rect width="24" height="15" fill="#f1f5f9" stroke="none"/>
+      <rect width="24" height="15" fill="url(#hatch)" stroke="none"/>
+    </g>
+    <marker id="arrow" markerWidth="6" markerHeight="6" refX="5" refY="3" orient="auto">
+      <path d="M0 0L6 3L0 6Z" fill="#1d4ed8"/>
+    </marker>"##;
+
+    /// The reviewed chart: the legend's `<use>` gives the hatch line its stroke, and an
+    /// unrelated data line has a dotted stroke and an arrow marker.
+    fn reviewed_chart() -> String {
+        format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="420" height="220" viewBox="0 0 420 220">
+  <defs>{REVIEWED_CHART_DEFS}
+  </defs>
+  <rect width="420" height="220" fill="white"/>
+  <path d="M40 25V180H395" fill="none" stroke="#475569"/>
+  <path d="M50 155L117 118L184 128L251 77L311 88L376 46" fill="none"
+        stroke="url(#dots)" stroke-width="5" marker-end="url(#arrow)"/>
+  <use href="#legend" x="48" y="191" stroke="#475569"/>
+  <text x="80" y="202" font-size="13">Forecast</text>
+</svg>"##
+        )
+    }
+
+    /// The reviewed icon sheets: icons whose square says `fill="context-fill"`, every ninth
+    /// one coloured by the dot pattern (or, unpatterned, by a solid colour), and the legend.
+    fn reviewed_icon_sheet(icons: usize, patterned: bool) -> String {
+        let colors = ["#0f766e", "#7c3aed", "#0369a1"];
+        let uses: String = (0..icons)
+            .map(|i| {
+                let fill = match (i % 9, patterned) {
+                    (0, true) => "url(#dots)",
+                    (0, false) => "#0369a1",
+                    _ => colors[(i - 1) % 3],
+                };
+                format!(
+                    "<use href=\"#icon\" x=\"{}\" y=\"{}\" fill=\"{fill}\"/>\n",
+                    5 + 8 * (i % 70),
+                    5 + 10 * (i / 70)
+                )
+            })
+            .collect();
+        format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="600" height="480" viewBox="0 0 600 480"><defs>{REVIEWED_CHART_DEFS}
+  <g id="icon"><rect width="8" height="8" rx="1" fill="context-fill"/><path d="M2 4h4" stroke="white"/></g></defs>
+{uses}<use href="#legend" x="12" y="428" stroke="#475569"/><text x="44" y="440" font-size="13">Forecast</text></svg>"##
+        )
+    }
+
+    /// Valid drawings in which a pattern's content says `context-stroke` and an unrelated
+    /// element has a pattern paint are estimated, not refused, and not below usvg's count.
+    #[test]
+    fn context_paint_beside_unrelated_pattern_paint_is_estimated_not_refused() {
+        for (label, svg) in [
+            ("chart", reviewed_chart()),
+            ("70 icons", reviewed_icon_sheet(70, true)),
+            ("2,800 icons", reviewed_icon_sheet(2_800, true)),
+            ("70 solid icons", reviewed_icon_sheet(70, false)),
+        ] {
+            let report = check_svg(&svg).unwrap_or_else(|e| panic!("{label}: refused: {e}"));
+            let actual = usvg_segments_with_patterns(&svg);
+            assert!(
+                report.expanded_segments >= actual,
+                "{label}: estimate {} < usvg actual {actual}",
+                report.expanded_segments
+            );
+        }
+    }
+
+    /// Where a value is declared on an element outside a resource definition.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Ancestor {
+        Svg,
+        Defs,
+        Group,
+    }
+
+    /// How a value is declared.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum How {
+        Attribute,
+        Rule,
+        Inline,
+    }
+
+    /// A resource whose content inherits a value from an ancestor outside it.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Kind {
+        Marker,
+        Pattern,
+        Mask,
+        ClipPath,
+        Filter,
+    }
+
+    const ANCESTORS: [Ancestor; 3] = [Ancestor::Svg, Ancestor::Defs, Ancestor::Group];
+    const HOWS: [How; 3] = [How::Attribute, How::Rule, How::Inline];
+    const KINDS: [Kind; 5] = [
+        Kind::Marker,
+        Kind::Pattern,
+        Kind::Mask,
+        Kind::ClipPath,
+        Kind::Filter,
+    ];
+
+    /// An SVG in which `prop: value` is declared on `ancestor`, outside the definition of a
+    /// resource of `kind` whose content does not set `prop` itself. The resource is drawn ten
+    /// times, each time in a context (a marked shape, or a `<use>`) whose fill and stroke are
+    /// `context`. Every other shape sets its own fill, stroke and markers.
+    fn inherited_into_resource(
+        prop: &str,
+        value: &str,
+        ancestor: Ancestor,
+        how: How,
+        kind: Kind,
+        context: &str,
+    ) -> String {
+        let (decl, css) = match how {
+            How::Attribute => (format!(" {prop}='{value}'"), String::new()),
+            How::Rule => (
+                " id='anc'".to_owned(),
+                format!("#anc {{ {prop}: {value} }}"),
+            ),
+            How::Inline => (format!(" style='{prop}: {value}'"), String::new()),
+        };
+        let own = "fill='#123456' stroke='none' marker-end='none'";
+        let resource = match kind {
+            Kind::Marker => "<marker id='m' markerWidth='4' markerHeight='4' refX='2' refY='2'>\
+                               <path d='M0 0 L4 2 L0 4 Z'/></marker>"
+                .to_owned(),
+            Kind::Pattern => "<pattern id='inner' width='6' height='6' \
+                                patternUnits='userSpaceOnUse'>\
+                                <path d='M0 6 L6 0 L3 3 Z'/></pattern>"
+                .to_owned(),
+            Kind::Mask => "<mask id='k'><path d='M0 0 H20 V20 Z'/></mask>".to_owned(),
+            Kind::ClipPath => "<clipPath id='c'><path d='M0 0 H20 V20 Z'/></clipPath>".to_owned(),
+            Kind::Filter => "<filter id='f'><feImage href='#src'/></filter>\
+                             <path id='src' d='M0 0 L4 2 L0 4 Z'/>"
+                .to_owned(),
+        };
+        let user = match kind {
+            Kind::Marker => String::new(),
+            Kind::Pattern => {
+                "<g id='t'><rect width='20' height='20' fill='url(#inner)' stroke='none' \
+                 marker-end='none'/></g>"
+                    .to_owned()
+            }
+            Kind::Mask => {
+                format!("<g id='t'><rect width='20' height='20' mask='url(#k)' {own}/></g>")
+            }
+            Kind::ClipPath => {
+                format!("<g id='t'><rect width='20' height='20' clip-path='url(#c)' {own}/></g>")
+            }
+            Kind::Filter => {
+                format!("<g id='t'><rect width='20' height='20' filter='url(#f)' {own}/></g>")
+            }
+        };
+        let body = match kind {
+            Kind::Marker => format!(
+                "<path d='M0 5 L20 5 L40 5' fill='{context}' stroke='{context}' \
+                 marker-mid='url(#m)' marker-end='url(#m)'/>"
+            )
+            .repeat(10),
+            _ => format!("<use href='#t' fill='{context}' stroke='{context}'/>").repeat(10),
+        };
+        let big = format!(
+            "<pattern id='big' width='10' height='10' patternUnits='userSpaceOnUse'>\
+               <path d='M0 0{}' fill='none' stroke='red' marker-end='none'/></pattern>\
+             <marker id='dot' markerWidth='4' markerHeight='4'>\
+               <path d='M0 0{}' {own}/></marker>",
+            " L1 1".repeat(20),
+            " L1 1".repeat(7)
+        );
+        let (svg_decl, defs_decl, inner) = match ancestor {
+            Ancestor::Svg => (decl.as_str(), "", resource),
+            Ancestor::Defs => ("", decl.as_str(), resource),
+            Ancestor::Group => ("", "", format!("<g{decl}>{resource}</g>")),
+        };
+        format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='60' height='60'{svg_decl}>\
+               <style>{css}</style>\
+               <defs>{big}{user}</defs>\
+               <defs{defs_decl}>{inner}</defs>\
+               {body}\
+             </svg>"
+        )
+    }
+
+    /// `context-fill` and `context-stroke` declared on an ancestor outside a marker, pattern,
+    /// mask, clip path or filter reach the shapes inside it: usvg walks a shape's ancestors in
+    /// the document, through the resource definition, and resolves the keyword against the
+    /// context it is drawn in. The estimate is never below usvg's count with pattern tiles.
+    #[test]
+    fn context_paint_inherited_into_resources_never_undercounts_usvg() {
+        let mut failures = Vec::new();
+        let mut cases = 0usize;
+        let mut rising = 0usize;
+        for prop in ["fill", "stroke"] {
+            for keyword in ["context-fill", "context-stroke"] {
+                for ancestor in ANCESTORS {
+                    for how in HOWS {
+                        for kind in KINDS {
+                            cases += 1;
+                            let label = format!(
+                                "{prop}={keyword} on {ancestor:?} by {how:?} into {kind:?}"
+                            );
+                            let svg = inherited_into_resource(
+                                prop,
+                                keyword,
+                                ancestor,
+                                how,
+                                kind,
+                                "url(#big)",
+                            );
+                            let est = estimated_segments(&svg);
+                            let actual = usvg_segments_with_effects(&svg);
+                            if est < actual {
+                                failures.push(format!(
+                                    "{label}: estimate {est} < usvg actual {actual}"
+                                ));
+                            }
+                            // What the keyword adds, in usvg's count and in the estimate: over
+                            // the same SVG with a solid colour in its place.
+                            let plain = inherited_into_resource(
+                                prop,
+                                "#123456",
+                                ancestor,
+                                how,
+                                kind,
+                                "url(#big)",
+                            );
+                            let tiles = actual.saturating_sub(usvg_segments_with_effects(&plain));
+                            if tiles > 0 {
+                                rising += 1;
+                            }
+                            // usvg fills clip paths black and never strokes them.
+                            if kind != Kind::ClipPath && tiles == 0 {
+                                failures.push(format!(
+                                    "{label}: usvg drew no tiles through the keyword"
+                                ));
+                            }
+                            let charge = est.saturating_sub(estimated_segments(&plain));
+                            if charge < tiles {
+                                failures.push(format!(
+                                    "{label}: charge {charge} below {tiles} segments of tiles"
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(cases, 2 * 2 * 3 * 3 * 5);
+        assert_eq!(rising, 2 * 2 * 3 * 3 * 4);
+        assert!(
+            failures.is_empty(),
+            "{} failures in {cases} inherited context-paint cases:\n{}",
+            failures.len(),
+            failures.join("\n")
+        );
+    }
+
+    /// Pattern paint and markers declared on an ancestor outside a resource definition reach
+    /// the shapes inside it in usvg as well, so the estimate must not drop them there either.
+    #[test]
+    fn paint_and_markers_inherited_into_resources_never_undercount_usvg() {
+        let mut failures = Vec::new();
+        let mut cases = 0usize;
+        for (prop, value) in [
+            ("fill", "url(#big)"),
+            ("stroke", "url(#big)"),
+            ("marker-end", "url(#dot)"),
+        ] {
+            for ancestor in ANCESTORS {
+                for how in HOWS {
+                    for kind in KINDS {
+                        cases += 1;
+                        let label =
+                            format!("{prop}: {value} on {ancestor:?} by {how:?} into {kind:?}");
+                        let svg =
+                            inherited_into_resource(prop, value, ancestor, how, kind, "#123456");
+                        let est = estimated_segments(&svg);
+                        let actual = usvg_segments_with_effects(&svg);
+                        if est < actual {
+                            failures
+                                .push(format!("{label}: estimate {est} < usvg actual {actual}"));
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(cases, 3 * 3 * 3 * 5);
+        assert!(
+            failures.is_empty(),
+            "{} failures in {cases} inherited paint cases:\n{}",
+            failures.len(),
+            failures.join("\n")
+        );
+    }
+
+    /// The reviewed cases: a keyword on `<svg>`, `<defs>` or a `<g>` enclosing a marker or a
+    /// pattern.
+    #[test]
+    fn reviewed_inherited_context_paint_cases_never_undercount_usvg() {
+        let pat = format!(
+            "<pattern id='pat' width='10' height='10' patternUnits='userSpaceOnUse'>\
+               <path d='M0 0{}' fill='none' stroke='red'/></pattern>",
+            " L1 1".repeat(20)
+        );
+        let marker = "<marker id='m' markerWidth='10' markerHeight='10'>\
+                        <path d='M0 0 L4 2 L0 4 Z'/></marker>";
+        let hosts = |paint: &str| {
+            format!(
+                "<path d='M0 5 L20 5 L40 5' {paint} marker-mid='url(#m)' marker-end='url(#m)'/>"
+            )
+            .repeat(10)
+        };
+        let svg_open = "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='100'";
+        for (label, svg) in [
+            (
+                "fill on svg, marker",
+                format!(
+                    "{svg_open} fill='context-fill'><defs>{pat}{marker}</defs>{}</svg>",
+                    hosts("fill='url(#pat)' stroke='black'")
+                ),
+            ),
+            (
+                "fill on group, marker",
+                format!(
+                    "{svg_open}><defs>{pat}<g fill='context-fill'>{marker}</g></defs>{}</svg>",
+                    hosts("fill='url(#pat)' stroke='black'")
+                ),
+            ),
+            (
+                "stroke on defs, marker",
+                format!(
+                    "{svg_open}><defs stroke='context-stroke'>{pat}{marker}</defs>{}</svg>",
+                    hosts("fill='black' stroke='url(#pat)'")
+                ),
+            ),
+            (
+                "stroke on svg, pattern",
+                format!(
+                    "{svg_open} stroke='context-stroke'><defs>\
+                       <pattern id='big' width='10' height='10' patternUnits='userSpaceOnUse'>\
+                         <path d='M0 0{}' fill='none' stroke='red'/></pattern>\
+                       <pattern id='hatch' width='6' height='6' patternUnits='userSpaceOnUse'>\
+                         <path d='M0 6 L6 0' fill='none'/></pattern>\
+                       <g id='t'><rect width='20' height='20' fill='url(#hatch)'/></g>\
+                     </defs>{}</svg>",
+                    " L1 1".repeat(20),
+                    "<use href='#t' stroke='url(#big)'/>".repeat(10)
+                ),
+            ),
+        ] {
+            let actual = usvg_segments_with_patterns(&svg);
+            let report = check_svg(&svg).unwrap_or_else(|e| panic!("{label}: refused: {e}"));
+            assert!(
+                report.expanded_segments >= actual,
+                "{label}: estimate {} < usvg actual {actual}",
+                report.expanded_segments
+            );
+        }
+    }
+
+    /// A `<use>` (or a `<g>` around it) says `fill='context-stroke'` while that `<use>` has a
+    /// pattern stroke of its own, or the reverse. The leaf inherits the keyword and usvg
+    /// resolves it against that `<use>`'s pattern. Four uses, so that a charge dropped at the
+    /// `<use>` shows below usvg's count.
+    #[test]
+    fn context_paint_on_a_use_with_its_own_pattern_is_charged() {
+        #[derive(Clone, Copy, Debug)]
+        enum Place {
+            Direct,
+            GroupAround,
+            Nested,
+        }
+        fn build(
+            keyword_prop: &str,
+            keyword: &str,
+            paint_prop: &str,
+            paint: &str,
+            place: Place,
+        ) -> String {
+            let leaf = "<path id='leaf' d='M0 5 L20 5 L40 5 L40 15 L0 15'/>";
+            let body = match place {
+                Place::Direct => {
+                    format!("<use href='#leaf' {keyword_prop}='{keyword}' {paint_prop}='{paint}'/>")
+                        .repeat(4)
+                }
+                Place::GroupAround => format!(
+                    "<g {keyword_prop}='{keyword}'><use href='#leaf' {paint_prop}='{paint}'/></g>"
+                )
+                .repeat(4),
+                Place::Nested => "<use href='#t' fill='#654321' stroke='#654321'/>".repeat(4),
+            };
+            let nested = format!(
+                "<g id='t'><use href='#leaf' {keyword_prop}='{keyword}' {paint_prop}='{paint}'/></g>"
+            );
+            format!(
+                "<svg xmlns='http://www.w3.org/2000/svg' width='60' height='120'><defs>\
+                   <pattern id='pat' width='10' height='10' patternUnits='userSpaceOnUse'>\
+                     <path d='M0 0 L5 5 L10 0 L5 10 Z' fill='none' stroke='#aa3344'/></pattern>\
+                   {leaf}{nested}</defs>{body}</svg>"
+            )
+        }
+        let mut failures = Vec::new();
+        for (keyword_prop, keyword, paint_prop) in [
+            ("fill", "context-stroke", "stroke"),
+            ("stroke", "context-fill", "fill"),
+        ] {
+            for place in [Place::Direct, Place::GroupAround, Place::Nested] {
+                let label =
+                    format!("{keyword_prop}={keyword} with {paint_prop} pattern, {place:?}");
+                let svg = build(keyword_prop, keyword, paint_prop, "url(#pat)", place);
+                let control = build(keyword_prop, keyword, paint_prop, "#123456", place);
+                let est = estimated_segments(&svg);
+                let actual = usvg_segments_with_patterns(&svg);
+                if est < actual {
+                    failures.push(format!("{label}: estimate {est} < usvg actual {actual}"));
+                }
+                // What the keyword adds, in usvg's count and in the estimate: over the same SVG
+                // with a solid colour in its place, and with solid paint on the `<use>`.
+                let plain = build(keyword_prop, "#123456", paint_prop, "url(#pat)", place);
+                let tiles = actual.saturating_sub(usvg_segments_with_patterns(&plain));
+                if actual <= usvg_segments_with_patterns(&control) || tiles == 0 {
+                    failures.push(format!("{label}: usvg drew no tiles through the keyword"));
+                }
+                let charge = est.saturating_sub(estimated_segments(&plain));
+                if charge < tiles {
+                    failures.push(format!(
+                        "{label}: charge {charge} below {tiles} segments of tiles"
+                    ));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    /// usvg converts each pattern once, in the context of its first use, and a keyword inside
+    /// it takes the paint of that context, which may be another pattern converted earlier in
+    /// another context. Here `p2`'s lines take `p3`, and `p1`'s lines take `p2`: one level
+    /// deeper than the costliest pattern alone covers.
+    #[test]
+    fn context_paint_nested_through_patterns_never_undercounts_usvg() {
+        let lines = "<path d='M0 0 L1 1' fill='none' stroke='context-stroke'/>".repeat(5);
+        let svg = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='100'><defs>\
+               <pattern id='p3' width='10' height='10' patternUnits='userSpaceOnUse'>\
+                 <path d='M0 0{}' fill='none' stroke='red'/></pattern>\
+               <pattern id='p2' width='10' height='10' patternUnits='userSpaceOnUse'>{lines}</pattern>\
+               <pattern id='p1' width='10' height='10' patternUnits='userSpaceOnUse'>{lines}</pattern>\
+               <rect id='a' width='10' height='10' fill='url(#p2)' stroke='none'/>\
+               <rect id='b' width='10' height='10' fill='url(#p1)' stroke='none'/>\
+             </defs>\
+             <use href='#a' stroke='url(#p3)'/>\
+             <use href='#b' stroke='url(#p2)'/>\
+             {}</svg>",
+            " L1 1".repeat(20),
+            "<rect width='10' height='10' fill='url(#p1)' stroke='none'/>".repeat(10)
+        );
+        let actual = usvg_segments_with_patterns(&svg);
+        assert!(actual > 5_000, "usvg nests the patterns ({actual})");
+        let est = estimated_segments(&svg);
+        assert!(est >= actual, "estimate {est} < usvg actual {actual}");
+    }
+
     /// The reviewed pattern case's shape: `<pattern id='a'>` draws `#x`, `<pattern id='b'>`
     /// takes `a`'s content, twenty rects draw `#b`, and the given elements come before and
     /// after `a`.
@@ -4706,4 +5081,117 @@ mod tests {
     /// conditions in [`repeated_id_with_a_reference_cycle_is_refused`].
     const REPEATED_ID_ONLY_ESTIMATE: u64 = 1_514;
     const CYCLE_ONLY_ESTIMATE: u64 = 1_437;
+
+    /// Documents with unique ids and no `context-fill` / `context-stroke`, estimated exactly as
+    /// at the start of this change.
+    #[test]
+    fn unique_ids_without_context_keywords_estimate_as_before() {
+        let l = " L1 1".repeat(9);
+        let docs = [
+            (
+                "markers and pattern from a use",
+                format!(
+                    "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='100'><defs>\
+                       <pattern id='p' width='8' height='8' patternUnits='userSpaceOnUse'>\
+                         <path d='M0 0{l}' fill='none' stroke='red'/></pattern>\
+                       <marker id='m' markerWidth='4' markerHeight='4'>\
+                         <path d='M0 0{l}' fill='none' stroke='blue'/></marker>\
+                       <g id='t'><path d='M0 5 H40 V20 H60'/><rect width='5' height='5' fill='#123'/></g>\
+                     </defs>\
+                     <use href='#t' fill='url(#p)' marker-start='url(#m)' marker-end='url(#m)'/>\
+                     <use href='#t' stroke='url(#p)' style='marker: url(#m)'/>\
+                     <g fill='url(#p)'><use href='#t'/></g></svg>"
+                ),
+                280u64,
+            ),
+            (
+                "style sheet classes with importance",
+                format!(
+                    "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='100'>\
+                       <style>.a {{ fill: url(#p) }} .b {{ fill: #123 !important }} \
+                              g > .c {{ stroke: url(#p) }} .d:first-child {{ marker-mid: url(#m) }}</style>\
+                       <defs>\
+                         <pattern id='p' width='8' height='8' patternUnits='userSpaceOnUse'>\
+                           <path d='M0 0{l}' fill='none' stroke='red'/></pattern>\
+                         <marker id='m' markerWidth='4' markerHeight='4'>\
+                           <path d='M0 0{l}' fill='none' stroke='blue'/></marker>\
+                         <symbol id='s' viewBox='0 0 10 10'>\
+                           <path class='d' d='M0 0 L5 5 L10 0 L5 10'/>\
+                           <rect class='a' width='4' height='4'/>\
+                           <g><rect class='c' width='4' height='4'/></g></symbol>\
+                       </defs>\
+                       <use href='#s' class='a'/><use href='#s' class='b'/>\
+                       <use href='#s' style='fill: url(#p) !important'/>\
+                       <g class='a'><use href='#s'/><use href='#s' fill='inherit'/></g></svg>"
+                ),
+                556,
+            ),
+            (
+                "resources referring to resources",
+                format!(
+                    "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='100'><defs>\
+                       <pattern id='q' width='4' height='4' patternUnits='userSpaceOnUse'>\
+                         <path d='M0 0{l}' fill='none' stroke='red'/></pattern>\
+                       <pattern id='p' width='8' height='8' patternUnits='userSpaceOnUse'>\
+                         <rect width='4' height='4' fill='url(#q)'/></pattern>\
+                       <pattern id='p2' href='#p'/>\
+                       <clipPath id='c0'><path d='M0 0{l}'/></clipPath>\
+                       <clipPath id='c' clip-path='url(#c0)'><rect width='9' height='9'/></clipPath>\
+                       <mask id='k0'><path d='M0 0{l}' fill='white'/></mask>\
+                       <mask id='k' mask='url(#k0)'><rect width='9' height='9' fill='url(#p2)'/></mask>\
+                       <g id='src'><use href='#leaf'/><path d='M0 0{l}'/></g>\
+                       <path id='leaf' d='M0 0{l}' stroke='url(#p)'/>\
+                       <filter id='f'><feImage href='#src'/></filter>\
+                     </defs>\
+                     <rect width='20' height='20' fill='url(#p2)' clip-path='url(#c)'/>\
+                     <rect width='20' height='20' mask='url(#k)' filter='url(#f)'/>\
+                     <use href='#leaf' fill='url(#q)'/></svg>"
+                ),
+                356,
+            ),
+            (
+                "colours on ancestors of definitions",
+                format!(
+                    "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='100' fill='#333' \
+                       stroke='#000' style='stroke-width: 2'><defs fill='red'>\
+                       <pattern id='p' width='8' height='8' patternUnits='userSpaceOnUse'>\
+                         <path d='M0 0{l}'/></pattern>\
+                       <g stroke='blue'><marker id='m' markerWidth='4' markerHeight='4'>\
+                         <path d='M0 0{l}'/></marker></g>\
+                       <mask id='k'><path d='M0 0{l}'/></mask>\
+                     </defs>\
+                     <path d='M0 0 L5 5 L9 9' fill='url(#p)' marker-mid='url(#m)' mask='url(#k)'/>\
+                     <text x='1' y='9' fill='url(#p)'>Ab</text></svg>"
+                ),
+                93,
+            ),
+            (
+                "polyline markers and symbol targets",
+                format!(
+                    "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='100'><defs>\
+                       <pattern id='p' width='8' height='8' patternUnits='userSpaceOnUse'>\
+                         <path d='M0 0{l}' fill='none' stroke='red'/></pattern>\
+                       <marker id='m' markerWidth='4' markerHeight='4'>\
+                         <circle r='2' fill='url(#p)'/></marker>\
+                       <symbol id='s'><polyline points='0,0 5,5 9,0 12,8' marker-mid='url(#m)'/></symbol>\
+                     </defs>\
+                     <use href='#s' stroke='url(#p)'/><use href='#s'/>\
+                     <polygon points='0,0 5,5 9,0' marker-start='url(#m)' stroke='url(#p)'/></svg>"
+                ),
+                326,
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, svg, expected) in &docs {
+            let est = estimated_segments(svg);
+            if est != *expected {
+                failures.push(format!("{label}: estimate {est}, before {expected}"));
+            }
+            let actual = usvg_segments_with_effects(svg);
+            if est < actual {
+                failures.push(format!("{label}: estimate {est} < usvg actual {actual}"));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
 }
