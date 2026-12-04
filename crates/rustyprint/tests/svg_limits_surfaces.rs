@@ -1422,3 +1422,177 @@ fn svg_vector_only_raster_refusal_does_not_block_the_ordinary_use_of_the_file() 
     assert_eq!(image_draws(&strict.pdf), 2);
     assert_eq!(image_count(&strict.pdf), 1);
 }
+
+// ---------------------------------------------------------------------------
+// 13. An SVG drawn to pixels holds its preparation charges and warnings only once drawn
+// ---------------------------------------------------------------------------
+
+/// A gradient SVG of six elements, drawn to pixels, with `extra` markup inside.
+fn fallback_svg(extra: &str) -> String {
+    format!(
+        "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='10'>\
+         <defs><linearGradient id='g'><stop offset='0' stop-color='#D02020'/>\
+         <stop offset='1' stop-color='#000000'/></linearGradient></defs>\
+         <rect width='40' height='10' fill='url(#g)'/>{extra}</svg>"
+    )
+}
+
+const FOREIGN: &str = "<foreignObject width='1' height='1'/>";
+
+#[test]
+fn a_fallback_refused_for_pixels_leaves_its_preparation_charges_to_later_svgs() {
+    let mut opts = RenderOptions::default();
+    opts.limits.max_svg_pixels = 0;
+    opts.limits.max_svg_elements = 6;
+    opts.assets
+        .files
+        .insert("grad.svg".into(), fallback_svg("").into_bytes());
+    opts.assets
+        .files
+        .insert("green.svg".into(), rect_svg("#20A030", ""));
+    let files = render(
+        &format!("<img src='grad.svg'><img src='green.svg'>{MARK}"),
+        &opts,
+    )
+    .unwrap();
+    assert_eq!(files.warnings.len(), 1, "{:?}", files.warnings);
+    assert!(
+        files.warnings[0].contains("max_svg_pixels"),
+        "{:?}",
+        files.warnings
+    );
+    assert_eq!(image_count(&files.pdf), 0);
+    assert_eq!(count_color(&files.pdf, COLOR_B), 1);
+    assert_eq!(count_color(&files.pdf, MARK_COLOR), 1);
+
+    // The same for `<svg>` elements.
+    let inline = render(
+        &format!(
+            "{}{}{MARK}",
+            fallback_svg(""),
+            String::from_utf8(rect_svg("#20A030", "")).unwrap()
+        ),
+        &opts,
+    )
+    .unwrap();
+    assert_eq!(inline.warnings.len(), 1, "{:?}", inline.warnings);
+    assert!(inline.warnings[0].contains("max_svg_pixels"));
+    assert_eq!(image_count(&inline.pdf), 0);
+    assert_eq!(count_color(&inline.pdf, COLOR_B), 1);
+    assert_eq!(count_color(&inline.pdf, MARK_COLOR), 1);
+}
+
+#[test]
+fn a_fallback_refused_for_pixels_gives_only_the_warning_naming_the_limit() {
+    let mut opts = RenderOptions::default();
+    opts.assets
+        .files
+        .insert("warned.svg".into(), fallback_svg(FOREIGN).into_bytes());
+    let html = format!("<img src='warned.svg'>{MARK}");
+
+    // Drawn, it warns of what was left out of it.
+    let drawn = render(&html, &opts).unwrap();
+    assert_eq!(drawn.warnings.len(), 1, "{:?}", drawn.warnings);
+    assert!(
+        drawn.warnings[0].contains("foreignObject"),
+        "{:?}",
+        drawn.warnings
+    );
+    assert_eq!(image_count(&drawn.pdf), 1);
+
+    // Refused, it warns of the limit alone.
+    opts.limits.max_svg_pixels = 0;
+    let refused = render(&html, &opts).unwrap();
+    assert_eq!(refused.warnings.len(), 1, "{:?}", refused.warnings);
+    assert!(
+        refused.warnings[0].contains("max_svg_pixels"),
+        "{:?}",
+        refused.warnings
+    );
+    assert_eq!(image_count(&refused.pdf), 0);
+    assert_eq!(count_color(&refused.pdf, MARK_COLOR), 1);
+
+    // The same for an `<svg>` element.
+    let inline = render(&format!("{}{MARK}", fallback_svg(FOREIGN)), &opts).unwrap();
+    assert_eq!(inline.warnings.len(), 1, "{:?}", inline.warnings);
+    assert!(inline.warnings[0].contains("max_svg_pixels"));
+}
+
+#[test]
+fn a_fallback_whose_charges_no_longer_fit_when_drawn_is_skipped_with_one_warning() {
+    // The fallback (seven elements) is prepared first, but the vector SVG after it (two
+    // elements) is charged first; when the fallback is drawn its seven no longer fit in nine.
+    let mut opts = RenderOptions::default();
+    opts.limits.max_svg_elements = 8;
+    opts.assets
+        .files
+        .insert("warned.svg".into(), fallback_svg(FOREIGN).into_bytes());
+    opts.assets
+        .files
+        .insert("green.svg".into(), rect_svg("#20A030", ""));
+    let out = render(
+        &format!("<img src='warned.svg'><img src='green.svg'>{MARK}"),
+        &opts,
+    )
+    .unwrap();
+    assert_eq!(out.warnings.len(), 1, "{:?}", out.warnings);
+    assert!(
+        out.warnings[0].contains("max_svg_elements"),
+        "{:?}",
+        out.warnings
+    );
+    assert_eq!(image_count(&out.pdf), 0);
+    assert_eq!(count_color(&out.pdf, COLOR_B), 1);
+    assert_eq!(count_color(&out.pdf, MARK_COLOR), 1);
+
+    // Its pixels were given back. With room for one drawing of this size, the fallback
+    // takes it, finds its elements do not fit, and gives it back to the next one, whose
+    // elements do fit (2 + 6 of 8).
+    opts.limits.max_svg_pixels = 6400;
+    opts.assets
+        .files
+        .insert("other.svg".into(), gradient_svg("#2040D0", "o"));
+    let out = render(
+        &format!("<img src='warned.svg'><img src='green.svg'><img src='other.svg'>{MARK}"),
+        &opts,
+    )
+    .unwrap();
+    assert_eq!(out.warnings.len(), 1, "{:?}", out.warnings);
+    assert!(
+        out.warnings[0].contains("max_svg_elements"),
+        "{:?}",
+        out.warnings
+    );
+    assert_eq!(
+        image_count(&out.pdf),
+        1,
+        "other.svg drawn with the pixels given back"
+    );
+    assert_eq!(count_color(&out.pdf, COLOR_B), 1);
+}
+
+#[test]
+fn a_fallback_refused_for_pixels_at_one_size_is_charged_when_drawn_at_another() {
+    let mut opts = RenderOptions::default();
+    opts.limits.max_svg_pixels = 6400;
+    opts.assets
+        .files
+        .insert("warned.svg".into(), fallback_svg(FOREIGN).into_bytes());
+    let out = render(
+        &format!("<img src='warned.svg' width='400' height='100'><img src='warned.svg'>{MARK}"),
+        &opts,
+    )
+    .unwrap();
+    assert_eq!(out.warnings.len(), 2, "{:?}", out.warnings);
+    assert!(
+        out.warnings.iter().any(|w| w.contains("foreignObject")),
+        "{:?}",
+        out.warnings
+    );
+    assert!(
+        out.warnings.iter().any(|w| w.contains("max_svg_pixels")),
+        "{:?}",
+        out.warnings
+    );
+    assert_eq!(image_count(&out.pdf), 1);
+}

@@ -10,7 +10,9 @@ use rustyprint_css::properties::types::ImageOrientation;
 
 use crate::display::Rect;
 pub use crate::svg::{HARD_MAX_SVG_DEPTH, SvgLimits};
-use crate::svg::{PixelBudget, SvgBudget, SvgError, SvgLimit, SvgPicture, SvgWarning};
+use crate::svg::{
+    HeldCharge, PixelBudget, SvgBudget, SvgError, SvgLimit, SvgPicture, SvgUsage, SvgWarning,
+};
 
 /// A decoded raster image, as stored in the file: one image pixel is one CSS pixel unless
 /// `image-resolution` says otherwise.
@@ -555,7 +557,23 @@ pub struct Images<'a> {
     frames: Cell<usize>,
     /// The most pixels an image may have; larger ones are not decoded.
     max_pixels: u64,
-    warnings: RefCell<Vec<String>>,
+    warnings: RefCell<Vec<Warning>>,
+    /// The SVGs drawn to pixels whose charges are held until they are drawn, with what to
+    /// say of each before the reason if they do not fit then.
+    held_charges: RefCell<Vec<(String, Arc<HeldCharge>)>>,
+}
+
+/// A problem to report, unless it is about an SVG drawn to pixels that is never drawn.
+struct Warning {
+    text: String,
+    /// The charges of that SVG: the warning is reported once they are charged.
+    until: Option<Arc<HeldCharge>>,
+}
+
+impl Warning {
+    fn reported(&self) -> bool {
+        self.until.as_ref().is_none_or(|charge| charge.charged())
+    }
 }
 
 /// An element painted as an image: its display items relative to its border box, and the
@@ -589,6 +607,7 @@ impl<'a> Images<'a> {
             frames: Cell::new(0),
             max_pixels: u64::MAX,
             warnings: RefCell::new(Vec::new()),
+            held_charges: RefCell::new(Vec::new()),
         }
     }
 
@@ -834,12 +853,13 @@ impl<'a> Images<'a> {
                 return None;
             }
         };
-        if let Err(error) = self.svg_budget.commit(&prepared.usage) {
-            self.warn(format!("could not decode image `{url}`: {error}"));
+        let context = format!("could not decode image `{url}`");
+        if let Err(error) = self.charge_prepared(&prepared.picture, &prepared.usage, &context) {
+            self.warn(format!("{context}: {error}"));
             return None;
         }
         for warning in prepared.warnings {
-            self.warn(warning.to_string());
+            self.warn_for(warning.to_string(), &prepared.picture);
         }
         Some(Arc::new(prepared.picture.of_file()))
     }
@@ -859,10 +879,12 @@ impl<'a> Images<'a> {
                         .insert(url.to_owned(), SvgRaster::Drawn(cached.clone()));
                     return Some(cached);
                 }
-                let already_prepared = self
+                let prepared = self
                     .svg_file_pictures
                     .borrow()
-                    .contains_key(bytes.as_slice());
+                    .get(bytes.as_slice())
+                    .cloned();
+                let already_prepared = prepared.is_some();
                 let configured = self.svg_budget.configured();
                 let remaining = if already_prepared {
                     configured
@@ -887,7 +909,7 @@ impl<'a> Images<'a> {
                             checked,
                             &remaining,
                             &configured,
-                            already_prepared,
+                            prepared.as_deref(),
                         );
                         if let SvgRaster::Drawn(image) = &raster {
                             self.max_cached_file_bytes
@@ -918,7 +940,7 @@ impl<'a> Images<'a> {
         checked: crate::svg::Checked<'_>,
         remaining: &SvgLimits,
         configured: &SvgLimits,
-        already_prepared: bool,
+        prepared: Option<&SvgPicture>,
     ) -> SvgRaster {
         if self.svg_vector_only {
             self.warn(
@@ -944,10 +966,15 @@ impl<'a> Images<'a> {
             // Left blank, which the limit on pixels warns of.
             Ok(None) => SvgRaster::NotDrawn,
             Ok(Some(rasterized)) => {
-                let committed = if already_prepared {
-                    Ok(())
-                } else {
-                    self.svg_budget.commit(&rasterized.usage)
+                // The same bytes prepared as a picture were charged then, or are charged now
+                // if that picture holds its charges until it is drawn.
+                let committed = match prepared.and_then(SvgPicture::held_charge) {
+                    Some(charge) => charge.charge(),
+                    None if prepared.is_some() => Ok(()),
+                    None => self
+                        .svg_budget
+                        .commit(&rasterized.usage)
+                        .map_err(|error| error.to_string()),
                 };
                 if let Err(error) = committed {
                     self.svg_pixels.release(rasterized.pixels);
@@ -1005,9 +1032,9 @@ impl<'a> Images<'a> {
         writer_warnings: Vec<SvgWarning>,
     ) -> Option<Arc<SvgPicture>> {
         if let Some(drawn) = self.svgs.borrow().get(markup) {
-            if drawn.is_some() {
+            if let Some(picture) = drawn {
                 for warning in writer_warnings {
-                    self.warn(warning.to_string());
+                    self.warn_for(warning.to_string(), picture);
                 }
             }
             return drawn.clone();
@@ -1036,13 +1063,17 @@ impl<'a> Images<'a> {
                 &self.svg_shapes,
                 self.svg_vector_only,
             ) {
-                Ok(prepared) => match self.svg_budget.commit(&prepared.usage) {
+                Ok(prepared) => match self.charge_prepared(
+                    &prepared.picture,
+                    &prepared.usage,
+                    "could not draw an `<svg>` element",
+                ) {
                     Ok(()) => {
                         for warning in writer_warnings {
-                            self.warn(warning.to_string());
+                            self.warn_for(warning.to_string(), &prepared.picture);
                         }
                         for warning in prepared.warnings {
-                            self.warn(warning.to_string());
+                            self.warn_for(warning.to_string(), &prepared.picture);
                         }
                         self.max_cached_inline_bytes
                             .set(self.max_cached_inline_bytes.get().max(markup.len()));
@@ -1143,17 +1174,81 @@ impl<'a> Images<'a> {
         result
     }
 
+    /// Commits what preparing `picture` used, or, for a picture drawn to pixels, holds it
+    /// until the picture is first drawn, reporting `context` and the reason if it does not
+    /// fit then.
+    fn charge_prepared(
+        &self,
+        picture: &SvgPicture,
+        usage: &SvgUsage,
+        context: &str,
+    ) -> Result<(), SvgError> {
+        match picture.held_charge() {
+            Some(charge) => {
+                self.held_charges
+                    .borrow_mut()
+                    .push((context.to_owned(), charge.clone()));
+                Ok(())
+            }
+            None => self.svg_budget.commit(usage),
+        }
+    }
+
     /// Records a problem once, however often the document is built.
     pub(crate) fn warn(&self, message: String) {
         let mut warnings = self.warnings.borrow_mut();
-        if !warnings.contains(&message) {
-            warnings.push(message);
+        if !warnings
+            .iter()
+            .any(|known| known.until.is_none() && known.text == message)
+        {
+            warnings.push(Warning {
+                text: message,
+                until: None,
+            });
+        }
+    }
+
+    /// Records a problem with what `picture` leaves out, reported only once it is drawn if
+    /// it holds its charges until then.
+    fn warn_for(&self, message: String, picture: &SvgPicture) {
+        let Some(charge) = picture.held_charge() else {
+            return self.warn(message);
+        };
+        let mut warnings = self.warnings.borrow_mut();
+        if !warnings.iter().any(|known| {
+            known.text == message
+                && known
+                    .until
+                    .as_ref()
+                    .is_none_or(|until| Arc::ptr_eq(until, charge))
+        }) {
+            warnings.push(Warning {
+                text: message,
+                until: Some(charge.clone()),
+            });
         }
     }
 
     /// Problems loading and drawing images, in the order they were found.
     pub fn warnings(&self) -> Vec<String> {
-        let mut warnings = self.warnings.borrow().clone();
+        let mut warnings: Vec<String> = Vec::new();
+        let reported = self.warnings.borrow();
+        let held = self.held_charges.borrow();
+        let refusals = held.iter().filter_map(|(context, charge)| {
+            charge
+                .refused()
+                .map(|reason| format!("{context}: {reason}"))
+        });
+        for text in reported
+            .iter()
+            .filter(|warning| warning.reported())
+            .map(|warning| warning.text.clone())
+            .chain(refusals)
+        {
+            if !warnings.contains(&text) {
+                warnings.push(text);
+            }
+        }
         // Once for the document, however many of its drawings were left blank.
         if self.svg_pixels.refused() > 0 {
             warnings.push(self.svg_pixels.warning().to_string());

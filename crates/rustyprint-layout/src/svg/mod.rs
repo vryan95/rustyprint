@@ -22,7 +22,7 @@ pub(crate) use error::{SvgError, SvgWarning};
 pub(crate) use fonts::{Fonts, font_style};
 pub(crate) use guard::Checked;
 pub use limits::{HARD_MAX_SVG_DEPTH, SvgLimits};
-pub(crate) use limits::{MAX_SHAPES, PixelBudget, SvgBudget, SvgLimit, SvgUsage};
+pub(crate) use limits::{HeldCharge, MAX_SHAPES, PixelBudget, SvgBudget, SvgLimit, SvgUsage};
 pub(crate) use sniff::{
     Sniffed, classify, classify_candidate, classify_within, is_svg_candidate, prefix_is_svg,
 };
@@ -811,13 +811,17 @@ enum Content {
         max_pixels: u64,
         budget: Arc<PixelBudget>,
         drawn: Mutex<Vec<Drawn>>,
+        /// What preparing it used, charged when it is first drawn.
+        charge: Arc<HeldCharge>,
     },
 }
 
 /// A drawing in pixels, or none if there were too few left, by its size in pixels.
 type Drawn = ((u32, u32), Option<Arc<Image>>);
 
-/// Prepared SVG picture together with its committed usage and warnings.
+/// Prepared SVG picture together with its usage and warnings. The usage of a picture drawn
+/// to pixels is held in it, and charged when it is first drawn ([`SvgPicture::held_charge`]);
+/// that of any other is for the caller to commit.
 pub(crate) struct PreparedPicture {
     pub picture: SvgPicture,
     pub usage: SvgUsage,
@@ -913,6 +917,7 @@ impl SvgPicture {
                     max_pixels,
                     budget: pixel_budget.clone(),
                     drawn: Mutex::new(Vec::new()),
+                    charge: Arc::new(HeldCharge::new(usage, svg_budget.clone())),
                 }
             }
         };
@@ -927,6 +932,15 @@ impl SvgPicture {
             usage,
             warnings,
         })
+    }
+
+    /// The charges of a picture drawn to pixels, held until it is first drawn; `None` for a
+    /// picture whose charges were for its preparer to commit.
+    pub(crate) fn held_charge(&self) -> Option<&Arc<HeldCharge>> {
+        match &self.content {
+            Content::Pixels { charge, .. } => Some(charge),
+            Content::Items { .. } => None,
+        }
     }
 
     /// The picture as that of an SVG file, which the document's styles do not reach.
@@ -1018,13 +1032,14 @@ impl SvgPicture {
     /// pixels for each CSS pixel of the box, or fewer within the limit on an image. `None`
     /// with a warning if the document has too few pixels left for it.
     fn pixels(&self, rect: Rect, placed: Rect) -> Option<Arc<Image>> {
-        let (tree, max_pixels, budget, drawn) = match &self.content {
+        let (tree, max_pixels, budget, drawn, charge) = match &self.content {
             Content::Pixels {
                 tree,
                 max_pixels,
                 budget,
                 drawn,
-            } => (tree, max_pixels, budget, drawn),
+                charge,
+            } => (tree, max_pixels, budget, drawn, charge),
             Content::Items { .. } => return None,
         };
         let scale = SCALE.min(MAX_LONG_SIDE / rect.width.max(rect.height));
@@ -1032,6 +1047,10 @@ impl SvgPicture {
         let mut drawn = drawn.lock().ok()?;
         if let Some((_, image)) = drawn.iter().find(|(known, _)| *known == size) {
             return image.clone();
+        }
+        // Its charges did not fit when it was first to be drawn.
+        if charge.refused().is_some() {
+            return None;
         }
         let pixels = u64::from(size.0) * u64::from(size.1);
         let image = if budget.take(pixels) {
@@ -1045,9 +1064,11 @@ impl SvgPicture {
                 sx * (placed.x - rect.x),
                 sy * (placed.y - rect.y),
             );
+            // The first drawing charges what preparing it used; if that no longer fits, it is
+            // not drawn and gives its pixels back.
             match draw(tree, size.0, size.1, transform) {
-                Some(image) => Some(Arc::new(image)),
-                None => {
+                Some(image) if charge.charge().is_ok() => Some(Arc::new(image)),
+                Some(_) | None => {
                     budget.release(pixels);
                     None
                 }

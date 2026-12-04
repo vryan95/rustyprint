@@ -3,6 +3,7 @@
 //! and pixels where they cannot be drawn as shapes.
 
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use super::error::{SvgError, SvgWarning};
 
@@ -286,6 +287,77 @@ impl SvgBudget {
             });
         }
         out
+    }
+}
+
+/// The preparation charges of an SVG drawn to pixels, which are held back until it is first
+/// drawn: one that is never drawn, as one left blank for want of pixels, takes nothing from
+/// the SVGs after it.
+#[derive(Debug)]
+pub(crate) struct HeldCharge {
+    usage: SvgUsage,
+    budget: Arc<SvgBudget>,
+    state: Mutex<Charge>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Charge {
+    /// Not drawn yet.
+    Held,
+    /// Drawn, and charged.
+    Charged,
+    /// Drawn, but its charges did not fit in what was left: why, to warn of.
+    Refused(String),
+}
+
+impl HeldCharge {
+    pub fn new(usage: SvgUsage, budget: Arc<SvgBudget>) -> Self {
+        Self {
+            usage,
+            budget,
+            state: Mutex::new(Charge::Held),
+        }
+    }
+
+    fn state(&self) -> MutexGuard<'_, Charge> {
+        // The state is only ever replaced whole, so a holder that panicked left it valid.
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Charges the usage once, when the SVG is first drawn. `Err` with the reason, the same
+    /// each time, if it did not fit.
+    pub fn charge(&self) -> Result<(), String> {
+        let mut state = self.state();
+        match &*state {
+            Charge::Charged => Ok(()),
+            Charge::Refused(reason) => Err(reason.clone()),
+            Charge::Held => match self.budget.commit(&self.usage) {
+                Ok(()) => {
+                    *state = Charge::Charged;
+                    Ok(())
+                }
+                Err(error) => {
+                    let reason = error.to_string();
+                    *state = Charge::Refused(reason.clone());
+                    Err(reason)
+                }
+            },
+        }
+    }
+
+    /// Whether the SVG was drawn and charged.
+    pub fn charged(&self) -> bool {
+        *self.state() == Charge::Charged
+    }
+
+    /// Why the SVG was not drawn, if its charges did not fit when it was to be.
+    pub fn refused(&self) -> Option<String> {
+        match &*self.state() {
+            Charge::Refused(reason) => Some(reason.clone()),
+            Charge::Held | Charge::Charged => None,
+        }
     }
 }
 
