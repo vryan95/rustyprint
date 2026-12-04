@@ -1,0 +1,1006 @@
+//! Caller-settable SVG limits, cumulative per-document charging, whole-SVG refusal,
+//! `svg_vector_only` strict mode, and JSON/schema option validation.
+
+mod common;
+
+use std::path::PathBuf;
+
+use common::image_count;
+use rustyprint::{Error, Limits, RenderOptions, render};
+
+/// An HTML marker painted after SVGs to verify the rest of the document still renders.
+const MARK: &str = "<div style='width:10px;height:10px;background:#123456'></div>";
+const MARK_COLOR: [u8; 3] = [0x12, 0x34, 0x56];
+const COLOR_A: [u8; 3] = [0xD0, 0x20, 0x20];
+const COLOR_B: [u8; 3] = [0x20, 0xA0, 0x30];
+const COLOR_C: [u8; 3] = [0x20, 0x40, 0xD0];
+
+fn fill_colors(pdf: &[u8]) -> Vec<[u8; 3]> {
+    let doc = lopdf::Document::load_mem(pdf).expect("valid PDF");
+    let mut colors = Vec::new();
+    for page in doc.get_pages().values() {
+        let content = doc.get_page_content(*page);
+        let content = lopdf::content::Content::decode(&content).expect("operations");
+        for operation in content.operations {
+            if operation.operator == "rg" && operation.operands.len() == 3 {
+                let channel = |i: usize| {
+                    let value = operation.operands[i].as_float().unwrap_or(-1.0);
+                    (value * 255.0).round() as u8
+                };
+                colors.push([channel(0), channel(1), channel(2)]);
+            }
+        }
+    }
+    colors
+}
+
+fn count_color(pdf: &[u8], color: [u8; 3]) -> usize {
+    fill_colors(pdf).into_iter().filter(|&c| c == color).count()
+}
+
+fn page_text(pdf: &[u8]) -> String {
+    let doc = lopdf::Document::load_mem(pdf).expect("valid PDF");
+    let pages: Vec<u32> = doc.get_pages().keys().copied().collect();
+    doc.extract_text(&pages).unwrap_or_default()
+}
+
+fn rect_svg(hex: &str, pad: &str) -> Vec<u8> {
+    format!(
+        "<svg xmlns='http://www.w3.org/2000/svg' width='20' height='20'>{pad}\
+         <rect width='20' height='20' fill='{hex}'/></svg>"
+    )
+    .into_bytes()
+}
+
+fn svg_of_exact_bytes(hex: &str, len: usize, tag: &str) -> Vec<u8> {
+    let head = format!(
+        "<svg xmlns='http://www.w3.org/2000/svg' width='20' height='20'>\
+         <rect width='20' height='20' fill='{hex}'/><!--{tag}"
+    );
+    let tail = "--></svg>";
+    assert!(len >= head.len() + tail.len(), "len {len} too small");
+    let mut bytes = head.into_bytes();
+    bytes.resize(len - tail.len(), b'x');
+    bytes.extend_from_slice(tail.as_bytes());
+    assert_eq!(bytes.len(), len);
+    bytes
+}
+
+fn nested_depth_svg(hex: &str, depth: usize) -> Vec<u8> {
+    // <svg> (1) + (depth - 2) <g> + <rect> (depth)
+    assert!(depth >= 2);
+    let groups = depth - 2;
+    let mut s = String::from("<svg xmlns='http://www.w3.org/2000/svg' width='20' height='20'>");
+    for _ in 0..groups {
+        s.push_str("<g>");
+    }
+    s.push_str(&format!("<rect width='20' height='20' fill='{hex}'/>"));
+    for _ in 0..groups {
+        s.push_str("</g>");
+    }
+    s.push_str("</svg>");
+    s.into_bytes()
+}
+
+fn elements_svg(hex: &str, count: usize, id_salt: &str) -> Vec<u8> {
+    // <svg> (1) + <rect> (1) + (count - 2) <g/>
+    assert!(count >= 2);
+    let mut s = format!(
+        "<svg xmlns='http://www.w3.org/2000/svg' width='20' height='20'><!--{id_salt}-->\
+         <rect width='20' height='20' fill='{hex}'/>"
+    );
+    for _ in 0..(count - 2) {
+        s.push_str("<g/>");
+    }
+    s.push_str("</svg>");
+    s.into_bytes()
+}
+
+fn use_svg(hex: &str, uses: usize, id_salt: &str) -> Vec<u8> {
+    // Each <use href='#s'/> instantiates 1 <rect> element.
+    let mut s = format!(
+        "<svg xmlns='http://www.w3.org/2000/svg' width='20' height='20'><!--{id_salt}-->\
+         <defs><rect id='s' width='20' height='20' fill='{hex}'/></defs>"
+    );
+    for _ in 0..uses {
+        s.push_str("<use href='#s'/>");
+    }
+    s.push_str("</svg>");
+    s.into_bytes()
+}
+
+fn path_segments_svg(hex: &str, segments: usize, id_salt: &str) -> Vec<u8> {
+    // M 0 0 (1) + (segments - 2) L + Z (1) = segments segments.
+    assert!(segments >= 3);
+    let mut d = String::from("M0 0");
+    for i in 1..=(segments - 2) {
+        d.push_str(&format!(" L{i} 10"));
+    }
+    d.push_str(" Z");
+    format!(
+        "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='20'><!--{id_salt}-->\
+         <path d='{d}' fill='{hex}'/></svg>"
+    )
+    .into_bytes()
+}
+
+fn glyph_svg(hex: &str, text: &str, id_salt: &str) -> Vec<u8> {
+    // Includes a marker rect before the text to verify whole-SVG refusal (nothing partial).
+    format!(
+        "<svg xmlns='http://www.w3.org/2000/svg' width='80' height='20'><!--{id_salt}-->\
+         <rect width='10' height='10' fill='{hex}'/>\
+         <text x='2' y='15' font-size='12'>{text}</text></svg>"
+    )
+    .into_bytes()
+}
+
+fn gradient_svg(hex: &str, id_salt: &str) -> Vec<u8> {
+    // 40x10 CSS px -> 160x40 = 6400 raster pixels at SCALE=4.0.
+    format!(
+        "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='10'><!--{id_salt}-->\
+         <defs><linearGradient id='g'><stop offset='0' stop-color='{hex}'/>\
+         <stop offset='1' stop-color='#000000'/></linearGradient></defs>\
+         <rect width='40' height='10' fill='url(#g)'/></svg>"
+    )
+    .into_bytes()
+}
+
+fn filter_svg(hex: &str) -> Vec<u8> {
+    format!(
+        "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='10'>\
+         <defs><filter id='f'><feGaussianBlur stdDeviation='1'/></filter></defs>\
+         <rect width='40' height='10' fill='{hex}' filter='url(#f)'/></svg>"
+    )
+    .into_bytes()
+}
+
+fn tiny_png() -> Vec<u8> {
+    // Valid 1x1 opaque red PNG.
+    let raw: [u8; 4] = [0, 255, 0, 0];
+    let mut zlib = vec![0x78, 0x01, 0x01, 4, 0, !4u8, 0xFF];
+    zlib.extend_from_slice(&raw);
+    let (mut a, mut b) = (1u32, 0u32);
+    for &byte in &raw {
+        a = (a + u32::from(byte)) % 65521;
+        b = (b + a) % 65521;
+    }
+    zlib.extend_from_slice(&((b << 16) | a).to_be_bytes());
+    let chunk = |kind: &[u8], data: &[u8]| {
+        let mut out = (data.len() as u32).to_be_bytes().to_vec();
+        out.extend_from_slice(kind);
+        out.extend_from_slice(data);
+        let mut crc = !0u32;
+        for &byte in kind.iter().chain(data) {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                crc = if crc & 1 != 0 {
+                    (crc >> 1) ^ 0xEDB8_8320
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        out.extend_from_slice(&(!crc).to_be_bytes());
+        out
+    };
+    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    png.extend(chunk(b"IHDR", &[0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0]));
+    png.extend(chunk(b"IDAT", &zlib));
+    png.extend(chunk(b"IEND", &[]));
+    png
+}
+
+fn base64_encode(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = chunk.get(1).copied().map_or(0, u32::from);
+        let b2 = chunk.get(2).copied().map_or(0, u32::from);
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// 1. Defaults match the documented values
+// ---------------------------------------------------------------------------
+
+#[test]
+fn svg_limit_defaults_match_specification() {
+    let options = RenderOptions::default();
+    assert!(!options.svg_vector_only);
+    assert_eq!(options.limits.max_svg_bytes, 8 * 1024 * 1024);
+    assert_eq!(options.limits.max_svg_depth, 256);
+    assert_eq!(options.limits.max_svg_elements, 100_000);
+    assert_eq!(options.limits.max_svg_use_elements, 100_000);
+    assert_eq!(options.limits.max_svg_path_segments, 2_000_000);
+    assert_eq!(options.limits.max_svg_glyphs, 500_000);
+    assert_eq!(options.limits.max_svg_pixels, 64_000_000);
+}
+
+// ---------------------------------------------------------------------------
+// 2. max_svg_bytes: single, repeat (cache hit), aliased URLs, distinct cumulative, rollback
+// ---------------------------------------------------------------------------
+
+#[test]
+fn max_svg_bytes_boundaries_cache_and_cumulative_rollback() {
+    let a = svg_of_exact_bytes("#D02020", 160, "a");
+    let b_over = svg_of_exact_bytes("#20A030", 161, "b");
+    let c_small = svg_of_exact_bytes("#2040D0", 130, "c");
+
+    // Single SVG: at limit succeeds, one byte over fails.
+    let mut opts = RenderOptions::default();
+    opts.limits.max_svg_bytes = 160;
+    opts.assets.files.insert("a.svg".into(), a.clone());
+    let ok = render(&format!("<img src='a.svg'>{MARK}"), &opts).unwrap();
+    assert!(ok.warnings.is_empty(), "{:?}", ok.warnings);
+    assert_eq!(count_color(&ok.pdf, COLOR_A), 1);
+    assert_eq!(count_color(&ok.pdf, MARK_COLOR), 1);
+
+    opts.assets.files.insert("b.svg".into(), b_over.clone());
+    let over = render(&format!("<img src='b.svg'>{MARK}"), &opts).unwrap();
+    assert_eq!(over.warnings.len(), 1, "{:?}", over.warnings);
+    assert!(
+        over.warnings[0].contains("max_svg_bytes"),
+        "{:?}",
+        over.warnings
+    );
+    assert_eq!(count_color(&over.pdf, COLOR_B), 0);
+    assert_eq!(count_color(&over.pdf, MARK_COLOR), 1);
+
+    // Same SVG repeated (cache hit): 5 copies of 160B still fit in max_svg_bytes = 160.
+    let repeat = render(
+        &format!("<img src='a.svg'><img src='a.svg'><img src='a.svg'>{MARK}"),
+        &opts,
+    )
+    .unwrap();
+    assert!(repeat.warnings.is_empty(), "{:?}", repeat.warnings);
+    assert_eq!(count_color(&repeat.pdf, COLOR_A), 3);
+
+    // Same bytes under two different URLs: prepared once, fits in max_svg_bytes = 160.
+    opts.assets.files.insert("a_alias.svg".into(), a.clone());
+    let alias = render(
+        &format!("<img src='a.svg'><img src='a_alias.svg'>{MARK}"),
+        &opts,
+    )
+    .unwrap();
+    assert!(alias.warnings.is_empty(), "{:?}", alias.warnings);
+    assert_eq!(count_color(&alias.pdf, COLOR_A), 2);
+
+    // Many distinct SVGs together past the limit + rollback allowing a later smaller SVG:
+    // budget = 290; a (160) fits (130 left), b_over (161) refused (130 still left), c_small (130) fits!
+    let mut cum = RenderOptions::default();
+    cum.limits.max_svg_bytes = 290;
+    cum.assets.files.insert("a.svg".into(), a);
+    cum.assets.files.insert("b.svg".into(), b_over);
+    cum.assets.files.insert("c.svg".into(), c_small);
+    let out = render(
+        &format!("<img src='a.svg'><img src='b.svg'><img src='c.svg'>{MARK}"),
+        &cum,
+    )
+    .unwrap();
+    assert_eq!(out.warnings.len(), 1, "{:?}", out.warnings);
+    assert!(
+        out.warnings[0].contains("max_svg_bytes"),
+        "{:?}",
+        out.warnings
+    );
+    assert_eq!(count_color(&out.pdf, COLOR_A), 1, "earlier SVG drawn");
+    assert_eq!(count_color(&out.pdf, COLOR_B), 0, "over-limit SVG absent");
+    assert_eq!(
+        count_color(&out.pdf, COLOR_C),
+        1,
+        "later fitting SVG drawn after rollback"
+    );
+    assert_eq!(count_color(&out.pdf, MARK_COLOR), 1, "HTML marker painted");
+}
+
+// ---------------------------------------------------------------------------
+// 3. max_svg_depth: per-SVG (independent shallow copies stay valid)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn max_svg_depth_is_per_svg_and_shallow_copies_stay_valid() {
+    let shallow_a = nested_depth_svg("#D02020", 4);
+    let shallow_b = nested_depth_svg("#20A030", 4);
+    let deep = nested_depth_svg("#2040D0", 5);
+
+    let mut opts = RenderOptions::default();
+    opts.limits.max_svg_depth = 4;
+    opts.assets.files.insert("a.svg".into(), shallow_a.clone());
+    opts.assets.files.insert("a2.svg".into(), shallow_a);
+    opts.assets.files.insert("b.svg".into(), shallow_b);
+    opts.assets.files.insert("deep.svg".into(), deep);
+
+    // At limit: single, repeated, aliased, and distinct shallow SVGs all succeed.
+    let ok = render(
+        &format!("<img src='a.svg'><img src='a.svg'><img src='a2.svg'><img src='b.svg'>{MARK}"),
+        &opts,
+    )
+    .unwrap();
+    assert!(ok.warnings.is_empty(), "{:?}", ok.warnings);
+    assert_eq!(count_color(&ok.pdf, COLOR_A), 3);
+    assert_eq!(count_color(&ok.pdf, COLOR_B), 1);
+
+    // Over limit: deep SVG refused, earlier and later shallow SVGs still drawn.
+    let over = render(
+        &format!("<img src='a.svg'><img src='deep.svg'><img src='b.svg'>{MARK}"),
+        &opts,
+    )
+    .unwrap();
+    assert_eq!(over.warnings.len(), 1, "{:?}", over.warnings);
+    assert!(
+        over.warnings[0].contains("max_svg_depth"),
+        "{:?}",
+        over.warnings
+    );
+    assert_eq!(count_color(&over.pdf, COLOR_A), 1);
+    assert_eq!(count_color(&over.pdf, COLOR_C), 0);
+    assert_eq!(count_color(&over.pdf, COLOR_B), 1);
+    assert_eq!(count_color(&over.pdf, MARK_COLOR), 1);
+
+    // Hard implementation ceiling (256) applies even if caller sets a larger value.
+    let mut high = RenderOptions::default();
+    high.limits.max_svg_depth = 500;
+    high.assets
+        .files
+        .insert("too_deep.svg".into(), nested_depth_svg("#D02020", 257));
+    let capped = render(&format!("<img src='too_deep.svg'>{MARK}"), &high).unwrap();
+    assert_eq!(capped.warnings.len(), 1, "{:?}", capped.warnings);
+    assert!(
+        capped.warnings[0].contains("max_svg_depth"),
+        "{:?}",
+        capped.warnings
+    );
+    assert_eq!(count_color(&capped.pdf, COLOR_A), 0);
+    assert_eq!(count_color(&capped.pdf, MARK_COLOR), 1);
+
+    // Chained <use> depth respects caller-configured max_svg_depth while independent shallow
+    // <use> copies stay valid.
+    let use_chain = "<svg xmlns='http://www.w3.org/2000/svg' width='20' height='20'>\
+        <defs><rect id='r' width='10' height='10' fill='#D02020'/>\
+        <use id='u1' href='#r'/><use id='u2' href='#u1'/></defs>\
+        <use href='#u2'/></svg>";
+    let mut uopts = RenderOptions::default();
+    uopts.limits.max_svg_depth = 4;
+    uopts
+        .assets
+        .files
+        .insert("chain.svg".into(), use_chain.as_bytes().to_vec());
+    let chain_over = render(&format!("<img src='chain.svg'>{MARK}"), &uopts).unwrap();
+    assert_eq!(chain_over.warnings.len(), 1, "{:?}", chain_over.warnings);
+    assert!(
+        chain_over.warnings[0].contains("max_svg_depth"),
+        "{:?}",
+        chain_over.warnings
+    );
+    assert_eq!(count_color(&chain_over.pdf, COLOR_A), 0);
+    assert_eq!(count_color(&chain_over.pdf, MARK_COLOR), 1);
+}
+
+// ---------------------------------------------------------------------------
+// 4. max_svg_elements: single, repeat, alias, cumulative, rollback, nested clone
+// ---------------------------------------------------------------------------
+
+#[test]
+fn max_svg_elements_boundaries_cache_and_cumulative_rollback() {
+    let a = elements_svg("#D02020", 5, "a");
+    let b_over = elements_svg("#20A030", 6, "b");
+    let c_small = elements_svg("#2040D0", 3, "c");
+
+    let mut opts = RenderOptions::default();
+    opts.limits.max_svg_elements = 5;
+    opts.assets.files.insert("a.svg".into(), a.clone());
+    opts.assets.files.insert("a_alias.svg".into(), a.clone());
+    opts.assets.files.insert("b.svg".into(), b_over.clone());
+
+    // Single at limit + repeated same URL + aliased URL all fit in 5.
+    let ok = render(
+        &format!("<img src='a.svg'><img src='a.svg'><img src='a_alias.svg'>{MARK}"),
+        &opts,
+    )
+    .unwrap();
+    assert!(ok.warnings.is_empty(), "{:?}", ok.warnings);
+    assert_eq!(count_color(&ok.pdf, COLOR_A), 3);
+
+    // Single over limit (6 > 5) refused.
+    let over = render(&format!("<img src='b.svg'>{MARK}"), &opts).unwrap();
+    assert_eq!(over.warnings.len(), 1, "{:?}", over.warnings);
+    assert!(
+        over.warnings[0].contains("max_svg_elements"),
+        "{:?}",
+        over.warnings
+    );
+    assert_eq!(count_color(&over.pdf, COLOR_B), 0);
+    assert_eq!(count_color(&over.pdf, MARK_COLOR), 1);
+
+    // Cumulative with rollback: budget = 8; a (5) fits (3 left), b (6) refused (3 left), c (3) fits.
+    let mut cum = RenderOptions::default();
+    cum.limits.max_svg_elements = 8;
+    cum.assets.files.insert("a.svg".into(), a);
+    cum.assets.files.insert("b.svg".into(), b_over);
+    cum.assets.files.insert("c.svg".into(), c_small);
+    let out = render(
+        &format!("<img src='a.svg'><img src='b.svg'><img src='c.svg'>{MARK}"),
+        &cum,
+    )
+    .unwrap();
+    assert_eq!(out.warnings.len(), 1, "{:?}", out.warnings);
+    assert!(
+        out.warnings[0].contains("max_svg_elements"),
+        "{:?}",
+        out.warnings
+    );
+    assert_eq!(count_color(&out.pdf, COLOR_A), 1);
+    assert_eq!(count_color(&out.pdf, COLOR_B), 0);
+    assert_eq!(count_color(&out.pdf, COLOR_C), 1);
+    assert_eq!(count_color(&out.pdf, MARK_COLOR), 1);
+}
+
+#[test]
+fn cloning_a_cached_nested_svg_is_charged_against_max_svg_elements() {
+    // Inner SVG has 10 elements; outer SVG embeds the same inner data: SVG 5 times.
+    // Outer itself has 6 elements (<svg> + 5 <image>); first inner parse = 10; 4 clones = 40.
+    // Total = 56 elements. With max_svg_elements = 25, reuse past the budget is refused.
+    let inner = elements_svg("#D02020", 10, "inner");
+    let data_uri = format!("data:image/svg+xml;base64,{}", base64_encode(&inner));
+    let outer = format!(
+        "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='20'>\
+         <image href='{data_uri}' width='20' height='20' x='0'/>\
+         <image href='{data_uri}' width='20' height='20' x='20'/>\
+         <image href='{data_uri}' width='20' height='20' x='40'/>\
+         <image href='{data_uri}' width='20' height='20' x='60'/>\
+         <image href='{data_uri}' width='20' height='20' x='80'/></svg>"
+    );
+    let mut opts = RenderOptions::default();
+    opts.limits.max_svg_elements = 25;
+    opts.assets
+        .files
+        .insert("outer.svg".into(), outer.into_bytes());
+    let out = render(&format!("<img src='outer.svg'>{MARK}"), &opts).unwrap();
+    assert!(
+        out.warnings.iter().any(|w| w.contains("max_svg_elements")),
+        "reusing cached nested SVG past element budget must warn: {:?}",
+        out.warnings
+    );
+    assert_eq!(count_color(&out.pdf, MARK_COLOR), 1);
+}
+
+// ---------------------------------------------------------------------------
+// 5. max_svg_use_elements: single, repeat, alias, cumulative, rollback
+// ---------------------------------------------------------------------------
+
+#[test]
+fn max_svg_use_elements_boundaries_cache_and_cumulative_rollback() {
+    let a = use_svg("#D02020", 4, "a");
+    let b_over = use_svg("#20A030", 5, "b");
+    let c_small = use_svg("#2040D0", 2, "c");
+
+    let mut opts = RenderOptions::default();
+    opts.limits.max_svg_use_elements = 4;
+    opts.assets.files.insert("a.svg".into(), a.clone());
+    opts.assets.files.insert("a_alias.svg".into(), a.clone());
+    opts.assets.files.insert("b.svg".into(), b_over.clone());
+
+    // At limit: single, repeated same URL, and aliased URL all fit (prepared once).
+    let ok = render(
+        &format!("<img src='a.svg'><img src='a.svg'><img src='a_alias.svg'>{MARK}"),
+        &opts,
+    )
+    .unwrap();
+    assert!(ok.warnings.is_empty(), "{:?}", ok.warnings);
+    assert_eq!(count_color(&ok.pdf, COLOR_A), 12); // 4 rects * 3 placements
+
+    // Over limit: refused whole.
+    let over = render(&format!("<img src='b.svg'>{MARK}"), &opts).unwrap();
+    assert_eq!(over.warnings.len(), 1, "{:?}", over.warnings);
+    assert!(
+        over.warnings[0].contains("max_svg_use_elements"),
+        "{:?}",
+        over.warnings
+    );
+    assert_eq!(count_color(&over.pdf, COLOR_B), 0);
+    assert_eq!(count_color(&over.pdf, MARK_COLOR), 1);
+
+    // Cumulative + rollback: budget = 6; a (4) fits (2 left), b (5) refused (2 left), c (2) fits.
+    let mut cum = RenderOptions::default();
+    cum.limits.max_svg_use_elements = 6;
+    cum.assets.files.insert("a.svg".into(), a);
+    cum.assets.files.insert("b.svg".into(), b_over);
+    cum.assets.files.insert("c.svg".into(), c_small);
+    let out = render(
+        &format!("<img src='a.svg'><img src='b.svg'><img src='c.svg'>{MARK}"),
+        &cum,
+    )
+    .unwrap();
+    assert_eq!(out.warnings.len(), 1, "{:?}", out.warnings);
+    assert!(
+        out.warnings[0].contains("max_svg_use_elements"),
+        "{:?}",
+        out.warnings
+    );
+    assert_eq!(count_color(&out.pdf, COLOR_A), 4);
+    assert_eq!(count_color(&out.pdf, COLOR_B), 0);
+    assert_eq!(count_color(&out.pdf, COLOR_C), 2);
+    assert_eq!(count_color(&out.pdf, MARK_COLOR), 1);
+}
+
+// ---------------------------------------------------------------------------
+// 6. max_svg_path_segments: single, repeat (per-placement), alias, cumulative, rollback
+// ---------------------------------------------------------------------------
+
+#[test]
+fn max_svg_path_segments_boundaries_cache_and_cumulative_rollback() {
+    let a = path_segments_svg("#D02020", 6, "a");
+    let b_over = path_segments_svg("#20A030", 7, "b");
+    let c_small = path_segments_svg("#2040D0", 4, "c");
+
+    // Single SVG: at limit (6) passes, over limit (7) fails.
+    let mut opts = RenderOptions::default();
+    opts.limits.max_svg_path_segments = 6;
+    opts.assets.files.insert("a.svg".into(), a.clone());
+    opts.assets.files.insert("b.svg".into(), b_over.clone());
+
+    let ok = render(&format!("<img src='a.svg'>{MARK}"), &opts).unwrap();
+    assert!(ok.warnings.is_empty(), "{:?}", ok.warnings);
+    assert_eq!(count_color(&ok.pdf, COLOR_A), 1);
+
+    let over = render(&format!("<img src='b.svg'>{MARK}"), &opts).unwrap();
+    assert_eq!(over.warnings.len(), 1, "{:?}", over.warnings);
+    assert!(
+        over.warnings[0].contains("max_svg_path_segments"),
+        "{:?}",
+        over.warnings
+    );
+    assert_eq!(count_color(&over.pdf, COLOR_B), 0);
+    assert_eq!(count_color(&over.pdf, MARK_COLOR), 1);
+
+    // Same SVG repeated (cache hit): each vector placement clones segments into the PDF.
+    // Budget = 12 allows 2 placements (6+6=12) and refuses the 3rd with 1 warning.
+    let mut rep = RenderOptions::default();
+    rep.limits.max_svg_path_segments = 12;
+    rep.assets.files.insert("a.svg".into(), a.clone());
+    rep.assets.files.insert("a_alias.svg".into(), a.clone());
+    let two_ok = render(
+        &format!("<img src='a.svg'><img src='a_alias.svg'>{MARK}"),
+        &rep,
+    )
+    .unwrap();
+    assert!(two_ok.warnings.is_empty(), "{:?}", two_ok.warnings);
+    assert_eq!(count_color(&two_ok.pdf, COLOR_A), 2);
+
+    let third_over = render(
+        &format!("<img src='a.svg'><img src='a.svg'><img src='a.svg'>{MARK}"),
+        &rep,
+    )
+    .unwrap();
+    assert_eq!(third_over.warnings.len(), 1, "{:?}", third_over.warnings);
+    assert!(
+        third_over.warnings[0].contains("max_svg_path_segments"),
+        "{:?}",
+        third_over.warnings
+    );
+    assert_eq!(count_color(&third_over.pdf, COLOR_A), 2);
+    assert_eq!(count_color(&third_over.pdf, MARK_COLOR), 1);
+
+    // Many distinct SVGs + rollback: budget = 10; a (6) fits (4 left), b (7) refused (4 left), c (4) fits.
+    let mut cum = RenderOptions::default();
+    cum.limits.max_svg_path_segments = 10;
+    cum.assets.files.insert("a.svg".into(), a);
+    cum.assets.files.insert("b.svg".into(), b_over);
+    cum.assets.files.insert("c.svg".into(), c_small);
+    let out = render(
+        &format!("<img src='a.svg'><img src='b.svg'><img src='c.svg'>{MARK}"),
+        &cum,
+    )
+    .unwrap();
+    assert_eq!(out.warnings.len(), 1, "{:?}", out.warnings);
+    assert!(
+        out.warnings[0].contains("max_svg_path_segments"),
+        "{:?}",
+        out.warnings
+    );
+    assert_eq!(count_color(&out.pdf, COLOR_A), 1);
+    assert_eq!(count_color(&out.pdf, COLOR_B), 0);
+    assert_eq!(count_color(&out.pdf, COLOR_C), 1);
+    assert_eq!(count_color(&out.pdf, MARK_COLOR), 1);
+}
+
+// ---------------------------------------------------------------------------
+// 7. max_svg_glyphs: single, repeat (per-placement), alias, cumulative, whole-SVG refusal & rollback
+// ---------------------------------------------------------------------------
+
+#[test]
+fn max_svg_glyphs_boundaries_cache_and_cumulative_rollback() {
+    let a = glyph_svg("#D02020", "Hello", "a"); // 5 glyphs
+    let b_over = glyph_svg("#20A030", "World!", "b"); // 6 glyphs
+    let c_small = glyph_svg("#2040D0", "Ok", "c"); // 2 glyphs
+
+    // Single SVG: at limit (5) passes, over limit (6) fails WHOLE SVG (neither rect nor text drawn).
+    let mut opts = RenderOptions::default();
+    opts.limits.max_svg_glyphs = 5;
+    opts.assets.files.insert("a.svg".into(), a.clone());
+    opts.assets.files.insert("b.svg".into(), b_over.clone());
+
+    let ok = render(&format!("<img src='a.svg'>{MARK}"), &opts).unwrap();
+    assert!(ok.warnings.is_empty(), "{:?}", ok.warnings);
+    assert_eq!(count_color(&ok.pdf, COLOR_A), 1);
+    assert!(page_text(&ok.pdf).contains("Hello"));
+
+    let over = render(&format!("<img src='b.svg'>{MARK}"), &opts).unwrap();
+    assert_eq!(over.warnings.len(), 1, "{:?}", over.warnings);
+    assert!(
+        over.warnings[0].contains("max_svg_glyphs"),
+        "{:?}",
+        over.warnings
+    );
+    assert_eq!(
+        count_color(&over.pdf, COLOR_B),
+        0,
+        "whole-SVG refusal: no partial rect"
+    );
+    assert!(!page_text(&over.pdf).contains("World"));
+    assert_eq!(count_color(&over.pdf, MARK_COLOR), 1);
+
+    // Repeated same SVG and aliased URL: budget = 10 allows 2 placements (5+5=10), 3rd refused.
+    let mut rep = RenderOptions::default();
+    rep.limits.max_svg_glyphs = 10;
+    rep.assets.files.insert("a.svg".into(), a.clone());
+    rep.assets.files.insert("a_alias.svg".into(), a.clone());
+    let two_ok = render(
+        &format!("<img src='a.svg'><img src='a_alias.svg'>{MARK}"),
+        &rep,
+    )
+    .unwrap();
+    assert!(two_ok.warnings.is_empty(), "{:?}", two_ok.warnings);
+    assert_eq!(count_color(&two_ok.pdf, COLOR_A), 2);
+
+    let third_over = render(
+        &format!("<img src='a.svg'><img src='a.svg'><img src='a.svg'>{MARK}"),
+        &rep,
+    )
+    .unwrap();
+    assert_eq!(third_over.warnings.len(), 1, "{:?}", third_over.warnings);
+    assert!(
+        third_over.warnings[0].contains("max_svg_glyphs"),
+        "{:?}",
+        third_over.warnings
+    );
+    assert_eq!(count_color(&third_over.pdf, COLOR_A), 2);
+    assert_eq!(count_color(&third_over.pdf, MARK_COLOR), 1);
+
+    // Distinct SVGs + rollback: budget = 7; a (5) fits (2 left), b (6) refused (2 left), c (2) fits.
+    let mut cum = RenderOptions::default();
+    cum.limits.max_svg_glyphs = 7;
+    cum.assets.files.insert("a.svg".into(), a);
+    cum.assets.files.insert("b.svg".into(), b_over);
+    cum.assets.files.insert("c.svg".into(), c_small);
+    let out = render(
+        &format!("<img src='a.svg'><img src='b.svg'><img src='c.svg'>{MARK}"),
+        &cum,
+    )
+    .unwrap();
+    assert_eq!(out.warnings.len(), 1, "{:?}", out.warnings);
+    assert!(
+        out.warnings[0].contains("max_svg_glyphs"),
+        "{:?}",
+        out.warnings
+    );
+    assert_eq!(count_color(&out.pdf, COLOR_A), 1);
+    assert_eq!(count_color(&out.pdf, COLOR_B), 0);
+    assert_eq!(count_color(&out.pdf, COLOR_C), 1);
+    assert_eq!(count_color(&out.pdf, MARK_COLOR), 1);
+}
+
+// ---------------------------------------------------------------------------
+// 8. max_svg_pixels: single, repeat (cache hit at same size), alias, distinct cumulative
+// ---------------------------------------------------------------------------
+
+#[test]
+fn max_svg_pixels_boundaries_cache_and_cumulative_warning_names_option() {
+    let g1 = gradient_svg("#D02020", "1"); // 40x10 CSS -> 160x40 = 6400 px
+    let g2 = gradient_svg("#20A030", "2"); // 160x40 = 6400 px
+
+    // Single SVG: at limit (6400) passes, one pixel under (6399) fails with max_svg_pixels.
+    let mut opts = RenderOptions::default();
+    opts.limits.max_svg_pixels = 6400;
+    opts.assets.files.insert("g1.svg".into(), g1.clone());
+    opts.assets.files.insert("g1_alias.svg".into(), g1.clone());
+    opts.assets.files.insert("g2.svg".into(), g2);
+
+    let ok = render(&format!("<img src='g1.svg'>{MARK}"), &opts).unwrap();
+    assert!(ok.warnings.is_empty(), "{:?}", ok.warnings);
+    assert_eq!(image_count(&ok.pdf), 1);
+
+    // Same SVG repeated at same size (cache hit) and aliased URL: still 1 raster = 6400 px.
+    let cached = render(
+        &format!("<img src='g1.svg'><img src='g1.svg'><img src='g1_alias.svg'>{MARK}"),
+        &opts,
+    )
+    .unwrap();
+    assert!(cached.warnings.is_empty(), "{:?}", cached.warnings);
+    assert_eq!(image_count(&cached.pdf), 1);
+
+    // Distinct second gradient SVG pushes past 6400 -> 1st drawn, 2nd absent, 1 warning naming max_svg_pixels.
+    let cum = render(
+        &format!("<img src='g1.svg'><img src='g2.svg'>{MARK}"),
+        &opts,
+    )
+    .unwrap();
+    assert_eq!(cum.warnings.len(), 1, "{:?}", cum.warnings);
+    assert!(
+        cum.warnings[0].contains("max_svg_pixels"),
+        "{:?}",
+        cum.warnings
+    );
+    assert_eq!(image_count(&cum.pdf), 1);
+    assert_eq!(count_color(&cum.pdf, MARK_COLOR), 1);
+
+    // Single over limit (6399 < 6400).
+    opts.limits.max_svg_pixels = 6399;
+    let over = render(&format!("<img src='g1.svg'>{MARK}"), &opts).unwrap();
+    assert_eq!(over.warnings.len(), 1, "{:?}", over.warnings);
+    assert!(
+        over.warnings[0].contains("max_svg_pixels"),
+        "{:?}",
+        over.warnings
+    );
+    assert_eq!(image_count(&over.pdf), 0);
+    assert_eq!(count_color(&over.pdf, MARK_COLOR), 1);
+
+    // Same SVG placed at a second distinct display size requires a new raster and charges pixels.
+    opts.limits.max_svg_pixels = 6400;
+    let two_sizes = render(
+        &format!("<img src='g1.svg' width='40' height='10'><img src='g1.svg' width='80' height='20'>{MARK}"),
+        &opts,
+    )
+    .unwrap();
+    assert_eq!(two_sizes.warnings.len(), 1, "{:?}", two_sizes.warnings);
+    assert!(
+        two_sizes.warnings[0].contains("max_svg_pixels"),
+        "{:?}",
+        two_sizes.warnings
+    );
+    assert_eq!(image_count(&two_sizes.pdf), 1);
+    assert_eq!(count_color(&two_sizes.pdf, MARK_COLOR), 1);
+}
+
+// ---------------------------------------------------------------------------
+// 9. svg_vector_only (B5): reaches SVG code and applies to current rasterisation
+// ---------------------------------------------------------------------------
+
+#[test]
+fn svg_vector_only_refuses_raster_fallbacks_and_embedded_rasters() {
+    let vec_svg = rect_svg("#D02020", "");
+    let grad = gradient_svg("#20A030", "v");
+    let filt = filter_svg("#2040D0");
+    let embedded = format!(
+        "<svg xmlns='http://www.w3.org/2000/svg' width='20' height='20'>\
+         <rect width='20' height='20' fill='#D02020'/>\
+         <image href='data:image/png;base64,{}' width='10' height='10'/></svg>",
+        base64_encode(&tiny_png())
+    )
+    .into_bytes();
+
+    let mut base = RenderOptions::default();
+    base.assets.files.insert("vec.svg".into(), vec_svg);
+    base.assets.files.insert("grad.svg".into(), grad);
+    base.assets.files.insert("filt.svg".into(), filt);
+    base.assets.files.insert("emb.svg".into(), embedded);
+
+    // Default (false): gradient and filter render as images with zero warnings.
+    let default_grad = render(&format!("<img src='grad.svg'>{MARK}"), &base).unwrap();
+    assert!(
+        default_grad.warnings.is_empty(),
+        "{:?}",
+        default_grad.warnings
+    );
+    assert_eq!(image_count(&default_grad.pdf), 1);
+
+    let default_emb = render(&format!("<img src='emb.svg'>{MARK}"), &base).unwrap();
+    assert!(
+        default_emb.warnings.is_empty(),
+        "{:?}",
+        default_emb.warnings
+    );
+    assert_eq!(image_count(&default_emb.pdf), 1);
+
+    // Strict (true): pure vector still renders cleanly with 0 warnings and 0 images.
+    let mut strict = base.clone();
+    strict.svg_vector_only = true;
+
+    let strict_vec = render(&format!("<img src='vec.svg'>{MARK}"), &strict).unwrap();
+    assert!(strict_vec.warnings.is_empty(), "{:?}", strict_vec.warnings);
+    assert_eq!(image_count(&strict_vec.pdf), 0);
+    assert_eq!(count_color(&strict_vec.pdf, COLOR_A), 1);
+
+    // Strict (true): gradient and filter are NOT rasterised, emit 1 warning naming svg_vector_only.
+    for (file, label) in [("grad.svg", "gradient"), ("filt.svg", "filter")] {
+        let out = render(&format!("<img src='{file}'>{MARK}"), &strict).unwrap();
+        assert_eq!(out.warnings.len(), 1, "{label}: {:?}", out.warnings);
+        assert!(
+            out.warnings[0].contains("svg_vector_only"),
+            "{label}: {:?}",
+            out.warnings
+        );
+        assert_eq!(
+            image_count(&out.pdf),
+            0,
+            "{label}: zero images in strict mode"
+        );
+        assert_eq!(count_color(&out.pdf, MARK_COLOR), 1);
+    }
+
+    // Strict (true): embedded raster <image> is not drawn, emits warning, 0 images in PDF.
+    let strict_emb = render(&format!("<img src='emb.svg'>{MARK}"), &strict).unwrap();
+    assert_eq!(strict_emb.warnings.len(), 1, "{:?}", strict_emb.warnings);
+    assert!(
+        strict_emb.warnings[0].contains("svg_vector_only"),
+        "{:?}",
+        strict_emb.warnings
+    );
+    assert_eq!(image_count(&strict_emb.pdf), 0);
+    assert_eq!(count_color(&strict_emb.pdf, MARK_COLOR), 1);
+}
+
+// ---------------------------------------------------------------------------
+// 10. JSON options & schema validation (semantic behaviour + rejection of bad inputs)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn json_options_round_trip_and_change_render_behaviour() {
+    let parsed = RenderOptions::from_json(
+        r#"{
+            "svg_vector_only": true,
+            "limits": {
+                "max_svg_bytes": 1234,
+                "max_svg_depth": 12,
+                "max_svg_elements": 34,
+                "max_svg_use_elements": 56,
+                "max_svg_path_segments": 78,
+                "max_svg_glyphs": 90,
+                "max_svg_pixels": 12345
+            }
+        }"#,
+    )
+    .expect("valid JSON");
+    assert!(parsed.svg_vector_only);
+    assert_eq!(parsed.limits.max_svg_bytes, 1234);
+    assert_eq!(parsed.limits.max_svg_depth, 12);
+    assert_eq!(parsed.limits.max_svg_elements, 34);
+    assert_eq!(parsed.limits.max_svg_use_elements, 56);
+    assert_eq!(parsed.limits.max_svg_path_segments, 78);
+    assert_eq!(parsed.limits.max_svg_glyphs, 90);
+    assert_eq!(parsed.limits.max_svg_pixels, 12345);
+
+    // Verify each JSON option actually alters rendering behaviour.
+    let cases: &[(&str, Vec<u8>, &str)] = &[
+        (
+            r#"{"limits":{"max_svg_bytes":50}}"#,
+            svg_of_exact_bytes("#D02020", 140, "j"),
+            "max_svg_bytes",
+        ),
+        (
+            r#"{"limits":{"max_svg_depth":3}}"#,
+            nested_depth_svg("#D02020", 4),
+            "max_svg_depth",
+        ),
+        (
+            r#"{"limits":{"max_svg_elements":3}}"#,
+            elements_svg("#D02020", 4, "j"),
+            "max_svg_elements",
+        ),
+        (
+            r#"{"limits":{"max_svg_use_elements":2}}"#,
+            use_svg("#D02020", 3, "j"),
+            "max_svg_use_elements",
+        ),
+        (
+            r#"{"limits":{"max_svg_path_segments":4}}"#,
+            path_segments_svg("#D02020", 5, "j"),
+            "max_svg_path_segments",
+        ),
+        (
+            r#"{"limits":{"max_svg_glyphs":3}}"#,
+            glyph_svg("#D02020", "Hello", "j"),
+            "max_svg_glyphs",
+        ),
+        (
+            r#"{"limits":{"max_svg_pixels":100}}"#,
+            gradient_svg("#D02020", "j"),
+            "max_svg_pixels",
+        ),
+        (
+            r#"{"svg_vector_only":true}"#,
+            gradient_svg("#D02020", "v"),
+            "svg_vector_only",
+        ),
+    ];
+
+    for (json_str, bytes, expected) in cases {
+        let mut opts = RenderOptions::from_json(json_str).expect(json_str);
+        opts.assets.files.insert("t.svg".into(), bytes.clone());
+        let out = render(&format!("<img src='t.svg'>{MARK}"), &opts).unwrap();
+        assert_eq!(out.warnings.len(), 1, "{json_str}: {:?}", out.warnings);
+        assert!(
+            out.warnings[0].contains(expected),
+            "{json_str}: expected {expected} in {:?}",
+            out.warnings
+        );
+        assert_eq!(count_color(&out.pdf, MARK_COLOR), 1);
+    }
+}
+
+#[test]
+fn invalid_svg_json_options_are_rejected() {
+    let invalid_cases = [
+        (r#"{"svg_vector_only": "yes"}"#, "svg_vector_only"),
+        (r#"{"svg_vector_only": 1}"#, "svg_vector_only"),
+        (r#"{"svg_vector_onli": true}"#, "svg_vector_onli"),
+        (r#"{"limits": {"max_svg_bytes": -1}}"#, "max_svg_bytes"),
+        (r#"{"limits": {"max_svg_bytes": "100"}}"#, "max_svg_bytes"),
+        (r#"{"limits": {"max_svg_depth": -1}}"#, "max_svg_depth"),
+        (
+            r#"{"limits": {"max_svg_elements": -1}}"#,
+            "max_svg_elements",
+        ),
+        (
+            r#"{"limits": {"max_svg_use_elements": -1}}"#,
+            "max_svg_use_elements",
+        ),
+        (
+            r#"{"limits": {"max_svg_path_segments": -1}}"#,
+            "max_svg_path_segments",
+        ),
+        (r#"{"limits": {"max_svg_glyphs": -1}}"#, "max_svg_glyphs"),
+        (r#"{"limits": {"max_svg_bytez": 100}}"#, "max_svg_bytez"),
+    ];
+    for (text, mentions) in invalid_cases {
+        match RenderOptions::from_json(text) {
+            Err(Error::InvalidOptions(msg)) => {
+                assert!(
+                    msg.contains(mentions),
+                    "{text}: {msg:?} should mention {mentions:?}"
+                );
+            }
+            other => panic!("{text}: expected InvalidOptions, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn schema_documents_all_svg_options_and_types() {
+    let path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../schema/render-options.schema.json");
+    let schema: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    assert_eq!(schema["properties"]["svg_vector_only"]["type"], "boolean");
+    let limits = &schema["properties"]["limits"]["properties"];
+    for name in [
+        "max_svg_bytes",
+        "max_svg_depth",
+        "max_svg_elements",
+        "max_svg_use_elements",
+        "max_svg_path_segments",
+        "max_svg_glyphs",
+        "max_svg_pixels",
+    ] {
+        assert_eq!(limits[name]["type"], "integer", "{name}");
+        assert_eq!(limits[name]["minimum"], 0, "{name}");
+    }
+    let default = Limits::default();
+    assert_eq!(default.max_svg_bytes, 8_388_608);
+}
