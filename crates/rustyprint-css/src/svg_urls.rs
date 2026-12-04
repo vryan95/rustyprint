@@ -428,6 +428,36 @@ fn read_features(
     }
 }
 
+/// The kinds of SVG value whose reading by CSS is compared with an SVG renderer's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SvgValueKind {
+    /// A `fill` or `stroke` paint.
+    Paint,
+    /// A colour, as of `color`, `stop-color` or `flood-color`.
+    Color,
+    /// A `<length-percentage>`, as of a shape's `width` or `r`.
+    Length,
+}
+
+/// Whether CSS reads the whole of `value` as a value of `kind`, as the engine reads it for
+/// page content.
+pub fn css_reads(kind: SvgValueKind, value: &str) -> bool {
+    use crate::properties::types::LengthPercentageValue;
+    use crate::properties::{LonghandId, Property};
+    let mut parser = Parser::new(value);
+    match kind {
+        SvgValueKind::Paint => parser
+            .parse_entirely(|input| LonghandId::Fill.parse(input))
+            .is_ok(),
+        SvgValueKind::Color => parser
+            .parse_entirely(|input| LonghandId::Color.parse(input))
+            .is_ok(),
+        SvgValueKind::Length => parser
+            .parse_entirely(|input| LengthPercentageValue::parse(input).map_err(Into::into))
+            .is_ok(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -475,6 +505,30 @@ mod tests {
         let found = features(" url(#g) rebeccapurple ", CssText::Value);
         assert_eq!(found.rebeccapurple, [9..22]);
         assert!(features("rebeccapurple", CssText::Value).rebeccapurple == [0..13]);
+    }
+
+    #[test]
+    fn css_reads_paints_colors_and_lengths_as_page_content_does() {
+        for paint in [
+            "red",
+            "rebeccapurple",
+            "oklch(0.5 0.1 120)",
+            "rgb(1 2 3 / 50%)",
+            "none",
+        ] {
+            assert!(css_reads(SvgValueKind::Paint, paint), "{paint}");
+        }
+        for paint in ["bogus", "url(#p) bogus", "red red"] {
+            assert!(!css_reads(SvgValueKind::Paint, paint), "{paint}");
+        }
+        assert!(css_reads(SvgValueKind::Color, "lab(50% 20 30)"));
+        assert!(!css_reads(SvgValueKind::Color, "nocolor"));
+        for length in ["10px", "10vw", "2rem", "calc(1px + 2%)", "50%"] {
+            assert!(css_reads(SvgValueKind::Length, length), "{length}");
+        }
+        for length in ["auto", "ten", "10 px"] {
+            assert!(!css_reads(SvgValueKind::Length, length), "{length}");
+        }
     }
 
     #[test]
