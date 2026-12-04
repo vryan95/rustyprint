@@ -408,7 +408,7 @@ const MAX_CUSTOM_MEDIA_DEPTH: u32 = 16;
 
 impl MediaCondition {
     /// Three-valued evaluation: `None` is unknown.
-    fn evaluate(&self, env: &MediaEnvironment, depth: u32) -> Option<bool> {
+    pub(crate) fn evaluate(&self, env: &MediaEnvironment, depth: u32) -> Option<bool> {
         match self {
             MediaCondition::Not(inner) => inner.evaluate(env, depth).map(|v| !v),
             MediaCondition::And(conditions) => {

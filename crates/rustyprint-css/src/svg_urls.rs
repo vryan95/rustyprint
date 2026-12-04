@@ -715,20 +715,152 @@ fn has_effect(name: &str) -> bool {
         || unprefixed.starts_with("transition"))
 }
 
-/// Whether `queries` matches print output at some page size: the size an SVG image's
-/// media queries are evaluated at is not known here, so a query on it is tried at none, an
-/// A4 page and a very large one.
+/// Whether `queries` matches print output, or may.
 fn media_may_match(queries: &crate::media::MediaQueryList) -> bool {
+    print_media(queries) != PrintMedia::Excluded
+}
+
+/// How a media query list of an SVG image holds for print output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrintMedia {
+    /// It matches print output.
+    Matches,
+    /// It depends on a size, which is not known here, and print output does not exclude it.
+    CannotTell,
+    /// Print output excludes it, by a media type or a feature fixed for print.
+    Excluded,
+}
+
+/// How the media query list `media`, as written in a `media` attribute, holds for print
+/// output. An empty one matches.
+pub fn print_media_of(media: &str) -> PrintMedia {
+    let queries = crate::media::MediaQueryList::parse(&mut Parser::new(media));
+    print_media(&queries)
+}
+
+/// How `queries` holds for print output, as the engine evaluates media queries for page
+/// CSS. A query on a size (`width`, `height`, `aspect-ratio`, `orientation`, `resolution`,
+/// in any form) cannot be told: the size an SVG image's queries are evaluated at is not
+/// known here, so each such feature is taken as unknown.
+fn print_media(queries: &crate::media::MediaQueryList) -> PrintMedia {
+    use crate::media::MediaQuery;
+    if queries.0.is_empty() {
+        return PrintMedia::Matches;
+    }
     let custom_media = std::collections::HashMap::new();
-    [(0.0, 0.0), (794.0, 1123.0), (1.0e6, 1.0e6)]
-        .into_iter()
-        .any(|(width, height)| {
-            queries.matches(&crate::media::MediaEnvironment {
-                width,
-                height,
-                custom_media: &custom_media,
-            })
-        })
+    let env = crate::media::MediaEnvironment {
+        width: 794.0,
+        height: 1123.0,
+        custom_media: &custom_media,
+    };
+    let mut found = PrintMedia::Excluded;
+    for query in &queries.0 {
+        let on_size = match query {
+            MediaQuery::Typed { condition, .. } => {
+                condition.as_ref().is_some_and(|c| on_a_size(c, 0))
+            }
+            MediaQuery::Condition(condition) => on_a_size(condition, 0),
+            MediaQuery::Invalid => false,
+        };
+        let holds = if on_size {
+            match query {
+                MediaQuery::Typed {
+                    not,
+                    media_type,
+                    condition,
+                } => {
+                    let typed = matches!(
+                        media_type,
+                        crate::media::MediaType::All | crate::media::MediaType::Print
+                    );
+                    let condition = match condition {
+                        Some(condition) => sizes_unknown(condition, 0).evaluate(&env, 0),
+                        None => Some(true),
+                    };
+                    let holds = if typed { condition } else { Some(false) };
+                    if *not { holds.map(|v| !v) } else { holds }
+                }
+                MediaQuery::Condition(condition) => sizes_unknown(condition, 0).evaluate(&env, 0),
+                MediaQuery::Invalid => Some(false),
+            }
+        } else {
+            Some(query.matches(&env))
+        };
+        match holds {
+            Some(true) => return PrintMedia::Matches,
+            None => found = PrintMedia::CannotTell,
+            Some(false) => {}
+        }
+    }
+    found
+}
+
+/// Whether `name` is a media feature on the size of what is drawn.
+fn is_size_feature(name: &str) -> bool {
+    matches!(
+        name,
+        "width"
+            | "height"
+            | "aspect-ratio"
+            | "orientation"
+            | "resolution"
+            | "device-width"
+            | "device-height"
+            | "device-aspect-ratio"
+    )
+}
+
+/// The name of the media feature `feature` tests, without a `min-` or `max-` prefix.
+fn feature_name(feature: &crate::media::MediaFeature) -> &str {
+    use crate::media::MediaFeature;
+    match feature {
+        MediaFeature::Boolean(name)
+        | MediaFeature::Plain { name, .. }
+        | MediaFeature::Range { name, .. } => name,
+    }
+}
+
+/// Whether `condition` tests a size.
+fn on_a_size(condition: &crate::media::MediaCondition, depth: usize) -> bool {
+    use crate::media::MediaCondition;
+    if depth > MAX_BLOCK_DEPTH {
+        return true;
+    }
+    match condition {
+        MediaCondition::Not(inner) => on_a_size(inner, depth + 1),
+        MediaCondition::And(all) | MediaCondition::Or(all) => {
+            all.iter().any(|c| on_a_size(c, depth + 1))
+        }
+        MediaCondition::Feature(feature) => is_size_feature(feature_name(feature)),
+        MediaCondition::Custom(_) | MediaCondition::Unknown => false,
+    }
+}
+
+/// `condition` with each test of a size taken as unknown.
+fn sizes_unknown(
+    condition: &crate::media::MediaCondition,
+    depth: usize,
+) -> crate::media::MediaCondition {
+    use crate::media::MediaCondition;
+    if depth > MAX_BLOCK_DEPTH {
+        return MediaCondition::Unknown;
+    }
+    let all = |all: &[MediaCondition]| -> Vec<MediaCondition> {
+        all.iter().map(|c| sizes_unknown(c, depth + 1)).collect()
+    };
+    match condition {
+        MediaCondition::Not(inner) => {
+            MediaCondition::Not(Box::new(sizes_unknown(inner, depth + 1)))
+        }
+        MediaCondition::And(conditions) => MediaCondition::And(all(conditions)),
+        MediaCondition::Or(conditions) => MediaCondition::Or(all(conditions)),
+        MediaCondition::Feature(feature) if is_size_feature(feature_name(feature)) => {
+            MediaCondition::Unknown
+        }
+        MediaCondition::Feature(_) | MediaCondition::Custom(_) | MediaCondition::Unknown => {
+            condition.clone()
+        }
+    }
 }
 
 /// Whether `condition` holds as the engine evaluates `@supports` for page CSS, or holds a
@@ -868,6 +1000,35 @@ mod tests {
         let found = features(style, CssText::Declarations).rebeccapurple;
         assert_eq!(found.len(), 1);
         assert_eq!(found.first(), Some(&(32..45)));
+    }
+
+    #[test]
+    fn print_media_takes_a_size_as_unknown() {
+        for (media, expected) in [
+            ("", PrintMedia::Matches),
+            ("  ", PrintMedia::Matches),
+            ("print", PrintMedia::Matches),
+            ("screen, print and (hover: none)", PrintMedia::Matches),
+            ("(hover: none) or (min-width: 1px)", PrintMedia::Matches),
+            ("screen", PrintMedia::Excluded),
+            ("not print", PrintMedia::Excluded),
+            ("(prefers-color-scheme: dark)", PrintMedia::Excluded),
+            ("screen and (min-width: 1px)", PrintMedia::Excluded),
+            ("(hover: hover) and (max-width: 1px)", PrintMedia::Excluded),
+            (
+                "print and (min-width: 100px) and (max-width: 200px)",
+                PrintMedia::CannotTell,
+            ),
+            ("(100px <= width <= 200px)", PrintMedia::CannotTell),
+            ("(orientation: landscape)", PrintMedia::CannotTell),
+            (
+                "not print and (orientation: portrait)",
+                PrintMedia::CannotTell,
+            ),
+            ("screen, (min-resolution: 2dppx)", PrintMedia::CannotTell),
+        ] {
+            assert_eq!(print_media_of(media), expected, "{media}");
+        }
     }
 
     #[test]
