@@ -3497,7 +3497,8 @@ fn deferred_svg_file_bytes_are_charged_when_admitted_even_if_never_converted() {
 
     // A hidden deferred file is admitted but never converted. Its bytes still count against
     // the document's allowance, so a different file that no longer fits is refused with one
-    // warning naming the limit, its box stays blank and the content after it is drawn.
+    // warning naming the limit and is not drawn (an image that cannot be drawn takes no
+    // room, as before), and the content after it is drawn.
     let mut opts = RenderOptions {
         assets: files(&[("hidden.svg", hidden), ("shown.svg", shown)]),
         ..RenderOptions::default()
@@ -3538,7 +3539,7 @@ fn deferred_svg_file_bytes_are_charged_when_admitted_even_if_never_converted() {
         .expect("the marker after the refused image is drawn");
     assert_bbox_near(
         blue,
-        BBox::from_xywh(0.0, 60.0, 20.0, 10.0),
+        BBox::from_xywh(0.0, 30.0, 20.0, 10.0),
         "marker after refused deferred file",
     );
 

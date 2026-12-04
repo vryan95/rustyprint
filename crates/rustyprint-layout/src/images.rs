@@ -551,6 +551,9 @@ pub struct Images<'a> {
     /// different URLs share one deferred picture and source identity so aliases hit the
     /// viewport cache without duplicating bytes or re-charging the first conversion.
     svg_deferred_files: RefCell<HashMap<Arc<[u8]>, Arc<SvgPicture>>>,
+    /// The source bytes charged against `max_svg_bytes` when a deferred file was admitted, by
+    /// source id, until its first conversion takes the charge over.
+    svg_deferred_charges: RefCell<HashMap<usize, usize>>,
     /// Unsized, viewBox-less SVG file pictures keyed by `(source_id, viewport size bits)` so
     /// each concrete CSS viewport size is converted and charged once without storing extra
     /// copies of the source bytes for refused sizes.
@@ -651,6 +654,7 @@ impl<'a> Images<'a> {
             svg_file_urls: RefCell::new(HashMap::new()),
             svg_file_pictures: RefCell::new(HashMap::new()),
             svg_deferred_files: RefCell::new(HashMap::new()),
+            svg_deferred_charges: RefCell::new(HashMap::new()),
             svg_file_viewports: RefCell::new(HashMap::new()),
             svg_raster_images: RefCell::new(HashMap::new()),
             svgs: RefCell::new(HashMap::new()),
@@ -851,8 +855,23 @@ impl<'a> Images<'a> {
                                     self.cache.borrow_mut().insert(url.to_owned(), None);
                                     return None;
                                 }
+                                // The source bytes are charged when it is admitted, as an
+                                // ordinary file is when prepared, whether or not it is
+                                // ever converted.
+                                let charge = SvgUsage {
+                                    bytes: bytes.len(),
+                                    ..SvgUsage::default()
+                                };
+                                if let Err(error) = self.svg_budget.commit(&charge) {
+                                    self.warn(format!("could not decode image `{url}`: {error}"));
+                                    self.cache.borrow_mut().insert(url.to_owned(), None);
+                                    return None;
+                                }
                                 let shared: Arc<[u8]> = Arc::from(bytes);
                                 let source_id = self.svg_deferred_files.borrow().len();
+                                self.svg_deferred_charges
+                                    .borrow_mut()
+                                    .insert(source_id, charge.bytes);
                                 let svg = Arc::new(SvgPicture::deferred_file(
                                     source_id,
                                     shared.clone(),
@@ -915,6 +934,15 @@ impl<'a> Images<'a> {
             return cached.as_ref().map(|pic| Arc::new(pic.at_url(url)));
         }
         rustyprint_dom::budget::check_deadline();
+        // The first conversion takes over the bytes charged at admission: they are given back
+        // and charged again with the rest of its usage if it succeeds. A refused conversion
+        // leaves nothing charged, as an ordinary file refused when prepared.
+        if let Some(charged) = self.svg_deferred_charges.borrow_mut().remove(&source_id) {
+            self.svg_budget.give_back(&SvgUsage {
+                bytes: charged,
+                ..SvgUsage::default()
+            });
+        }
         let remaining = self.svg_budget.remaining();
         let configured = self.svg_budget.configured();
         let picture = match crate::svg::classify_candidate(bytes, &remaining) {
