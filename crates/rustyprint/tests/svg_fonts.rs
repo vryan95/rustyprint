@@ -1848,3 +1848,307 @@ fn subsetter_rejected_tables_are_ignored_with_warning_and_fallback() {
         }
     }
 }
+
+/// Extracts `(tag, checksum, bytes)` records from `SIMPLE_TTF` and inserts a valid
+/// zero-filled `DSIG` table of `dsig_len` bytes, sorted by tag.
+fn simple_ttf_tables_with_dsig(dsig_len: usize) -> Vec<([u8; 4], u32, Vec<u8>)> {
+    let num_tables = u16::from_be_bytes([SIMPLE_TTF[4], SIMPLE_TTF[5]]) as usize;
+    let mut tables = Vec::with_capacity(num_tables + 1);
+    for i in 0..num_tables {
+        let entry = 12 + i * 16;
+        let tag: [u8; 4] = SIMPLE_TTF[entry..entry + 4].try_into().unwrap();
+        let checksum = u32::from_be_bytes(SIMPLE_TTF[entry + 4..entry + 8].try_into().unwrap());
+        let off =
+            u32::from_be_bytes(SIMPLE_TTF[entry + 8..entry + 12].try_into().unwrap()) as usize;
+        let len =
+            u32::from_be_bytes(SIMPLE_TTF[entry + 12..entry + 16].try_into().unwrap()) as usize;
+        tables.push((tag, checksum, SIMPLE_TTF[off..off + len].to_vec()));
+    }
+    tables.push((*b"DSIG", 0, vec![0u8; dsig_len]));
+    tables.sort_by_key(|(tag, _, _)| *tag);
+    tables
+}
+
+/// Valid RFC 1950/1951 zlib stream decompressing to `16_384` zero bytes (39 bytes compressed).
+const ZLIB_16384_ZEROS: &[u8] = &[
+    0x78, 0xda, 0xed, 0xc1, 0x31, 0x01, 0x00, 0x00, 0x00, 0xc2, 0xa0, 0xf5, 0x4f, 0x6d, 0x0c, 0x1f,
+    0xa0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x80, 0xb7, 0x01, 0x40, 0x00, 0x00, 0x01,
+];
+
+/// Builds a valid WOFF1 font wrapping `SIMPLE_TTF` plus a 16 KiB compressed `DSIG` table
+/// (~1 KiB compressed, ~17 KiB decoded SFNT).
+fn valid_high_ratio_woff1() -> Vec<u8> {
+    let tables = simple_ttf_tables_with_dsig(16_384);
+    let num_tables = tables.len() as u16;
+    let total_sfnt: u32 = 12
+        + u32::from(num_tables) * 16
+        + tables
+            .iter()
+            .map(|(_, _, b)| ((b.len() + 3) & !3) as u32)
+            .sum::<u32>();
+
+    let mut payloads: Vec<&[u8]> = Vec::with_capacity(tables.len());
+    for (tag, _, bytes) in &tables {
+        if tag == b"DSIG" {
+            payloads.push(ZLIB_16384_ZEROS);
+        } else {
+            payloads.push(bytes.as_slice());
+        }
+    }
+
+    let dir_end = 44 + tables.len() * 20;
+    let mut offset = dir_end;
+    let mut offsets = Vec::with_capacity(tables.len());
+    for p in &payloads {
+        offsets.push(offset as u32);
+        offset += (p.len() + 3) & !3;
+    }
+    let total_len = offset as u32;
+
+    let mut out = Vec::with_capacity(offset);
+    out.extend_from_slice(b"wOFF");
+    out.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+    out.extend_from_slice(&total_len.to_be_bytes());
+    out.extend_from_slice(&num_tables.to_be_bytes());
+    out.extend_from_slice(&0u16.to_be_bytes());
+    out.extend_from_slice(&total_sfnt.to_be_bytes());
+    out.extend_from_slice(&1u16.to_be_bytes());
+    out.extend_from_slice(&0u16.to_be_bytes());
+    out.extend_from_slice(&[0u8; 20]);
+    for (((tag, checksum, orig), payload), off) in tables.iter().zip(&payloads).zip(&offsets) {
+        out.extend_from_slice(tag);
+        out.extend_from_slice(&off.to_be_bytes());
+        out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        out.extend_from_slice(&(orig.len() as u32).to_be_bytes());
+        out.extend_from_slice(&checksum.to_be_bytes());
+    }
+    for payload in payloads {
+        out.extend_from_slice(payload);
+        while out.len() % 4 != 0 {
+            out.push(0);
+        }
+    }
+    out
+}
+
+/// Builds a valid WOFF2 font wrapping `SIMPLE_TTF` plus a 16 KiB `DSIG` table compressed
+/// with RFC 7932 Brotli (~1 KiB compressed, ~17 KiB decoded SFNT).
+fn valid_high_ratio_woff2() -> Vec<u8> {
+    struct BitWriter {
+        out: Vec<u8>,
+        acc: u64,
+        bits: u32,
+    }
+    impl BitWriter {
+        fn new() -> Self {
+            Self {
+                out: Vec::new(),
+                acc: 0,
+                bits: 0,
+            }
+        }
+        fn put(&mut self, val: u64, n: u32) {
+            self.acc |= (val & ((1u64 << n) - 1)) << self.bits;
+            self.bits += n;
+            while self.bits >= 8 {
+                self.out.push((self.acc & 0xff) as u8);
+                self.acc >>= 8;
+                self.bits -= 8;
+            }
+        }
+        fn align_byte(&mut self) {
+            let rem = self.bits % 8;
+            if rem != 0 {
+                self.put(0, 8 - rem);
+            }
+        }
+        fn finish(mut self) -> Vec<u8> {
+            self.align_byte();
+            self.out
+        }
+    }
+
+    fn push_u128(out: &mut Vec<u8>, mut val: u32) {
+        let mut bytes = vec![(val & 0x7f) as u8];
+        val >>= 7;
+        while val > 0 {
+            bytes.push(((val & 0x7f) as u8) | 0x80);
+            val >>= 7;
+        }
+        bytes.reverse();
+        out.extend_from_slice(&bytes);
+    }
+
+    // Put DSIG last in the WOFF2 directory (WOFF2 does not require sorted directory entries,
+    // and the uncompressed stream order matches the directory order).
+    let mut tables = simple_ttf_tables_with_dsig(16_384);
+    let dsig_pos = tables.iter().position(|(t, _, _)| t == b"DSIG").unwrap();
+    let dsig = tables.remove(dsig_pos);
+    tables.push(dsig);
+
+    let num_tables = tables.len() as u16;
+    let total_sfnt: u32 = 12
+        + u32::from(num_tables) * 16
+        + tables
+            .iter()
+            .map(|(_, _, b)| ((b.len() + 3) & !3) as u32)
+            .sum::<u32>();
+
+    let mut dir = Vec::new();
+    let mut non_dsig_raw = Vec::new();
+    for (tag, _, bytes) in &tables {
+        // Use explicit 4-byte tag (bits 0..5 = 63) with transform version 0 (untransformed;
+        // note `glyf` and `loca` use known indices 10 and 11 with version 3 = untransformed).
+        match tag {
+            b"glyf" => dir.push((3 << 6) | 10),
+            b"loca" => dir.push((3 << 6) | 11),
+            _ => {
+                dir.push(63);
+                dir.extend_from_slice(tag);
+            }
+        }
+        push_u128(&mut dir, bytes.len() as u32);
+        if tag != b"DSIG" {
+            non_dsig_raw.extend_from_slice(bytes);
+        }
+    }
+
+    // Build RFC 7932 Brotli stream:
+    // 1) Uncompressed meta-block holding all non-DSIG table bytes verbatim.
+    // 2) Compressed meta-block emitting 16,384 zero bytes via 1 literal + 1 copy(len=16383, dist=1).
+    let mut bw = BitWriter::new();
+    bw.put(0, 1); // WBITS = 16
+    // Meta-block 1 (uncompressed)
+    bw.put(0, 1); // ISLAST = 0
+    bw.put(0, 2); // MNIBBLES = 4 nibbles
+    bw.put((non_dsig_raw.len() - 1) as u64, 16); // MLEN - 1
+    bw.put(1, 1); // ISUNCOMPRESSED = 1
+    bw.align_byte();
+    bw.out.extend_from_slice(&non_dsig_raw);
+    // Meta-block 2 (compressed: 16,384 zero bytes)
+    bw.put(1, 1); // ISLAST = 1
+    bw.put(0, 1); // ISLASTEMPTY = 0
+    bw.put(0, 2); // MNIBBLES = 4 nibbles
+    bw.put(16_384 - 1, 16); // MLEN - 1 = 16,383
+    bw.put(0, 1); // NBLTYPESL = 1
+    bw.put(0, 1); // NBLTYPESI = 1
+    bw.put(0, 1); // NBLTYPESD = 1
+    bw.put(0, 2); // NPOSTFIX = 0
+    bw.put(0, 4); // NDIRECT = 0
+    bw.put(0, 2); // literal context mode = LSB6
+    bw.put(0, 1); // NTREESL = 1
+    bw.put(0, 1); // NTREESD = 1
+    // Literal prefix tree: simple 1-symbol (0x00)
+    bw.put(1, 2); // HSkip = 1
+    bw.put(0, 2); // NSYM - 1 = 0
+    bw.put(0, 8); // symbol 0x00
+    // Insert-and-copy prefix tree: simple 1-symbol 399 (insert=1, copy=23 [base 2118, 24 extra bits])
+    bw.put(1, 2); // HSkip = 1
+    bw.put(0, 2); // NSYM - 1 = 0
+    bw.put(399, 10); // symbol 399 = 384 + 1*8 + (23 - 16)
+    // Distance prefix tree: simple 1-symbol 16 (distance = 1 + 1 extra bit 0)
+    bw.put(1, 2); // HSkip = 1
+    bw.put(0, 2); // NSYM - 1 = 0
+    bw.put(16, 6); // symbol 16 (alphabet size = 16 + 0 + (48 << 0) = 64 -> 6 bits)
+    // Command payload: 0 bits sym + 0 bits insert extra + 24 bits copy extra (16383 - 2118 = 14265)
+    // + 0 bits literal + 0 bits dist sym + 1 bit dist extra (0).
+    bw.put(16_383 - 2_118, 24);
+    bw.put(0, 1);
+    let compressed = bw.finish();
+
+    let unpadded = 48 + dir.len() + compressed.len();
+    let total_len = (unpadded + 3) & !3;
+    let mut out = Vec::with_capacity(total_len);
+    out.extend_from_slice(b"wOF2");
+    out.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+    out.extend_from_slice(&(total_len as u32).to_be_bytes());
+    out.extend_from_slice(&num_tables.to_be_bytes());
+    out.extend_from_slice(&0u16.to_be_bytes());
+    out.extend_from_slice(&total_sfnt.to_be_bytes());
+    out.extend_from_slice(&(compressed.len() as u32).to_be_bytes());
+    out.extend_from_slice(&1u16.to_be_bytes());
+    out.extend_from_slice(&0u16.to_be_bytes());
+    out.extend_from_slice(&[0u8; 20]);
+    out.extend_from_slice(&dir);
+    out.extend_from_slice(&compressed);
+    out.resize(total_len, 0);
+    out
+}
+
+#[test]
+fn valid_compressed_fonts_exceeding_decoded_size_ceiling_are_ignored() {
+    let cases: [(&str, &str, Vec<u8>); 2] = [
+        ("woff1", "font/woff", valid_high_ratio_woff1()),
+        ("woff2", "font/woff2", valid_high_ratio_woff2()),
+    ];
+
+    for (label, mime, bytes) in cases {
+        let uri = format!("data:{mime};base64,{}", base64(&bytes));
+        let doc = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='80' height='40' viewBox='0 0 80 40'>\
+             {SAFE}\
+             <style>@font-face {{ font-family: 'ValidBig'; src: url('{uri}'); }}</style>\
+             <text x='15' y='25' font-family='ValidBig' font-size='18'>A</text>\
+             </svg>"
+        );
+        // Sanity check: at default `max_svg_bytes` the font is completely valid and embeds.
+        let ok_out = render(&doc, &RenderOptions::default()).expect("default render succeeds");
+        assert!(
+            ok_out.warnings.is_empty(),
+            "{label}: expected valid font to load cleanly at default ceiling, got {:?}",
+            ok_out.warnings
+        );
+        let ok_fonts = embedded_fonts(&ok_out.pdf);
+        assert!(
+            ok_fonts.iter().any(|f| f.contains("TestSimple-Regular")),
+            "{label}: valid font should embed at default ceiling: {ok_fonts:?}"
+        );
+
+        // Lower `max_svg_bytes` so the SVG itself fits, while the ~17 KiB decoded SFNT
+        // exceeds `max_decoded_bytes(max_svg_bytes) = 2 * max_svg_bytes`.
+        let mut tight = RenderOptions::default();
+        tight.limits.max_svg_bytes = doc.len() + 256;
+        assert!(
+            tight.limits.max_svg_bytes * 2 < 16_384,
+            "{label}: test setup requires decoded size > 2 * max_svg_bytes (svg len={})",
+            doc.len()
+        );
+        for (how, name, out) in three_ways_with(&doc, &tight) {
+            let ff: Vec<&String> = out
+                .warnings
+                .iter()
+                .filter(|w| w.contains("`@font-face` rule in an SVG was ignored"))
+                .collect();
+            assert_eq!(
+                ff.len(),
+                1,
+                "{label} ({how}): expected 1 FontFaceIgnored warning in {:?}",
+                out.warnings
+            );
+            assert!(
+                ff[0].contains(&name),
+                "{label} ({how}): {:?} does not name {name}",
+                ff[0]
+            );
+            let fonts = embedded_fonts(&out.pdf);
+            assert!(
+                !fonts.iter().any(|f| f.contains("TestSimple")),
+                "{label} ({how}): font exceeding decoded ceiling must not be embedded: {fonts:?}"
+            );
+            assert!(
+                fonts.iter().any(|f| f.contains("Noto")),
+                "{label} ({how}): expected fallback Noto font: {fonts:?}"
+            );
+            let drawn = colors(&out.pdf);
+            assert!(
+                near(&drawn, SAFE_COLOR),
+                "{label} ({how}): safe rect missing"
+            );
+            assert!(
+                near(&drawn, MARK_COLOR),
+                "{label} ({how}): page marker missing"
+            );
+        }
+    }
+}

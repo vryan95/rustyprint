@@ -590,4 +590,76 @@ mod tests {
         assert!(fonts.can_subset(&b, 0, 5));
         assert_eq!(CALLS.load(Ordering::SeqCst), 2);
     }
+
+    #[test]
+    fn check_woff1_bounds_rejects_oversized_claims_before_decompression() {
+        let valid_woff1 =
+            include_bytes!("../../../../tests/fixtures/css-at-rules/assets/simple.woff");
+        // Valid WOFF1 passes when the ceiling covers its decoded SFNT size (~832 bytes),
+        // and is rejected before decompression when the ceiling is below it.
+        assert!(check_woff1_bounds(valid_woff1, 4096).is_some());
+        assert!(check_woff1_bounds(valid_woff1, 512).is_none());
+
+        // Single compressed table claiming 32 MiB origLength with an 8-byte dummy payload.
+        let total_len: u32 = 44 + 20 + 8;
+        let orig_len: u32 = 32 * 1024 * 1024;
+        let mut claim = Vec::with_capacity(total_len as usize);
+        claim.extend_from_slice(b"wOFF");
+        claim.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+        claim.extend_from_slice(&total_len.to_be_bytes());
+        claim.extend_from_slice(&1u16.to_be_bytes());
+        claim.extend_from_slice(&0u16.to_be_bytes());
+        claim.extend_from_slice(&(orig_len + 28).to_be_bytes());
+        claim.extend_from_slice(&1u16.to_be_bytes());
+        claim.extend_from_slice(&0u16.to_be_bytes());
+        claim.extend_from_slice(&[0u8; 20]);
+        claim.extend_from_slice(b"head");
+        claim.extend_from_slice(&64u32.to_be_bytes());
+        claim.extend_from_slice(&8u32.to_be_bytes());
+        claim.extend_from_slice(&orig_len.to_be_bytes());
+        claim.extend_from_slice(&0u32.to_be_bytes());
+        claim.extend_from_slice(&[0u8; 8]);
+        assert!(check_woff1_bounds(&claim, MAX_SVG_FONT_DECODED_BYTES).is_none());
+    }
+
+    #[test]
+    fn check_woff2_bounds_rejects_oversized_claims_before_decompression() {
+        let valid_woff2 =
+            include_bytes!("../../../../tests/fixtures/css-at-rules/assets/simple.woff2");
+        // Valid WOFF2 passes when the ceiling covers its decoded SFNT size (~832 bytes),
+        // and is rejected before brotli decompression when the ceiling is below it.
+        assert!(check_woff2_bounds(valid_woff2, 4096).is_some());
+        assert!(check_woff2_bounds(valid_woff2, 512).is_none());
+
+        // WOFF2 directory claiming 24 MiB uncompressed size (above 16 MiB SVG ceiling).
+        fn push_u128(out: &mut Vec<u8>, mut val: u32) {
+            let mut bytes = vec![(val & 0x7f) as u8];
+            val >>= 7;
+            while val > 0 {
+                bytes.push(((val & 0x7f) as u8) | 0x80);
+                val >>= 7;
+            }
+            bytes.reverse();
+            out.extend_from_slice(&bytes);
+        }
+        let orig_len: u32 = 24 * 1024 * 1024;
+        let mut dir = vec![0x01]; // known tag index 1 (`head`), untransformed
+        push_u128(&mut dir, orig_len);
+        let comp_len: u32 = 16;
+        let total_len = ((48 + dir.len() + comp_len as usize) + 3) & !3;
+        let mut claim = Vec::with_capacity(total_len);
+        claim.extend_from_slice(b"wOF2");
+        claim.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+        claim.extend_from_slice(&(total_len as u32).to_be_bytes());
+        claim.extend_from_slice(&1u16.to_be_bytes());
+        claim.extend_from_slice(&0u16.to_be_bytes());
+        claim.extend_from_slice(&(orig_len + 28).to_be_bytes());
+        claim.extend_from_slice(&comp_len.to_be_bytes());
+        claim.extend_from_slice(&1u16.to_be_bytes());
+        claim.extend_from_slice(&0u16.to_be_bytes());
+        claim.extend_from_slice(&[0u8; 20]);
+        claim.extend_from_slice(&dir);
+        claim.resize(total_len, 0);
+        assert!(check_woff2_bounds(&claim, MAX_SVG_FONT_DECODED_BYTES).is_none());
+    }
 }
