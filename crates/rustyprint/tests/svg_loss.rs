@@ -417,6 +417,36 @@ fn hidden_content_and_non_rendering_attributes_give_no_warning() {
          <rect role='img' aria-hidden='true' tabindex='-1' data-x='1' x='30' width='5' height='5'/>\
          <switch><rect x='20' width='5' height='5'/><circle requiredExtensions='x' r='2'/></switch>",
     ));
+    // What is itself not drawn, by `display`, `visibility` or a zero `opacity`, gives none,
+    // whatever it holds.
+    no_warning(&svg(
+        "<rect display='none' x='20' width='5' height='5' fill='url(#none-such)'/>\
+         <rect style='display:none' x='20' width='10vw' height='5'/>\
+         <rect visibility='hidden' x='20' width='5' height='5' stroke='url(#none-such)'/>\
+         <blob display='none'/>\
+         <g opacity='0'><blob/><rect x='20' width='5' height='5' fill='url(#none-such)'/></g>",
+    ));
+}
+
+#[test]
+fn geometry_in_css_that_the_svg_library_does_not_read_is_named() {
+    // The SVG library takes geometry from attributes only; CSS gives it in browsers.
+    for each in [
+        "<rect x='20' height='5' style='width:5px' fill='#AA2222'/>\
+         <circle cx='30' cy='5' style='r:2px'/>",
+        "<style>.w { width: 8px }</style><rect class='w' x='20' width='4' height='5'/>",
+    ] {
+        one_warning(
+            &svg(each),
+            "a value in an SVG could not be read",
+            &["file", "data"],
+        );
+    }
+    // The same value in CSS as in the attribute changes nothing.
+    no_warning(&svg(
+        "<rect x='20' width='5' height='5px' style='width:5px; height: 5px'/>\
+         <style>.w { width: 4px }</style><rect class='w' x='30' width='4' height='5'/>",
+    ));
 }
 
 #[test]
