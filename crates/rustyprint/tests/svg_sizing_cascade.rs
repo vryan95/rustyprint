@@ -2402,3 +2402,125 @@ fn inline_svg_zero_attribute_or_width_overridden_by_percentage_or_min_width_draw
         "used-zero inline svg must not paint"
     );
 }
+
+#[test]
+fn inline_svg_without_viewbox_resolves_percentages_against_used_viewport_at_1to1() {
+    // Inline `<svg>` without `viewBox` laid out at 50% of 300px × 40px = 150×40:
+    // `<rect width="100%" height="100%"/>` must paint across the entire 150×40 viewport.
+    let viewport_html = "<!doctype html><style>@page { size: 300px 200px; margin: 0; } \
+         body { margin: 0; } svg { display: block; width: 50%; height: 40px; }</style>\
+         <svg><rect width='100%' height='100%' fill='#ff0000'/></svg>\
+         <div style='width:12px;height:12px;background:#0000ff'></div>";
+    let out = render_with_files(viewport_html, &[]);
+    assert!(out.warnings.is_empty(), "viewport: {:?}", out.warnings);
+    let geom = page_geometry(&out.pdf, 1);
+    assert_bbox_near(
+        geom.union_fill(RED).expect("viewport red"),
+        BBox::from_xywh(0.0, 0.0, 150.0, 40.0),
+        "inline svg without viewBox 100% rect",
+    );
+    assert_bbox_near(
+        geom.union_fill(BLUE).expect("viewport marker"),
+        BBox::from_xywh(0.0, 40.0, 12.0, 12.0),
+        "inline svg without viewBox marker",
+    );
+
+    // Inline `<svg width="40" height="20">` WITHOUT `viewBox` in an 80×80 box (even with
+    // `object-fit: none` or `fill`): user units stay 1:1 CSS px (not scaled), while
+    // percentage shapes resolve against 80×80.
+    let unscaled_html = "<!doctype html><style>@page { size: 300px 200px; margin: 0; } \
+         body { margin: 0; } svg { display: block; }</style>\
+         <svg style='width:80px;height:80px;object-fit:none' width='40' height='20'>\
+         <rect width='40' height='20' fill='#ff0000'/></svg>";
+    let out = render_with_files(unscaled_html, &[]);
+    assert!(out.warnings.is_empty(), "unscaled: {:?}", out.warnings);
+    assert_bbox_near(
+        page_geometry(&out.pdf, 1)
+            .union_fill(RED)
+            .expect("unscaled red"),
+        BBox::from_xywh(0.0, 0.0, 40.0, 20.0),
+        "inline svg without viewBox stays 1:1 in 80x80 box",
+    );
+
+    let pct_in_80_html = "<!doctype html><style>@page { size: 300px 200px; margin: 0; } \
+         body { margin: 0; } svg { display: block; }</style>\
+         <svg style='width:80px;height:80px;object-fit:none' width='40' height='20'>\
+         <rect width='100%' height='100%' fill='#ff0000'/></svg>";
+    let out = render_with_files(pct_in_80_html, &[]);
+    assert!(out.warnings.is_empty(), "pct 80x80: {:?}", out.warnings);
+    assert_bbox_near(
+        page_geometry(&out.pdf, 1)
+            .union_fill(RED)
+            .expect("pct 80x80 red"),
+        BBox::from_xywh(0.0, 0.0, 80.0, 80.0),
+        "inline svg without viewBox resolves 100% against 80x80 box",
+    );
+
+    // Inline `<svg>` WITH `viewBox="0 0 40 20"` in an 80×80 box with `object-fit: none`:
+    // `object-fit` does not apply to inline `<svg>`, so `viewBox` + default `xMidYMid meet`
+    // places 40×20 at (0, 20) sized 80×40.
+    let geom_inline_2 = "<!doctype html><style>@page { size: 300px 200px; margin: 0; } \
+         body { margin: 0; } svg { display: block; }</style>\
+         <svg style='width:80px;height:80px;object-fit:none' width='40' height='20' \
+         viewBox='0 0 40 20'><rect width='40' height='20' fill='#ff0000'/></svg>";
+    let out = render_with_files(geom_inline_2, &[]);
+    assert!(out.warnings.is_empty(), "geom-inline-2: {:?}", out.warnings);
+    assert_bbox_near(
+        page_geometry(&out.pdf, 1)
+            .union_fill(RED)
+            .expect("geom-inline-2 red"),
+        BBox::from_xywh(0.0, 20.0, 80.0, 40.0),
+        "inline svg with viewBox ignores object-fit and uses preserveAspectRatio",
+    );
+
+    // SVG file and `data:` URI in `<img>` without `viewBox` whose box differs from its
+    // intrinsic 100×50 size: percentage geometry resolves against the image's own 100×50
+    // viewport, and CSS `object-fit` sizes/places the 100×50 image in the `<img>` box.
+    let img_novb = "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='50'>\
+                    <rect width='100%' height='100%' fill='#ff0000'/></svg>";
+    let data_url = data_svg_uri(img_novb);
+    for (mode, src, files) in [
+        (
+            "file",
+            "novb.svg",
+            vec![("novb.svg", img_novb.as_bytes().to_vec())],
+        ),
+        ("data", data_url.as_str(), vec![]),
+    ] {
+        // Default `object-fit: fill` stretches the 100×50 image to the 200×100 `<img>` box.
+        let fill_html = page(&format!(
+            "<img style='width:200px;height:100px' src='{src}'>"
+        ));
+        let out = render_with_files(&fill_html, &files);
+        assert!(
+            out.warnings.is_empty(),
+            "img fill ({mode}): {:?}",
+            out.warnings
+        );
+        assert_bbox_near(
+            page_geometry(&out.pdf, 1)
+                .union_fill(RED)
+                .expect("img fill red"),
+            BBox::from_xywh(0.0, 0.0, 200.0, 100.0),
+            &format!("img without viewBox fill ({mode})"),
+        );
+
+        // `object-fit: none` centres the 100×50 image inside the 200×100 `<img>` box at (50, 25).
+        let none_html = page(&format!(
+            "<img style='width:200px;height:100px;object-fit:none' src='{src}'>"
+        ));
+        let out = render_with_files(&none_html, &files);
+        assert!(
+            out.warnings.is_empty(),
+            "img none ({mode}): {:?}",
+            out.warnings
+        );
+        assert_bbox_near(
+            page_geometry(&out.pdf, 1)
+                .union_fill(RED)
+                .expect("img none red"),
+            BBox::from_xywh(50.0, 25.0, 100.0, 50.0),
+            &format!("img without viewBox object-fit:none ({mode})"),
+        );
+    }
+}
