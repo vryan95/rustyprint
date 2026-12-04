@@ -1059,3 +1059,38 @@ fn a_style_sheet_whose_media_excludes_print_is_not_applied() {
         }
     }
 }
+
+#[test]
+fn print_media_queries_on_a_value_the_engine_cannot_read_are_named() {
+    const GREEN: [u8; 3] = [0x2E, 0x8B, 0x57];
+    let status = "<rect class='s' x='20' width='5' height='5' fill='#AA2222'/>";
+    // A size feature whose value the engine's media reader cannot read: whether the query
+    // holds cannot be told, as for any query on a size.
+    let query = "print and (min-width: calc(4rem + 8px))";
+    one_warning(
+        &svg(&format!(
+            "<style>@media {query} {{ .s {{ fill: #2E8B57 }} }}</style>{status}"
+        )),
+        STYLE_RULE,
+        ALL,
+    );
+    // As a `media` attribute, the sheet is applied, as the SVG library applies it, with a
+    // warning.
+    let sheet = svg(&format!(
+        "<style media='{query}'>.s {{ fill: #2E8B57 }}</style>{status}"
+    ));
+    one_warning(&sheet, STYLE_RULE, &["file", "data"]);
+    for (how, _, out) in three_ways(&sheet) {
+        if how != "inline" {
+            assert!(near(&colors(&out.pdf), GREEN), "{how}");
+        }
+    }
+    // A media type print output excludes still decides the query, whatever else it holds.
+    let screen = "screen and (min-width: calc(4rem + 8px))";
+    no_warning(&svg(&format!(
+        "<style>@media {screen} {{ .s {{ fill: #2E8B57 }} }}</style>{status}"
+    )));
+    no_warning(&svg(&format!(
+        "<style media='{screen}'>.s {{ fill: #2E8B57 }}</style>{status}"
+    )));
+}

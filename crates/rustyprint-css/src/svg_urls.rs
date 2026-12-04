@@ -1035,6 +1035,32 @@ mod tests {
     }
 
     #[test]
+    fn print_media_takes_a_condition_it_cannot_read_as_unknown() {
+        for (media, expected) in [
+            (
+                "print and (min-width: calc(4rem + 8px))",
+                PrintMedia::CannotTell,
+            ),
+            ("(max-height: calc(100px * 2))", PrintMedia::CannotTell),
+            ("not print and (width > calc(1px))", PrintMedia::CannotTell),
+            (
+                "screen and (min-width: calc(4rem + 8px))",
+                PrintMedia::Excluded,
+            ),
+            (
+                "(prefers-color-scheme: dark) and (min-width: calc(1px))",
+                PrintMedia::Excluded,
+            ),
+            (
+                "print and (min-width: calc(1px)), print",
+                PrintMedia::Matches,
+            ),
+        ] {
+            assert_eq!(print_media_of(media), expected, "{media}");
+        }
+    }
+
+    #[test]
     fn top_level_rules_list_selectors_as_written() {
         assert_eq!(
             top_level_rules(".a, rect:not(.b) { fill: red }").len(),
