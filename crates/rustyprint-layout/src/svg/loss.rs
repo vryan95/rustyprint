@@ -738,11 +738,9 @@ impl<'s, 'a, 'input> Scan<'s, 'a, 'input> {
         let shown = self
             .value(node, "display")
             .is_ok_and(|display| display.as_deref().map(str::trim) != Some("none"));
-        let opaque = self.value(node, "opacity").is_ok_and(|opacity| {
-            opacity.is_none_or(|opacity| {
-                svgtypes::Number::from_str(&opacity).map_or(true, |n| n.0 != 0.0)
-            })
-        });
+        let opaque = self
+            .value(node, "opacity")
+            .is_ok_and(|opacity| !opacity.as_deref().is_some_and(transparent));
         shown && opaque
     }
 
@@ -769,14 +767,19 @@ impl<'s, 'a, 'input> Scan<'s, 'a, 'input> {
             if !matches!(property, "display" | "visibility" | "opacity") {
                 continue;
             }
-            let Ok(Some(value)) = self.value(target, property) else {
+            // `visibility` is inherited; `display` and `opacity` are the element's own.
+            let value = match property {
+                "visibility" => self.inherited(target, "visibility"),
+                _ => self.value(target, property),
+            };
+            let Ok(Some(value)) = value else {
                 continue;
             };
             let value = value.trim();
             let hidden = match property {
                 "display" => value == "none",
                 "visibility" => matches!(value, "hidden" | "collapse"),
-                _ => svgtypes::Number::from_str(value).is_ok_and(|n| n.0 == 0.0),
+                _ => transparent(value),
             };
             if hidden {
                 self.warn(SvgWarning::HiddenUnlessAnimated);
@@ -1146,6 +1149,25 @@ fn same_length(a: &str, b: &str) -> bool {
             (Ok(_), Err(_)) | (Err(_), Ok(_)) => false,
         },
         (Ok(_), Err(_)) | (Err(_), Ok(_)) | (Err(_), Err(_)) => false,
+    }
+}
+
+/// Whether an `opacity` is zero as the SVG library reads it (`svgtree/mod.rs`, `Opacity`): a
+/// number, or a percentage of one, clamped to 0..1. One it cannot read is the default, 1.
+fn transparent(opacity: &str) -> bool {
+    match svgtypes::Length::from_str(opacity) {
+        Ok(length) => match length.unit {
+            svgtypes::LengthUnit::None | svgtypes::LengthUnit::Percent => length.number <= 0.0,
+            svgtypes::LengthUnit::Px
+            | svgtypes::LengthUnit::Em
+            | svgtypes::LengthUnit::Ex
+            | svgtypes::LengthUnit::In
+            | svgtypes::LengthUnit::Cm
+            | svgtypes::LengthUnit::Mm
+            | svgtypes::LengthUnit::Pt
+            | svgtypes::LengthUnit::Pc => false,
+        },
+        Err(_) => false,
     }
 }
 
