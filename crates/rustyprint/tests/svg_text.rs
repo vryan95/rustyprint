@@ -2054,3 +2054,38 @@ fn outlined_rtl_text_anchors_to_resolved_direction() {
         }
     }
 }
+
+#[test]
+fn outlined_arabic_in_file_uses_span_sans_serif_fallback() {
+    let make = |family: &str| {
+        format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='440' height='145' font-size='24'>\
+             <text x='95' y='62' font-family='{family}' stroke='black' stroke-width='0.01' \
+              stroke-opacity='0.003'>العربية</text>\
+             </svg>"
+        )
+    };
+    let generic = render_file(&make("sans-serif"), &RenderOptions::default());
+    let sans_arabic = render_file(&make("Noto Sans Arabic"), &RenderOptions::default());
+    let naskh_arabic = render_file(&make("Noto Naskh Arabic"), &RenderOptions::default());
+
+    assert!(generic.warnings.is_empty(), "{:?}", generic.warnings);
+    assert!(
+        sans_arabic.warnings.is_empty(),
+        "{:?}",
+        sans_arabic.warnings
+    );
+    assert!(
+        naskh_arabic.warnings.is_empty(),
+        "{:?}",
+        naskh_arabic.warnings
+    );
+    assert_eq!(
+        generic.pdf, sans_arabic.pdf,
+        "outlined sans-serif Arabic in SVG file must use Noto Sans Arabic, not Noto Naskh Arabic"
+    );
+    assert_ne!(
+        generic.pdf, naskh_arabic.pdf,
+        "outlined sans-serif Arabic in SVG file must not match Noto Naskh Arabic"
+    );
+}
