@@ -1475,3 +1475,75 @@ fn embedded_raster_reserves_svg_pixels_before_decoding() {
     assert_eq!(primary_image_dimensions(&fits_out.pdf), vec![(4, 4)]);
     assert_eq!(count_color(&fits_out.pdf, MARK_COLOR), 1);
 }
+
+#[test]
+fn nested_svg_inside_isolated_layer_charges_active_layer_pixels() {
+    let leaf_svg = b"<svg xmlns='http://www.w3.org/2000/svg' width='12' height='12'>\
+        <rect width='12' height='12' fill='lime'/></svg>";
+    let leaf_b64 = base64_encode(leaf_svg);
+    let depth2_svg = format!(
+        "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='40'>\
+         <rect width='40' height='40' fill='blue'/>\
+         <image width='20' height='20' href='data:image/svg+xml;base64,{leaf_b64}'/></svg>"
+    );
+    let depth2_b64 = base64_encode(depth2_svg.as_bytes());
+
+    // 1. Ordinary reviewer `nested.html` (40×40 -> 160×160, layer 244×244) must still draw
+    //    cleanly with zero warnings.
+    let ordinary_nested = format!(
+        "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='40' viewBox='0 0 40 40'>\
+         <defs><linearGradient id='g'><stop stop-color='red'/>\
+         <stop offset='1' stop-color='blue'/></linearGradient></defs>\
+         <g opacity='.6'><rect width='60' height='60' fill='url(#g)'/>\
+         <image x='3' y='4' width='12' height='12' href='data:image/svg+xml;base64,{leaf_b64}'/>\
+         </g></svg>"
+    )
+    .into_bytes();
+    let mut ord_opts = RenderOptions::default();
+    ord_opts
+        .assets
+        .files
+        .insert("nested.svg".into(), ordinary_nested);
+    let ord_out = render(&format!("<img src='nested.svg'>{MARK}"), &ord_opts).unwrap();
+    assert!(ord_out.warnings.is_empty(), "{:?}", ord_out.warnings);
+    assert_eq!(primary_image_dimensions(&ord_out.pdf), vec![(160, 160)]);
+    assert_eq!(ord_out.svg_fallbacks.count, 1);
+
+    // 2. Large overflowing isolated layer (700×700 -> 2800×2800 output, 14000×14000 = 196 MP
+    //    layer) containing a nested SVG (depth 1 and depth 2) must be refused BEFORE rendering
+    //    because each nested SVG allocates a layer-sized pixmap (196 MP each, > ceiling).
+    for (name, inner_b64) in [
+        ("nested-700-d1.svg", &leaf_b64),
+        ("nested-700-d2.svg", &depth2_b64),
+    ] {
+        let large_nested = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='700' height='700' \
+             viewBox='0 0 700 700'>\
+             <defs><linearGradient id='g'><stop stop-color='red'/>\
+             <stop offset='1' stop-color='blue'/></linearGradient></defs>\
+             <g opacity='.6'><rect x='-2000' y='-2000' width='5000' height='5000' fill='url(#g)'/>\
+             <image x='3' y='4' width='12' height='12' \
+             href='data:image/svg+xml;base64,{inner_b64}'/></g></svg>"
+        )
+        .into_bytes();
+        let mut opts = RenderOptions::default();
+        opts.assets.files.insert(name.into(), large_nested);
+        let out = render(
+            &format!(
+                "<style>@page{{size:800px 800px;margin:0}}body{{margin:0}}</style>\
+                 <img src='{name}'>{MARK}"
+            ),
+            &opts,
+        )
+        .unwrap();
+        assert_eq!(out.warnings.len(), 1, "{name}: {:?}", out.warnings);
+        assert!(
+            out.warnings[0].contains("intermediate rendering buffers"),
+            "{name}: {:?}",
+            out.warnings
+        );
+        assert_eq!(image_count(&out.pdf), 0, "{name} must not render");
+        assert_eq!(out.svg_fallbacks.count, 0, "{name}");
+        assert_eq!(count_color(&out.pdf, MARK_COLOR), 1, "{name}");
+    }
+}
