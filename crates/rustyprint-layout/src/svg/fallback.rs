@@ -371,7 +371,7 @@ impl FallbackKey {
 enum CachedEntry {
     Drawn {
         image: Arc<Image>,
-        /// Non-fatal B1 warnings waiting to be emitted once a render with `images = Some(..)`
+        /// Non-fatal warnings waiting to be emitted once a render with `images = Some(..)`
         /// occurs (e.g. if the first call came from `shape-outside` with `images = None`).
         pending_warnings: Vec<SvgWarning>,
     },
@@ -723,7 +723,7 @@ fn render_into_pixmap(
 
 /// Result of pre-render tree inspection.
 struct Inspection {
-    /// Non-fatal B1 renderer-failure warnings (e.g. zero-size pattern tile, filter outside image).
+    /// Non-fatal renderer-failure warnings (e.g. zero-size pattern tile, filter outside image).
     warnings: Vec<SvgWarning>,
     /// Total pixel area of distinct embedded raster images inside the fallback tree.
     embedded_raster_pixels: u64,
@@ -742,7 +742,7 @@ struct Inspection {
 /// renderer failures where `resvg` would otherwise silently draw nothing.
 ///
 /// Returns `Err(SvgWarning)` when a limit/ceiling is exceeded (the whole SVG must be refused
-/// before rendering), or `Ok(Inspection)` with any non-fatal B1 warnings.
+/// before rendering), or `Ok(Inspection)` with any non-fatal warnings.
 #[derive(Clone, Copy)]
 struct Walk {
     transform: tiny_skia::Transform,

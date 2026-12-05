@@ -129,7 +129,7 @@ pub(super) fn load_svg_font_faces(
             face.family = Arc::from(family.as_str());
             for source in sources {
                 match source {
-                    // Only `data:` URI sources are honoured inside SVG `@font-face` rules (F2).
+                    // Only `data:` URI sources are honoured inside SVG `@font-face` rules.
                     SourceSpec::Local(_) => {}
                     SourceSpec::Url(url) => {
                         if attempted_files >= MAX_SVG_FONT_FILES {
@@ -776,7 +776,7 @@ fn has_svg_table(font: &Font) -> Option<bool> {
 
 /// Rebuilds a single-face SFNT copy of `font` with any OpenType `SVG ` table removed from its
 /// table directory so `usvg` never invokes `Tree::from_data(..., &Options::default())` on font
-/// glyph documents (X2).
+/// glyph documents.
 fn strip_svg_table(font: &Font) -> Option<Vec<u8>> {
     let raw = font.data();
     let font_ref = FontRef::from_index(raw, font.index()).ok()?;

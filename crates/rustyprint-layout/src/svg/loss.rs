@@ -1,5 +1,5 @@
 //! What the SVG library leaves out of an SVG it converts, found on the XML it is handed so
-//! that each class of it is warned of once (requirement B1).
+//! that each class of it is warned of once.
 //!
 //! The SVG library drops what it does not draw without saying so: elements it does not know,
 //! with what they hold; references it cannot follow; values it cannot read. Each check here
