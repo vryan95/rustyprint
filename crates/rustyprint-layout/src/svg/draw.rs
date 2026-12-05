@@ -833,3 +833,295 @@ fn blend_mode(mode: usvg::BlendMode) -> BlendMode {
         usvg::BlendMode::PlusLighter => BlendMode::PlusLighter,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use super::*;
+    use crate::svg::{Resources, parse};
+
+    fn inject_sfnt_table(base: &[u8], new_tag: [u8; 4], payload: Vec<u8>) -> Vec<u8> {
+        let num_tables = u16::from_be_bytes([base[4], base[5]]) as usize;
+        let mut tables: Vec<([u8; 4], Vec<u8>)> = Vec::with_capacity(num_tables + 1);
+        for i in 0..num_tables {
+            let rec = 12 + i * 16;
+            let tag = [base[rec], base[rec + 1], base[rec + 2], base[rec + 3]];
+            if tag == new_tag {
+                continue;
+            }
+            let offset =
+                u32::from_be_bytes([base[rec + 8], base[rec + 9], base[rec + 10], base[rec + 11]])
+                    as usize;
+            let length = u32::from_be_bytes([
+                base[rec + 12],
+                base[rec + 13],
+                base[rec + 14],
+                base[rec + 15],
+            ]) as usize;
+            let mut data = base[offset..offset + length].to_vec();
+            if &tag == b"head" && data.len() >= 12 {
+                data[8..12].copy_from_slice(&[0, 0, 0, 0]);
+            }
+            tables.push((tag, data));
+        }
+        tables.push((new_tag, payload));
+        tables.sort_by_key(|(tag, _)| *tag);
+
+        let count = tables.len() as u16;
+        let entry_selector = count.ilog2() as u16;
+        let search_range = 16u16 << entry_selector;
+        let range_shift = count * 16 - search_range;
+        let checksum = |bytes: &[u8]| -> u32 {
+            let mut sum = 0u32;
+            for chunk in bytes.chunks(4) {
+                let mut b = [0u8; 4];
+                b[..chunk.len()].copy_from_slice(chunk);
+                sum = sum.wrapping_add(u32::from_be_bytes(b));
+            }
+            sum
+        };
+
+        let dir_size = 12 + tables.len() * 16;
+        let mut out = Vec::new();
+        out.extend_from_slice(&base[0..4]);
+        out.extend_from_slice(&count.to_be_bytes());
+        out.extend_from_slice(&search_range.to_be_bytes());
+        out.extend_from_slice(&entry_selector.to_be_bytes());
+        out.extend_from_slice(&range_shift.to_be_bytes());
+        let mut offset = dir_size;
+        let mut head_off = None;
+        for (tag, data) in &tables {
+            if tag == b"head" {
+                head_off = Some(offset);
+            }
+            out.extend_from_slice(tag);
+            out.extend_from_slice(&checksum(data).to_be_bytes());
+            out.extend_from_slice(&(offset as u32).to_be_bytes());
+            out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            offset += (data.len() + 3) & !3;
+        }
+        for (_, data) in &tables {
+            out.extend_from_slice(data);
+            while !out.len().is_multiple_of(4) {
+                out.push(0);
+            }
+        }
+        if let Some(ho) = head_off {
+            let adj = 0xB1B0_AFBAu32.wrapping_sub(checksum(&out));
+            out[ho + 8..ho + 12].copy_from_slice(&adj.to_be_bytes());
+        }
+        out
+    }
+
+    fn build_opsz24_16x_var_ttf() -> Vec<u8> {
+        let var_ttf = include_bytes!("../../../../tests/fixtures/css-at-rules/assets/var.ttf");
+        let lookups = 4usize; // 2^4 = 16x on 'A' (gid 2)
+        let make_mult = || {
+            let cov = [0u8, 1, 0, 1, 0, 2]; // Format 1, 1 glyph: gid 2
+            let seq = [0u8, 2, 0, 2, 0, 2]; // 2 glyphs: [2, 2]
+            let mut sub = Vec::new();
+            sub.extend_from_slice(&1u16.to_be_bytes());
+            sub.extend_from_slice(&8u16.to_be_bytes());
+            sub.extend_from_slice(&1u16.to_be_bytes());
+            sub.extend_from_slice(&14u16.to_be_bytes());
+            sub.extend_from_slice(&cov);
+            sub.extend_from_slice(&seq);
+            let mut lk = Vec::new();
+            lk.extend_from_slice(&2u16.to_be_bytes()); // MultipleSubst
+            lk.extend_from_slice(&0u16.to_be_bytes());
+            lk.extend_from_slice(&1u16.to_be_bytes());
+            lk.extend_from_slice(&8u16.to_be_bytes());
+            lk.extend_from_slice(&sub);
+            lk
+        };
+        let lookup_bytes: Vec<Vec<u8>> = (0..lookups).map(|_| make_mult()).collect();
+
+        let mut script_list = Vec::new();
+        script_list.extend_from_slice(&1u16.to_be_bytes());
+        script_list.extend_from_slice(b"DFLT");
+        for v in [8u16, 4, 0, 0, 0xFFFF, 1, 0] {
+            script_list.extend_from_slice(&v.to_be_bytes());
+        }
+
+        let mut feat_list = Vec::new();
+        feat_list.extend_from_slice(&1u16.to_be_bytes());
+        feat_list.extend_from_slice(b"calt");
+        for v in [8u16, 0, 0] {
+            feat_list.extend_from_slice(&v.to_be_bytes());
+        }
+
+        let mut lookup_list = Vec::new();
+        lookup_list.extend_from_slice(&(lookups as u16).to_be_bytes());
+        let mut cur = 2 + 2 * lookups;
+        for lk in &lookup_bytes {
+            lookup_list.extend_from_slice(&(cur as u16).to_be_bytes());
+            cur += lk.len();
+        }
+        for lk in &lookup_bytes {
+            lookup_list.extend_from_slice(lk);
+        }
+
+        // Axis 2 (`opsz`) normalized in [0.2, 0.35]: matches opsz=24, not default 16.
+        let f2dot14 = |v: f32| -> i16 { (v * 16384.0).round().clamp(-16384.0, 16384.0) as i16 };
+        let mut cond = Vec::new();
+        cond.extend_from_slice(&1u16.to_be_bytes());
+        cond.extend_from_slice(&2u16.to_be_bytes());
+        cond.extend_from_slice(&f2dot14(0.2).to_be_bytes());
+        cond.extend_from_slice(&f2dot14(0.35).to_be_bytes());
+
+        let mut cond_set = Vec::new();
+        cond_set.extend_from_slice(&1u16.to_be_bytes());
+        cond_set.extend_from_slice(&6u32.to_be_bytes());
+        cond_set.extend_from_slice(&cond);
+
+        let mut alt_feat = Vec::new();
+        alt_feat.extend_from_slice(&0u16.to_be_bytes());
+        alt_feat.extend_from_slice(&(lookups as u16).to_be_bytes());
+        for i in 0..lookups {
+            alt_feat.extend_from_slice(&(i as u16).to_be_bytes());
+        }
+        let mut fts = Vec::new();
+        for v in [1u16, 0, 1, 0] {
+            fts.extend_from_slice(&v.to_be_bytes());
+        }
+        fts.extend_from_slice(&12u32.to_be_bytes());
+        fts.extend_from_slice(&alt_feat);
+
+        let mut fv = Vec::new();
+        fv.extend_from_slice(&1u16.to_be_bytes());
+        fv.extend_from_slice(&0u16.to_be_bytes());
+        fv.extend_from_slice(&1u32.to_be_bytes());
+        fv.extend_from_slice(&16u32.to_be_bytes());
+        fv.extend_from_slice(&(16 + cond_set.len() as u32).to_be_bytes());
+        fv.extend_from_slice(&cond_set);
+        fv.extend_from_slice(&fts);
+
+        let s_off = 14u16;
+        let f_off = s_off + script_list.len() as u16;
+        let l_off = f_off + feat_list.len() as u16;
+        let fv_off = u32::from(l_off) + lookup_list.len() as u32;
+        let mut gsub = Vec::new();
+        gsub.extend_from_slice(&1u16.to_be_bytes());
+        gsub.extend_from_slice(&1u16.to_be_bytes());
+        gsub.extend_from_slice(&s_off.to_be_bytes());
+        gsub.extend_from_slice(&f_off.to_be_bytes());
+        gsub.extend_from_slice(&l_off.to_be_bytes());
+        gsub.extend_from_slice(&fv_off.to_be_bytes());
+        gsub.extend_from_slice(&script_list);
+        gsub.extend_from_slice(&feat_list);
+        gsub.extend_from_slice(&lookup_list);
+        gsub.extend_from_slice(&fv);
+
+        inject_sfnt_table(var_ttf, *b"GSUB", gsub)
+    }
+
+    fn b64(bytes: &[u8]) -> String {
+        const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for chunk in bytes.chunks(3) {
+            let b0 = usize::from(chunk[0]);
+            let b1 = usize::from(chunk.get(1).copied().unwrap_or(0));
+            let b2 = usize::from(chunk.get(2).copied().unwrap_or(0));
+            out.push(char::from(T[b0 >> 2]));
+            out.push(char::from(T[((b0 & 3) << 4) | (b1 >> 4)]));
+            out.push(if chunk.len() > 1 {
+                char::from(T[((b1 & 0xf) << 2) | (b2 >> 6)])
+            } else {
+                '='
+            });
+            out.push(if chunk.len() > 2 {
+                char::from(T[b2 & 0x3f])
+            } else {
+                '='
+            });
+        }
+        out
+    }
+
+    #[test]
+    fn real_text_propagates_span_font_size_optical_sizing_and_variations() {
+        let opsz_ttf = build_opsz24_16x_var_ttf();
+        let uri = format!("data:font/ttf;base64,{}", b64(&opsz_ttf));
+
+        let draw_svg = |text_attrs: &str, remaining_glyphs: u64| -> Result<Drawing, Refused> {
+            let svg = format!(
+                "<svg xmlns='http://www.w3.org/2000/svg' width='300' height='80'>\
+                 <style>@font-face {{ font-family: 'VarOpsz'; src: url('{uri}'); }}</style>\
+                 <text x='10' y='50' font-family='VarOpsz' {text_attrs}>AAAAAAAAAA</text>\
+                 </svg>"
+            );
+            let parsed = parse(svg.as_bytes(), 1_000_000, Resources::default()).expect("parses");
+            let tree = parsed.tree.expect("tree");
+            let shapes = Cell::new(100_000u64);
+            let ctx = Context {
+                style: &parsed.style,
+                nested_styles: &parsed.nested_styles,
+                text_meta: &parsed.text_meta,
+                nested_text_meta: &parsed.nested_text_meta,
+                fonts: &parsed.fonts,
+                decode: &|_| None,
+                shapes: &shapes,
+                remaining_segments: 1_000_000,
+                remaining_glyphs,
+                vector_only: false,
+            };
+            items(&tree, &ctx)
+        };
+
+        // 1) Auto optical sizing at font-size="24": real-text must shape at opsz=24 -> 160 glyphs.
+        let drawing = match draw_svg("font-size='24'", 160) {
+            Ok(d) => d,
+            Err(Refused::LimitExceeded(l)) => panic!("unexpected limit exceeded: {l:?}"),
+            Err(Refused::TooLarge) => panic!("unexpected TooLarge"),
+            Err(Refused::Unsupported(f)) => panic!("unexpected Unsupported: {}", f.describe()),
+        };
+        assert_eq!(
+            drawing.glyphs, 160,
+            "real-text at font-size=24 must shape with opsz=24 (160 glyphs), got {}",
+            drawing.glyphs
+        );
+        let text_runs: Vec<_> = drawing
+            .items
+            .iter()
+            .filter_map(|it| match it {
+                DisplayItem::Text(run) => Some(run),
+                _ => None,
+            })
+            .collect();
+        assert!(!text_runs.is_empty(), "must emit real TextRun items");
+        assert!(
+            text_runs.iter().all(|r| (r.size - 24.0).abs() < 0.01),
+            "every run must have size 24"
+        );
+        assert_eq!(text_runs.iter().map(|r| r.glyphs.len()).sum::<usize>(), 160);
+
+        // 2) Limit 159 must refuse on the real-text route.
+        let refused = draw_svg("font-size='24'", 159);
+        assert!(
+            matches!(refused, Err(Refused::LimitExceeded(SvgLimit::Glyphs))),
+            "160 glyphs with limit 159 must be refused with Glyphs"
+        );
+
+        // 3) `font-optical-sizing: none` at font-size="24" must keep default opsz (10 glyphs).
+        let Ok(no_opsz) = draw_svg("font-size='24' font-optical-sizing='none'", 160) else {
+            panic!("optical-sizing:none must draw");
+        };
+        assert_eq!(
+            no_opsz.glyphs, 10,
+            "font-optical-sizing:none must not set opsz=24 (expected 10 glyphs)"
+        );
+
+        // 4) Explicit `font-variation-settings: 'opsz' 24` at font-size="12" must expand to 160.
+        let Ok(explicit_var) = draw_svg(
+            "font-size='12' style=\"font-variation-settings: 'opsz' 24\"",
+            160,
+        ) else {
+            panic!("explicit font-variation-settings must draw");
+        };
+        assert_eq!(
+            explicit_var.glyphs, 160,
+            "explicit font-variation-settings 'opsz' 24 must expand to 160 glyphs"
+        );
+    }
+}
