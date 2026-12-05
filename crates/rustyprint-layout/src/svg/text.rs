@@ -17,8 +17,8 @@ use std::sync::Arc;
 
 use resvg::usvg::{self, roxmltree};
 use rustyprint_css::properties::types::{
-    Direction, Display, FamilyName, FontStyle, FontSynthesisStyle, FontWeight, GenericFamily,
-    Synthesis, UnicodeBidi,
+    Direction, Display, FamilyName, FontSize, FontStyle, FontSynthesisStyle, FontWeight,
+    GenericFamily, SpecifiedLengthPercentage, Synthesis, UnicodeBidi,
 };
 use rustyprint_css::properties::{
     ComputedValues, CssWideKeyword, LonghandId, PropertyDeclaration, SpecifiedValue,
@@ -478,6 +478,8 @@ struct PrecheckFontState {
     width: f32,
     style: FontStyle,
     direction: Direction,
+    override_rtl: Option<bool>,
+    font_size_zero: bool,
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -497,6 +499,8 @@ impl PrecheckFontState {
             width: style.font_width,
             style: style.font_style,
             direction: style.direction,
+            override_rtl: None,
+            font_size_zero: !(style.font_size > 0.0 && style.font_size.is_finite()),
         }
     }
 
@@ -529,7 +533,7 @@ impl PrecheckFontState {
 #[derive(Default)]
 struct CollectedTextSpans {
     text: String,
-    spans: Vec<(Range<usize>, PrecheckFontState)>,
+    spans: Vec<(Range<usize>, PrecheckFontState, bool)>,
     in_ws: bool,
 }
 
@@ -540,8 +544,9 @@ struct PrecheckElemProps {
     font_width: Option<(Cascaded<f32>, bool)>,
     font_style: Option<(Cascaded<FontStyle>, bool)>,
     direction: Option<(Cascaded<Direction>, bool)>,
+    unicode_bidi: Option<(Cascaded<UnicodeBidi>, bool)>,
     display_none: Option<(Cascaded<bool>, bool)>,
-    font_size_zero: Option<(bool, bool)>,
+    font_size_zero: Option<(Cascaded<bool>, bool)>,
     url_refs: Vec<String>,
 }
 
@@ -558,6 +563,16 @@ const URL_REF_PROPS: &[&str] = &[
 
 const REFERENCED_TEMPLATE_TAGS: &[&str] = &["clipPath", "mask", "pattern", "marker"];
 
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct MemoKey {
+    node: roxmltree::NodeId,
+    font: FontCacheKey,
+    rtl: bool,
+    override_rtl: Option<bool>,
+    font_size_zero: bool,
+    preserve: bool,
+}
+
 struct LocalFontGlyphMeter<'a, 'input> {
     sheet: &'a simplecss::StyleSheet<'a>,
     by_id: HashMap<&'a str, roxmltree::Node<'a, 'input>>,
@@ -571,7 +586,7 @@ struct LocalFontGlyphMeter<'a, 'input> {
     open: Vec<roxmltree::NodeId>,
     font_cache: HashMap<FontCacheKey, (ComputedValues, FontChoice)>,
     family_parse_cache: HashMap<String, Option<Cascaded<Arc<[FamilyName]>>>>,
-    memo: HashMap<(roxmltree::NodeId, FontCacheKey, bool, bool), u64>,
+    memo: HashMap<MemoKey, u64>,
 }
 
 impl<'a, 'input> LocalFontGlyphMeter<'a, 'input> {
@@ -639,12 +654,23 @@ impl<'a, 'input> LocalFontGlyphMeter<'a, 'input> {
             return;
         }
         if name == "font-size" {
-            if let Some(is_zero) = parse_font_size_is_zero(value) {
-                match props.font_size_zero {
-                    Some((_, true)) if !important => {}
-                    _ => props.font_size_zero = Some((is_zero, important)),
-                }
-            }
+            let parsed = parse_font_size_is_zero(value)
+                .map(Cascaded::Value)
+                .or_else(|| {
+                    parse_declaration("font-size", value)
+                        .ok()
+                        .and_then(|decls| decls.into_iter().next())
+                        .and_then(|decl| match decl {
+                            PropertyDeclaration::Value(SpecifiedValue::FontSize(fs)) => {
+                                Some(Cascaded::Value(font_size_value_is_zero(&fs)))
+                            }
+                            PropertyDeclaration::CssWide(_, kw) => Some(Cascaded::CssWide(kw)),
+                            PropertyDeclaration::Value(_)
+                            | PropertyDeclaration::Unparsed { .. }
+                            | PropertyDeclaration::Custom { .. } => None,
+                        })
+                });
+            set_typed_prop(&mut props.font_size_zero, parsed, important, true);
             return;
         }
         if name == "font-family" {
@@ -660,6 +686,7 @@ impl<'a, 'input> LocalFontGlyphMeter<'a, 'input> {
                 | "font-width"
                 | "font-style"
                 | "direction"
+                | "unicode-bidi"
                 | "display"
         ) {
             return;
@@ -698,10 +725,24 @@ impl<'a, 'input> LocalFontGlyphMeter<'a, 'input> {
                             important,
                             true,
                         );
+                    } else if let SpecifiedValue::FontSize(fs) = val {
+                        set_typed_prop(
+                            &mut props.font_size_zero,
+                            Some(Cascaded::Value(font_size_value_is_zero(&fs))),
+                            important,
+                            true,
+                        );
                     } else if let SpecifiedValue::Direction(d) = val {
                         set_typed_prop(
                             &mut props.direction,
                             Some(Cascaded::Value(d)),
+                            important,
+                            true,
+                        );
+                    } else if let SpecifiedValue::UnicodeBidi(b) = val {
+                        set_typed_prop(
+                            &mut props.unicode_bidi,
+                            Some(Cascaded::Value(b)),
                             important,
                             true,
                         );
@@ -743,9 +784,23 @@ impl<'a, 'input> LocalFontGlyphMeter<'a, 'input> {
                             important,
                             true,
                         );
+                    } else if id == LonghandId::FontSize {
+                        set_typed_prop(
+                            &mut props.font_size_zero,
+                            Some(Cascaded::CssWide(kw)),
+                            important,
+                            true,
+                        );
                     } else if id == LonghandId::Direction {
                         set_typed_prop(
                             &mut props.direction,
+                            Some(Cascaded::CssWide(kw)),
+                            important,
+                            true,
+                        );
+                    } else if id == LonghandId::UnicodeBidi {
+                        set_typed_prop(
+                            &mut props.unicode_bidi,
                             Some(Cascaded::CssWide(kw)),
                             important,
                             true,
@@ -862,12 +917,35 @@ impl<'a, 'input> LocalFontGlyphMeter<'a, 'input> {
             | None => parent.style,
         };
         let direction = resolve_direction(props.direction.map(|(v, _)| v), parent.direction);
+        let bidi = resolve_unicode_bidi(props.unicode_bidi.map(|(v, _)| v), UnicodeBidi::Normal);
+        let override_rtl = match bidi {
+            UnicodeBidi::BidiOverride | UnicodeBidi::IsolateOverride => {
+                Some(direction == Direction::Rtl)
+            }
+            UnicodeBidi::Normal
+            | UnicodeBidi::Embed
+            | UnicodeBidi::Isolate
+            | UnicodeBidi::Plaintext => parent.override_rtl,
+        };
+        let font_size_zero = match props.font_size_zero.map(|(v, _)| v) {
+            Some(Cascaded::Value(is_zero)) => is_zero,
+            Some(Cascaded::CssWide(CssWideKeyword::Initial)) => false,
+            Some(Cascaded::CssWide(
+                CssWideKeyword::Inherit
+                | CssWideKeyword::Unset
+                | CssWideKeyword::Revert
+                | CssWideKeyword::RevertLayer,
+            ))
+            | None => parent.font_size_zero,
+        };
         PrecheckFontState {
             families,
             weight,
             width,
             style,
             direction,
+            override_rtl,
+            font_size_zero,
         }
     }
 
@@ -896,16 +974,22 @@ impl<'a, 'input> LocalFontGlyphMeter<'a, 'input> {
         target: roxmltree::Node<'a, 'input>,
         depth: usize,
     ) -> Result<(), SvgError> {
+        self.steps = self.steps.saturating_add(1);
+        if self.steps.is_multiple_of(DEADLINE_STRIDE) {
+            rustyprint_dom::budget::check_deadline();
+        }
         if depth > MAX_META_DEPTH || self.open.contains(&target.id()) {
             return Ok(());
         }
         let (anc_state, anc_space) = self.ancestor_state_and_space(target);
-        let memo_key = (
-            target.id(),
-            anc_state.cache_key(),
-            anc_state.direction == Direction::Rtl,
-            anc_space == XmlSpace::Preserve,
-        );
+        let memo_key = MemoKey {
+            node: target.id(),
+            font: anc_state.cache_key(),
+            rtl: anc_state.direction == Direction::Rtl,
+            override_rtl: anc_state.override_rtl,
+            font_size_zero: anc_state.font_size_zero,
+            preserve: anc_space == XmlSpace::Preserve,
+        };
         if let Some(&cached) = self.memo.get(&memo_key) {
             return self.charge(cached);
         }
@@ -917,11 +1001,23 @@ impl<'a, 'input> LocalFontGlyphMeter<'a, 'input> {
             let state = self.resolve_state(&anc_state, &props);
             let space = resolve_xml_space(target, anc_space);
             let mut inner = Ok(());
-            for child in target.children() {
-                if child.is_element() {
-                    inner = self.walk_element(child, &state, space, depth + 1);
+            for ref_id in &props.url_refs {
+                if let Some(&chained) = self.by_id.get(ref_id.as_str())
+                    && REFERENCED_TEMPLATE_TAGS.contains(&chained.tag_name().name())
+                {
+                    inner = self.walk_referenced_template(chained, depth + 1);
                     if inner.is_err() {
                         break;
+                    }
+                }
+            }
+            if inner.is_ok() {
+                for child in target.children() {
+                    if child.is_element() {
+                        inner = self.walk_element(child, &state, space, depth + 1);
+                        if inner.is_err() {
+                            break;
+                        }
                     }
                 }
             }
@@ -974,9 +1070,6 @@ impl<'a, 'input> LocalFontGlyphMeter<'a, 'input> {
 
         match tag {
             "text" => {
-                if matches!(props.font_size_zero, Some((true, _))) {
-                    return Ok(());
-                }
                 self.meter_text_element(node, &state, space)?;
             }
             "use" => {
@@ -987,12 +1080,14 @@ impl<'a, 'input> LocalFontGlyphMeter<'a, 'input> {
                 {
                     let target_tag = target.tag_name().name();
                     if target_tag == "symbol" || !TEMPLATE_TAGS.contains(&target_tag) {
-                        let memo_key = (
-                            target.id(),
-                            state.cache_key(),
-                            state.direction == Direction::Rtl,
-                            space == XmlSpace::Preserve,
-                        );
+                        let memo_key = MemoKey {
+                            node: target.id(),
+                            font: state.cache_key(),
+                            rtl: state.direction == Direction::Rtl,
+                            override_rtl: state.override_rtl,
+                            font_size_zero: state.font_size_zero,
+                            preserve: space == XmlSpace::Preserve,
+                        };
                         if let Some(&cached) = self.memo.get(&memo_key) {
                             self.charge(cached)?;
                         } else {
@@ -1071,19 +1166,24 @@ impl<'a, 'input> LocalFontGlyphMeter<'a, 'input> {
         }
         for child in node.children() {
             if child.is_text() {
-                if let Some(raw) = child.text() {
+                if !state.font_size_zero
+                    && let Some(raw) = child.text()
+                {
                     let start = out.text.len();
                     append_normalized_text(raw, space, &mut out.text, &mut out.in_ws);
                     let end = out.text.len();
+                    let preserve = space == XmlSpace::Preserve;
                     if end > start {
-                        if let Some((last_range, last_state)) = out.spans.last_mut()
+                        if let Some((last_range, last_state, last_preserve)) = out.spans.last_mut()
                             && last_range.end == start
+                            && *last_preserve == preserve
                             && last_state.cache_key() == state.cache_key()
                             && last_state.direction == state.direction
+                            && last_state.override_rtl == state.override_rtl
                         {
                             last_range.end = end;
                         } else {
-                            out.spans.push((start..end, state.clone()));
+                            out.spans.push((start..end, state.clone(), preserve));
                         }
                     }
                 }
@@ -1093,10 +1193,7 @@ impl<'a, 'input> LocalFontGlyphMeter<'a, 'input> {
                     let c_props = self.element_props(child);
                     let display_none =
                         matches!(c_props.display_none, Some((Cascaded::Value(true), _)));
-                    if display_none
-                        || matches!(c_props.font_size_zero, Some((true, _)))
-                        || !condition_passes(child)
-                    {
+                    if display_none || !condition_passes(child) {
                         continue;
                     }
                     let c_state = self.resolve_state(state, &c_props);
@@ -1132,17 +1229,34 @@ impl<'a, 'input> LocalFontGlyphMeter<'a, 'input> {
             return Ok(());
         }
 
-        // Mirror `usvg`'s outer whitespace trimming for `xml:space="default"`.
-        let trim_start = if space == XmlSpace::Default {
-            text.len() - text.trim_start_matches(' ').len()
-        } else {
-            0
-        };
-        let trim_end = if space == XmlSpace::Default {
-            text.trim_end_matches(' ').len()
-        } else {
-            text.len()
-        };
+        // Mirror `usvg`'s outer whitespace trimming for `xml:space="default"`, without
+        // stripping spaces inside spans that explicitly set `xml:space="preserve"`.
+        let mut trim_start = 0usize;
+        for (range, _, preserve) in &spans {
+            if *preserve {
+                break;
+            }
+            if let Some(slice) = text.get(range.clone()) {
+                let trimmed = slice.trim_start_matches(' ');
+                trim_start = range.start + (slice.len() - trimmed.len());
+                if !trimmed.is_empty() {
+                    break;
+                }
+            }
+        }
+        let mut trim_end = text.len();
+        for (range, _, preserve) in spans.iter().rev() {
+            if *preserve {
+                break;
+            }
+            if let Some(slice) = text.get(range.clone()) {
+                let trimmed = slice.trim_end_matches(' ');
+                trim_end = range.start + trimmed.len();
+                if !trimmed.is_empty() {
+                    break;
+                }
+            }
+        }
         if trim_start >= trim_end {
             return Ok(());
         }
@@ -1154,7 +1268,7 @@ impl<'a, 'input> LocalFontGlyphMeter<'a, 'input> {
         };
         let bidi = BidiInfo::new(&text, Some(base_level));
 
-        for (raw_range, span_state) in spans {
+        for (raw_range, span_state, _) in spans {
             let start = raw_range.start.max(trim_start);
             let end = raw_range.end.min(trim_end);
             if start >= end {
@@ -1175,10 +1289,11 @@ impl<'a, 'input> LocalFontGlyphMeter<'a, 'input> {
                 let Some(first) = grapheme.chars().next() else {
                     continue;
                 };
-                let is_rtl = bidi
-                    .levels
-                    .get(abs_start)
-                    .is_some_and(|lvl| lvl.number() % 2 == 1);
+                let is_rtl = span_state.override_rtl.unwrap_or_else(|| {
+                    bidi.levels
+                        .get(abs_start)
+                        .is_some_and(|lvl| lvl.number() % 2 == 1)
+                });
                 let chosen = if first.is_whitespace() || first.is_control() {
                     if let Some((_, last_font, last_rtl)) = pieces.last()
                         && *last_rtl == is_rtl
@@ -1329,6 +1444,20 @@ fn resolve_xml_space(node: roxmltree::Node, inherited: XmlSpace) -> XmlSpace {
         Some("preserve") => XmlSpace::Preserve,
         Some(_) => XmlSpace::Default,
         None => inherited,
+    }
+}
+
+fn font_size_value_is_zero(fs: &FontSize) -> bool {
+    match fs {
+        FontSize::Absolute(factor) => !(*factor > 0.0 && factor.is_finite()),
+        FontSize::Larger | FontSize::Smaller => false,
+        FontSize::Value(SpecifiedLengthPercentage::Length(len)) => {
+            !(len.value > 0.0 && len.value.is_finite())
+        }
+        FontSize::Value(SpecifiedLengthPercentage::Percentage(pct)) => {
+            !(*pct > 0.0 && pct.is_finite())
+        }
+        FontSize::Value(SpecifiedLengthPercentage::Calc(_)) => false,
     }
 }
 

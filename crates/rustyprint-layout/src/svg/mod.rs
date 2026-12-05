@@ -605,30 +605,39 @@ pub(crate) fn parse_document_within(
     let shape_cap = MAX_SHAPES.max(configured.path_segments.saturating_add(configured.glyphs));
     let too_many = expanded_shapes(effective_xml) > shape_cap;
     let sizing = size::analyze_root(effective_xml.root_element(), font_size);
-    let (effective_style, font_ignored, has_local_faces, style_sheets, parse_fonts) = if !too_many
-        && !sizing.empty
-    {
-        let sheets = refs::style_texts(effective_xml);
-        let loaded =
-            fonts::load_svg_font_faces(&sheets, fonts::max_decoded_bytes(configured.bytes), &fonts);
-        let has_local_faces = !loaded.faces.is_empty();
-        let has_host_faces = !base_style.font_rules.faces.is_empty();
-        let merged = fonts::with_svg_faces(base_style, loaded.faces, loaded.variable_fonts);
-        let parse_fonts = if has_local_faces || has_host_faces {
-            fonts.fork()
+    let (effective_style, font_ignored, has_declared_faces, style_sheets, parse_fonts) =
+        if !too_many && !sizing.empty {
+            let sheets = refs::style_texts(effective_xml);
+            let loaded = fonts::load_svg_font_faces(
+                &sheets,
+                fonts::max_decoded_bytes(configured.bytes),
+                &fonts,
+            );
+            let has_local_faces = !loaded.faces.is_empty();
+            let has_host_faces = !base_style.font_rules.faces.is_empty();
+            let has_declared_faces = has_local_faces || has_host_faces;
+            let merged = fonts::with_svg_faces(base_style, loaded.faces, loaded.variable_fonts);
+            let parse_fonts = if has_declared_faces {
+                fonts.fork()
+            } else {
+                fonts
+            };
+            (
+                merged,
+                loaded.ignored,
+                has_declared_faces,
+                sheets,
+                parse_fonts,
+            )
         } else {
-            fonts
+            (
+                SvgTextStyle::plain(base_style),
+                false,
+                false,
+                Vec::new(),
+                fonts,
+            )
         };
-        (merged, loaded.ignored, has_local_faces, sheets, parse_fonts)
-    } else {
-        (
-            SvgTextStyle::plain(base_style),
-            false,
-            false,
-            Vec::new(),
-            fonts,
-        )
-    };
     let options = make_usvg_options(
         &nest,
         &warnings,
@@ -658,7 +667,7 @@ pub(crate) fn parse_document_within(
         )
     } else {
         text::precheck_text_chars(effective_xml, remaining.glyphs, configured.glyphs)?;
-        if has_local_faces {
+        if has_declared_faces {
             text::precheck_local_font_glyphs(
                 effective_xml,
                 &style_sheets,
