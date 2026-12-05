@@ -164,6 +164,11 @@ pub(crate) const STROKE_CURVE_SEGMENT_OPS: u64 = 2_400;
 /// Additional work-budget weight per segment on stroked paths using round caps or round joins,
 /// which expand into semicircular arc segments during stroke-to-fill conversion.
 pub(crate) const STROKE_ROUND_SEGMENT_EXTRA_OPS: u64 = 600;
+/// Largest device size, in pixels, of a stroked curve the pixel route accepts: the larger side
+/// of its control points' bounding box plus the stroke width, scaled by the stroke resolution
+/// scale. Larger stroked curves can expand into very large outlines inside `tiny-skia`'s
+/// stroker and are refused before rendering with the work-limit warning.
+pub(crate) const MAX_STROKED_CURVE_DEVICE_PX: f64 = 65_536.0;
 
 /// Computes the effective intermediate-buffer pixel ceiling from the configured `max_image_pixels`
 /// and optional document `max_svg_pixels`, scaling down when a caller lowers either limit while
@@ -767,6 +772,10 @@ fn inspect_tree(
         embedded_raster_pixels: 0,
         warnings: Vec::new(),
     };
+    // Stroke bounding boxes are computed lazily by a full stroke at scale 1 inside `usvg`
+    // (`layer_bounding_box` / `stroke_bounding_box`); refuse oversized stroked curves before
+    // anything asks for one.
+    check_tree_stroked_curves(tree.root(), &mut HashSet::new())?;
     inspector.group(tree.root(), walk)?;
     Ok(Inspection {
         warnings: inspector.warnings,
@@ -830,6 +839,132 @@ fn grow_layer_bound(layer_bound: u64, inv_rest: tiny_skia::Transform) -> u64 {
     } else {
         (next_area as u64).max(layer_bound)
     }
+}
+
+fn work_limit_warning() -> SvgWarning {
+    SvgWarning::FilterLimitExceeded {
+        reason: Cow::Borrowed("rendering work exceeds the limit of 1800000000 operations"),
+    }
+}
+
+/// Resolution scale passed to `tiny-skia`'s stroker (`PathStroker::compute_resolution_scale`).
+fn stroke_resolution_scale(t: tiny_skia::Transform) -> f64 {
+    let sx = f64::from(t.sx).hypot(f64::from(t.kx));
+    let sy = f64::from(t.ky).hypot(f64::from(t.sy));
+    let scale = sx.max(sy);
+    if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    }
+}
+
+/// Whether `path` contains a quadratic or cubic curve whose stroked size at `res` exceeds
+/// [`MAX_STROKED_CURVE_DEVICE_PX`] (or is non-finite).
+fn has_oversized_stroked_curve(path: &usvg::Path, stroke: &usvg::Stroke, res: f64) -> bool {
+    let width = f64::from(stroke.width().get());
+    let exceeds = |pts: &[tiny_skia::Point]| -> bool {
+        let mut x0 = f64::INFINITY;
+        let mut y0 = f64::INFINITY;
+        let mut x1 = f64::NEG_INFINITY;
+        let mut y1 = f64::NEG_INFINITY;
+        for p in pts {
+            let (x, y) = (f64::from(p.x), f64::from(p.y));
+            x0 = x0.min(x);
+            y0 = y0.min(y);
+            x1 = x1.max(x);
+            y1 = y1.max(y);
+        }
+        let size = res * ((x1 - x0).max(y1 - y0) + width);
+        !size.is_finite() || size > MAX_STROKED_CURVE_DEVICE_PX
+    };
+    let mut start = tiny_skia::Point::zero();
+    let mut cur = tiny_skia::Point::zero();
+    for seg in path.data().segments() {
+        match seg {
+            tiny_skia::PathSegment::MoveTo(p) => {
+                start = p;
+                cur = p;
+            }
+            tiny_skia::PathSegment::LineTo(p) => {
+                cur = p;
+            }
+            tiny_skia::PathSegment::QuadTo(p0, p1) => {
+                if exceeds(&[cur, p0, p1]) {
+                    return true;
+                }
+                cur = p1;
+            }
+            tiny_skia::PathSegment::CubicTo(p0, p1, p2) => {
+                if exceeds(&[cur, p0, p1, p2]) {
+                    return true;
+                }
+                cur = p2;
+            }
+            tiny_skia::PathSegment::Close => {
+                cur = start;
+            }
+        }
+    }
+    false
+}
+
+/// Refuses any stroked curve anywhere in `group` whose scale-1 size exceeds
+/// [`MAX_STROKED_CURVE_DEVICE_PX`], before `usvg`'s lazy `stroke_bounding_box` can stroke it.
+fn check_tree_stroked_curves(
+    group: &usvg::Group,
+    seen: &mut HashSet<usize>,
+) -> Result<(), SvgWarning> {
+    if !seen.insert(group as *const usvg::Group as usize) {
+        return Ok(());
+    }
+    rustyprint_dom::budget::check_deadline();
+    let mut clip = group.clip_path();
+    while let Some(c) = clip {
+        check_tree_stroked_curves(c.root(), seen)?;
+        clip = c.clip_path();
+    }
+    let mut mask = group.mask();
+    while let Some(m) = mask {
+        check_tree_stroked_curves(m.root(), seen)?;
+        mask = m.mask();
+    }
+    for filter in group.filters() {
+        for primitive in filter.primitives() {
+            if let usvg::filter::Kind::Image(fe) = primitive.kind() {
+                check_tree_stroked_curves(fe.root(), seen)?;
+            }
+        }
+    }
+    for child in group.children() {
+        match child {
+            usvg::Node::Group(inner) => check_tree_stroked_curves(inner, seen)?,
+            usvg::Node::Text(text) => check_tree_stroked_curves(text.flattened(), seen)?,
+            usvg::Node::Image(image) => {
+                if let usvg::ImageKind::SVG(sub) = image.kind() {
+                    check_tree_stroked_curves(sub.root(), seen)?;
+                }
+            }
+            usvg::Node::Path(path) => {
+                let paints = [
+                    path.fill().map(|f| f.paint()),
+                    path.stroke().map(|s| s.paint()),
+                ];
+                for paint in paints.into_iter().flatten() {
+                    if let usvg::Paint::Pattern(pattern) = paint {
+                        check_tree_stroked_curves(pattern.root(), seen)?;
+                    }
+                }
+                if let Some(stroke) = path.stroke()
+                    && seen.insert(&**path as *const usvg::Path as usize)
+                    && has_oversized_stroked_curve(path, stroke, 1.0)
+                {
+                    return Err(work_limit_warning());
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Upper bound on a path's arc length in local coordinates, computed by summing the Euclidean
@@ -1108,9 +1243,7 @@ impl TreeInspector {
     fn charge_ops(&mut self, ops: u64) -> Result<(), SvgWarning> {
         self.work_ops = self.work_ops.saturating_add(ops);
         if self.work_ops > MAX_WORK_OPS {
-            return Err(SvgWarning::FilterLimitExceeded {
-                reason: Cow::Borrowed("rendering work exceeds the limit of 1800000000 operations"),
-            });
+            return Err(work_limit_warning());
         }
         Ok(())
     }
@@ -1302,6 +1435,9 @@ impl TreeInspector {
             )?;
         }
         if let Some(stroke) = path.stroke() {
+            if has_oversized_stroked_curve(path, stroke, stroke_resolution_scale(walk.transform)) {
+                return Err(work_limit_warning());
+            }
             let bbox = path
                 .stroke_bounding_box()
                 .or_else(|| path.bounding_box())
