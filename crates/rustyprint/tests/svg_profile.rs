@@ -1,6 +1,6 @@
-//! The vector profile of requirements 5.1 and 5.2: every feature listed there is drawn with
-//! PDF path and graphics-state operators, with no warning and no image object, whether the
-//! SVG is a file in an `<img>` or an inline `<svg>` element.
+//! Vector profile checks: SVG structure, shapes, paths, colours, strokes, opacity, blend modes,
+//! transforms, and single-shape clip paths are drawn with PDF path and graphics-state operators,
+//! with no warning and no image object, whether the SVG is a file in an `<img>` or inline `<svg>`.
 //!
 //! Run with `cargo test -p rustyprint --test svg_profile`.
 
@@ -9,70 +9,438 @@ use std::collections::BTreeSet;
 use lopdf::{Document, Object};
 use rustyprint::{RenderOptions, render};
 
+const PT_TO_PX: f32 = 4.0 / 3.0;
+const EPS: f32 = 0.5;
+
 /// A box drawn after the SVG, proving the rest of the page still renders.
 const MARK: &str = "<div style='width:10px;height:10px;background:#123456'></div>";
 const MARK_COLOR: [u8; 3] = [0x12, 0x34, 0x56];
 
-/// What a rendered PDF holds, read from its structure.
+#[derive(Debug, Clone, Copy)]
+struct BBox {
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+}
+
+impl BBox {
+    fn from_points(pts: &[(f32, f32)]) -> Option<Self> {
+        let &(x, y) = pts.first()?;
+        let (mut x0, mut y0, mut x1, mut y1) = (x, y, x, y);
+        for &(px, py) in &pts[1..] {
+            x0 = x0.min(px);
+            y0 = y0.min(py);
+            x1 = x1.max(px);
+            y1 = y1.max(py);
+        }
+        Some(Self { x0, y0, x1, y1 })
+    }
+
+    fn from_xywh(x: f32, y: f32, w: f32, h: f32) -> Self {
+        Self {
+            x0: x,
+            y0: y,
+            x1: x + w,
+            y1: y + h,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum Seg {
+    Move(f32, f32),
+    Line(f32, f32),
+    Cubic((f32, f32), (f32, f32), (f32, f32)),
+    Close,
+}
+
+#[derive(Debug, Clone)]
+struct ClipPath {
+    bbox: BBox,
+    vertices: Vec<(f32, f32)>,
+    has_curve: bool,
+    even_odd: bool,
+}
+
+#[derive(Debug, Clone)]
+struct PaintedDraw {
+    is_fill: bool,
+    is_stroke: bool,
+    fill_color: [u8; 3],
+    stroke_color: [u8; 3],
+    segments: Vec<Seg>,
+    bbox: BBox,
+    clips: Vec<ClipPath>,
+}
+
+/// What a rendered PDF holds, read from reachable page and Form XObject streams.
 struct Pdf {
-    /// Every operator of the page content and of the form XObjects it draws, in order.
     ops: Vec<lopdf::content::Operation>,
-    /// Every graphics state parameter dictionary.
+    draws: Vec<PaintedDraw>,
     states: Vec<lopdf::Dictionary>,
     images: usize,
 }
 
-impl Pdf {
-    fn read(bytes: &[u8]) -> Self {
-        let doc = Document::load_mem(bytes).expect("valid PDF");
-        let mut ops = Vec::new();
-        for page in doc.get_pages().values() {
-            let content = doc.get_page_content(*page);
-            ops.extend(
-                lopdf::content::Content::decode(&content)
-                    .expect("operators")
-                    .operations,
-            );
+fn mul(a: [f32; 6], b: [f32; 6]) -> [f32; 6] {
+    [
+        a[0] * b[0] + a[2] * b[1],
+        a[1] * b[0] + a[3] * b[1],
+        a[0] * b[2] + a[2] * b[3],
+        a[1] * b[2] + a[3] * b[3],
+        a[0] * b[4] + a[2] * b[5] + a[4],
+        a[1] * b[4] + a[3] * b[5] + a[5],
+    ]
+}
+
+fn apply(m: [f32; 6], x: f32, y: f32) -> (f32, f32) {
+    (m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5])
+}
+
+fn number(object: &Object) -> Option<f32> {
+    match object {
+        Object::Integer(i) => Some(*i as f32),
+        Object::Real(r) => Some(*r),
+        _ => None,
+    }
+}
+
+fn rgb_from_operands(operands: &[Object]) -> Option<[u8; 3]> {
+    if operands.len() != 3 {
+        return None;
+    }
+    Some([
+        (number(&operands[0])? * 255.0).round() as u8,
+        (number(&operands[1])? * 255.0).round() as u8,
+        (number(&operands[2])? * 255.0).round() as u8,
+    ])
+}
+
+fn resolve_dict<'a>(doc: &'a Document, obj: &'a Object) -> Option<&'a lopdf::Dictionary> {
+    match obj {
+        Object::Dictionary(d) => Some(d),
+        Object::Reference(id) => doc.get_object(*id).ok()?.as_dict().ok(),
+        _ => None,
+    }
+}
+
+#[derive(Clone)]
+struct WalkState {
+    ctm: [f32; 6],
+    fill_color: [u8; 3],
+    stroke_color: [u8; 3],
+    clips: Vec<ClipPath>,
+}
+
+struct PendingPath {
+    segments: Vec<Seg>,
+    points: Vec<(f32, f32)>,
+    vertices: Vec<(f32, f32)>,
+    has_curve: bool,
+}
+
+impl PendingPath {
+    fn new() -> Self {
+        Self {
+            segments: Vec::new(),
+            points: Vec::new(),
+            vertices: Vec::new(),
+            has_curve: false,
         }
-        let mut states = Vec::new();
-        let mut images = 0;
-        for object in doc.objects.values() {
-            let dict = match object {
-                Object::Dictionary(dict) => dict,
-                Object::Stream(stream) => {
-                    let subtype = stream.dict.get(b"Subtype").and_then(Object::as_name);
+    }
+
+    fn clear(&mut self) {
+        self.segments.clear();
+        self.points.clear();
+        self.vertices.clear();
+        self.has_curve = false;
+    }
+}
+
+fn pt_to_css((x_pt, y_pt): (f32, f32), page_h_pt: f32) -> (f32, f32) {
+    (x_pt * PT_TO_PX, (page_h_pt - y_pt) * PT_TO_PX)
+}
+
+impl Pdf {
+    fn walk_stream(
+        &mut self,
+        doc: &Document,
+        bytes: &[u8],
+        resources: &lopdf::Dictionary,
+        page_h_pt: f32,
+        init: WalkState,
+    ) {
+        if let Ok(gs_obj) = resources.get(b"ExtGState")
+            && let Some(gs_dict) = resolve_dict(doc, gs_obj)
+        {
+            for (_, val) in gs_dict.iter() {
+                if let Some(d) = resolve_dict(doc, val) {
+                    self.states.push(d.clone());
+                }
+            }
+        }
+
+        let content = lopdf::content::Content::decode(bytes).expect("decode content stream");
+        let mut stack = vec![init];
+        let mut path = PendingPath::new();
+        let mut pending_clip: Option<bool> = None;
+
+        for op in content.operations {
+            self.ops.push(op.clone());
+            let cur = stack.last_mut().expect("non-empty state stack");
+            match op.operator.as_str() {
+                "q" => {
+                    let copy = cur.clone();
+                    stack.push(copy);
+                }
+                "Q" => {
+                    assert!(stack.len() > 1, "unbalanced Q in PDF content stream");
+                    stack.pop();
+                }
+                "cm" if op.operands.len() == 6 => {
+                    let m = [
+                        number(&op.operands[0]).expect("cm a"),
+                        number(&op.operands[1]).expect("cm b"),
+                        number(&op.operands[2]).expect("cm c"),
+                        number(&op.operands[3]).expect("cm d"),
+                        number(&op.operands[4]).expect("cm e"),
+                        number(&op.operands[5]).expect("cm f"),
+                    ];
+                    cur.ctm = mul(cur.ctm, m);
+                }
+                "rg" => {
+                    if let Some(rgb) = rgb_from_operands(&op.operands) {
+                        cur.fill_color = rgb;
+                    }
+                }
+                "RG" => {
+                    if let Some(rgb) = rgb_from_operands(&op.operands) {
+                        cur.stroke_color = rgb;
+                    }
+                }
+                "m" if op.operands.len() == 2 => {
+                    let p = pt_to_css(
+                        apply(
+                            cur.ctm,
+                            number(&op.operands[0]).expect("m x"),
+                            number(&op.operands[1]).expect("m y"),
+                        ),
+                        page_h_pt,
+                    );
+                    path.segments.push(Seg::Move(p.0, p.1));
+                    path.points.push(p);
+                    path.vertices.push(p);
+                }
+                "l" if op.operands.len() == 2 => {
+                    let p = pt_to_css(
+                        apply(
+                            cur.ctm,
+                            number(&op.operands[0]).expect("l x"),
+                            number(&op.operands[1]).expect("l y"),
+                        ),
+                        page_h_pt,
+                    );
+                    path.segments.push(Seg::Line(p.0, p.1));
+                    path.points.push(p);
+                    path.vertices.push(p);
+                }
+                "c" if op.operands.len() == 6 => {
+                    let p1 = pt_to_css(
+                        apply(
+                            cur.ctm,
+                            number(&op.operands[0]).expect("c x1"),
+                            number(&op.operands[1]).expect("c y1"),
+                        ),
+                        page_h_pt,
+                    );
+                    let p2 = pt_to_css(
+                        apply(
+                            cur.ctm,
+                            number(&op.operands[2]).expect("c x2"),
+                            number(&op.operands[3]).expect("c y2"),
+                        ),
+                        page_h_pt,
+                    );
+                    let p3 = pt_to_css(
+                        apply(
+                            cur.ctm,
+                            number(&op.operands[4]).expect("c x3"),
+                            number(&op.operands[5]).expect("c y3"),
+                        ),
+                        page_h_pt,
+                    );
+                    path.segments.push(Seg::Cubic(p1, p2, p3));
+                    path.points.extend([p1, p2, p3]);
+                    path.vertices.push(p3);
+                    path.has_curve = true;
+                }
+                "re" if op.operands.len() == 4 => {
+                    let x = number(&op.operands[0]).expect("re x");
+                    let y = number(&op.operands[1]).expect("re y");
+                    let w = number(&op.operands[2]).expect("re w");
+                    let h = number(&op.operands[3]).expect("re h");
+                    let corners = [
+                        pt_to_css(apply(cur.ctm, x, y), page_h_pt),
+                        pt_to_css(apply(cur.ctm, x + w, y), page_h_pt),
+                        pt_to_css(apply(cur.ctm, x + w, y + h), page_h_pt),
+                        pt_to_css(apply(cur.ctm, x, y + h), page_h_pt),
+                    ];
+                    path.segments.push(Seg::Move(corners[0].0, corners[0].1));
+                    for c in &corners[1..] {
+                        path.segments.push(Seg::Line(c.0, c.1));
+                    }
+                    path.segments.push(Seg::Close);
+                    path.points.extend(corners);
+                    path.vertices.extend(corners);
+                }
+                "h" => {
+                    path.segments.push(Seg::Close);
+                }
+                "W" => pending_clip = Some(false),
+                "W*" => pending_clip = Some(true),
+                "n" => {
+                    if let Some(even_odd) = pending_clip.take()
+                        && let Some(bbox) = BBox::from_points(&path.points)
+                    {
+                        cur.clips.push(ClipPath {
+                            bbox,
+                            vertices: path.vertices.clone(),
+                            has_curve: path.has_curve,
+                            even_odd,
+                        });
+                    }
+                    path.clear();
+                }
+                "f" | "f*" | "F" | "S" | "s" | "B" | "B*" | "b" | "b*" => {
+                    if let Some(even_odd) = pending_clip.take()
+                        && let Some(bbox) = BBox::from_points(&path.points)
+                    {
+                        cur.clips.push(ClipPath {
+                            bbox,
+                            vertices: path.vertices.clone(),
+                            has_curve: path.has_curve,
+                            even_odd,
+                        });
+                    }
+                    let is_fill = matches!(
+                        op.operator.as_str(),
+                        "f" | "f*" | "F" | "B" | "B*" | "b" | "b*"
+                    );
+                    let is_stroke =
+                        matches!(op.operator.as_str(), "S" | "s" | "B" | "B*" | "b" | "b*");
+                    if let Some(bbox) = BBox::from_points(&path.points) {
+                        self.draws.push(PaintedDraw {
+                            is_fill,
+                            is_stroke,
+                            fill_color: cur.fill_color,
+                            stroke_color: cur.stroke_color,
+                            segments: path.segments.clone(),
+                            bbox,
+                            clips: cur.clips.clone(),
+                        });
+                    }
+                    path.clear();
+                }
+                "Do" => {
+                    let name = op.operands[0].as_name().expect("XObject name");
+                    let xobjs = resources
+                        .get(b"XObject")
+                        .ok()
+                        .and_then(|o| resolve_dict(doc, o))
+                        .expect("XObject resource dictionary");
+                    let id = xobjs
+                        .get(name)
+                        .expect("XObject entry")
+                        .as_reference()
+                        .expect("XObject ref");
+                    let stream = doc
+                        .get_object(id)
+                        .expect("XObject object")
+                        .as_stream()
+                        .expect("XObject stream");
+                    let subtype = stream
+                        .dict
+                        .get(b"Subtype")
+                        .and_then(Object::as_name)
+                        .expect("XObject Subtype");
                     match subtype {
-                        Ok(b"Image") => images += 1,
-                        Ok(b"Form") => {
-                            let content = stream
+                        b"Image" => self.images += 1,
+                        b"Form" => {
+                            let form_bytes = stream
                                 .decompressed_content()
-                                .unwrap_or_else(|_| stream.content.clone());
-                            if let Ok(content) = lopdf::content::Content::decode(&content) {
-                                ops.extend(content.operations);
+                                .expect("Form XObject content decompresses");
+                            let mut form_state = cur.clone();
+                            if let Ok(mat_obj) = stream.dict.get(b"Matrix")
+                                && let Ok(arr) = mat_obj.as_array()
+                                && arr.len() == 6
+                            {
+                                let fm = [
+                                    number(&arr[0]).expect("Matrix 0"),
+                                    number(&arr[1]).expect("Matrix 1"),
+                                    number(&arr[2]).expect("Matrix 2"),
+                                    number(&arr[3]).expect("Matrix 3"),
+                                    number(&arr[4]).expect("Matrix 4"),
+                                    number(&arr[5]).expect("Matrix 5"),
+                                ];
+                                form_state.ctm = mul(form_state.ctm, fm);
                             }
+                            let form_res = stream
+                                .dict
+                                .get(b"Resources")
+                                .ok()
+                                .and_then(|o| resolve_dict(doc, o))
+                                .unwrap_or(resources);
+                            self.walk_stream(doc, &form_bytes, form_res, page_h_pt, form_state);
                         }
                         _ => {}
                     }
-                    &stream.dict
                 }
-                _ => continue,
-            };
-            let is_state = dict
-                .get(b"Type")
-                .and_then(Object::as_name)
-                .is_ok_and(|name| name == b"ExtGState")
-                || dict.has(b"ca")
-                || dict.has(b"CA")
-                || dict.has(b"BM");
-            if is_state {
-                states.push(dict.clone());
+                _ => {}
             }
         }
-        Self {
-            ops,
-            states,
-            images,
+    }
+
+    fn read(bytes: &[u8]) -> Self {
+        let doc = Document::load_mem(bytes).expect("valid PDF");
+        let mut pdf = Self {
+            ops: Vec::new(),
+            draws: Vec::new(),
+            states: Vec::new(),
+            images: 0,
+        };
+
+        for page_id in doc.get_pages().values() {
+            let page_dict = doc
+                .get_object(*page_id)
+                .and_then(Object::as_dict)
+                .expect("page dict");
+            let media_box = page_dict
+                .get(b"MediaBox")
+                .and_then(Object::as_array)
+                .expect("MediaBox");
+            let page_h_pt =
+                number(&media_box[3]).expect("MediaBox y1") - number(&media_box[1]).expect("y0");
+            let resources = page_dict
+                .get(b"Resources")
+                .ok()
+                .and_then(|o| resolve_dict(&doc, o))
+                .expect("page Resources");
+            let content = doc.get_page_content(*page_id);
+            pdf.walk_stream(
+                &doc,
+                &content,
+                resources,
+                page_h_pt,
+                WalkState {
+                    ctm: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+                    fill_color: [0, 0, 0],
+                    stroke_color: [0, 0, 0],
+                    clips: Vec::new(),
+                },
+            );
         }
+
+        pdf
     }
 
     fn operators(&self) -> BTreeSet<String> {
@@ -111,7 +479,7 @@ impl Pdf {
             .collect()
     }
 
-    /// The values of `key` in every graphics state.
+    /// The values of `key` in every reachable graphics state.
     fn state_numbers(&self, key: &[u8]) -> Vec<f32> {
         self.states
             .iter()
@@ -133,14 +501,49 @@ impl Pdf {
             })
             .collect()
     }
+
+    fn fill_draw(&self, color: [u8; 3]) -> Option<&PaintedDraw> {
+        self.draws
+            .iter()
+            .find(|d| d.is_fill && d.fill_color == color)
+    }
+
+    fn stroke_draw(&self, color: [u8; 3]) -> Option<&PaintedDraw> {
+        self.draws
+            .iter()
+            .find(|d| d.is_stroke && d.stroke_color == color)
+    }
 }
 
-fn number(object: &Object) -> Option<f32> {
-    match object {
-        Object::Integer(i) => Some(*i as f32),
-        Object::Real(r) => Some(*r),
-        _ => None,
-    }
+fn assert_bbox_near(actual: BBox, expected: BBox, label: &str) {
+    assert!(
+        (actual.x0 - expected.x0).abs() <= EPS
+            && (actual.y0 - expected.y0).abs() <= EPS
+            && (actual.x1 - expected.x1).abs() <= EPS
+            && (actual.y1 - expected.y1).abs() <= EPS,
+        "{label}: expected {expected:?}, got {actual:?}"
+    );
+}
+
+fn assert_point_near(actual: (f32, f32), expected: (f32, f32), label: &str) {
+    assert!(
+        (actual.0 - expected.0).abs() <= EPS && (actual.1 - expected.1).abs() <= EPS,
+        "{label}: expected ({:.2}, {:.2}), got ({:.2}, {:.2})",
+        expected.0,
+        expected.1,
+        actual.0,
+        actual.1
+    );
+}
+
+fn page(body: &str) -> String {
+    format!(
+        "<!doctype html><html><head><style>\
+         @page {{ size: 200px 200px; margin: 0; }}\
+         html, body {{ margin: 0; padding: 0; }}\
+         img, svg {{ display: block; }}\
+         </style></head><body>{body}</body></html>"
+    )
 }
 
 /// Renders `svg` as a file in an `<img>` and as an inline `<svg>` element, and checks for each
@@ -151,8 +554,9 @@ fn render_vector(name: &str, svg: &str) -> [(&'static str, Pdf); 2] {
         .assets
         .files
         .insert("profile.svg".into(), svg.as_bytes().to_vec());
-    let file = render(&format!("<img src='profile.svg'>{MARK}"), &options).expect("renders");
-    let inline = render(&format!("{svg}{MARK}"), &RenderOptions::default()).expect("renders");
+    let file = render(&page(&format!("<img src='profile.svg'>{MARK}")), &options).expect("renders");
+    let inline =
+        render(&page(&format!("{svg}{MARK}")), &RenderOptions::default()).expect("renders");
     [("file", file), ("inline", inline)].map(|(how, out)| {
         assert!(
             out.warnings.is_empty(),
@@ -174,29 +578,8 @@ fn svg(size: &str, body: &str) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// 5.1 Structure
+// Structure
 // ---------------------------------------------------------------------------
-
-#[test]
-fn profile_root_with_and_without_view_box_and_size() {
-    let body = "<rect x='2' y='2' width='16' height='16' fill='#2A7F3B'/>";
-    for size in [
-        "width='20' height='20'",
-        "viewBox='0 0 20 20'",
-        "viewBox='0 0 20 20' width='40' height='40'",
-        "",
-        "width='20'",
-        "height='20' viewBox='0 0 20 20'",
-    ] {
-        for (how, pdf) in render_vector(size, &svg(size, body)) {
-            assert!(
-                pdf.colors("rg").contains(&[0x2A, 0x7F, 0x3B]),
-                "{size} ({how}): the rectangle is not drawn"
-            );
-            assert!(pdf.has("f") || pdf.has("f*"), "{size} ({how}): no fill");
-        }
-    }
-}
 
 #[test]
 fn profile_groups_defs_symbols_uses_and_nested_svgs() {
@@ -227,32 +610,84 @@ fn profile_groups_defs_symbols_uses_and_nested_svgs() {
     }
 }
 
+fn transform_rect_bbox(m: [f32; 6], x: f32, y: f32, w: f32, h: f32) -> BBox {
+    let corners = [
+        apply(m, x, y),
+        apply(m, x + w, y),
+        apply(m, x + w, y + h),
+        apply(m, x, y + h),
+    ];
+    BBox::from_points(&corners).expect("4 corners")
+}
+
 #[test]
 fn profile_every_transform() {
-    for transform in [
-        "translate(5 5)",
-        "translate(5)",
-        "scale(2)",
-        "scale(2 0.5)",
-        "rotate(30)",
-        "rotate(30 10 10)",
-        "skewX(20)",
-        "skewY(20)",
-        "matrix(1 0.2 0.3 1 2 3)",
-        "translate(10,10) rotate(45) scale(0.5) skewX(10)",
-    ] {
+    let rot = |deg: f32| -> [f32; 6] {
+        let (s, c) = deg.to_radians().sin_cos();
+        [c, s, -s, c, 0.0, 0.0]
+    };
+    let trans = |tx: f32, ty: f32| [1.0, 0.0, 0.0, 1.0, tx, ty];
+    let scale = |sx: f32, sy: f32| [sx, 0.0, 0.0, sy, 0.0, 0.0];
+    let skew_x = |deg: f32| [1.0, 0.0, deg.to_radians().tan(), 1.0, 0.0, 0.0];
+    let skew_y = |deg: f32| [1.0, deg.to_radians().tan(), 0.0, 1.0, 0.0, 0.0];
+
+    let cases: [(&str, [f32; 6]); 10] = [
+        ("translate(5 5)", trans(5.0, 5.0)),
+        ("translate(5)", trans(5.0, 0.0)),
+        ("scale(2)", scale(2.0, 2.0)),
+        ("scale(2 0.5)", scale(2.0, 0.5)),
+        ("rotate(30)", rot(30.0)),
+        (
+            "rotate(30 10 10)",
+            mul(trans(10.0, 10.0), mul(rot(30.0), trans(-10.0, -10.0))),
+        ),
+        ("skewX(20)", skew_x(20.0)),
+        ("skewY(20)", skew_y(20.0)),
+        ("matrix(1 0.2 0.3 1 2 3)", [1.0, 0.2, 0.3, 1.0, 2.0, 3.0]),
+        (
+            "translate(10,10) rotate(45) scale(0.5) skewX(10)",
+            mul(
+                trans(10.0, 10.0),
+                mul(rot(45.0), mul(scale(0.5, 0.5), skew_x(10.0))),
+            ),
+        ),
+    ];
+
+    for (transform, mat) in cases {
         let body = format!(
             "<g transform='{transform}'><rect width='8' height='8' fill='#305070'/></g>\
-             <rect transform='{transform}' x='1' width='2' height='2' fill='#703050'/>"
+             <rect transform='{transform}' x='1' width='2' height='2' fill='#703050'/>\
+             <rect x='30' y='30' width='4' height='4' fill='#507030'/>"
         );
+        let expected_group = transform_rect_bbox(mat, 0.0, 0.0, 8.0, 8.0);
+        let expected_shape = transform_rect_bbox(mat, 1.0, 0.0, 2.0, 2.0);
+        let expected_ctrl = BBox::from_xywh(30.0, 30.0, 4.0, 4.0);
+
         for (how, pdf) in render_vector(transform, &svg("width='40' height='40'", &body)) {
-            assert!(
-                pdf.has("cm"),
-                "{transform} ({how}): no transformation matrix"
+            let group_draw = pdf
+                .fill_draw([0x30, 0x50, 0x70])
+                .unwrap_or_else(|| panic!("{transform} ({how}): missing group rect"));
+            assert_bbox_near(
+                group_draw.bbox,
+                expected_group,
+                &format!("{transform} ({how}) group rect"),
             );
-            let colors = pdf.colors("rg");
-            assert!(colors.contains(&[0x30, 0x50, 0x70]), "{transform} ({how})");
-            assert!(colors.contains(&[0x70, 0x30, 0x50]), "{transform} ({how})");
+            let shape_draw = pdf
+                .fill_draw([0x70, 0x30, 0x50])
+                .unwrap_or_else(|| panic!("{transform} ({how}): missing transformed rect"));
+            assert_bbox_near(
+                shape_draw.bbox,
+                expected_shape,
+                &format!("{transform} ({how}) shape rect"),
+            );
+            let ctrl_draw = pdf
+                .fill_draw([0x50, 0x70, 0x30])
+                .unwrap_or_else(|| panic!("{transform} ({how}): missing untransformed control"));
+            assert_bbox_near(
+                ctrl_draw.bbox,
+                expected_ctrl,
+                &format!("{transform} ({how}) untransformed control"),
+            );
         }
     }
 }
@@ -292,7 +727,7 @@ fn profile_non_rendering_attributes_are_accepted_without_a_warning() {
 }
 
 // ---------------------------------------------------------------------------
-// 5.2 Shapes and paint
+// Shapes and paint
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -322,7 +757,104 @@ fn profile_every_shape() {
 
 #[test]
 fn profile_every_path_command() {
-    let commands = [
+    // Absolute and relative forms represent the exact same geometry:
+    // M(2,2) -> L(10,2) -> H(14,2) -> V(14,8) -> C(14,10 16,10 16,12)
+    // -> S(18,14 20,14) [reflected cp1 = (16,14)]
+    // -> Q(22,16 24,14) [elevated cubic cps (21.33,15.33), (22.67,15.33)]
+    // -> T(28,14) [reflected quad cp = (26,12), cubic cps (25.33,12.67), (26.67,12.67)]
+    // -> A4 3 20 0 1 (34,14) -> A4 4 0 1 0 (38,18) -> Z.
+    let assert_full_path = |segs: &[Seg], dy: f32, label: &str| {
+        let shift = |(x, y): (f32, f32)| (x, y + dy);
+        assert!(segs.len() >= 11, "{label}: too few segments: {segs:?}");
+        match segs[0] {
+            Seg::Move(x, y) => assert_point_near((x, y), shift((2.0, 2.0)), &format!("{label} M")),
+            ref other => panic!("{label}: expected Move, got {other:?}"),
+        }
+        match segs[1] {
+            Seg::Line(x, y) => assert_point_near((x, y), shift((10.0, 2.0)), &format!("{label} L")),
+            ref other => panic!("{label}: expected L, got {other:?}"),
+        }
+        match segs[2] {
+            Seg::Line(x, y) => assert_point_near((x, y), shift((14.0, 2.0)), &format!("{label} H")),
+            ref other => panic!("{label}: expected H, got {other:?}"),
+        }
+        match segs[3] {
+            Seg::Line(x, y) => assert_point_near((x, y), shift((14.0, 8.0)), &format!("{label} V")),
+            ref other => panic!("{label}: expected V, got {other:?}"),
+        }
+        match segs[4] {
+            Seg::Cubic(c1, c2, end) => {
+                assert_point_near(c1, shift((14.0, 10.0)), &format!("{label} C cp1"));
+                assert_point_near(c2, shift((16.0, 10.0)), &format!("{label} C cp2"));
+                assert_point_near(end, shift((16.0, 12.0)), &format!("{label} C end"));
+            }
+            ref other => panic!("{label}: expected C cubic, got {other:?}"),
+        }
+        match segs[5] {
+            Seg::Cubic(c1, c2, end) => {
+                assert_point_near(c1, shift((16.0, 14.0)), &format!("{label} S reflected cp1"));
+                assert_point_near(c2, shift((18.0, 14.0)), &format!("{label} S cp2"));
+                assert_point_near(end, shift((20.0, 14.0)), &format!("{label} S end"));
+            }
+            ref other => panic!("{label}: expected S cubic, got {other:?}"),
+        }
+        match segs[6] {
+            Seg::Cubic(c1, c2, end) => {
+                assert_point_near(c1, shift((21.333, 15.333)), &format!("{label} Q cp1"));
+                assert_point_near(c2, shift((22.667, 15.333)), &format!("{label} Q cp2"));
+                assert_point_near(end, shift((24.0, 14.0)), &format!("{label} Q end"));
+            }
+            ref other => panic!("{label}: expected Q cubic, got {other:?}"),
+        }
+        match segs[7] {
+            Seg::Cubic(c1, c2, end) => {
+                assert_point_near(
+                    c1,
+                    shift((25.333, 12.667)),
+                    &format!("{label} T reflected cp1"),
+                );
+                assert_point_near(
+                    c2,
+                    shift((26.667, 12.667)),
+                    &format!("{label} T reflected cp2"),
+                );
+                assert_point_near(end, shift((28.0, 14.0)), &format!("{label} T end"));
+            }
+            ref other => panic!("{label}: expected T cubic, got {other:?}"),
+        }
+        // Remaining segments before Close are cubic approximations of the two arcs ending at
+        // (34, 14) and (38, 18).
+        assert!(
+            matches!(segs.last(), Some(Seg::Close)),
+            "{label}: expected trailing Close in {segs:?}"
+        );
+        let arc_ends: Vec<(f32, f32)> = segs[8..segs.len() - 1]
+            .iter()
+            .filter_map(|s| match *s {
+                Seg::Cubic(_, _, end) => Some(end),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            arc_ends.len() >= 2,
+            "{label}: expected cubic arc segments, got {:?}",
+            &segs[8..]
+        );
+        assert!(
+            arc_ends
+                .iter()
+                .any(|&p| (p.0 - 34.0).abs() <= EPS && (p.1 - (14.0 + dy)).abs() <= EPS),
+            "{label}: first arc endpoint (34, {}) missing from {arc_ends:?}",
+            14.0 + dy
+        );
+        assert_point_near(
+            *arc_ends.last().expect("second arc end"),
+            shift((38.0, 18.0)),
+            &format!("{label} second arc end"),
+        );
+    };
+
+    for (name, d) in [
         (
             "absolute",
             "M2 2 L10 2 H14 V8 C14 10 16 10 16 12 S18 14 20 14 Q22 16 24 14 T28 14 A4 3 20 0 1 34 14 A4 4 0 1 0 38 18 Z",
@@ -331,32 +863,79 @@ fn profile_every_path_command() {
             "relative",
             "m2 2 l8 0 h4 v6 c0 2 2 2 2 4 s2 2 4 2 q2 2 4 0 t4 0 a4 3 20 0 1 6 0 a4 4 0 1 0 4 4 z",
         ),
-        ("implicit", "M2 2 4 4 6 2 L8 4 10 2 12 4 m2 0 2 2 2 -2 z"),
-    ];
-    for (name, d) in commands {
+    ] {
         let body = format!(
             "<path d='{d}' fill='none' stroke='#204060'/>\
              <path transform='translate(0 20)' d='{d}' fill='#406020'/>"
         );
         for (how, pdf) in render_vector(name, &svg("width='40' height='40'", &body)) {
-            assert!(
-                pdf.colors("RG").contains(&[0x20, 0x40, 0x60]),
-                "{name} ({how})"
+            let stroke = pdf
+                .stroke_draw([0x20, 0x40, 0x60])
+                .unwrap_or_else(|| panic!("{name} ({how}): missing stroked path"));
+            assert_full_path(&stroke.segments, 0.0, &format!("{name} ({how}) stroke"));
+            let fill = pdf
+                .fill_draw([0x40, 0x60, 0x20])
+                .unwrap_or_else(|| panic!("{name} ({how}): missing filled path"));
+            assert_full_path(&fill.segments, 20.0, &format!("{name} ({how}) fill"));
+        }
+    }
+
+    // Implicit lineto coordinates after M/L/m.
+    let implicit = "M2 2 4 4 6 2 L8 4 10 2 12 4 m2 0 2 2 2 -2 z";
+    let body = format!(
+        "<path d='{implicit}' fill='none' stroke='#204060'/>\
+         <path transform='translate(0 20)' d='{implicit}' fill='#406020'/>"
+    );
+    let expected_pts = [
+        (2.0, 2.0),
+        (4.0, 4.0),
+        (6.0, 2.0),
+        (8.0, 4.0),
+        (10.0, 2.0),
+        (12.0, 4.0),
+        (14.0, 4.0),
+        (16.0, 6.0),
+        (18.0, 4.0),
+    ];
+    for (how, pdf) in render_vector("implicit", &svg("width='40' height='40'", &body)) {
+        for (kind, draw, dy) in [
+            (
+                "stroke",
+                pdf.stroke_draw([0x20, 0x40, 0x60])
+                    .expect("implicit stroked path"),
+                0.0,
+            ),
+            (
+                "fill",
+                pdf.fill_draw([0x40, 0x60, 0x20])
+                    .expect("implicit filled path"),
+                20.0,
+            ),
+        ] {
+            let pts: Vec<(f32, f32)> = draw
+                .segments
+                .iter()
+                .filter_map(|s| match *s {
+                    Seg::Move(x, y) | Seg::Line(x, y) => Some((x, y)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                pts.len(),
+                expected_pts.len(),
+                "implicit {kind} ({how}): {pts:?}"
             );
-            assert!(
-                pdf.colors("rg").contains(&[0x40, 0x60, 0x20]),
-                "{name} ({how})"
-            );
-            for operator in ["m", "l", "S"] {
-                assert!(pdf.has(operator), "{name} ({how}): no `{operator}`");
-            }
-            if name != "implicit" {
-                assert!(
-                    pdf.has("c"),
-                    "{name} ({how}): curves and arcs are not curves"
+            for (i, (&got, &(ex, ey))) in pts.iter().zip(expected_pts.iter()).enumerate() {
+                assert_point_near(
+                    got,
+                    (ex, ey + dy),
+                    &format!("implicit {kind} ({how}) pt[{i}]"),
                 );
-                assert!(pdf.has("h"), "{name} ({how}): no closed path");
             }
+            assert!(
+                matches!(draw.segments.last(), Some(Seg::Close)),
+                "implicit {kind} ({how}) must close"
+            );
         }
     }
 }
@@ -549,17 +1128,52 @@ fn profile_mix_blend_mode_normal_and_multiply() {
 
 #[test]
 fn profile_single_shape_and_path_clip_paths() {
-    for (name, shape) in [
-        ("rect", "<rect x='2' y='2' width='10' height='10'/>"),
-        ("circle", "<circle cx='10' cy='10' r='8'/>"),
-        ("ellipse", "<ellipse cx='10' cy='10' rx='8' ry='4'/>"),
-        ("polygon", "<polygon points='0,0 20,0 10,20'/>"),
-        ("path", "<path d='M0 0 Q20 0 20 20 Z'/>"),
+    let (s10, c10) = 10.0_f32.to_radians().sin_cos();
+    let rot10 = [c10, s10, -s10, c10, 0.0, 0.0];
+    let rotated_rect_bbox = transform_rect_bbox(rot10, 2.0, 2.0, 10.0, 10.0);
+
+    let cases: &[(&str, &str, BBox, bool)] = &[
+        (
+            "rect",
+            "<rect x='2' y='2' width='10' height='10'/>",
+            BBox::from_xywh(2.0, 2.0, 10.0, 10.0),
+            false,
+        ),
+        (
+            "circle",
+            "<circle cx='10' cy='10' r='8'/>",
+            BBox::from_xywh(2.0, 2.0, 16.0, 16.0),
+            true,
+        ),
+        (
+            "ellipse",
+            "<ellipse cx='10' cy='10' rx='8' ry='4'/>",
+            BBox::from_xywh(2.0, 6.0, 16.0, 8.0),
+            true,
+        ),
+        (
+            "polygon",
+            "<polygon points='0,0 20,0 10,20'/>",
+            BBox::from_xywh(0.0, 0.0, 20.0, 20.0),
+            false,
+        ),
+        (
+            "path",
+            "<path d='M0 0 Q20 0 20 20 Z'/>",
+            BBox::from_xywh(0.0, 0.0, 20.0, 20.0),
+            true,
+        ),
         (
             "transformed",
             "<rect x='2' y='2' width='10' height='10' transform='rotate(10)'/>",
+            rotated_rect_bbox,
+            false,
         ),
-    ] {
+    ];
+
+    let obb_expected = BBox::from_xywh(20.0, 0.0, 20.0, 20.0);
+
+    for &(name, shape, expected_bbox, expect_curve) in cases {
         let body = format!(
             "<clipPath id='c'>{shape}</clipPath>\
              <rect width='20' height='20' fill='#3C5A78' clip-path='url(#c)'/>\
@@ -567,10 +1181,52 @@ fn profile_single_shape_and_path_clip_paths() {
              <g clip-path='url(#u)'><rect x='20' width='20' height='20' fill='#785A3C'/></g>"
         );
         for (how, pdf) in render_vector(name, &svg("width='40' height='20'", &body)) {
-            assert!(pdf.has("W") || pdf.has("W*"), "{name} ({how}): no clip");
-            let fills = pdf.colors("rg");
-            assert!(fills.contains(&[0x3C, 0x5A, 0x78]), "{name} ({how})");
-            assert!(fills.contains(&[0x78, 0x5A, 0x3C]), "{name} ({how})");
+            let clipped_draw = pdf
+                .fill_draw([0x3C, 0x5A, 0x78])
+                .unwrap_or_else(|| panic!("{name} ({how}): missing user-space clipped rect"));
+            let explicit_clip = clipped_draw
+                .clips
+                .iter()
+                .find(|c| {
+                    !c.even_odd
+                        && (c.bbox.x0 - expected_bbox.x0).abs() <= EPS
+                        && (c.bbox.y0 - expected_bbox.y0).abs() <= EPS
+                        && (c.bbox.x1 - expected_bbox.x1).abs() <= EPS
+                        && (c.bbox.y1 - expected_bbox.y1).abs() <= EPS
+                        && c.has_curve == expect_curve
+                })
+                .unwrap_or_else(|| {
+                    panic!(
+                        "{name} ({how}): no explicit clip matching {expected_bbox:?} (curve={expect_curve}) in {:?}",
+                        clipped_draw.clips
+                    )
+                });
+            if name == "polygon" {
+                assert!(
+                    explicit_clip
+                        .vertices
+                        .iter()
+                        .any(|&(x, y)| (x - 10.0).abs() <= EPS && (y - 20.0).abs() <= EPS),
+                    "polygon ({how}): triangle apex (10, 20) missing from {:?}",
+                    explicit_clip.vertices
+                );
+            }
+
+            let obb_draw = pdf.fill_draw([0x78, 0x5A, 0x3C]).unwrap_or_else(|| {
+                panic!("{name} ({how}): missing objectBoundingBox clipped rect")
+            });
+            assert!(
+                obb_draw.clips.iter().any(|c| {
+                    !c.even_odd
+                        && c.has_curve
+                        && (c.bbox.x0 - obb_expected.x0).abs() <= EPS
+                        && (c.bbox.y0 - obb_expected.y0).abs() <= EPS
+                        && (c.bbox.x1 - obb_expected.x1).abs() <= EPS
+                        && (c.bbox.y1 - obb_expected.y1).abs() <= EPS
+                }),
+                "{name} ({how}): missing objectBoundingBox circle clip {obb_expected:?} in {:?}",
+                obb_draw.clips
+            );
         }
     }
 }

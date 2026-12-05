@@ -1669,6 +1669,7 @@ dependencies = [
  "lopdf",
  "rustyprint",
  "rustyprint-cli",
+ "serde_json",
 ]
 
 [[package]]

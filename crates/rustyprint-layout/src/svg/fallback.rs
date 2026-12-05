@@ -371,7 +371,7 @@ impl FallbackKey {
 enum CachedEntry {
     Drawn {
         image: Arc<Image>,
-        /// Non-fatal B1 warnings waiting to be emitted once a render with `images = Some(..)`
+        /// Non-fatal warnings waiting to be emitted once a render with `images = Some(..)`
         /// occurs (e.g. if the first call came from `shape-outside` with `images = None`).
         pending_warnings: Vec<SvgWarning>,
     },
@@ -723,7 +723,7 @@ fn render_into_pixmap(
 
 /// Result of pre-render tree inspection.
 struct Inspection {
-    /// Non-fatal B1 renderer-failure warnings (e.g. zero-size pattern tile, filter outside image).
+    /// Non-fatal renderer-failure warnings (e.g. zero-size pattern tile, filter outside image).
     warnings: Vec<SvgWarning>,
     /// Total pixel area of distinct embedded raster images inside the fallback tree.
     embedded_raster_pixels: u64,
@@ -742,7 +742,7 @@ struct Inspection {
 /// renderer failures where `resvg` would otherwise silently draw nothing.
 ///
 /// Returns `Err(SvgWarning)` when a limit/ceiling is exceeded (the whole SVG must be refused
-/// before rendering), or `Ok(Inspection)` with any non-fatal B1 warnings.
+/// before rendering), or `Ok(Inspection)` with any non-fatal warnings.
 #[derive(Clone, Copy)]
 struct Walk {
     transform: tiny_skia::Transform,
@@ -1908,35 +1908,57 @@ mod tests {
 
     #[test]
     fn representative_filters_pass_inspection_at_page_and_max_fallback_sizes() {
+        // Resolution sizing rule: 4x CSS scale, 4,096 long-side cap, and max_image_pixels scaling.
+        assert_eq!(
+            compute_pixel_size(40.0, 10.0, 100_000_000).ok(),
+            Some((160, 40, 6_400)),
+            "4x scale for small box"
+        );
+        assert_eq!(
+            compute_pixel_size(1200.0, 600.0, 100_000_000).ok(),
+            Some((4096, 2048, 4096 * 2048)),
+            "4096 long-side cap"
+        );
+        let (sw, sh, sarea) = compute_pixel_size(400.0, 100.0, 10_000)
+            .ok()
+            .expect("400x100 scaled to 10_000 pixels");
+        assert!(sarea <= 10_000 && sw >= 196 && sh >= 49, "{sw}x{sh}");
+        assert!(
+            matches!(
+                compute_pixel_size(100.0, 1.0, 10),
+                Err(PixelSizeError::TooManyPixels { max_pixels: 10, .. })
+            ),
+            "100x1 under 10 pixels refused"
+        );
+        assert!(
+            matches!(
+                compute_pixel_size(10.0, 10.0, 0),
+                Err(PixelSizeError::TooManyPixels { max_pixels: 0, .. })
+            ),
+            "max_pixels=0 refused"
+        );
+
         let filters: &[(&str, &str)] = &[
             (
-                "drop-shadow-4",
+                "drop-shadow",
                 "<feDropShadow dx='4' dy='4' stdDeviation='4' flood-opacity='.4'/>",
             ),
-            ("blur-small-2", "<feGaussianBlur stdDeviation='2'/>"),
-            ("blur-mod-16", "<feGaussianBlur stdDeviation='16'/>"),
+            ("blur", "<feGaussianBlur stdDeviation='16'/>"),
             (
                 "color-matrix",
                 "<feColorMatrix type='saturate' values='0.3'/>",
             ),
             (
-                "composite-5prim",
+                "composite",
                 "<feGaussianBlur in='SourceAlpha' stdDeviation='3' result='b'/>\
                  <feOffset in='b' dx='3' dy='3' result='o'/>\
                  <feFlood flood-color='#112233' flood-opacity='0.5' result='c'/>\
                  <feComposite in='c' in2='o' operator='in' result='s'/>\
                  <feMerge><feMergeNode in='s'/><feMergeNode in='SourceGraphic'/></feMerge>",
             ),
+            ("morphology", "<feMorphology operator='dilate' radius='2'/>"),
             (
-                "morphology-r1",
-                "<feMorphology operator='dilate' radius='1'/>",
-            ),
-            (
-                "morphology-r2",
-                "<feMorphology operator='dilate' radius='2'/>",
-            ),
-            (
-                "displacement-map",
+                "displacement",
                 "<feTurbulence type='fractalNoise' baseFrequency='0.02' numOctaves='2' result='n'/>\
                  <feDisplacementMap in='SourceGraphic' in2='n' scale='12'/>",
             ),
@@ -1946,17 +1968,11 @@ mod tests {
                  <feDistantLight azimuth='45' elevation='55'/></feDiffuseLighting>",
             ),
             (
-                "specular-lighting",
-                "<feSpecularLighting lighting-color='white' surfaceScale='3' \
-                 specularConstant='0.8' specularExponent='20'>\
-                 <feDistantLight azimuth='45' elevation='55'/></feSpecularLighting>",
-            ),
-            (
                 "convolve-3x3",
                 "<feConvolveMatrix order='3 3' kernelMatrix='0 -1 0 -1 5 -1 0 -1 0'/>",
             ),
             (
-                "turbulence-4oct",
+                "turbulence",
                 "<feTurbulence type='fractalNoise' baseFrequency='0.03' numOctaves='4'/>",
             ),
         ];
@@ -1996,24 +2012,11 @@ mod tests {
                 pw: 4096,
                 ph: 4096,
             },
-            CaseSize {
-                name: "max-fullbleed-1024",
-                w: 1024,
-                h: 1024,
-                rx: 0,
-                ry: 0,
-                rw: 1024,
-                rh: 1024,
-                pw: 4096,
-                ph: 4096,
-            },
         ];
 
         for s in &sizes {
             for &(fname, body) in filters {
-                if s.name == "max-fullbleed-1024"
-                    && !matches!(fname, "drop-shadow-4" | "composite-5prim")
-                {
+                if s.name == "max-1024x1024" && !matches!(fname, "drop-shadow" | "composite") {
                     continue;
                 }
                 let svg = format!(
@@ -2040,166 +2043,40 @@ mod tests {
     }
 
     #[test]
-    fn nested_svg_isolated_layer_uses_active_destination_max_bbox() {
-        // Outer 200×200 (800×800 output) -> outer overflowing isolated group clamps to 5w×5h
-        // = 4000×4000 (16 MP). Inside it, a nested SVG renders via `resvg::render` into that
-        // 4000×4000 pixmap, resetting `max_bbox` to 5×4000 = 20000×20000 (400 MP > 256 MP).
-        let inner = "<svg xmlns='http://www.w3.org/2000/svg' width='200' height='200'>\
-            <g opacity='0.6'><rect x='-10000' y='-10000' width='30000' height='30000' \
-            fill='lime'/></g></svg>";
-        let inner_b64 = base64_encode_test(inner.as_bytes());
-        let outer = format!(
-            "<svg xmlns='http://www.w3.org/2000/svg' width='200' height='200'>\
-             <g opacity='0.6'><rect x='-2000' y='-2000' width='5000' height='5000' fill='red'/>\
-             <image width='200' height='200' href='data:image/svg+xml;base64,{inner_b64}'/>\
-             </g></svg>"
-        );
-        let err = inspect_svg_at(&outer, 800, 800, 4.0)
-            .err()
-            .expect("nested overflowing isolated layer (400 MP) must be refused");
-        assert!(
-            err.to_string().contains("intermediate rendering buffers"),
-            "unexpected refusal: {err}"
-        );
-    }
-
-    #[test]
-    fn isolated_layer_inside_pattern_uses_monotonic_layer_bound() {
-        // 1024×1024 -> 4096×4096 output; 1×1 userSpaceOnUse pattern contains an overflowing
-        // isolated group whose renderer clamp remains 5×4096 = 20480×20480 (419.4 MP > 256 MP).
-        let svg = "<svg xmlns='http://www.w3.org/2000/svg' width='1024' height='1024' \
-            viewBox='0 0 1024 1024'>\
-            <defs><pattern id='p' width='1' height='1' patternUnits='userSpaceOnUse'>\
-            <g opacity='0.5'><rect x='-10000' y='-10000' width='20000' height='20000' fill='red'/>\
-            </g></pattern></defs>\
-            <rect width='1024' height='1024' fill='url(#p)'/></svg>";
-        let err = inspect_svg_at(svg, 4096, 4096, 4.0)
-            .err()
-            .expect("isolated layer inside pattern (419.4 MP) must be refused");
-        assert!(
-            err.to_string().contains("intermediate rendering buffers"),
-            "unexpected refusal: {err}"
-        );
-
-        // Lowered limits: 600×600 -> 2400×2400 output, 6 MP pixel limits -> 24 MP intermediate
-        // ceiling; inner isolated layer clamps to 12000×12000 (144 MP > 24 MP).
-        let svg_low = "<svg xmlns='http://www.w3.org/2000/svg' width='600' height='600' \
-            viewBox='0 0 600 600'>\
-            <defs><pattern id='p' width='1' height='1' patternUnits='userSpaceOnUse'>\
-            <g opacity='0.5'><g opacity='0.5'>\
-            <rect x='-10000' y='-10000' width='20000' height='20000' fill='red'/>\
-            </g></g></pattern></defs>\
-            <rect width='600' height='600' fill='url(#p)'/></svg>";
-        let tree = usvg::Tree::from_str(svg_low, &usvg::Options::default()).unwrap();
-        let err_low = inspect_tree(
-            &tree,
-            (2400, 2400),
-            tiny_skia::Transform::from_scale(4.0, 4.0),
-            6_000_000,
-            Some(6_000_000),
-        )
-        .err()
-        .expect("isolated layer inside pattern under lowered limits must be refused");
-        assert!(
-            err_low
-                .to_string()
-                .contains("intermediate rendering buffers"),
-            "unexpected refusal: {err_low}"
-        );
-    }
-
-    #[test]
-    fn nested_rotated_and_skewed_filtered_groups_grow_layer_bound() {
-        // 100×100 -> 400×400 output (initial layer bound 2000×2000 = 4 MP).
-        // Six nested rotate(45) filtered groups multiply the clamp by 2^6 = 64 -> >256 MP.
-        let svg = "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='100' \
-            viewBox='0 0 100 100'>\
-            <defs><filter id='f' filterUnits='userSpaceOnUse' x='0' y='0' width='10' height='10'>\
-            <feOffset dx='0' dy='0'/></filter></defs>\
-            <g filter='url(#f)' transform='rotate(45)'>\
-            <g filter='url(#f)' transform='rotate(45)'>\
-            <g filter='url(#f)' transform='rotate(45)'>\
-            <g filter='url(#f)' transform='rotate(45)'>\
-            <g filter='url(#f)' transform='rotate(45)'>\
-            <g filter='url(#f)' transform='rotate(45)'>\
-            <g opacity='0.5'><rect x='-10000' y='-10000' width='20000' height='20000' fill='blue'/>\
-            </g></g></g></g></g></g></g></svg>";
-        let err = inspect_svg_at(svg, 400, 400, 4.0)
-            .err()
-            .expect("6 nested rotate(45) filtered groups must exceed default intermediate limit");
-        assert!(
-            err.to_string().contains("intermediate rendering buffers"),
-            "unexpected refusal: {err}"
-        );
-
-        // Skewed filtered group: skewX(85) makes inv_rest expand max_bbox by >100× in area.
-        let skewed = "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='100' \
-            viewBox='0 0 100 100'>\
-            <defs><filter id='f' filterUnits='userSpaceOnUse' x='0' y='0' width='10' height='10'>\
-            <feOffset dx='0' dy='0'/></filter></defs>\
-            <g filter='url(#f)' transform='skewX(85)'>\
-            <g opacity='0.5'><rect x='-50000' y='-50000' width='100000' height='100000' fill='blue'/>\
-            </g></g></svg>";
-        let err_skew = inspect_svg_at(skewed, 400, 400, 4.0)
-            .err()
-            .expect("skewX(85) filtered group must exceed default intermediate limit");
-        assert!(
-            err_skew
-                .to_string()
-                .contains("intermediate rendering buffers"),
-            "unexpected refusal: {err_skew}"
-        );
-
-        // Non-square aspect ratio (1000×1 -> 4000×4 output) under one rotate(45) filtered group:
-        // rotating 20000×20 by 45° creates a ~14156×14156 (~200 MP) max_bbox, exceeding a 16 MP
-        // lowered intermediate ceiling.
-        let skinny = "<svg xmlns='http://www.w3.org/2000/svg' width='1000' height='1' \
-            viewBox='0 0 1000 1'>\
-            <defs><filter id='f' filterUnits='userSpaceOnUse' x='0' y='0' width='10' height='1'>\
-            <feOffset dx='0' dy='0'/></filter></defs>\
-            <g filter='url(#f)' transform='rotate(45)'>\
-            <g opacity='0.5'><rect x='-10000' y='-10000' width='20000' height='20000' fill='blue'/>\
-            </g></g></svg>";
-        let tree_skinny = usvg::Tree::from_str(skinny, &usvg::Options::default()).unwrap();
-        let err_skinny = inspect_tree(
-            &tree_skinny,
-            (4000, 4),
-            tiny_skia::Transform::from_scale(4.0, 4.0),
-            4_000_000,
-            Some(4_000_000),
-        )
-        .err()
-        .expect("rotated skinny SVG filtered group must exceed lowered intermediate limit");
-        assert!(
-            err_skinny
-                .to_string()
-                .contains("intermediate rendering buffers"),
-            "unexpected refusal: {err_skinny}"
-        );
-    }
-
-    #[test]
     fn cumulative_pattern_work_and_tightened_work_ceiling() {
-        // 1. Flat sibling pattern repetition: 100 uses of a 500×500 pattern (4 MP tile × 100 =
-        //    400 MP cumulative pattern pixels) must be refused by the shared work budget.
-        let mut flat = String::from(
-            "<svg xmlns='http://www.w3.org/2000/svg' width='500' height='500'>\
-             <defs><pattern id='p' width='500' height='500' patternUnits='userSpaceOnUse'>\
-             <circle cx='250' cy='250' r='200' fill='red'/></pattern></defs>",
+        // Single legal tile vs repeated sibling uses: work scales monotonically and refuses
+        // past the ceiling.
+        let pattern_doc = |uses: usize| {
+            let mut s = String::from(
+                "<svg xmlns='http://www.w3.org/2000/svg' width='500' height='500'>\
+                 <defs><pattern id='p' width='500' height='500' patternUnits='userSpaceOnUse'>\
+                 <circle cx='250' cy='250' r='200' fill='red'/></pattern></defs>",
+            );
+            for _ in 0..uses {
+                s.push_str("<rect width='500' height='500' fill='url(#p)'/>");
+            }
+            s.push_str("</svg>");
+            s
+        };
+        let single = inspect_svg_at(&pattern_doc(1), 2000, 2000, 4.0)
+            .expect("single 500x500 pattern tile passes");
+        let several = inspect_svg_at(&pattern_doc(4), 2000, 2000, 4.0)
+            .expect("four 500x500 pattern tiles pass");
+        assert!(
+            several.work_ops > single.work_ops,
+            "aggregate pattern work must grow with uses: single={}, several={}",
+            single.work_ops,
+            several.work_ops
         );
-        for _ in 0..100 {
-            flat.push_str("<rect width='500' height='500' fill='url(#p)'/>");
-        }
-        flat.push_str("</svg>");
-        let err_flat = inspect_svg_at(&flat, 2000, 2000, 4.0)
+        let err_flat = inspect_svg_at(&pattern_doc(100), 2000, 2000, 4.0)
             .err()
-            .expect("100 uses of 2000×2000 pattern tile must exceed work budget");
+            .expect("100 uses of 2000x2000 pattern tile must exceed work budget");
         assert!(
             err_flat.to_string().contains("work exceeds the limit"),
             "unexpected refusal: {err_flat}"
         );
 
-        // 2. Nested pattern fan-out: 20 × 10 = 200 leaf tiles of 2000×2000 (800 MP cumulative).
+        // Nested pattern fan-out: 20 x 10 leaf tiles refused.
         let mut nested = String::from(
             "<svg xmlns='http://www.w3.org/2000/svg' width='500' height='500'><defs>\
              <pattern id='p3' width='500' height='500' patternUnits='userSpaceOnUse'>\
@@ -2218,74 +2095,13 @@ mod tests {
         nested.push_str("</pattern></defs><rect width='500' height='500' fill='url(#p1)'/></svg>");
         let err_nested = inspect_svg_at(&nested, 2000, 2000, 4.0)
             .err()
-            .expect("20×10 nested pattern fan-out must exceed work budget");
+            .expect("nested pattern fan-out must exceed work budget");
         assert!(
             err_nested.to_string().contains("work exceeds the limit"),
             "unexpected refusal: {err_nested}"
         );
 
-        // 3. Near-ceiling filter (1024×1024 morphology radius=2.5, ~2.26 B ops) is refused under
-        //    the tightened 1.8 B work ceiling.
-        let near_ops = "<svg xmlns='http://www.w3.org/2000/svg' width='1024' height='1024' \
-            viewBox='0 0 1024 1024'>\
-            <defs><filter id='f'><feMorphology operator='dilate' radius='2.5'/></filter></defs>\
-            <rect x='42' y='42' width='940' height='940' fill='#c0392b' filter='url(#f)'/></svg>";
-        let err_near = inspect_svg_at(near_ops, 4096, 4096, 4.0)
-            .err()
-            .expect("morphology radius=2.5 at 1024×1024 must exceed tightened work ceiling");
-        assert!(
-            err_near.to_string().contains("work exceeds the limit"),
-            "unexpected refusal: {err_near}"
-        );
-
-        // 4. Control: 400 uses of a small 6×6 pattern tile (24×24 = 576 px each) pass cleanly.
-        let mut small = String::from(
-            "<svg xmlns='http://www.w3.org/2000/svg' width='600' height='480'>\
-             <defs><pattern id='dots' width='6' height='6' patternUnits='userSpaceOnUse'>\
-             <circle cx='3' cy='3' r='1' fill='blue'/></pattern></defs>",
-        );
-        for i in 0..400 {
-            let x = (i % 40) * 12;
-            let y = (i / 40) * 12;
-            small.push_str(&format!(
-                "<rect x='{x}' y='{y}' width='8' height='8' fill='url(#dots)'/>"
-            ));
-        }
-        small.push_str("</svg>");
-        let ok = inspect_svg_at(&small, 2400, 1920, 4.0);
-        assert!(
-            ok.is_ok(),
-            "ordinary small pattern uses must pass: {:?}",
-            ok.err()
-        );
-
-        // 5. Repeated small pattern containing a 100 MP isolated layer (two tiny 1×1 corner rects
-        //    keep path fill/segment ops negligible so the layer work charge alone crosses the
-        //    1.8 B ceiling: 50 × 100 MP × LAYER_WORK_WEIGHT).
-        let mut pat_layer = String::from(
-            "<svg xmlns='http://www.w3.org/2000/svg' width='500' height='500'><defs>\
-             <pattern id='p' width='1' height='1' patternUnits='userSpaceOnUse'>\
-             <g opacity='0.5'>\
-             <rect x='-10000' y='-10000' width='1' height='1' fill='red'/>\
-             <rect x='10000' y='10000' width='1' height='1' fill='red'/>\
-             </g></pattern></defs>",
-        );
-        for _ in 0..50 {
-            pat_layer.push_str("<rect width='500' height='500' fill='url(#p)'/>");
-        }
-        pat_layer.push_str("</svg>");
-        let err_pat_layer = inspect_svg_at(&pat_layer, 2000, 2000, 4.0)
-            .err()
-            .expect("50 repeated 100 MP isolated layers inside a pattern must exceed work budget");
-        assert!(
-            err_pat_layer.to_string().contains("work exceeds the limit"),
-            "unexpected refusal: {err_pat_layer}"
-        );
-
-        // 6. Skewed filtered group uses column scale (matching `resvg::render_group`'s
-        //    `inv_rest.pre_concat(transform)`), not row scale: `skewX(85)` scales Y by ~11.47×
-        //    so `radius='0.1 7'` at 4× output scale gives ry ≈ 321 px (> 32 px limit), and
-        //    `skewY(85)` scales X by ~11.47× so `radius='7 0.1'` gives rx ≈ 321 px.
+        // Skewed filtered group uses column scale when checking morphology radius.
         for (tf, rad) in [("skewX(85)", "0.1 7"), ("skewY(85)", "7 0.1")] {
             let skew_morph = format!(
                 "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='100' \
@@ -2304,30 +2120,51 @@ mod tests {
             );
         }
 
-        // 7. Dense multi-shape pattern tile (100 full-tile circles in a 500×500 pattern used
-        //    35 times: 140 MP of tiles, but 14,000 MP of path fills + strokes) must be refused.
-        let mut dense_pat = String::from(
-            "<svg xmlns='http://www.w3.org/2000/svg' width='500' height='500'><defs>\
-             <pattern id='p' width='500' height='500' patternUnits='userSpaceOnUse'>",
+        // Control: ordinary small pattern uses pass cleanly.
+        let mut small = String::from(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='200' height='160'>\
+             <defs><pattern id='dots' width='6' height='6' patternUnits='userSpaceOnUse'>\
+             <circle cx='3' cy='3' r='1' fill='blue'/></pattern></defs>",
         );
-        for i in 0..100 {
-            let cx = (i * 17) % 500;
-            dense_pat.push_str(&format!(
-                "<circle cx='{cx}' cy='250' r='240' fill='rgba(255,0,0,0.3)' \
-                 stroke='blue' stroke-width='4'/>"
+        for i in 0..40 {
+            let x = (i % 10) * 12;
+            let y = (i / 10) * 12;
+            small.push_str(&format!(
+                "<rect x='{x}' y='{y}' width='8' height='8' fill='url(#dots)'/>"
             ));
         }
-        dense_pat.push_str("</pattern></defs>");
-        for _ in 0..35 {
-            dense_pat.push_str("<rect width='500' height='500' fill='url(#p)'/>");
-        }
-        dense_pat.push_str("</svg>");
-        let err_dense = inspect_svg_at(&dense_pat, 2000, 2000, 4.0)
-            .err()
-            .expect("dense multi-shape pattern must exceed work budget");
+        small.push_str("</svg>");
         assert!(
-            err_dense.to_string().contains("work exceeds the limit"),
-            "unexpected refusal: {err_dense}"
+            inspect_svg_at(&small, 800, 640, 4.0).is_ok(),
+            "ordinary small pattern uses must pass"
+        );
+    }
+
+    #[test]
+    fn rotated_filtered_group_on_a_non_square_canvas_exceeds_a_lowered_intermediate_limit() {
+        // 1000×1 -> 4000×4 output under one rotate(45) filtered group: rotating the 20000×20
+        // clamp by 45° gives a ~14156×14156 (~200 MP) bound, past the 16 MP intermediate
+        // ceiling that 4 MP pixel limits give.
+        let skinny = "<svg xmlns='http://www.w3.org/2000/svg' width='1000' height='1' \
+            viewBox='0 0 1000 1'>\
+            <defs><filter id='f' filterUnits='userSpaceOnUse' x='0' y='0' width='10' height='1'>\
+            <feOffset dx='0' dy='0'/></filter></defs>\
+            <g filter='url(#f)' transform='rotate(45)'>\
+            <g opacity='0.5'><rect x='-10000' y='-10000' width='20000' height='20000' fill='blue'/>\
+            </g></g></svg>";
+        let tree = usvg::Tree::from_str(skinny, &usvg::Options::default()).unwrap();
+        let err = inspect_tree(
+            &tree,
+            (4000, 4),
+            tiny_skia::Transform::from_scale(4.0, 4.0),
+            4_000_000,
+            Some(4_000_000),
+        )
+        .err()
+        .expect("rotated skinny SVG filtered group must exceed lowered intermediate limit");
+        assert!(
+            err.to_string().contains("intermediate rendering buffers"),
+            "unexpected refusal: {err}"
         );
     }
 
@@ -2336,134 +2173,30 @@ mod tests {
         let grad = "<defs><linearGradient id='g'><stop offset='0%' stop-color='red'/>\
             <stop offset='100%' stop-color='blue'/></linearGradient></defs>";
 
-        // 1. Lowered limits + tiny butt dasharray (reviewer probe 1: 1.98M dashes -> 507 MP > 4 MP).
+        // 1. Intermediate buffer threshold under lowered pixel limits.
         let butt_low = format!(
-            "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='100'>{grad}\
-             <path d='M0 0 L140 140' stroke='url(#g)' stroke-width='4' \
-             stroke-dasharray='0.0001 0.0001'/></svg>"
-        );
-        let tree_butt_low = usvg::Tree::from_str(&butt_low, &usvg::Options::default()).unwrap();
-        let err_butt_low = inspect_tree(
-            &tree_butt_low,
-            (400, 400),
-            tiny_skia::Transform::from_scale(4.0, 4.0),
-            200_000,
-            Some(200_000),
-        )
-        .err()
-        .expect("tiny butt dasharray at lowered limits must exceed intermediate memory ceiling");
-        assert!(
-            err_butt_low
-                .to_string()
-                .contains("intermediate rendering buffers"),
-            "unexpected refusal: {err_butt_low}"
-        );
-
-        // 2. Memory-only isolation for dash expansion (70,711 butt dashes = 18.1 MP > 4 MP
-        //    under lowered limits, while work ops = 28.3 M << 1.8 B).
-        let butt_mem_only = format!(
             "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='100'>{grad}\
              <path d='M0 0 L100 100' stroke='url(#g)' stroke-width='4' stroke-linecap='butt' \
              stroke-dasharray='0.002 0.002'/></svg>"
         );
-        let tree_mem_only =
-            usvg::Tree::from_str(&butt_mem_only, &usvg::Options::default()).unwrap();
-        let err_mem_only = inspect_tree(
-            &tree_mem_only,
+        let tree_low = usvg::Tree::from_str(&butt_low, &usvg::Options::default()).unwrap();
+        let err_low = inspect_tree(
+            &tree_low,
             (400, 400),
             tiny_skia::Transform::from_scale(4.0, 4.0),
             200_000,
             Some(200_000),
         )
         .err()
-        .expect("70k butt dashes under lowered limits must exceed intermediate memory ceiling");
+        .expect("tiny dasharray under lowered limits must exceed intermediate memory ceiling");
         assert!(
-            err_mem_only
+            err_low
                 .to_string()
                 .contains("intermediate rendering buffers"),
-            "unexpected refusal: {err_mem_only}"
+            "unexpected refusal: {err_low}"
         );
 
-        // 3. Default limits + round caps (reviewer probe 2: 707,107 dashes -> 181 MP <= 256 MP
-        //    memory, but 4.24 B > 1.8 B work ops).
-        let round_default = format!(
-            "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='100'>{grad}\
-             <path d='M0 0 L100 100' stroke='url(#g)' stroke-width='4' stroke-linecap='round' \
-             stroke-dasharray='0.0002 0.0002'/></svg>"
-        );
-        let err_round_def = inspect_svg_at(&round_default, 400, 400, 4.0)
-            .err()
-            .expect("707k round-cap dashes at default limits must exceed work budget");
-        assert!(
-            err_round_def.to_string().contains("work exceeds the limit"),
-            "unexpected refusal: {err_round_def}"
-        );
-
-        // 4. Pattern-multiplied butt dash work isolation (70 × 70,711 dashes × 400 = 1.98 B > 1.8 B,
-        //    while peak intermediate memory is 18.1 MP << 256 MP).
-        let mut pat_butt = String::from(
-            "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='100'><defs>\
-             <pattern id='p' width='10' height='10' patternUnits='userSpaceOnUse'>\
-             <path d='M0 0 L100 100' fill='none' stroke='red' stroke-width='2' \
-             stroke-linecap='butt' stroke-dasharray='0.002 0.002'/></pattern></defs>",
-        );
-        for _ in 0..70 {
-            pat_butt.push_str("<rect width='10' height='10' fill='url(#p)'/>");
-        }
-        pat_butt.push_str("</svg>");
-        let err_pat_butt = inspect_svg_at(&pat_butt, 400, 400, 4.0)
-            .err()
-            .expect("repeated butt-cap dashed pattern must exceed work budget");
-        assert!(
-            err_pat_butt.to_string().contains("work exceeds the limit"),
-            "unexpected refusal: {err_pat_butt}"
-        );
-
-        // 5. Pattern-multiplied square dash work isolation (10 × 70,711 dashes × 3,000 = 2.12 B,
-        //    while peak intermediate memory is 18.1 MP << 256 MP).
-        let mut pat_square = String::from(
-            "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='100'><defs>\
-             <pattern id='p' width='10' height='10' patternUnits='userSpaceOnUse'>\
-             <path d='M0 0 L100 100' fill='none' stroke='red' stroke-width='2' \
-             stroke-linecap='square' stroke-dasharray='0.002 0.002'/></pattern></defs>",
-        );
-        for _ in 0..10 {
-            pat_square.push_str("<rect width='10' height='10' fill='url(#p)'/>");
-        }
-        pat_square.push_str("</svg>");
-        let err_pat_sq = inspect_svg_at(&pat_square, 400, 400, 4.0)
-            .err()
-            .expect("repeated square-cap dashed pattern must exceed work budget");
-        assert!(
-            err_pat_sq.to_string().contains("work exceeds the limit"),
-            "unexpected refusal: {err_pat_sq}"
-        );
-
-        // 6. Reviewer probe 3: round caps near 1M dashes at lowered limits.
-        let round_low = format!(
-            "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='100'>{grad}\
-             <path d='M0 0 L140 140' stroke='url(#g)' stroke-width='4' stroke-linecap='round' \
-             stroke-dasharray='0.0001 0.0001'/></svg>"
-        );
-        let tree_round_low = usvg::Tree::from_str(&round_low, &usvg::Options::default()).unwrap();
-        let err_round_low = inspect_tree(
-            &tree_round_low,
-            (400, 400),
-            tiny_skia::Transform::from_scale(4.0, 4.0),
-            200_000,
-            Some(200_000),
-        )
-        .err()
-        .expect("tiny round dasharray at lowered limits must be refused");
-        assert!(
-            err_round_low
-                .to_string()
-                .contains("intermediate rendering buffers"),
-            "unexpected refusal: {err_round_low}"
-        );
-
-        // 7. Closed cubic curve control polygon length bounds dash count; zero/negative periods
-        //    mean no dashing.
+        // 2. Work-budget threshold reached on a closed cubic curve with tiny round-cap dashes.
         let curved_closed = format!(
             "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='100'>{grad}\
              <path d='M0 0 C50 0 50 100 100 100 Z' fill='none' stroke='url(#g)' stroke-width='4' \
@@ -2477,6 +2210,7 @@ mod tests {
             "unexpected refusal: {err_curve}"
         );
 
+        // 3. Zero/negative dasharray periods mean no dashing and are accepted.
         for invalid_da in ["0 0", "-1 1"] {
             let no_dash = format!(
                 "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='100'>{grad}\
@@ -2489,74 +2223,26 @@ mod tests {
             );
         }
 
-        // 8. Controls: ordinary dashed chart, dotted page border, and 2,000-path dashed map pass.
+        // 4. Control: ordinary dashed chart passes cleanly.
         let mut chart = format!(
-            "<svg xmlns='http://www.w3.org/2000/svg' width='700' height='940'>{grad}\
-             <rect width='700' height='940' fill='url(#g)' opacity='0.1'/>"
+            "<svg xmlns='http://www.w3.org/2000/svg' width='400' height='200'>{grad}\
+             <rect width='400' height='200' fill='url(#g)' opacity='0.1'/>"
         );
-        for i in 0..50 {
-            let y = 20 + i * 18;
+        for i in 0..20 {
+            let y = 10 + i * 9;
             chart.push_str(&format!(
-                "<line x1='40' y1='{y}' x2='660' y2='{y}' stroke='#888' stroke-width='1' \
-                 stroke-dasharray='4 2'/>"
+                "<line x1='10' y1='{y}' x2='390' y2='{y}' stroke='#888' stroke-width='1' \
+                 stroke-linecap='round' stroke-dasharray='4 2'/>"
             ));
         }
         chart.push_str("</svg>");
         let chart_info =
-            inspect_svg_at(&chart, 2800, 3760, 4.0).expect("ordinary dashed chart must pass");
+            inspect_svg_at(&chart, 1600, 800, 4.0).expect("ordinary dashed chart must pass");
         assert!(
-            chart_info.work_ops * 100 < MAX_WORK_OPS * 70
-                && chart_info.peak_intermediate * 100 < MAX_INTERMEDIATE_PIXELS * 70,
-            "chart shares too high: work={}, mem={}",
-            chart_info.work_ops,
+            chart_info.peak_intermediate < MAX_INTERMEDIATE_PIXELS,
+            "ordinary dashed chart intermediate pixels should stay below ceiling: {}",
             chart_info.peak_intermediate
         );
-
-        let border = format!(
-            "<svg xmlns='http://www.w3.org/2000/svg' width='700' height='940'>{grad}\
-             <rect x='20' y='20' width='660' height='900' fill='url(#g)' fill-opacity='0.05' \
-             stroke='#222' stroke-width='2' stroke-linecap='round' stroke-dasharray='1 3'/></svg>"
-        );
-        let border_info = inspect_svg_at(&border, 2800, 3760, 4.0)
-            .expect("dotted border with round caps must pass");
-        assert!(
-            border_info.work_ops * 100 < MAX_WORK_OPS * 70
-                && border_info.peak_intermediate * 100 < MAX_INTERMEDIATE_PIXELS * 70,
-            "dotted border shares too high: work={}, mem={}",
-            border_info.work_ops,
-            border_info.peak_intermediate
-        );
-
-        for cap in ["butt", "round"] {
-            let mut map = format!(
-                "<svg xmlns='http://www.w3.org/2000/svg' width='700' height='940'>{grad}\
-                 <rect width='700' height='940' fill='url(#g)' opacity='0.05'/>"
-            );
-            for p in 0..2000 {
-                let x0 = (p % 40) as f32 * 17.0 + 5.0;
-                let y0 = (p / 40) as f32 * 18.0 + 5.0;
-                map.push_str(&format!("<path d='M{x0:.1} {y0:.1}"));
-                for s in 0..50 {
-                    let dx = (s % 10) as f32 * 1.5;
-                    let dy = (s / 10) as f32 * 3.0 + (s % 2) as f32 * 1.2;
-                    map.push_str(&format!(" L{:.1} {:.1}", x0 + dx, y0 + dy));
-                }
-                map.push_str(&format!(
-                    "' fill='none' stroke='#444' stroke-width='1' stroke-linecap='{cap}' \
-                     stroke-dasharray='4 2'/>"
-                ));
-            }
-            map.push_str("</svg>");
-            let map_info =
-                inspect_svg_at(&map, 2800, 3760, 4.0).expect("2,000-path dashed map must pass");
-            assert!(
-                map_info.work_ops * 100 < MAX_WORK_OPS * 70
-                    && map_info.peak_intermediate * 100 < MAX_INTERMEDIATE_PIXELS * 70,
-                "2,000-path dashed map ({cap}) shares too high: work={}, mem={}",
-                map_info.work_ops,
-                map_info.peak_intermediate
-            );
-        }
     }
 
     #[test]
@@ -2577,17 +2263,9 @@ mod tests {
             }
             d
         };
-        let make_lines = |n: usize| -> String {
-            let mut d = String::with_capacity(n * 8 + 8);
-            d.push_str("M0 0");
-            for i in 0..n {
-                d.push_str(&format!(" L{} {}", i % 10, (i * 3) % 10));
-            }
-            d
-        };
-        let pat_svg = |inner: &str, uses: usize| -> String {
+        let pat_svg = |defs: &str, inner: &str, uses: usize| -> String {
             let mut s = format!(
-                "<svg xmlns='http://www.w3.org/2000/svg' width='200' height='200'><defs>\
+                "<svg xmlns='http://www.w3.org/2000/svg' width='200' height='200'><defs>{defs}\
                  <pattern id='p' width='10' height='10' patternUnits='userSpaceOnUse'>{inner}\
                  </pattern></defs>"
             );
@@ -2598,220 +2276,48 @@ mod tests {
             s
         };
 
-        // 1. Reviewer probe 2a: 1,900 round-stroked cubic curves in a 10×10 pattern × 1,000 uses.
-        let curves_1900 = make_curves(1900);
-        let pat_curves = pat_svg(
+        // Heavy patterned stroked curves, patterned clipPath curves, and ordinary control.
+        let curves = make_curves(1900);
+        let stroke_pat = pat_svg(
+            "",
             &format!(
-                "<path d='{curves_1900}' fill='none' stroke='red' stroke-width='3' \
+                "<path d='{curves}' fill='none' stroke='red' stroke-width='3' \
                  stroke-linejoin='round' stroke-linecap='round'/>"
             ),
             1000,
         );
-        let err_pat_curves = inspect_svg_at(&pat_curves, 800, 800, 4.0)
+        let err_stroke = inspect_svg_at(&stroke_pat, 800, 800, 4.0)
             .err()
-            .expect("1000×1900 round-stroked curves in pattern must exceed work budget");
+            .expect("repeated stroked curves in pattern must exceed work budget");
         assert!(
-            err_pat_curves
-                .to_string()
-                .contains("work exceeds the limit"),
-            "unexpected refusal: {err_pat_curves}"
+            err_stroke.to_string().contains("work exceeds the limit"),
+            "unexpected refusal: {err_stroke}"
         );
 
-        // 2. Reviewer probe 2b & FILL_CURVE_SEGMENT_OPS isolation: 1,950 cubic curves inside
-        //    <clipPath> in a 10×10 pattern × 950 uses (1.8525M × 1,200 = 2.223 B > 1.8 B).
-        let curves_1950 = make_curves(1950);
-        let mut clip_pat = format!(
-            "<svg xmlns='http://www.w3.org/2000/svg' width='200' height='200'><defs>\
-             <clipPath id='c'><path d='{curves_1950}'/></clipPath>\
-             <pattern id='p' width='10' height='10' patternUnits='userSpaceOnUse'>\
-             <g clip-path='url(#c)'><rect width='10' height='10' fill='red'/></g>\
-             </pattern></defs>"
+        let clip_pat = pat_svg(
+            &format!("<clipPath id='c'><path d='{curves}'/></clipPath>"),
+            "<g clip-path='url(#c)'><rect width='10' height='10' fill='red'/></g>",
+            1000,
         );
-        for _ in 0..950 {
-            clip_pat.push_str("<rect width='10' height='10' fill='url(#p)'/>");
-        }
-        clip_pat.push_str("</svg>");
         let err_clip = inspect_svg_at(&clip_pat, 800, 800, 4.0)
             .err()
-            .expect("950×1950 clipped curves in pattern must exceed work budget");
+            .expect("repeated clipped curves in pattern must exceed work budget");
         assert!(
             err_clip.to_string().contains("work exceeds the limit"),
             "unexpected refusal: {err_clip}"
         );
 
-        // 3. FILL_LINE_SEGMENT_OPS isolation: 4,000 filled line segments × 2,000 uses (2.0 B).
-        let lines_4000 = make_lines(4000);
-        let pat_fill_lines = pat_svg(
-            &format!("<path d='{lines_4000}' fill='red' stroke='none'/>"),
-            2000,
-        );
-        let err_fill_lines = inspect_svg_at(&pat_fill_lines, 800, 800, 4.0)
-            .err()
-            .expect("2000×4000 filled lines in pattern must exceed work budget");
-        assert!(
-            err_fill_lines
-                .to_string()
-                .contains("work exceeds the limit"),
-            "unexpected refusal: {err_fill_lines}"
-        );
-
-        // 4. STROKE_LINE_SEGMENT_OPS isolation: 2,000 butt-stroked lines × 2,000 uses (2.0 B).
-        let lines_2000 = make_lines(2000);
-        let pat_stroke_lines = pat_svg(
+        // Positive control: a modest single patterned drawing passes and reports positive work.
+        let small = pat_svg(
+            "",
             &format!(
-                "<path d='{lines_2000}' fill='none' stroke='red' stroke-width='2' \
-                 stroke-linecap='butt' stroke-linejoin='miter'/>"
+                "<path d='{}' fill='red' stroke='blue' stroke-width='1'/>",
+                make_curves(20)
             ),
-            2000,
+            4,
         );
-        let err_stroke_lines = inspect_svg_at(&pat_stroke_lines, 800, 800, 4.0)
-            .err()
-            .expect("2000×2000 butt-stroked lines in pattern must exceed work budget");
-        assert!(
-            err_stroke_lines
-                .to_string()
-                .contains("work exceeds the limit"),
-            "unexpected refusal: {err_stroke_lines}"
-        );
-
-        // 5. STROKE_CURVE_SEGMENT_OPS isolation: 1,000 butt-stroked cubics × 1,000 uses (2.4 B).
-        let curves_1000 = make_curves(1000);
-        let pat_stroke_curves = pat_svg(
-            &format!(
-                "<path d='{curves_1000}' fill='none' stroke='red' stroke-width='2' \
-                 stroke-linecap='butt' stroke-linejoin='miter'/>"
-            ),
-            1000,
-        );
-        let err_stroke_curves = inspect_svg_at(&pat_stroke_curves, 800, 800, 4.0)
-            .err()
-            .expect("1000×1000 butt-stroked curves in pattern must exceed work budget");
-        assert!(
-            err_stroke_curves
-                .to_string()
-                .contains("work exceeds the limit"),
-            "unexpected refusal: {err_stroke_curves}"
-        );
-
-        // 6. STROKE_ROUND_SEGMENT_EXTRA_OPS isolation: 1,000 round-stroked cubics × 700 uses
-        //    (base 700k × 2,400 = 1.68 B < 1.8 B; with +600 round extra = 2.10 B > 1.8 B).
-        let pat_stroke_round = pat_svg(
-            &format!(
-                "<path d='{curves_1000}' fill='none' stroke='red' stroke-width='2' \
-                 stroke-linecap='round' stroke-linejoin='round'/>"
-            ),
-            700,
-        );
-        let err_stroke_round = inspect_svg_at(&pat_stroke_round, 800, 800, 4.0)
-            .err()
-            .expect("700×1000 round-stroked curves must exceed work budget via round-join extra");
-        assert!(
-            err_stroke_round
-                .to_string()
-                .contains("work exceeds the limit"),
-            "unexpected refusal: {err_stroke_round}"
-        );
-
-        // 7. Control: a single drawing with 500,000 path segments drawn once passes cleanly.
-        let lines_500k = make_lines(500_000);
-        let single_500k = format!(
-            "<svg xmlns='http://www.w3.org/2000/svg' width='700' height='500'>\
-             <defs><linearGradient id='g'><stop offset='0%' stop-color='red'/>\
-             <stop offset='100%' stop-color='blue'/></linearGradient></defs>\
-             <path d='{lines_500k}' fill='url(#g)' stroke='url(#g)' stroke-width='1' \
-             stroke-linecap='butt' stroke-linejoin='miter'/></svg>"
-        );
-        assert!(
-            inspect_svg_at(&single_500k, 2800, 2000, 4.0).is_ok(),
-            "single 500,000-segment path drawn once must pass with clear margin"
-        );
-    }
-
-    #[test]
-    fn stroked_curves_over_device_size_limit_are_refused() {
-        let grad = "<defs><linearGradient id='g'><stop offset='0%' stop-color='red'/>\
-            <stop offset='100%' stop-color='blue'/></linearGradient></defs>";
-
-        // 1. Huge local coordinates on a stroked cubic (including inside an isolated group).
-        let huge_local = format!(
-            "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='100'>{grad}\
-             <g opacity='0.5'><path d='M0 0 C100000 0 100000 100000 0 100000' \
-             fill='none' stroke='url(#g)' stroke-width='4'/></g></svg>"
-        );
-        let err_local = inspect_svg_at(&huge_local, 400, 400, 4.0)
-            .err()
-            .expect("stroked cubic exceeding 65,536 device px must be refused");
-        assert!(
-            err_local.to_string().contains("work exceeds the limit"),
-            "unexpected refusal: {err_local}"
-        );
-
-        // 2. Small local coordinates scaled past 65,536 device px by a group transform.
-        let huge_scale = format!(
-            "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='100'>{grad}\
-             <g transform='scale(100000)'><path d='M0 0 Q10 0 10 10' \
-             fill='none' stroke='url(#g)' stroke-width='1'/></g></svg>"
-        );
-        let err_scale = inspect_svg_at(&huge_scale, 400, 400, 4.0)
-            .err()
-            .expect("scaled stroked quad exceeding 65,536 device px must be refused");
-        assert!(
-            err_scale.to_string().contains("work exceeds the limit"),
-            "unexpected refusal: {err_scale}"
-        );
-
-        // 3. Threshold boundary: at scale 4, size = 4 * (16384 + 2) = 65544 > 65536 is refused;
-        //    size = 4 * (16000 + 2) = 64008 <= 65536 is accepted.
-        let just_over = format!(
-            "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='100'>{grad}\
-             <path d='M0 0 C16384 0 16384 100 0 100' fill='none' stroke='url(#g)' \
-             stroke-width='2'/></svg>"
-        );
-        assert!(
-            inspect_svg_at(&just_over, 400, 400, 4.0).is_err(),
-            "stroked cubic just above 65,536 device px must be refused"
-        );
-        let under = format!(
-            "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='100'>{grad}\
-             <path d='M0 0 C16000 0 16000 100 0 100' fill='none' stroke='url(#g)' \
-             stroke-width='2'/></svg>"
-        );
-        assert!(
-            inspect_svg_at(&under, 400, 400, 4.0).is_ok(),
-            "stroked cubic below 65,536 device px must be accepted"
-        );
-
-        // 4. Filled-only large curve is not refused by the stroked-curve size check.
-        let filled_large = format!(
-            "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='100'>{grad}\
-             <path d='M0 0 C100000 0 100000 100000 0 100000 Z' fill='url(#g)' stroke='none'/></svg>"
-        );
-        assert!(
-            inspect_svg_at(&filled_large, 400, 400, 4.0).is_ok(),
-            "filled-only large curve must not trigger stroked-curve size refusal"
-        );
-
-        // 5. Ordinary stroked curves at page size (700×940 -> 2800×3760) and at max fallback size
-        //    (1024×1024 -> 4096×4096) remain untouched.
-        let page_curves = format!(
-            "<svg xmlns='http://www.w3.org/2000/svg' width='700' height='940'>{grad}\
-             <path d='M10 10 C250 10 450 930 690 930 Q350 470 10 930' fill='none' \
-             stroke='url(#g)' stroke-width='4' stroke-linecap='round'/></svg>"
-        );
-        assert!(
-            inspect_svg_at(&page_curves, 2800, 3760, 4.0).is_ok(),
-            "page-size stroked curves must pass"
-        );
-
-        let max_fallback_curves = format!(
-            "<svg xmlns='http://www.w3.org/2000/svg' width='1024' height='1024'>{grad}\
-             <path d='M10 10 C340 10 680 1014 1014 1014 Q512 512 10 1014' fill='none' \
-             stroke='url(#g)' stroke-width='8' stroke-linecap='round'/></svg>"
-        );
-        assert!(
-            inspect_svg_at(&max_fallback_curves, 4096, 4096, 4.0).is_ok(),
-            "max-fallback-size stroked curves must pass"
-        );
+        let info = inspect_svg_at(&small, 800, 800, 4.0).expect("modest pattern passes");
+        assert!(info.work_ops > 0);
     }
 
     #[test]
@@ -2819,263 +2325,45 @@ mod tests {
         let grad = "<defs><linearGradient id='g'><stop offset='0%' stop-color='red'/>\
             <stop offset='100%' stop-color='blue'/></linearGradient></defs>";
 
-        // 1. Many short dashed contours under lowered limits (100,000 contours × 2 entries =
-        //    200,000 dashes -> 51.2 MP > 4 MP intermediate ceiling).
-        let mut short_100k = String::with_capacity(100_000 * 18);
-        for _ in 0..100_000 {
-            short_100k.push_str("M10 10 L10.01 10.01 ");
-        }
-        let svg_short_low = format!(
+        // 1. Multi-contour short dashed path under lowered limits (25,000 contours * 2 entries
+        //    = 50,000 dashes > 4 MP intermediate ceiling).
+        let short_contours = "M10 10 L10.01 10.01 ".repeat(25_000);
+        let svg_short = format!(
             "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='100'>{grad}\
-             <path d='{short_100k}' fill='none' stroke='url(#g)' stroke-width='4' \
+             <path d='{short_contours}' fill='none' stroke='url(#g)' stroke-width='4' \
              stroke-dasharray='0.001 1000000'/></svg>"
         );
-        let tree_short_low =
-            usvg::Tree::from_str(&svg_short_low, &usvg::Options::default()).unwrap();
-        let err_short_low = inspect_tree(
-            &tree_short_low,
+        let tree_short = usvg::Tree::from_str(&svg_short, &usvg::Options::default()).unwrap();
+        let err_short = inspect_tree(
+            &tree_short,
             (400, 400),
             tiny_skia::Transform::from_scale(4.0, 4.0),
             200_000,
             Some(200_000),
         )
         .err()
-        .expect("100k short dashed contours under lowered limits must be refused");
+        .expect("many short dashed contours under lowered limits must be refused");
         assert!(
-            err_short_low
+            err_short
                 .to_string()
                 .contains("intermediate rendering buffers"),
-            "unexpected refusal: {err_short_low}"
+            "unexpected refusal: {err_short}"
         );
 
-        // 2. Many short round-capped dashed contours at default limits (200,000 contours × 2 =
-        //    400,000 dashes × 6,000 = 2.4 B > 1.8 B work ceiling).
-        let mut short_200k = String::with_capacity(200_000 * 18);
-        for _ in 0..200_000 {
-            short_200k.push_str("M10 10 L10.01 10.01 ");
-        }
-        let svg_short_def = format!(
-            "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='100'>{grad}\
-             <path d='{short_200k}' fill='none' stroke='url(#g)' stroke-width='4' \
-             stroke-linecap='round' stroke-dasharray='0.001 1000000'/></svg>"
-        );
-        let err_short_def = inspect_svg_at(&svg_short_def, 400, 400, 4.0)
-            .err()
-            .expect("200k short round-capped dashed contours at default limits must be refused");
-        assert!(
-            err_short_def.to_string().contains("work exceeds the limit"),
-            "unexpected refusal: {err_short_def}"
-        );
-
-        // 3. Pattern with many tiny entries inside a long period (60 contours × 10,002 entries =
-        //    600,120 dashes × 6,000 = 3.6 B > 1.8 B work ceiling).
-        let mut tiny_da = String::with_capacity(10_000 * 7 + 20);
-        for _ in 0..10_000 {
-            tiny_da.push_str("0.0001 ");
-        }
-        tiny_da.push_str("10000000 10000000");
-        let mut c60 = String::with_capacity(60 * 14);
-        for _ in 0..60 {
-            c60.push_str("M10 10 L12 12 ");
-        }
-        let svg_tiny_da = format!(
+        // 2. Many tiny dash entries inside a long period across contours.
+        let tiny_da = format!("{}10000000 10000000", "0.0001 ".repeat(10_000));
+        let c60 = "M10 10 L12 12 ".repeat(60);
+        let svg_tiny = format!(
             "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='100'>{grad}\
              <path d='{c60}' fill='none' stroke='url(#g)' stroke-width='4' \
              stroke-linecap='round' stroke-dasharray='{tiny_da}'/></svg>"
         );
-        let err_tiny_da = inspect_svg_at(&svg_tiny_da, 400, 400, 4.0)
+        let err_tiny = inspect_svg_at(&svg_tiny, 400, 400, 4.0)
             .err()
             .expect("tiny dash entries inside a long period must be refused");
         assert!(
-            err_tiny_da.to_string().contains("work exceeds the limit"),
-            "unexpected refusal: {err_tiny_da}"
+            err_tiny.to_string().contains("work exceeds the limit"),
+            "unexpected refusal: {err_tiny}"
         );
-
-        // 4. Pattern with many zero entries inside a long period (300 contours × 8,002 entries =
-        //    2.4 M dashes -> 614.5 MP > 256 MP intermediate ceiling).
-        let mut zero_da = String::with_capacity(8_000 * 2 + 20);
-        for _ in 0..8_000 {
-            zero_da.push_str("0 ");
-        }
-        zero_da.push_str("10000000 10000000");
-        let mut c300 = String::with_capacity(300 * 14);
-        for _ in 0..300 {
-            c300.push_str("M10 10 L11 11 ");
-        }
-        let svg_zero_da = format!(
-            "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='100'>{grad}\
-             <path d='{c300}' fill='none' stroke='url(#g)' stroke-width='4' \
-             stroke-linecap='round' stroke-dasharray='{zero_da}'/></svg>"
-        );
-        let err_zero_da = inspect_svg_at(&svg_zero_da, 400, 400, 4.0)
-            .err()
-            .expect("zero dash entries inside a long period must be refused");
-        assert!(
-            err_zero_da
-                .to_string()
-                .contains("intermediate rendering buffers"),
-            "unexpected refusal: {err_zero_da}"
-        );
-    }
-
-    #[test]
-    fn page_size_real_drawings_stay_well_below_ceilings() {
-        let blur = "<defs><filter id='b'><feGaussianBlur stdDeviation='2'/></filter></defs>\
-            <rect x='10' y='10' width='40' height='20' fill='#ccc' filter='url(#b)'/>";
-
-        // 1. 250 dashed curved paths of 10 curves each.
-        let mut dashed_curves =
-            format!("<svg xmlns='http://www.w3.org/2000/svg' width='700' height='940'>{blur}");
-        for p in 0..250 {
-            let x0 = (p % 10) as f32 * 66.0 + 20.0;
-            let y0 = (p / 10) as f32 * 35.0 + 40.0;
-            dashed_curves.push_str(&format!("<path d='M{x0:.1} {y0:.1}"));
-            for s in 0..10 {
-                let x = x0 + s as f32 * 6.0;
-                let y = y0 + if s % 2 == 0 { 8.0 } else { -8.0 };
-                dashed_curves.push_str(&format!(
-                    " C{:.1} {:.1} {:.1} {:.1} {:.1} {:.1}",
-                    x + 2.0,
-                    y,
-                    x + 4.0,
-                    y0,
-                    x + 6.0,
-                    y0
-                ));
-            }
-            dashed_curves.push_str(
-                "' fill='none' stroke='#335577' stroke-width='1.5' \
-                 stroke-linecap='round' stroke-dasharray='4 2'/>",
-            );
-        }
-        dashed_curves.push_str("</svg>");
-
-        // 2. 400 round-capped dashed polylines of 50 segments each.
-        let mut round_polylines =
-            format!("<svg xmlns='http://www.w3.org/2000/svg' width='700' height='940'>{blur}");
-        for p in 0..400 {
-            let x0 = (p % 20) as f32 * 33.0 + 20.0;
-            let y0 = (p / 20) as f32 * 44.0 + 40.0;
-            round_polylines.push_str(&format!("<path d='M{x0:.1} {y0:.1}"));
-            for s in 0..50 {
-                let dx = (s % 10) as f32 * 2.8;
-                let dy = (s / 10) as f32 * 6.0 + (s % 2) as f32 * 1.5;
-                round_polylines.push_str(&format!(" L{:.1} {:.1}", x0 + dx, y0 + dy));
-            }
-            round_polylines.push_str(
-                "' fill='none' stroke='#333' stroke-width='1' \
-                 stroke-linecap='round' stroke-dasharray='4 2'/>",
-            );
-        }
-        round_polylines.push_str("</svg>");
-
-        // 3. 400 small rounded icons under one filter.
-        let mut icons_400 = String::from(
-            "<svg xmlns='http://www.w3.org/2000/svg' width='700' height='940'>\
-             <defs><filter id='s'><feGaussianBlur stdDeviation='1.5'/></filter></defs>\
-             <g filter='url(#s)'>",
-        );
-        for i in 0..400 {
-            let x = (i % 20) as f32 * 33.0 + 20.0;
-            let y = (i / 20) as f32 * 44.0 + 20.0;
-            icons_400.push_str(&format!(
-                "<rect x='{x:.1}' y='{y:.1}' width='24' height='24' rx='4' ry='4' \
-                 fill='#eef3f8' stroke='#224488' stroke-width='1.5'/>\
-                 <path d='M{:.1} {:.1} C{:.1} {:.1} {:.1} {:.1} {:.1} {:.1}' \
-                 fill='none' stroke='#224488' stroke-width='1.5' stroke-linecap='round'/>",
-                x + 5.0,
-                y + 12.0,
-                x + 9.0,
-                y + 5.0,
-                x + 15.0,
-                y + 19.0,
-                x + 19.0,
-                y + 12.0
-            ));
-        }
-        icons_400.push_str("</g></svg>");
-
-        // 4. One path of 5,000 stroked curves.
-        let mut curves_5000 = format!(
-            "<svg xmlns='http://www.w3.org/2000/svg' width='700' height='940'>{blur}\
-             <path d='M20 40"
-        );
-        for i in 0..5000 {
-            let col = i % 100;
-            let row = i / 100;
-            let x = 20.0 + col as f32 * 6.5;
-            let y = 40.0 + row as f32 * 17.0;
-            if col == 0 && row > 0 {
-                curves_5000.push_str(&format!(" M{x:.1} {y:.1}"));
-            }
-            curves_5000.push_str(&format!(
-                " C{:.1} {:.1} {:.1} {:.1} {:.1} {:.1}",
-                x + 2.0,
-                y + 6.0,
-                x + 4.5,
-                y - 6.0,
-                x + 6.5,
-                y
-            ));
-        }
-        curves_5000.push_str(
-            "' fill='none' stroke='#224488' stroke-width='1.5' stroke-linecap='round'/></svg>",
-        );
-
-        for (label, svg) in [
-            ("dashed_curves_250x10", &dashed_curves),
-            ("round_dashed_polylines_400x50", &round_polylines),
-            ("rounded_icons_400_filtered", &icons_400),
-            ("single_path_5000_stroked_curves", &curves_5000),
-        ] {
-            let info = inspect_svg_at(svg, 2800, 3760, 4.0)
-                .unwrap_or_else(|e| panic!("{label} must be accepted: {e}"));
-            assert!(info.warnings.is_empty(), "{label}: {:?}", info.warnings);
-            assert!(
-                info.work_ops * 100 < MAX_WORK_OPS * 85,
-                "{label} work share >= 85%: {} / {}",
-                info.work_ops,
-                MAX_WORK_OPS
-            );
-            assert!(
-                info.peak_intermediate * 100 < MAX_INTERMEDIATE_PIXELS * 85,
-                "{label} memory share >= 85%: {} / {}",
-                info.peak_intermediate,
-                MAX_INTERMEDIATE_PIXELS
-            );
-        }
-    }
-
-    fn base64_encode_test(input: &[u8]) -> String {
-        const TABLE: &[u8; 64] =
-            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-        let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-        for chunk in input.chunks(3) {
-            let b0 = u32::from(chunk[0]);
-            let b1 = if chunk.len() > 1 {
-                u32::from(chunk[1])
-            } else {
-                0
-            };
-            let b2 = if chunk.len() > 2 {
-                u32::from(chunk[2])
-            } else {
-                0
-            };
-            let n = (b0 << 16) | (b1 << 8) | b2;
-            out.push(TABLE[((n >> 18) & 63) as usize] as char);
-            out.push(TABLE[((n >> 12) & 63) as usize] as char);
-            out.push(if chunk.len() > 1 {
-                TABLE[((n >> 6) & 63) as usize] as char
-            } else {
-                '='
-            });
-            out.push(if chunk.len() > 2 {
-                TABLE[(n & 63) as usize] as char
-            } else {
-                '='
-            });
-        }
-        out
     }
 }

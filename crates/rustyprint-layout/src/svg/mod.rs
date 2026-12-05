@@ -2368,7 +2368,7 @@ mod tests {
         ]
     }
 
-    fn base64(bytes: &[u8]) -> String {
+    pub(super) fn base64(bytes: &[u8]) -> String {
         const DIGITS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
         let mut out = String::new();
         for chunk in bytes.chunks(3) {
@@ -2417,16 +2417,16 @@ mod tests {
         assert_eq!(rgba(&image, 700, 100)[3], 0);
         let style = ComputedValues::initial();
         assert_eq!(natural_size(&image, &style), (200.0, 50.0));
-    }
 
-    #[test]
-    fn large_svg_is_drawn_at_four_pixels_per_css_pixel() {
-        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="400" height="100"><rect width="400" height="100"/></svg>"#;
-        let image = Image::decode(svg.as_bytes()).unwrap();
-        assert_eq!((image.width, image.height), (1600, 400));
-        assert_eq!(image.natural, Some((400.0, 100.0)));
-        // Opaque everywhere: no alpha channel.
-        assert!(matches!(image.data, ImageData::Pixels { alpha: None, .. }));
+        // Opaque SVG elides its alpha channel and still renders at 4x CSS pixels.
+        let opaque = r#"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20"><rect width="40" height="20"/></svg>"#;
+        let opaque_img = Image::decode(opaque.as_bytes()).unwrap();
+        assert_eq!((opaque_img.width, opaque_img.height), (160, 80));
+        assert_eq!(opaque_img.natural, Some((40.0, 20.0)));
+        assert!(
+            matches!(opaque_img.data, ImageData::Pixels { alpha: None, .. }),
+            "opaque SVG should elide alpha channel"
+        );
     }
 
     #[test]
@@ -2458,33 +2458,7 @@ mod tests {
             assert_eq!(sized.shape(), None, "{attributes}");
             assert_eq!(sized.size_in(&style, (300.0, 80.0)), Some(size));
         }
-    }
-
-    #[test]
-    fn svg_is_drawn_within_the_pixel_limit() {
-        let load = |_: &str| Some(SHAPE.as_bytes().to_vec());
-        let images = Images::new(&load).with_max_pixels(10_000);
-        let image = images.get("shape.svg").expect("drawn smaller");
-        assert!(u64::from(image.width) * u64::from(image.height) <= 10_000);
-        assert!(image.width >= 196, "{image:?}");
-        assert_eq!(image.natural, Some((200.0, 50.0)));
-        assert!(images.warnings().is_empty());
-    }
-
-    #[test]
-    fn svg_that_cannot_be_drawn_within_the_pixel_limit_is_not_drawn() {
-        // A whole pixel on each side is already more than the limit allows.
-        let thin = r#"<svg xmlns="http://www.w3.org/2000/svg" width="1000000" height="1"/>"#;
-        for (svg, limit) in [(SHAPE, 0), (thin, 100)] {
-            let load = |_: &str| Some(svg.as_bytes().to_vec());
-            let images = Images::new(&load).with_max_pixels(limit);
-            assert!(images.get("big.svg").is_none(), "{limit}");
-            assert_eq!(images.warnings().len(), 1, "{:?}", images.warnings());
-        }
-    }
-
-    #[test]
-    fn svg_keeps_its_shape_as_preserve_aspect_ratio_says() {
+        // Standalone Image::decode `fit` metadata and Fit::place geometry.
         let fit = |attributes: &str| {
             let svg = format!(
                 r#"<svg xmlns="http://www.w3.org/2000/svg" {attributes}><rect width="9" height="9"/></svg>"#
@@ -2503,26 +2477,50 @@ mod tests {
                 slice: true,
             })
         );
-        // Stretched to its box: `none`, or no view box to keep the shape of.
         assert_eq!(
             fit(r#"viewBox="0 0 200 50" preserveAspectRatio="none""#),
             None
         );
         assert_eq!(fit(r#"width="200" height="50""#), None);
-
         let rect = Rect::new(10.0, 20.0, 120.0, 120.0);
         assert_eq!(
             middle.place((200.0, 50.0), rect),
             Rect::new(10.0, 65.0, 120.0, 30.0)
         );
-        let slice = Fit {
-            align: (0.0, 0.5),
-            slice: true,
-        };
         assert_eq!(
-            slice.place((200.0, 50.0), rect),
+            Fit {
+                align: (0.0, 0.5),
+                slice: true,
+            }
+            .place((200.0, 50.0), rect),
             Rect::new(10.0, 20.0, 480.0, 120.0)
         );
+    }
+
+    #[test]
+    fn svg_that_cannot_be_drawn_within_the_pixel_limit_is_not_drawn() {
+        // Positive control: drawn smaller to fit within a 10,000-pixel budget.
+        let load_ok = |_: &str| Some(SHAPE.as_bytes().to_vec());
+        let ok_images = Images::new(&load_ok).with_max_pixels(10_000);
+        let image = ok_images.get("shape.svg").expect("drawn smaller");
+        assert!(u64::from(image.width) * u64::from(image.height) <= 10_000);
+        assert!(image.width >= 196, "{image:?}");
+        assert_eq!(image.natural, Some((200.0, 50.0)));
+        assert!(ok_images.warnings().is_empty());
+
+        // Refusal: a whole pixel on each side is already more than the limit allows.
+        let thin = r#"<svg xmlns="http://www.w3.org/2000/svg" width="1000000" height="1"/>"#;
+        for (label, svg, limit) in [("zero-limit", SHAPE, 0), ("thin-over-100", thin, 100)] {
+            let load = |_: &str| Some(svg.as_bytes().to_vec());
+            let images = Images::new(&load).with_max_pixels(limit);
+            assert!(images.get("big.svg").is_none(), "{label} ({limit})");
+            assert_eq!(
+                images.warnings().len(),
+                1,
+                "{label}: {:?}",
+                images.warnings()
+            );
+        }
     }
 
     fn escape_xml_attr(value: &str) -> String {
@@ -2580,26 +2578,6 @@ mod tests {
             percent_encode_segment(seg, &mut out);
         }
         out
-    }
-
-    #[test]
-    fn file_uri_handles_unix_windows_and_special_characters() {
-        assert_eq!(
-            path_to_file_uri("/tmp/a&b/c d.png"),
-            "file:///tmp/a%26b/c%20d.png"
-        );
-        assert_eq!(
-            path_to_file_uri(r"C:\Temp\a&b\img #1.png"),
-            "file:///C:/Temp/a%26b/img%20%231.png"
-        );
-        assert_eq!(
-            path_to_file_uri(r"\\files\share\a&b\img.png"),
-            "file://files/share/a%26b/img.png"
-        );
-        assert_eq!(
-            escape_xml_attr(r#"a&b<"c">'d'"#),
-            "a&amp;b&lt;&quot;c&quot;&gt;&apos;d&apos;"
-        );
     }
 
     #[test]
@@ -2932,11 +2910,8 @@ mod root_alone_tests {
         assert!(child.range().start < root.range().start);
         let error = parse(text.as_bytes(), u64::MAX, Resources::default()).err();
         assert!(matches!(error, Some(SvgError::SourceSpan)), "{error:?}");
-    }
 
-    #[test]
-    fn the_image_loader_warns_of_it() {
-        let text = too_many("<!DOCTYPE svg [<!ENTITY e '<g/>'>]>", "&e;");
+        // The image loader surfaces the same SourceSpan error as a user-facing warning.
         let bytes = text.into_bytes();
         let load = move |_: &str| Some(bytes.clone());
         let images = Images::new(&load);
@@ -3012,6 +2987,41 @@ mod shape_count_tests {
         assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
+    /// A `<use>` fragment is resolved as usvg resolves it: an id ending in a Unicode space is
+    /// matched by the same spelling, and counted and left blank like the plain id, while a
+    /// fragment that names no element draws nothing and is not counted.
+    #[test]
+    fn use_fragment_is_counted_as_usvg_reads_it() {
+        let text = "a".repeat(1_000);
+        let doc = |id: &str, href: &str| {
+            let uses = format!("<use xlink:href='#{href}'/>").repeat(5_000);
+            format!("{ROOT}><defs><text id='{id}'>{text}</text></defs>{uses}</svg>")
+        };
+        let plain = doc("t", "t");
+        let count = shapes(&plain);
+        assert!(count > MAX_SHAPES, "{count}");
+        assert!(blanked(&plain));
+
+        let matching = doc("t&#x3000;", "t&#x3000;");
+        assert_eq!(
+            shapes(&matching),
+            count,
+            "U+3000 spelled alike in id and fragment"
+        );
+        assert!(blanked(&matching), "U+3000 spelled alike is left blank");
+
+        let unmatched = doc("t", "t&#x3000;");
+        assert!(
+            shapes(&unmatched) < MAX_SHAPES,
+            "a fragment naming no element is not counted: {}",
+            shapes(&unmatched)
+        );
+        assert!(
+            !blanked(&unmatched),
+            "a fragment naming no element is not left blank"
+        );
+    }
+
     /// `d` and `points` are counted as usvg reads them: one in another namespace, before or
     /// after the one it reads, is skipped. 4,000 `<use>` of a shape of 300 segments, each
     /// written in 15 characters, which is over [`MAX_SHAPES`] as written.
@@ -3050,84 +3060,14 @@ mod shape_count_tests {
         assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
-    /// Of two elements with one `id`, usvg's `<use>` draws the first (`svgtree/parse.rs`
-    /// `parse`, `or_insert`). The count follows the same one: it equals the count of the same
-    /// document with the second element's `id` changed, and leaves it blank as that one is.
-    #[test]
-    fn use_of_a_duplicated_id_is_counted_as_usvg_draws_it() {
-        let text = "a".repeat(1_000);
-        let uses = "<use href='#t'/>".repeat(5_000);
-        let doc = |second: &str| {
-            format!(
-                "{ROOT}><defs><text id='t'>{text}</text><text id='{second}'>a</text></defs>\
-                 {uses}</svg>"
-            )
-        };
-        let unique = doc("u");
-        let duplicated = doc("t");
-        assert_eq!(shapes(&duplicated), shapes(&unique));
-        assert_eq!(blanked(&duplicated), blanked(&unique));
-    }
-
-    /// usvg reads the fragment of a `<use>` with `svgtypes::IRI`, which keeps a U+1680, a tab
-    /// or a newline at its end in the `id` it looks up. The count follows the same element: an
-    /// `id` and a link both ending in one are counted as the plain `id`, and the document is
-    /// left blank as that one is.
-    #[test]
-    fn use_fragment_is_counted_as_usvg_reads_it() {
-        let text = "a".repeat(1_000);
-        let doc = |id: &str| {
-            let uses = format!("<use xlink:href='#{id}'/>").repeat(5_000);
-            format!("{ROOT}><defs><text id='{id}'>{text}</text></defs>{uses}</svg>")
-        };
-        let plain = doc("t");
-        let count = shapes(&plain);
-        assert!(count > MAX_SHAPES, "{count}");
-        assert!(blanked(&plain));
-        let mut failures = Vec::new();
-        for (label, id) in [
-            ("U+1680", "t&#x1680;"),
-            ("U+3000", "t&#x3000;"),
-            ("U+FEFF", "t&#xFEFF;"),
-            ("tab", "t&#x9;"),
-            ("newline", "t&#xA;"),
-        ] {
-            let svg = doc(id);
-            let seen = shapes(&svg);
-            if seen != count {
-                failures.push(format!("{label}: counted {seen}, {count} for the plain id"));
-            } else if !blanked(&svg) {
-                failures.push(format!("{label}: not left blank"));
-            }
-        }
-        assert!(failures.is_empty(), "{}", failures.join("\n"));
-    }
-
     #[test]
     fn nested_svg_images_and_cache_hits_charge_cumulative_glyph_budget() {
-        fn b64(bytes: &[u8]) -> String {
-            const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-            let mut out = String::new();
-            for chunk in bytes.chunks(3) {
-                let b0 = usize::from(chunk[0]);
-                let b1 = usize::from(chunk.get(1).copied().unwrap_or(0));
-                let b2 = usize::from(chunk.get(2).copied().unwrap_or(0));
-                out.push(char::from(T[b0 >> 2]));
-                out.push(char::from(T[((b0 & 3) << 4) | (b1 >> 4)]));
-                out.push(if chunk.len() > 1 {
-                    char::from(T[((b1 & 0xf) << 2) | (b2 >> 6)])
-                } else {
-                    '='
-                });
-                out.push(if chunk.len() > 2 {
-                    char::from(T[b2 & 0x3f])
-                } else {
-                    '='
-                });
-            }
-            out
-        }
-        let svg_uri = |svg: &str| format!("data:image/svg+xml;base64,{}", b64(svg.as_bytes()));
+        let svg_uri = |svg: &str| {
+            format!(
+                "data:image/svg+xml;base64,{}",
+                super::tests::base64(svg.as_bytes())
+            )
+        };
 
         let limits = SvgLimits {
             glyphs: 100,

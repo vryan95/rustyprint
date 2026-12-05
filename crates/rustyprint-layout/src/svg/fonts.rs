@@ -129,7 +129,7 @@ pub(super) fn load_svg_font_faces(
             face.family = Arc::from(family.as_str());
             for source in sources {
                 match source {
-                    // Only `data:` URI sources are honoured inside SVG `@font-face` rules (F2).
+                    // Only `data:` URI sources are honoured inside SVG `@font-face` rules.
                     SourceSpec::Local(_) => {}
                     SourceSpec::Url(url) => {
                         if attempted_files >= MAX_SVG_FONT_FILES {
@@ -776,7 +776,7 @@ fn has_svg_table(font: &Font) -> Option<bool> {
 
 /// Rebuilds a single-face SFNT copy of `font` with any OpenType `SVG ` table removed from its
 /// table directory so `usvg` never invokes `Tree::from_data(..., &Options::default())` on font
-/// glyph documents (X2).
+/// glyph documents.
 fn strip_svg_table(font: &Font) -> Option<Vec<u8>> {
     let raw = font.data();
     let font_ref = FontRef::from_index(raw, font.index()).ok()?;
@@ -1294,19 +1294,22 @@ mod tests {
         claim.extend_from_slice(&orig_len.to_be_bytes());
         claim.extend_from_slice(&0u32.to_be_bytes());
         claim.extend_from_slice(&[0u8; 8]);
-        assert!(check_woff1_bounds(&claim, MAX_SVG_FONT_DECODED_BYTES).is_none());
-    }
+        assert!(
+            check_woff1_bounds(&claim, MAX_SVG_FONT_DECODED_BYTES).is_none(),
+            "woff1 oversized claim must be rejected"
+        );
 
-    #[test]
-    fn check_woff2_bounds_rejects_oversized_claims_before_decompression() {
+        // WOFF2: valid fixture passes at 4096, rejected at 512, and oversized claim rejected.
         let valid_woff2 =
             include_bytes!("../../../../tests/fixtures/css-at-rules/assets/simple.woff2");
-        // Valid WOFF2 passes when the ceiling covers its decoded SFNT size (~832 bytes),
-        // and is rejected before brotli decompression when the ceiling is below it.
-        assert!(check_woff2_bounds(valid_woff2, 4096).is_some());
-        assert!(check_woff2_bounds(valid_woff2, 512).is_none());
-
-        // WOFF2 directory claiming 24 MiB uncompressed size (above 16 MiB SVG ceiling).
+        assert!(
+            check_woff2_bounds(valid_woff2, 4096).is_some(),
+            "woff2 valid within ceiling"
+        );
+        assert!(
+            check_woff2_bounds(valid_woff2, 512).is_none(),
+            "woff2 valid over ceiling"
+        );
         fn push_u128(out: &mut Vec<u8>, mut val: u32) {
             let mut bytes = vec![(val & 0x7f) as u8];
             val >>= 7;
@@ -1317,25 +1320,28 @@ mod tests {
             bytes.reverse();
             out.extend_from_slice(&bytes);
         }
-        let orig_len: u32 = 24 * 1024 * 1024;
+        let orig_len_2: u32 = 24 * 1024 * 1024;
         let mut dir = vec![0x01]; // known tag index 1 (`head`), untransformed
-        push_u128(&mut dir, orig_len);
+        push_u128(&mut dir, orig_len_2);
         let comp_len: u32 = 16;
-        let total_len = ((48 + dir.len() + comp_len as usize) + 3) & !3;
-        let mut claim = Vec::with_capacity(total_len);
-        claim.extend_from_slice(b"wOF2");
-        claim.extend_from_slice(&0x0001_0000u32.to_be_bytes());
-        claim.extend_from_slice(&(total_len as u32).to_be_bytes());
-        claim.extend_from_slice(&1u16.to_be_bytes());
-        claim.extend_from_slice(&0u16.to_be_bytes());
-        claim.extend_from_slice(&(orig_len + 28).to_be_bytes());
-        claim.extend_from_slice(&comp_len.to_be_bytes());
-        claim.extend_from_slice(&1u16.to_be_bytes());
-        claim.extend_from_slice(&0u16.to_be_bytes());
-        claim.extend_from_slice(&[0u8; 20]);
-        claim.extend_from_slice(&dir);
-        claim.resize(total_len, 0);
-        assert!(check_woff2_bounds(&claim, MAX_SVG_FONT_DECODED_BYTES).is_none());
+        let total_len_2 = ((48 + dir.len() + comp_len as usize) + 3) & !3;
+        let mut claim2 = Vec::with_capacity(total_len_2);
+        claim2.extend_from_slice(b"wOF2");
+        claim2.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+        claim2.extend_from_slice(&(total_len_2 as u32).to_be_bytes());
+        claim2.extend_from_slice(&1u16.to_be_bytes());
+        claim2.extend_from_slice(&0u16.to_be_bytes());
+        claim2.extend_from_slice(&(orig_len_2 + 28).to_be_bytes());
+        claim2.extend_from_slice(&comp_len.to_be_bytes());
+        claim2.extend_from_slice(&1u16.to_be_bytes());
+        claim2.extend_from_slice(&0u16.to_be_bytes());
+        claim2.extend_from_slice(&[0u8; 20]);
+        claim2.extend_from_slice(&dir);
+        claim2.resize(total_len_2, 0);
+        assert!(
+            check_woff2_bounds(&claim2, MAX_SVG_FONT_DECODED_BYTES).is_none(),
+            "woff2 oversized claim must be rejected"
+        );
     }
 
     #[test]
@@ -1373,25 +1379,7 @@ mod tests {
         assert!(inline_parsed.tree.is_some());
 
         // 2) Sibling standalone SVG declaring its own local data: @font-face ("Test Narrow").
-        let mut b64 = String::new();
-        const B64: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-        for chunk in narrow_ttf.chunks(3) {
-            let b0 = usize::from(chunk[0]);
-            let b1 = usize::from(chunk.get(1).copied().unwrap_or(0));
-            let b2 = usize::from(chunk.get(2).copied().unwrap_or(0));
-            b64.push(char::from(B64[b0 >> 2]));
-            b64.push(char::from(B64[((b0 & 3) << 4) | (b1 >> 4)]));
-            b64.push(if chunk.len() > 1 {
-                char::from(B64[((b1 & 0xf) << 2) | (b2 >> 6)])
-            } else {
-                '='
-            });
-            b64.push(if chunk.len() > 2 {
-                char::from(B64[b2 & 0x3f])
-            } else {
-                '='
-            });
-        }
+        let b64 = crate::svg::tests::base64(narrow_ttf);
         let sibling_svg = format!(
             "<svg xmlns='http://www.w3.org/2000/svg' width='80' height='40'>\
              <style>@font-face {{ font-family: 'SiblingFace'; src: url('data:font/ttf;base64,{b64}'); }}</style>\
@@ -1438,25 +1426,7 @@ mod tests {
     fn spans_sharing_primary_font_keep_distinct_outline_fallback_chains() {
         let simple_ttf =
             include_bytes!("../../../../tests/fixtures/css-at-rules/assets/simple.ttf");
-        let mut b64 = String::new();
-        const B64: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-        for chunk in simple_ttf.chunks(3) {
-            let b0 = usize::from(chunk[0]);
-            let b1 = usize::from(chunk.get(1).copied().unwrap_or(0));
-            let b2 = usize::from(chunk.get(2).copied().unwrap_or(0));
-            b64.push(char::from(B64[b0 >> 2]));
-            b64.push(char::from(B64[((b0 & 3) << 4) | (b1 >> 4)]));
-            b64.push(if chunk.len() > 1 {
-                char::from(B64[((b1 & 0xf) << 2) | (b2 >> 6)])
-            } else {
-                '='
-            });
-            b64.push(if chunk.len() > 2 {
-                char::from(B64[b2 & 0x3f])
-            } else {
-                '='
-            });
-        }
+        let b64 = crate::svg::tests::base64(simple_ttf);
 
         // Helper: return the primary font family name of the first glyph in each layouted span.
         let layouted_families = |svg: &str| -> Vec<String> {

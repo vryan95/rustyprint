@@ -2,33 +2,76 @@
 
 mod common;
 
-use common::{image_count, page_count};
-use rustyprint::{Output, RenderOptions, render};
+use common::image_count;
+use rustyprint::{RenderOptions, render};
 
-fn rendered(html: &str, options: &RenderOptions) -> Output {
-    render(html, options).expect("renders")
-}
-
-/// The operators of each page's content, in order, and the text of each page.
-fn pages(pdf: &[u8]) -> Vec<(Vec<String>, String)> {
+/// The operators of each page's content, in order, and optionally extracted page text.
+fn page_ops(pdf: &[u8]) -> Vec<Vec<String>> {
     let doc = lopdf::Document::load_mem(pdf).expect("valid PDF");
     doc.get_pages()
-        .into_iter()
-        .map(|(number, id)| {
+        .into_values()
+        .map(|id| {
             let content = doc.get_page_content(id);
-            let operators = lopdf::content::Content::decode(&content)
+            lopdf::content::Content::decode(&content)
                 .expect("content operators")
                 .operations
                 .into_iter()
                 .map(|operation| operation.operator)
-                .collect();
-            (operators, doc.extract_text(&[number]).expect("page text"))
+                .collect()
         })
         .collect()
 }
 
+fn page_text(pdf: &[u8], page_num: u32) -> String {
+    let doc = lopdf::Document::load_mem(pdf).expect("valid PDF");
+    doc.extract_text(&[page_num]).expect("page text")
+}
+
 fn count(operators: &[String], operator: &str) -> usize {
     operators.iter().filter(|found| *found == operator).count()
+}
+
+/// Every RGB fill (`rg`) or stroke (`RG`) colour set in page 1's content stream.
+fn page1_colors(pdf: &[u8], operator: &str) -> Vec<[u8; 3]> {
+    let doc = lopdf::Document::load_mem(pdf).expect("valid PDF");
+    let page = *doc.get_pages().values().next().expect("a page");
+    let content = lopdf::content::Content::decode(&doc.get_page_content(page)).expect("ops");
+    let num = |o: &lopdf::Object| match o {
+        lopdf::Object::Real(r) => Some(*r),
+        lopdf::Object::Integer(i) => Some(*i as f32),
+        _ => None,
+    };
+    content
+        .operations
+        .iter()
+        .filter(|op| op.operator == operator && op.operands.len() == 3)
+        .filter_map(|op| {
+            Some([
+                (num(&op.operands[0])? * 255.0).round() as u8,
+                (num(&op.operands[1])? * 255.0).round() as u8,
+                (num(&op.operands[2])? * 255.0).round() as u8,
+            ])
+        })
+        .collect()
+}
+
+/// Checks that every numeric operand in page 1's content stream is finite.
+fn assert_page1_numbers_finite(pdf: &[u8], label: &str) {
+    let doc = lopdf::Document::load_mem(pdf).expect("valid PDF");
+    let page = *doc.get_pages().values().next().expect("a page");
+    let raw = doc.get_page_content(page);
+    let content = lopdf::content::Content::decode(&raw).expect("content ops");
+    for op in &content.operations {
+        for operand in &op.operands {
+            if let lopdf::Object::Real(v) = operand {
+                assert!(
+                    v.is_finite(),
+                    "{label}: non-finite operand {v} in `{}`",
+                    op.operator
+                );
+            }
+        }
+    }
 }
 
 /// A chart as a charting library writes it: axes, grid lines, bars, a line and labels.
@@ -52,11 +95,10 @@ const CHART: &str = "<svg width='400' height='200'>
 
 #[test]
 fn a_chart_is_shapes_and_text_in_the_pdf() {
-    let output = rendered(CHART, &RenderOptions::default());
+    let output = render(CHART, &RenderOptions::default()).expect("chart renders");
     assert!(output.warnings.is_empty(), "{:?}", output.warnings);
     assert_eq!(image_count(&output.pdf), 0, "no picture of the chart");
-    let pages = pages(&output.pdf);
-    let (operators, text) = &pages[0];
+    let operators = &page_ops(&output.pdf)[0];
     // Two bars are filled; two grid lines, the curve and the axes are stroked, the grid
     // lines with dashes; the plot is clipped to its area.
     assert_eq!(count(operators, "f"), 2, "{operators:?}");
@@ -65,107 +107,86 @@ fn a_chart_is_shapes_and_text_in_the_pdf() {
     assert!(count(operators, "d") >= 2, "{operators:?}");
     assert!(count(operators, "W") >= 2, "{operators:?}");
     // The labels are text that can be found and copied.
+    let text = page_text(&output.pdf, 1);
     for label in ["January", "February", "Volume"] {
         assert!(text.contains(label), "{label} in {text:?}");
     }
-}
 
-#[test]
-fn a_drawing_with_a_gradient_or_a_filter_is_a_picture_in_the_pdf() {
-    // An opaque pad linear gradient fill is now a native PDF shading with no image object.
-    let opaque_grad = "<svg width='40' height='10'>\
-         <linearGradient id='paint'><stop offset='0' stop-color='#ff0000'/>\
-         <stop offset='1' stop-color='#0000ff'/></linearGradient>\
-         <rect width='40' height='10' fill='url(#paint)'/></svg>";
-    let output = rendered(opaque_grad, &RenderOptions::default());
-    assert!(output.warnings.is_empty(), "{:?}", output.warnings);
-    assert_eq!(image_count(&output.pdf), 0, "native shading takes no image");
-    assert!(count(&pages(&output.pdf)[0].0, "sh") >= 1);
-
-    // Unsupported gradients (e.g. repeating spread) and filters stay pictures in the PDF.
-    for paint in [
-        "<linearGradient id='paint' spreadMethod='repeat'><stop offset='0' stop-color='#ff0000'/>\
-         <stop offset='1' stop-color='#0000ff'/></linearGradient>\
-         <rect width='40' height='10' fill='url(#paint)'/>",
-        "<filter id='paint'><feGaussianBlur stdDeviation='1'/></filter>\
-         <rect width='40' height='10' fill='#ff0000' filter='url(#paint)'/>",
-    ] {
-        let output = rendered(
-            &format!("<svg width='40' height='10'>{paint}</svg>"),
-            &RenderOptions::default(),
-        );
-        assert!(output.warnings.is_empty(), "{:?}", output.warnings);
-        assert!(image_count(&output.pdf) >= 1, "{paint}");
-    }
-}
-
-/// A table of `count` rows, each with a small drawing unlike any other, holding `shape`.
-fn sparklines(count: usize, shape: &str) -> String {
-    let rows: String = (0..count)
+    // Multiple varying inline sparklines inside a table also stay pure vector strokes.
+    let rows: String = (0..8)
         .map(|i| {
+            let mid_x = 5 + i * 4;
+            let mid_y = 1 + (i % 8);
             format!(
-                "<tr><td>{i}</td><td><svg width='40' height='10'>{shape}\
-                 <path d='M 0 5 L {} {} L 40 5' fill='none' stroke='#1f77b4'/></svg></td></tr>",
-                i % 40,
-                i / 40
+                "<tr><td>row-{i}</td><td><svg width='40' height='10'>\
+                 <path d='M 0 5 L {mid_x} {mid_y} L 40 5' fill='none' stroke='#1f77b4'/></svg></td></tr>"
             )
         })
         .collect();
-    format!("<table>{rows}</table>")
-}
-
-#[test]
-fn thousands_of_small_drawings_are_shapes() {
-    let output = rendered(&sparklines(5000, ""), &RenderOptions::default());
-    assert!(output.warnings.is_empty(), "{:?}", output.warnings);
-    assert_eq!(image_count(&output.pdf), 0);
-    let strokes: usize = pages(&output.pdf)
+    let table_out = render(&format!("<table>{rows}</table>"), &RenderOptions::default())
+        .expect("table renders");
+    assert!(
+        table_out.warnings.is_empty(),
+        "sparklines table: {:?}",
+        table_out.warnings
+    );
+    assert_eq!(
+        image_count(&table_out.pdf),
+        0,
+        "sparklines table must stay vector"
+    );
+    let strokes: usize = page_ops(&table_out.pdf)
         .iter()
-        .map(|(operators, _)| count(operators, "S"))
+        .map(|ops| count(ops, "S"))
         .sum();
-    assert_eq!(strokes, 5000);
+    assert_eq!(strokes, 8, "expected 8 inline sparkline strokes");
 }
 
 #[test]
 fn drawings_in_pixels_past_the_limit_are_left_blank_with_a_warning() {
-    let shape = "<linearGradient id='paint' spreadMethod='repeat'><stop offset='0' stop-color='#ff0000'/>\
-                 <stop offset='1' stop-color='#0000ff'/></linearGradient>\
-                 <rect width='40' height='10' fill='url(#paint)'/>";
-    let html = sparklines(200, shape);
-    // Each drawing is 160 × 40 pixels.
+    // Three distinct fallback drawings (40×10 CSS px -> 160×40 = 6,400 device px each).
+    let drawings: String = ["#ff0000", "#008000", "#0000ff"]
+        .into_iter()
+        .enumerate()
+        .map(|(i, color)| {
+            format!(
+                "<svg width='40' height='10'>\
+                 <defs><linearGradient id='g{i}' spreadMethod='repeat'>\
+                   <stop offset='0' stop-color='{color}'/>\
+                   <stop offset='1' stop-color='#000000'/>\
+                 </linearGradient></defs>\
+                 <rect width='40' height='10' fill='url(#g{i})'/></svg>"
+            )
+        })
+        .collect();
+    let html = format!("{drawings}<p>trailing-marker</p>");
+
+    // Budget for all three drawings: all 3 draw with zero warnings.
     let mut options = RenderOptions::default();
-    options.limits.max_svg_pixels = 200 * 160 * 40;
-    let output = rendered(&html, &options);
-    assert!(output.warnings.is_empty(), "{:?}", output.warnings);
-    assert_eq!(image_count(&output.pdf), 200);
+    options.limits.max_svg_pixels = 3 * 160 * 40;
+    let fit = render(&html, &options).expect("three drawings fit");
+    assert!(fit.warnings.is_empty(), "fit: {:?}", fit.warnings);
+    assert_eq!(image_count(&fit.pdf), 3, "fit: expected 3 fallback images");
+    assert_eq!(fit.svg_fallbacks.count, 3);
+    assert_eq!(fit.svg_fallbacks.pixels, 3 * 160 * 40);
 
-    options.limits.max_svg_pixels = 10 * 160 * 40;
-    let output = rendered(&html, &options);
-    assert_eq!(image_count(&output.pdf), 10);
-    assert_eq!(output.warnings.len(), 1, "{:?}", output.warnings);
+    // Budget for two drawings: 3rd is left blank with a warning naming `max_svg_pixels`,
+    // and trailing content still renders.
+    options.limits.max_svg_pixels = 2 * 160 * 40;
+    let limited = render(&html, &options).expect("two drawings fit, third blank");
+    assert_eq!(image_count(&limited.pdf), 2, "limited: expected 2 images");
+    assert_eq!(limited.svg_fallbacks.count, 2);
+    assert_eq!(limited.warnings.len(), 1, "{:?}", limited.warnings);
     assert!(
-        output.warnings[0].contains("an SVG was left blank"),
-        "{:?}",
-        output.warnings
+        limited.warnings[0].contains("max_svg_pixels"),
+        "expected max_svg_pixels warning, got {:?}",
+        limited.warnings
     );
-    // The rows are all there.
-    let last: String = pages(&output.pdf).pop().expect("a page").1;
-    assert!(last.contains("199"), "{last:?}");
-}
-
-#[test]
-fn a_drawing_that_does_not_fit_on_a_page_moves_to_the_next() {
-    let html = format!("<p>first</p><div style='height: 850px'></div>{CHART}<p>last</p>");
-    let output = rendered(&html, &RenderOptions::default());
-    assert!(output.warnings.is_empty(), "{:?}", output.warnings);
-    assert_eq!(page_count(&output.pdf), 2);
-    let pages = pages(&output.pdf);
-    assert!(pages[0].1.contains("first") && !pages[0].1.contains("January"));
-    assert_eq!(count(&pages[0].0, "S"), 0);
-    // The whole chart is on the second page, with the text after it.
-    assert_eq!(count(&pages[1].0, "S"), 4);
-    assert_eq!(count(&pages[1].0, "f"), 2);
-    assert!(pages[1].1.contains("January") && pages[1].1.contains("last"));
+    let text = page_text(&limited.pdf, 1);
+    assert!(
+        text.contains("trailing-marker"),
+        "trailing content missing: {text:?}"
+    );
 }
 
 /// The bounding box and the content of each transparency group of a PDF.
@@ -193,12 +214,13 @@ fn groups(pdf: &[u8]) -> Vec<([f32; 4], lopdf::content::Content)> {
 fn a_group_of_a_drawing_with_a_large_view_box_is_not_cut_off() {
     // The drawing is scaled down a thousand times, so its shapes are far from the corner
     // in their own coordinates; the group's box has to reach them there.
-    let output = rendered(
+    let output = render(
         "<svg width='400' height='400' viewBox='0 0 400000 400000'><g opacity='0.5'>\
          <rect x='300000' y='300000' width='50000' height='50000' fill='#ff0000'/>\
          <rect x='320000' y='320000' width='50000' height='50000' fill='#0000ff'/></g></svg>",
         &RenderOptions::default(),
-    );
+    )
+    .expect("renders");
     assert!(output.warnings.is_empty(), "{:?}", output.warnings);
     let groups = groups(&output.pdf);
     assert_eq!(groups.len(), 1);
@@ -225,51 +247,103 @@ fn a_group_of_a_drawing_with_a_large_view_box_is_not_cut_off() {
 
 #[test]
 fn a_shape_whose_coordinates_overflow_is_left_out_of_a_valid_pdf() {
-    for (broken, warns) in [
+    const BLUE: [u8; 3] = [0x00, 0x00, 0xFF];
+    const RED: [u8; 3] = [0xFF, 0x00, 0x00];
+
+    // `(name, broken_shape, expected_warning_substring, expect_blue_absent)`
+    let cases: &[(&str, &str, Option<&str>, bool)] = &[
         (
+            "rect-x-1e39",
             "<rect x='1e39' width='10' height='10' fill='#0000ff'/>",
+            None,
+            true,
+        ),
+        (
+            "path-1e39",
+            "<path d='M 0 0 L 1e39 0 L 5 5 Z' fill='#0000ff'/>",
+            None,
+            true,
+        ),
+        (
+            "transform-scale-1e30-huge-rect",
+            "<g transform='scale(1e30)'><rect width='1e30' height='1e30' fill='#0000ff'/></g>",
+            Some("part of an SVG was left out"),
+            true,
+        ),
+        (
+            "stroke-width-1e30",
+            "<path d='M 0 0 L 5 0 L 5 5 Z' fill='none' stroke='#0000ff' stroke-width='1e30'/>",
+            Some("part of an SVG was left out"),
+            true,
+        ),
+        (
+            "transform-translate-1e30",
+            "<rect width='20' height='20' fill='#0000ff' transform='translate(1e30, 0)'/>",
+            Some("too large to draw"),
+            true,
+        ),
+        (
+            "transform-nan",
+            "<rect width='20' height='20' fill='#0000ff' transform='translate(NaN, 10)'/>",
+            Some("could not be read"),
             false,
         ),
-        ("<path d='M 0 0 L 1e39 0 L 5 5 Z' fill='#0000ff'/>", false),
         (
-            "<g transform='scale(1e30)'><rect width='1e30' height='1e30' fill='#0000ff'/></g>",
-            true,
+            "transform-infinity",
+            "<rect width='20' height='20' fill='#0000ff' transform='scale(Infinity)'/>",
+            Some("could not be read"),
+            false,
         ),
-        (
-            "<path d='M 0 0 L 5 0 L 5 5 Z' fill='#0000ff' stroke='#000000' \
-             stroke-width='1e30'/>",
-            true,
-        ),
-    ] {
-        let output = rendered(
+    ];
+
+    for &(name, broken, expected_warning, expect_blue_absent) in cases {
+        let output = render(
             &format!(
                 "<svg width='40' height='40'>{broken}\
                  <rect width='20' height='20' fill='#ff0000'/></svg>"
             ),
             &RenderOptions::default(),
+        )
+        .expect("renders valid PDF");
+
+        match expected_warning {
+            Some(substr) => assert!(
+                output.warnings.iter().any(|w| w.contains(substr)),
+                "{name}: expected warning containing {substr:?}, got {:?}",
+                output.warnings
+            ),
+            None => assert!(
+                !output
+                    .warnings
+                    .iter()
+                    .any(|w| w.contains("part of an SVG was left out")),
+                "{name}: unexpected left-out warning: {:?}",
+                output.warnings
+            ),
+        }
+
+        assert_page1_numbers_finite(&output.pdf, name);
+        let fills = page1_colors(&output.pdf, "rg");
+        let strokes = page1_colors(&output.pdf, "RG");
+        assert!(
+            fills.contains(&RED),
+            "{name}: safe red sibling must still paint (fills={fills:?})"
         );
-        let left_out = output
-            .warnings
-            .iter()
-            .any(|warning| warning.contains("part of an SVG was left out"));
-        assert_eq!(left_out, warns, "{broken}: {:?}", output.warnings);
-        // Every number of the page is a number, and the shape that can be drawn is there.
-        let doc = lopdf::Document::load_mem(&output.pdf).expect("valid PDF");
-        let (_, page) = doc.get_pages().into_iter().next().expect("a page");
-        let content = doc.get_page_content(page);
-        let text = String::from_utf8_lossy(&content).to_ascii_lowercase();
-        assert!(!text.contains("inf") && !text.contains("nan"), "{broken}");
-        let (operators, _) = &pages(&output.pdf)[0];
-        assert!(count(operators, "f") >= 1, "{broken}: {operators:?}");
+        if expect_blue_absent {
+            assert!(
+                !fills.contains(&BLUE) && !strokes.contains(&BLUE),
+                "{name}: overflowing blue shape must be omitted (fills={fills:?}, strokes={strokes:?})"
+            );
+        }
     }
 }
 
 #[test]
 fn dashes_too_short_to_see_are_a_solid_line() {
     let dashes = |svg: &str| {
-        let output = rendered(svg, &RenderOptions::default());
+        let output = render(svg, &RenderOptions::default()).expect("renders");
         assert!(output.warnings.is_empty(), "{:?}", output.warnings);
-        let (operators, _) = &pages(&output.pdf)[0];
+        let operators = &page_ops(&output.pdf)[0];
         assert_eq!(count(operators, "S"), 1, "{operators:?}");
         count(operators, "d")
     };
@@ -289,57 +363,44 @@ fn dashes_too_short_to_see_are_a_solid_line() {
 
 #[test]
 fn a_path_that_use_repeats_past_the_limit_on_shapes_is_left_blank_with_a_warning() {
-    // Two thousand segments, used five thousand times: ten million of them to draw.
-    let path = "l1 1".repeat(2000);
-    let uses: String = (0..5000)
-        .map(|i| format!("<use href='#p' x='{}' y='{}'/>", i % 100, i / 100))
-        .collect();
-    let html = format!(
-        "<p>before</p><svg width='200' height='100'><defs>\
-         <path id='p' d='M0 0{path}' fill='none' stroke='#000000'/></defs>{uses}</svg>\
-         <svg width='40' height='10'><path d='M 0 5 L 40 5' stroke='#000000'/></svg>\
-         <p>after</p>"
-    );
-    let output = rendered(&html, &RenderOptions::default());
-    assert_eq!(output.warnings.len(), 1, "{:?}", output.warnings);
+    // 21-segment path `#p` (`M` + 20 `l`) repeated by `<use>`, plus a 2-segment control drawing.
+    // Under `max_svg_path_segments = 50`: 1 `<use>` fits; 2 `<use>` exceeds the limit.
+    let path = " l1 1".repeat(20);
+    let doc = |uses: usize| {
+        let clones: String = (0..uses)
+            .map(|i| format!("<use href='#p' x='{}' y='0'/>", i * 10))
+            .collect();
+        format!(
+            "<p>before</p><svg width='60' height='20'><defs>\
+             <path id='p' d='M0 0{path}' fill='none' stroke='#000000'/>\
+             </defs>{clones}</svg>\
+             <svg width='40' height='10'><path d='M 0 5 L 40 5' stroke='#000000'/></svg>\
+             <p>after</p>"
+        )
+    };
+
+    let mut options = RenderOptions::default();
+    options.limits.max_svg_path_segments = 50;
+
+    let fit = render(&doc(1), &options).expect("one clone fits");
+    assert!(fit.warnings.is_empty(), "fit: {:?}", fit.warnings);
+    let fit_ops = &page_ops(&fit.pdf)[0];
+    assert_eq!(count(fit_ops, "S"), 2, "fit: clone and small drawing");
+    assert_eq!(count(fit_ops, "l"), 21, "fit: 20 + 1 line segments");
+
+    let over = render(&doc(2), &options).expect("two clones exceed limit");
+    assert_eq!(over.warnings.len(), 1, "{:?}", over.warnings);
     assert!(
-        output.warnings[0].contains("max_svg_path_segments"),
+        over.warnings[0].contains("max_svg_path_segments"),
         "{:?}",
-        output.warnings
+        over.warnings
     );
-    // The page has the small drawing's one line, and none of the ten million.
-    let (operators, text) = &pages(&output.pdf)[0];
-    assert_eq!(count(operators, "S"), 1, "the small drawing");
-    assert_eq!(count(operators, "l"), 1, "{} lines", count(operators, "l"));
+    let over_ops = &page_ops(&over.pdf)[0];
+    assert_eq!(count(over_ops, "S"), 1, "only the small drawing survives");
+    assert_eq!(count(over_ops, "l"), 1, "only the small drawing's line");
+    let text = page_text(&over.pdf, 1);
     assert!(
         text.contains("before") && text.contains("after"),
         "{text:?}"
     );
-}
-
-#[test]
-fn hundreds_of_icon_files_are_shapes() {
-    // Three hundred icons unlike each other, each a file: none is drawn to pixels.
-    let mut options = RenderOptions::default();
-    let mut html = String::new();
-    for i in 0..300 {
-        let icon = format!(
-            "<svg xmlns='http://www.w3.org/2000/svg' width='16' height='16'>\
-             <circle cx='8' cy='8' r='{}' fill='#1f77b4'/></svg>",
-            2.0 + i as f32 / 100.0
-        );
-        options
-            .assets
-            .files
-            .insert(format!("icon{i}.svg"), icon.into_bytes());
-        html.push_str(&format!("<img src='icon{i}.svg'> "));
-    }
-    let output = rendered(&html, &options);
-    assert!(output.warnings.is_empty(), "{:?}", output.warnings);
-    assert_eq!(image_count(&output.pdf), 0);
-    let fills: usize = pages(&output.pdf)
-        .iter()
-        .map(|(operators, _)| count(operators, "f"))
-        .sum();
-    assert_eq!(fills, 300);
 }

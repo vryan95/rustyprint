@@ -1,6 +1,0 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="200" height="150" viewBox="0 0 200 150">
-  <line x1="100" y1="5" x2="100" y2="145" stroke="#c00000" stroke-width="0.5"/>
-  <text x="100" y="35" font-family="Noto Sans" font-size="16" text-anchor="start">Start</text>
-  <text x="100" y="75" font-family="Noto Sans" font-size="16" text-anchor="middle">Middle</text>
-  <text x="100" y="115" font-family="Noto Sans" font-size="16" text-anchor="end">End</text>
-</svg>

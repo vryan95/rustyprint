@@ -1,5 +1,0 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="200" height="150" viewBox="0 0 200 150">
-  <!-- Right-to-left text anchored at its middle, which reads the same either way. -->
-  <text x="100" y="50" font-family="Noto Sans Arabic" font-size="24" direction="rtl" text-anchor="middle">أبجد هوز</text>
-  <text x="100" y="110" font-family="Noto Naskh Arabic" font-size="20" direction="rtl" text-anchor="middle">كلمن سعفص 45</text>
-</svg>

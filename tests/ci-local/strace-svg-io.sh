@@ -2,7 +2,7 @@
 # Proves under Linux `strace -f -yy` that SVG content never attempts a network connection
 # and never opens a sentinel file or any file outside the recorded clean-render baseline.
 #
-# Uses the existing `rustyprint-ci-rust:arm64` image and cargo volumes from Phase 3a.
+# Uses the existing `rustyprint-ci-rust:arm64` image and cargo volumes built by run-ci.sh.
 # Usage: tests/ci-local/strace-svg-io.sh
 set -euo pipefail
 
@@ -93,12 +93,12 @@ cd /render
 
 # 3. Positive controls: prove strace captures network (open, closed, DNS) and sentinel opens.
 echo "=== positive control: network (open port, closed port, DNS)"
-printf "<!doctype html><img src=\"http://127.0.0.1:%s/p.png\"><img src=\"http://127.0.0.1:1/q.png\"><img src=\"http://probe.invalid/r.png\">\n" "$PORT" > pos-net.html
+printf "<!doctype html><img src=\"http://127.0.0.1:%s/p.png\"><img src=\"http://127.0.0.1:1/q.png\"><img src=\"http://control.invalid/r.png\">\n" "$PORT" > pos-net.html
 strace -f -yy -s 256 -e "$TRACE_SET" -o /tmp/pos-net.log \
-  rustyprint pos-net.html -o pos-net.pdf --allow-host 127.0.0.1 --allow-host probe.invalid --allow-http 2>/tmp/pos-net.err || true
+  rustyprint pos-net.html -o pos-net.pdf --allow-host 127.0.0.1 --allow-host control.invalid --allow-http 2>/tmp/pos-net.err || true
 grep -qE "connect\(.*htons\(${PORT}\).*127\.0\.0\.1" /tmp/pos-net.log || { echo "FAIL: open-port connect not seen"; exit 1; }
 grep -qE "connect\(.*htons\(1\).*127\.0\.0\.1" /tmp/pos-net.log || { echo "FAIL: closed-port connect not seen"; exit 1; }
-grep -qE "(connect\(.*htons\(53\)|(sendto|sendmsg|sendmmsg)\(.*probe)" /tmp/pos-net.log || { echo "FAIL: DNS lookup not seen"; exit 1; }
+grep -qE "(connect\(.*htons\(53\)|(sendto|sendmsg|sendmmsg)\(.*control)" /tmp/pos-net.log || { echo "FAIL: DNS lookup not seen"; exit 1; }
 [ -s /tmp/listener.hits ] || { echo "FAIL: listener recorded no hit on positive control"; exit 1; }
 echo "positive control (network): PASS (open connect, ECONNREFUSED, DNS, listener hit all observed)"
 
@@ -154,7 +154,7 @@ check_trace() {
     exit 1
   fi
 
-  # Check strict file allowlist against the recorded Phase 3a baseline.
+  # Check strict file allowlist against the recorded clean-render baseline.
   local file_lines
   file_lines="$(printf "%s\n" "$body" \
     | grep -E "^(open|openat|openat2|stat|lstat|fstatat|newfstatat|statx|access|faccessat|faccessat2|readlink|readlinkat|execve|chdir|fchdir)\(" \
@@ -183,7 +183,7 @@ run_svg_file_case() {
   rm -f /render/out.pdf
   strace -f -yy -s 256 -e "$TRACE_SET" -o /tmp/case.log \
     rustyprint in.html -o out.pdf --assets /render/assets \
-      --allow-host 127.0.0.1 --allow-host probe.invalid --allow-http 2>/tmp/case.err
+      --allow-host 127.0.0.1 --allow-host control.invalid --allow-http 2>/tmp/case.err
   check_trace "$label" "$expect_warning"
   echo "  PASS: $label"
 }
@@ -196,7 +196,7 @@ run_inline_case() {
   rm -f /render/out.pdf
   strace -f -yy -s 256 -e "$TRACE_SET" -o /tmp/case.log \
     rustyprint in.html -o out.pdf --assets /render/assets \
-      --allow-host 127.0.0.1 --allow-host probe.invalid --allow-http 2>/tmp/case.err
+      --allow-host 127.0.0.1 --allow-host control.invalid --allow-http 2>/tmp/case.err
   check_trace "$label" "$expect_warning"
   echo "  PASS: $label"
 }
@@ -204,7 +204,7 @@ run_inline_case() {
 echo "=== negative SVG cases (external references: http, https, protocol-relative)"
 for scheme_spec in \
   "http|http://127.0.0.1:${PORT}/leak" \
-  "https|https://probe.invalid/leak" \
+  "https|https://control.invalid/leak" \
   "proto|//127.0.0.1:${PORT}/leak"; do
   sname="${scheme_spec%%|*}"
   base="${scheme_spec#*|}"
@@ -283,7 +283,7 @@ run_svg_file_case "font-corrupt-data" \
   "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"40\" height=\"20\"><style>@font-face{font-family:F;src:url(\"data:font/ttf;base64,AAAA\");}</style><text x=\"1\" y=\"14\" font-family=\"F\">A</text></svg>"
 
 echo "=== clean SVG case (valid data: @font-face + system font fallback, 0 warnings, 0 font-dir opens)"
-DATA_FONT_SVG="$(cat /work/tests/svg-ref/capability/data-font-face.svg)"
+DATA_FONT_SVG="$(cat /work/crates/rustyprint/tests/data/data-font-face.svg)"
 run_svg_file_case "font-valid-data-clean" "$DATA_FONT_SVG" "clean"
 run_svg_file_case "font-system-fallback-clean" \
   "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"120\" height=\"40\"><text x=\"5\" y=\"25\" font-family=\"Arial, Helvetica, DejaVu Sans, Liberation Sans\" font-size=\"16\">Hello</text></svg>" \

@@ -1,9 +1,0 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="200" height="150" viewBox="0 0 200 150">
-  <line x1="180" y1="5" x2="180" y2="95" stroke="#c00000" stroke-width="0.5"/>
-  <line x1="100" y1="100" x2="100" y2="145" stroke="#c00000" stroke-width="0.5"/>
-  <!-- Right to left: text-anchor start puts the right end at x, end puts the left end at x. -->
-  <text x="180" y="40" font-family="Noto Sans Arabic" font-size="24" direction="rtl">أبجد هوز</text>
-  <text x="180" y="80" font-family="Noto Sans Arabic" font-size="16" direction="rtl" text-anchor="end">حطي 123</text>
-  <!-- Centred, so the glyphs compare whichever way the anchor is read. -->
-  <text x="100" y="130" font-family="Noto Sans Arabic" font-size="20" direction="rtl" text-anchor="middle">كلمن سعفص 45</text>
-</svg>

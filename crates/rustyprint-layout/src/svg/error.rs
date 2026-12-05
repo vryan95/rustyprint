@@ -644,13 +644,21 @@ mod tests {
             .to_string(),
             "an SVG image of 1000000000×2 cannot be drawn"
         );
-    }
-
-    #[test]
-    fn a_source_span_error_reads_as_a_warning() {
         assert_eq!(
             SvgError::SourceSpan.to_string(),
             "an SVG image whose outermost element cannot be found in its text"
+        );
+
+        // Loader-level raw invalid UTF-8 warning wording.
+        let mut invalid_utf8 = b"<svg xmlns='http://www.w3.org/2000/svg'>".to_vec();
+        invalid_utf8.extend([0xff]);
+        invalid_utf8.extend(b"</svg>");
+        let load = move |_: &str| Some(invalid_utf8.clone());
+        let images = crate::images::Images::new(&load);
+        assert!(images.get("a.svg").is_none(), "invalid UTF-8 must not load");
+        assert_eq!(
+            images.warnings(),
+            ["could not decode image `a.svg`: invalid utf-8 sequence of 1 bytes from index 40"]
         );
     }
 
@@ -696,27 +704,6 @@ mod loader_tests {
         let images = limit(Images::new(&load));
         assert!(images.get(url).is_none());
         images.warnings()
-    }
-
-    #[test]
-    fn a_file_that_is_not_utf8() {
-        let mut bytes = b"<svg xmlns='http://www.w3.org/2000/svg'>".to_vec();
-        bytes.extend([0xff]);
-        bytes.extend(b"</svg>");
-        assert_eq!(
-            warnings("a.svg", &bytes, |images| images),
-            ["could not decode image `a.svg`: invalid utf-8 sequence of 1 bytes from index 40"]
-        );
-    }
-
-    #[test]
-    fn a_file_that_is_not_well_formed() {
-        let text = "<svg xmlns='http://www.w3.org/2000/svg'><g></svg>";
-        let error = resvg::usvg::roxmltree::Document::parse(text).unwrap_err();
-        assert_eq!(
-            warnings("b.svg", text.as_bytes(), |images| images),
-            [format!("could not decode image `b.svg`: {error}")]
-        );
     }
 
     #[test]

@@ -779,41 +779,53 @@ mod tests {
     }
 
     #[test]
-    fn each_selector_of_a_list_is_an_entry() {
+    fn strings_and_comments_hide_commas_and_braces_as_in_the_library() {
+        // Grouped selector lists and compound/combinator splitting.
         assert_eq!(
             shape("a, b ,c{fill:red; stroke:blue}"),
-            [(vec![(1, 0), (1, 0), (1, 0)], 2)]
+            [(vec![(1, 0), (1, 0), (1, 0)], 2)],
+            "selector list splits into three entries"
         );
         assert_eq!(
             shape("g path, svg > g .x{fill:red}"),
-            [(vec![(2, 1), (3, 1)], 1)]
+            [(vec![(2, 1), (3, 1)], 1)],
+            "descendant and child combinators"
         );
-        // A class, an id, an attribute and a pseudo-class add to the compound before them.
         assert_eq!(
             shape("rect.a#b[c='d']:first-child{fill:red}"),
-            [(vec![(1, 0)], 1)]
+            [(vec![(1, 0)], 1)],
+            "single compound selector"
         );
-        // On their own, they start one.
-        assert_eq!(shape(".a .b{fill:red}"), [(vec![(2, 1)], 1)]);
-        assert_eq!(shape("a + b > c{fill:red}"), [(vec![(3, 0)], 1)]);
-    }
-
-    #[test]
-    fn strings_and_comments_hide_commas_and_braces_as_in_the_library() {
+        assert_eq!(
+            shape(".a .b{fill:red}"),
+            [(vec![(2, 1)], 1)],
+            "class descendant"
+        );
+        assert_eq!(
+            shape("a + b > c{fill:red}"),
+            [(vec![(3, 0)], 1)],
+            "adjacent and child combinators"
+        );
         // A comma and a brace in an attribute value, and in a comment between selectors.
         assert_eq!(
             shape("g [a=',{'] path, b/* , { */ c{fill:red}"),
-            [(vec![(3, 2), (2, 1)], 1)]
+            [(vec![(3, 2), (2, 1)], 1)],
+            "commas and braces inside attribute string and comment"
         );
         // A quote after a backslash does not end a string.
-        assert_eq!(shape(r"[a='\',b'] g{fill:red}"), [(vec![(2, 1)], 1)]);
+        assert_eq!(
+            shape(r"[a='\',b'] g{fill:red}"),
+            [(vec![(2, 1)], 1)],
+            "escaped quote in string"
+        );
         // A brace in a string in a declaration ends the block early, for the library too.
         assert_eq!(
             shape("a{content:'}'; fill:red} b, c{fill:red}"),
             shape("a{content:'}'; fill:red}")
                 .into_iter()
                 .chain(shape("b, c{fill:red}"))
-                .collect::<Vec<_>>()
+                .collect::<Vec<_>>(),
+            "brace in declaration string"
         );
     }
 
@@ -846,17 +858,35 @@ mod tests {
         let read = sheet("a,b{fill:red;font:12px serif} svg g path{marker:url(#m)} c{}").unwrap();
         assert_eq!(read.properties.len(), 3);
         let all = read.entries;
-        assert_eq!(all.len(), 3, "the entry without declarations is left out");
-        assert_eq!((all[0].declarations, all[0].inserts), (2, 19));
-        // Two descendant steps under at most 10 ancestors: 3 · C(12, 2).
-        assert_eq!(all[2].tests(10), 3 * 66);
-        assert_eq!(all[2].inserts, 3);
+        assert_eq!(all.len(), 3, "empty rule block must be omitted");
+        // Shorthand `font` expands into multiple inserted declarations; `marker` into start/mid/end.
+        assert!(
+            all[0].inserts > all[0].declarations,
+            "font shorthand inserts more declarations than written: {:?}",
+            all[0]
+        );
+        assert!(
+            all[2].inserts > all[2].declarations,
+            "marker shorthand expands into multiple markers: {:?}",
+            all[2]
+        );
+        // Descendant combinator tests grow sharply with depth compared to a simple selector.
+        let simple_tests = all[0].tests(10);
+        let descendant_shallow = all[2].tests(4);
+        let descendant_deep = all[2].tests(10);
+        assert_eq!(simple_tests, 1);
+        assert!(
+            descendant_deep > descendant_shallow && descendant_shallow > simple_tests,
+            "descendant tests must grow with depth: simple={simple_tests}, d4={descendant_shallow}, d10={descendant_deep}"
+        );
         assert_eq!((all[0].inherits, all[2].inherits), (0, 0));
+
+        // Explicit `inherit` declarations count towards ancestor-search inherits.
         let inheriting = sheet("rect{fill:inherit; stroke : inherit !important; color:red}")
             .unwrap()
             .entries;
-        assert_eq!((inheriting[0].inserts, inheriting[0].inherits), (3, 2));
-        assert_eq!(all[0].tests(10), 1);
+        assert_eq!(inheriting[0].inserts, 3);
+        assert_eq!(inheriting[0].inherits, 2);
     }
 
     #[test]

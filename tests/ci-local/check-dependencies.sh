@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Verifies requirements X1 and X7 on the resolved dependency graph relative to BASE_REF:
+# Verifies the resolved dependency graph and unsafe-code policy relative to BASE_REF:
 # 1. Every package added or changed in Cargo.lock relative to BASE_REF must match an explicit,
 #    reviewed entry (name, version, source, checksum) in dependency-allowlist.tsv, and every
 #    allowlisted entry must match the lockfile. Lockfiles are read by a single strict parser that

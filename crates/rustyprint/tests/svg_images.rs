@@ -1,10 +1,22 @@
-//! Relocated SVG image and limit tests (moved from tag-existing `crates/rustyprint/tests/limits.rs`
-//! and `crates/rustyprint/src/lib.rs` inline `#[cfg(test)]` to preserve C1).
+//! SVG image embedding, raster fallback sizing, and default pixel limit tests.
 
 use rustyprint::{Limits, RenderOptions, render};
 
-fn parse(pdf: &[u8]) -> lopdf::Document {
-    lopdf::Document::load_mem(pdf).expect("valid PDF")
+fn base64_encode(bytes: &[u8]) -> String {
+    const DIGITS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let n =
+            chunk.iter().fold(0u32, |n, &byte| n << 8 | u32::from(byte)) << (8 * (3 - chunk.len()));
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(DIGITS[(n >> (18 - 6 * i) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
 }
 
 /// The width and height of each image of a PDF.
@@ -33,15 +45,18 @@ fn default_svg_pixel_limit() {
 
 #[test]
 fn embeds_svg_images() {
-    // <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 10"><path fill="#1F4E9C" d="M0,0h40v10H0z"/></svg>
-    let svg = "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA0MCAxMCI+PHBhdGggZmlsbD0iIzFGNEU5QyIgZD0iTTAsMGg0MHYxMEgweiIvPjwvc3ZnPg==";
+    let raw = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 10"><path fill="#1F4E9C" d="M0,0h40v10H0z"/></svg>"##;
+    let svg = format!(
+        "data:image/svg+xml;base64,{}",
+        base64_encode(raw.as_bytes())
+    );
     let output = render(
         &format!("<img src='{svg}' width='80' height='20'>"),
         &RenderOptions::default(),
     )
     .unwrap();
     assert!(output.warnings.is_empty(), "{:?}", output.warnings);
-    let doc = parse(&output.pdf);
+    let doc = lopdf::Document::load_mem(&output.pdf).expect("valid PDF");
     // The SVG is its shape, filled with its color, and no picture of it.
     assert_eq!(image_sizes(&doc), []);
     let page = *doc.get_pages().values().next().unwrap();
@@ -53,6 +68,7 @@ fn embeds_svg_images() {
         .iter()
         .map(|operand| operand.as_float().unwrap())
         .collect();
+    assert_eq!(color.len(), 3, "expected RGB fill operands: {color:?}");
     let expected = [0x1F, 0x4E, 0x9C].map(|channel| f32::from(channel as u8) / 255.0);
     assert!(
         color
@@ -84,8 +100,9 @@ fn embeds_svg_images_that_are_not_shapes_as_pictures_of_the_size_shown() {
         .insert("fade.svg".into(), svg.as_bytes().to_vec());
     let output = render("<img src='fade.svg' width='80' height='20'>", &options).unwrap();
     assert!(output.warnings.is_empty(), "{:?}", output.warnings);
+    let doc = lopdf::Document::load_mem(&output.pdf).expect("valid PDF");
     // Opaque, so there is no soft mask: the SVG alone, four pixels to a CSS pixel.
-    assert_eq!(image_sizes(&parse(&output.pdf)), [(320, 80)]);
+    assert_eq!(image_sizes(&doc), [(320, 80)]);
 }
 
 #[test]
@@ -100,20 +117,11 @@ fn embeds_svg_elements() {
     .unwrap();
     // A name that HTML allows and SVG does not is left out, and nothing is said of it.
     assert!(output.warnings.is_empty(), "{:?}", output.warnings);
-    let doc = parse(&output.pdf);
-    let images = doc
-        .objects
-        .values()
-        .filter_map(|object| object.as_stream().ok())
-        .filter(|stream| {
-            stream
-                .dict
-                .get(b"Subtype")
-                .and_then(|s| s.as_name())
-                .is_ok_and(|name| name == b"Image")
-        })
-        .count();
-    assert_eq!(images, 0, "the SVG is shapes, not a picture");
+    let doc = lopdf::Document::load_mem(&output.pdf).expect("valid PDF");
+    assert!(
+        image_sizes(&doc).is_empty(),
+        "the SVG is shapes, not a picture"
+    );
     // Its label is text of the page.
     let text = doc.extract_text(&[1]).unwrap();
     assert!(text.contains("before"), "{text:?}");

@@ -1818,88 +1818,126 @@ mod tests {
 
     #[test]
     fn print_media_takes_a_size_as_unknown() {
-        for (media, expected) in [
-            ("", PrintMedia::Matches),
-            ("  ", PrintMedia::Matches),
-            ("print", PrintMedia::Matches),
-            ("screen, print and (hover: none)", PrintMedia::Matches),
-            ("(hover: none) or (min-width: 1px)", PrintMedia::Matches),
-            ("screen", PrintMedia::Excluded),
-            ("not print", PrintMedia::Excluded),
-            ("(prefers-color-scheme: dark)", PrintMedia::Excluded),
-            ("screen and (min-width: 1px)", PrintMedia::Excluded),
-            ("(hover: hover) and (max-width: 1px)", PrintMedia::Excluded),
+        for (case, media, expected) in [
+            ("empty", "", PrintMedia::Matches),
+            ("whitespace", "  ", PrintMedia::Matches),
+            ("print", "print", PrintMedia::Matches),
             (
+                "screen-or-print-hover-none",
+                "screen, print and (hover: none)",
+                PrintMedia::Matches,
+            ),
+            (
+                "hover-none-or-min-width",
+                "(hover: none) or (min-width: 1px)",
+                PrintMedia::Matches,
+            ),
+            ("screen", "screen", PrintMedia::Excluded),
+            ("not-print", "not print", PrintMedia::Excluded),
+            (
+                "dark-scheme",
+                "(prefers-color-scheme: dark)",
+                PrintMedia::Excluded,
+            ),
+            (
+                "screen-and-size",
+                "screen and (min-width: 1px)",
+                PrintMedia::Excluded,
+            ),
+            (
+                "hover-and-size",
+                "(hover: hover) and (max-width: 1px)",
+                PrintMedia::Excluded,
+            ),
+            (
+                "print-size-range",
                 "print and (min-width: 100px) and (max-width: 200px)",
                 PrintMedia::CannotTell,
             ),
-            ("(100px <= width <= 200px)", PrintMedia::CannotTell),
-            ("(orientation: landscape)", PrintMedia::CannotTell),
             (
+                "range-syntax",
+                "(100px <= width <= 200px)",
+                PrintMedia::CannotTell,
+            ),
+            (
+                "orientation",
+                "(orientation: landscape)",
+                PrintMedia::CannotTell,
+            ),
+            (
+                "not-print-orientation",
                 "not print and (orientation: portrait)",
                 PrintMedia::CannotTell,
             ),
-            ("screen, (min-resolution: 2dppx)", PrintMedia::CannotTell),
-        ] {
-            assert_eq!(print_media_of(media), expected, "{media}");
-        }
-    }
-
-    #[test]
-    fn print_media_takes_a_condition_it_cannot_read_as_unknown() {
-        for (media, expected) in [
             (
+                "screen-or-resolution",
+                "screen, (min-resolution: 2dppx)",
+                PrintMedia::CannotTell,
+            ),
+            // Unrecognized value expressions
+            (
+                "unreadable-calc-print",
                 "print and (min-width: calc(4rem + 8px))",
                 PrintMedia::CannotTell,
             ),
-            ("(max-height: calc(100px * 2))", PrintMedia::CannotTell),
-            ("not print and (width > calc(1px))", PrintMedia::CannotTell),
             (
+                "unreadable-calc-height",
+                "(max-height: calc(100px * 2))",
+                PrintMedia::CannotTell,
+            ),
+            (
+                "unreadable-calc-screen",
                 "screen and (min-width: calc(4rem + 8px))",
                 PrintMedia::Excluded,
             ),
             (
-                "(prefers-color-scheme: dark) and (min-width: calc(1px))",
-                PrintMedia::Excluded,
-            ),
-            (
+                "unreadable-calc-or-print",
                 "print and (min-width: calc(1px)), print",
                 PrintMedia::Matches,
             ),
-        ] {
-            assert_eq!(print_media_of(media), expected, "{media}");
-        }
-    }
-
-    #[test]
-    fn print_media_takes_an_unevaluable_feature_as_unknown() {
-        for (media, expected) in [
             (
+                "unreadable-calc-not-print",
+                "not print and (width > calc(1px))",
+                PrintMedia::CannotTell,
+            ),
+            (
+                "unreadable-calc-dark-scheme",
+                "(prefers-color-scheme: dark) and (min-width: calc(1px))",
+                PrintMedia::Excluded,
+            ),
+            // Unevaluable media features
+            (
+                "unevaluable-feature-print",
                 "print and (-webkit-min-device-pixel-ratio: 1)",
                 PrintMedia::CannotTell,
             ),
             (
+                "unevaluable-feature-bare",
                 "(-webkit-min-device-pixel-ratio: 1)",
                 PrintMedia::CannotTell,
             ),
             (
-                "not print and (-webkit-min-device-pixel-ratio: 1)",
-                PrintMedia::CannotTell,
-            ),
-            (
+                "unevaluable-feature-screen",
                 "screen and (-webkit-min-device-pixel-ratio: 1)",
                 PrintMedia::Excluded,
             ),
             (
-                "(prefers-color-scheme: dark) and (-webkit-min-device-pixel-ratio: 1)",
-                PrintMedia::Excluded,
-            ),
-            (
+                "unevaluable-feature-or-print",
                 "print and (-webkit-min-device-pixel-ratio: 1), print",
                 PrintMedia::Matches,
             ),
+            (
+                "unevaluable-feature-not-print",
+                "not print and (-webkit-min-device-pixel-ratio: 1)",
+                PrintMedia::CannotTell,
+            ),
+            (
+                "unevaluable-feature-dark-scheme",
+                "(prefers-color-scheme: dark) and (-webkit-min-device-pixel-ratio: 1)",
+                PrintMedia::Excluded,
+            ),
         ] {
-            assert_eq!(print_media_of(media), expected, "{media}");
+            assert_eq!(print_media_of(media), expected, "{case}: {media}");
         }
     }
 
@@ -2014,21 +2052,20 @@ mod tests {
     }
 
     #[test]
-    fn strip_stylesheet_declarations_handles_nested_blocks_and_keeps_others() {
-        let css = "g { & .a { clip-path: url(#c); } fill: red !important; clip-path: url(#d); }";
-        let stripped = strip_stylesheet_declarations(css, &|name| name == "fill");
-        assert!(
-            !stripped.contains("fill"),
-            "fill after nested block must be stripped: {stripped}"
-        );
-        assert!(
-            stripped.contains("clip-path: url(#d)"),
-            "non-carried declaration must stay: {stripped}"
-        );
-    }
-
-    #[test]
     fn strip_stylesheet_declarations_recurses_into_nested_rules_and_applied_at_rules() {
+        // Case 1: declaration following a nested block is stripped while sibling non-target stays.
+        let basic = "g { & .a { clip-path: url(#c); } fill: red !important; clip-path: url(#d); }";
+        let stripped_basic = strip_stylesheet_declarations(basic, &|name| name == "fill");
+        assert!(
+            !stripped_basic.contains("fill"),
+            "after-nested-block: fill must be stripped: {stripped_basic}"
+        );
+        assert!(
+            stripped_basic.contains("clip-path: url(#d)"),
+            "after-nested-block: non-carried declaration must stay: {stripped_basic}"
+        );
+
+        // Case 2: nested rules and applied at-rules recurse; unapplied at-rules stay intact.
         let css = "\
             g { \
                 & .a { fill: red !important; clip-path: url(#c); \

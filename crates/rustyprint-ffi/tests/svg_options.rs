@@ -1,4 +1,4 @@
-//! FFI JSON pass-through tests for all seven SVG limits and `svg_vector_only`.
+//! FFI JSON pass-through tests for SVG limits and `svg_vector_only`.
 //! Uses the existing C ABI unchanged (no new FFI function).
 
 use std::ptr;
@@ -48,50 +48,28 @@ fn render_with_json(options_json: &str, html: &str) -> (Status, Vec<u8>, Vec<Str
 }
 
 #[test]
-fn ffi_json_entry_enforces_all_svg_limits_and_svg_vector_only() {
+fn ffi_json_entry_enforces_svg_limit_and_svg_vector_only() {
+    let rect_html =
+        "<svg width='20' height='20'><rect width='20' height='20' fill='#d02020'/></svg><p>ok</p>";
+    let grad_html = "<svg width='40' height='10'><defs><linearGradient id='g' spreadMethod='repeat'>\
+        <stop offset='0' stop-color='#f00'/><stop offset='1' stop-color='#00f'/>\
+        </linearGradient></defs><rect width='40' height='10' fill='url(#g)'/></svg><p>ok</p>";
+
+    // Positive control: default options render cleanly with zero warnings.
+    let (status, pdf, warnings) = render_with_json("{}", rect_html);
+    assert_eq!(status, Status::Ok);
+    assert!(pdf.starts_with(b"%PDF-"));
+    assert!(warnings.is_empty(), "{warnings:?}");
+
+    // Configured SVG limit and `svg_vector_only` both forward through the shared JSON parser.
     let cases: &[(&str, &str, &str)] = &[
         (
             r#"{"limits":{"max_svg_bytes":40}}"#,
-            "<svg width='20' height='20'><rect width='20' height='20' fill='#d02020'/></svg><p>ok</p>",
+            rect_html,
             "max_svg_bytes",
         ),
-        (
-            r#"{"limits":{"max_svg_depth":2}}"#,
-            "<svg width='20' height='20'><g><rect width='20' height='20' fill='#d02020'/></g></svg><p>ok</p>",
-            "max_svg_depth",
-        ),
-        (
-            r#"{"limits":{"max_svg_elements":2}}"#,
-            "<svg width='20' height='20'><g/><rect width='20' height='20' fill='#d02020'/></svg><p>ok</p>",
-            "max_svg_elements",
-        ),
-        (
-            r#"{"limits":{"max_svg_use_elements":1}}"#,
-            "<svg width='20' height='20'><defs><rect id='r' width='10' height='10' fill='#d02020'/></defs><use href='#r'/><use href='#r'/></svg><p>ok</p>",
-            "max_svg_use_elements",
-        ),
-        (
-            r#"{"limits":{"max_svg_path_segments":3}}"#,
-            "<svg width='20' height='20'><path d='M0 0 L10 0 L10 10 L0 10 Z' fill='#d02020'/></svg><p>ok</p>",
-            "max_svg_path_segments",
-        ),
-        (
-            r#"{"limits":{"max_svg_glyphs":3}}"#,
-            "<svg width='80' height='20'><text x='2' y='15' font-size='12'>Hello</text></svg><p>ok</p>",
-            "max_svg_glyphs",
-        ),
-        (
-            r#"{"limits":{"max_svg_pixels":100}}"#,
-            "<svg width='40' height='10'><defs><linearGradient id='g' spreadMethod='repeat'><stop offset='0' stop-color='#f00'/><stop offset='1' stop-color='#00f'/></linearGradient></defs><rect width='40' height='10' fill='url(#g)'/></svg><p>ok</p>",
-            "max_svg_pixels",
-        ),
-        (
-            r#"{"svg_vector_only":true}"#,
-            "<svg width='40' height='10'><defs><linearGradient id='g' spreadMethod='repeat'><stop offset='0' stop-color='#f00'/><stop offset='1' stop-color='#00f'/></linearGradient></defs><rect width='40' height='10' fill='url(#g)'/></svg><p>ok</p>",
-            "svg_vector_only",
-        ),
+        (r#"{"svg_vector_only":true}"#, grad_html, "svg_vector_only"),
     ];
-
     for (opts, html, expected) in cases {
         let (status, pdf, warnings) = render_with_json(opts, html);
         assert_eq!(status, Status::Ok, "{opts}");

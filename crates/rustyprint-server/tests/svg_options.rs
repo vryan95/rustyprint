@@ -96,6 +96,23 @@ async fn per_request_svg_limits_and_server_ceilings_lowest_wins() {
     ];
 
     for (name, html, low_limit, high_limit, expected_warning) in cases {
+        // 0. Allowed control: request limit above document usage succeeds with zero warnings.
+        let (status, resp, pdf) = send(
+            config(&[]),
+            json_req(serde_json::json!({
+                "html": html,
+                "options": { "limits": high_limit }
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{name} allowed");
+        assert!(pdf.starts_with(b"%PDF-"), "{name} allowed");
+        assert!(
+            warnings(&resp).is_empty(),
+            "{name} allowed: {:?}",
+            warnings(&resp)
+        );
+
         // 1. Per-request limit lower than default server ceiling -> triggers refusal.
         let (status, resp, pdf) = send(
             config(&[]),
