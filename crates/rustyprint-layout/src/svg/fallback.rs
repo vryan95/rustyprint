@@ -20,6 +20,7 @@
 //! 5. Check `u64::from(pixel_width).checked_mul(u64::from(pixel_height)) <= max_image_pixels`
 //!    after rounding; refuse if it overflows or exceeds `max_image_pixels`.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -103,21 +104,42 @@ pub(crate) const MAX_CONVOLVE_ENTRIES: u32 = 81;
 pub(crate) const MAX_TURBULENCE_OCTAVES: u32 = 10;
 /// Maximum pixel area of a single `<pattern>` tile pixmap (4096 × 4096 = 64 MiB RGBA).
 pub(crate) const MAX_PATTERN_TILE_PIXELS: u64 = 16_777_216;
-/// Maximum pixel area of a single `<filter>` region pixmap (36 MP, e.g. 6000 × 6000; accommodates
-/// the default 120% filter region on a full-bleed 4096 × 4096 fallback with margin).
-pub(crate) const MAX_FILTER_REGION_PIXELS: u64 = 36_000_000;
+/// Maximum pixel area of a single `<filter>` region pixmap (30 MP; smallest clean round ceiling
+/// with clear margin over the full representative set, whose peak is 24.17 MP for the default
+/// 120% filter region on a full-bleed 4096 × 4096 fallback).
+pub(crate) const MAX_FILTER_REGION_PIXELS: u64 = 30_000_000;
 /// Maximum ratio of a filter region's scaled area to the output fallback's pixel area.
 pub(crate) const MAX_FILTER_REGION_MULTIPLIER: u64 = 16;
 /// Floor for the relative filter region allowance so small icons with drop shadows still fit.
 pub(crate) const MIN_FILTER_REGION_ALLOWANCE: u64 = 262_144;
-/// Maximum estimated peak live intermediate RGBA pixels during a single `resvg::render` call
-/// (320 MP; accommodates a multi-primitive composite on a 4096 × 4096 fallback while refusing
-/// unbounded layer/mask/filter buffer stacks).
-pub(crate) const MAX_INTERMEDIATE_PIXELS: u64 = 320_000_000;
+/// Multiplier applied to `min(max_image_pixels, max_svg_pixels)` so lowering either configured
+/// pixel limit scales the intermediate buffer ceiling down proportionally for smaller machines.
+pub(crate) const INTERMEDIATE_LIMIT_MULTIPLIER: u64 = 4;
+/// Floor for the scaled intermediate buffer ceiling (4 MP ≈ 16 MiB RGBA) so small filtered or
+/// masked SVGs remain drawable under tight per-document pixel budgets.
+pub(crate) const MIN_INTERMEDIATE_ALLOWANCE: u64 = 4_000_000;
+/// Hard upper bound on estimated peak live intermediate RGBA pixels during a single
+/// `resvg::render` call (256 MP ≈ 1 GiB RGBA; equals `4 × 64_000_000` default `max_svg_pixels`
+/// and is the smallest round ceiling with clear margin over the full representative set, whose
+/// peak is 234.3 MP for a 5-primitive composite at 4096 × 4096).
+pub(crate) const MAX_INTERMEDIATE_PIXELS: u64 = 256_000_000;
 /// Maximum estimated filter pixel operations during a single `resvg::render` call
 /// (calibrated against release render timings across representative page-size and 4096 × 4096
 /// filters at ~200–300 M ops/s).
 pub(crate) const MAX_FILTER_OPS: u64 = 2_500_000_000;
+
+/// Computes the effective intermediate-buffer pixel ceiling from the configured `max_image_pixels`
+/// and optional document `max_svg_pixels`, scaling down when a caller lowers either limit while
+/// capping at [`MAX_INTERMEDIATE_PIXELS`] and keeping a small floor for tiny filtered icons.
+fn effective_intermediate_limit(max_image_pixels: u64, max_svg_pixels: Option<u64>) -> u64 {
+    let configured = match max_svg_pixels {
+        Some(svg_max) => max_image_pixels.min(svg_max),
+        None => max_image_pixels,
+    };
+    configured
+        .saturating_mul(INTERMEDIATE_LIMIT_MULTIPLIER)
+        .clamp(MIN_INTERMEDIATE_ALLOWANCE, MAX_INTERMEDIATE_PIXELS)
+}
 
 /// Units of a `#xywh=` spatial media fragment (Media Fragments URI 1.0 § 4.2.2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -518,7 +540,13 @@ impl RasterSource {
         // Step 1: Pre-render inspection (pattern tiles, filter regions/parameters/chains,
         // intermediate buffers, embedded rasters, and renderer-failure warnings) BEFORE
         // allocating any pixmap or charging document budgets.
-        let inspection = match inspect_tree(&self.tree, (pw, ph), transform, self.max_pixels) {
+        let inspection = match inspect_tree(
+            &self.tree,
+            (pw, ph),
+            transform,
+            self.max_pixels,
+            Some(self.pixel_budget.max()),
+        ) {
             Ok(info) => info,
             Err(limit_warning) => {
                 if let Some(charge) = &self.charge {
@@ -620,7 +648,7 @@ pub(crate) fn render_standalone(
     let (sx, sy) = (pw as f32 / width, ph as f32 / height);
     let (lx, ly, dx, dy) = local;
     let transform = tiny_skia::Transform::from_row(sx * lx, 0.0, 0.0, sy * ly, sx * dx, sy * dy);
-    if let Err(warning) = inspect_tree(tree, (pw, ph), transform, max_pixels) {
+    if let Err(warning) = inspect_tree(tree, (pw, ph), transform, max_pixels, None) {
         return Err(SvgError::FallbackRefused(warning));
     }
     let Some(pixmap) = tiny_skia::Pixmap::new(pw, ph) else {
@@ -671,12 +699,15 @@ fn inspect_tree(
     output_size: (u32, u32),
     root_transform: tiny_skia::Transform,
     max_image_pixels: u64,
+    max_svg_pixels: Option<u64>,
 ) -> Result<Inspection, SvgWarning> {
     let output_pixels = u64::from(output_size.0).saturating_mul(u64::from(output_size.1));
+    let max_intermediate = effective_intermediate_limit(max_image_pixels, max_svg_pixels);
     let mut inspector = TreeInspector {
         output_size,
         output_pixels,
         max_image_pixels,
+        max_intermediate,
         total_filter_primitives: 0,
         filter_ops: 0,
         live_intermediate: output_pixels,
@@ -795,6 +826,7 @@ struct TreeInspector {
     output_size: (u32, u32),
     output_pixels: u64,
     max_image_pixels: u64,
+    max_intermediate: u64,
     total_filter_primitives: usize,
     filter_ops: u64,
     live_intermediate: u64,
@@ -814,9 +846,12 @@ impl TreeInspector {
     fn push_intermediate(&mut self, pixels: u64) -> Result<(), SvgWarning> {
         self.live_intermediate = self.live_intermediate.saturating_add(pixels);
         self.peak_intermediate = self.peak_intermediate.max(self.live_intermediate);
-        if self.peak_intermediate > MAX_INTERMEDIATE_PIXELS {
+        if self.peak_intermediate > self.max_intermediate {
             return Err(SvgWarning::FilterLimitExceeded {
-                reason: "intermediate rendering buffers exceed the limit of 320000000 pixels",
+                reason: Cow::Owned(format!(
+                    "intermediate rendering buffers exceed the limit of {} pixels",
+                    self.max_intermediate
+                )),
             });
         }
         Ok(())
@@ -830,7 +865,7 @@ impl TreeInspector {
         self.filter_ops = self.filter_ops.saturating_add(ops);
         if self.filter_ops > MAX_FILTER_OPS {
             return Err(SvgWarning::FilterLimitExceeded {
-                reason: "filter work exceeds the limit of 2500000000 operations",
+                reason: Cow::Borrowed("filter work exceeds the limit of 2500000000 operations"),
             });
         }
         Ok(())
@@ -913,7 +948,7 @@ impl TreeInspector {
     ) -> Result<(), SvgWarning> {
         if group.filters().len() > MAX_FILTERS_PER_GROUP {
             return Err(SvgWarning::FilterLimitExceeded {
-                reason: "more than 8 filters chained on one group",
+                reason: Cow::Borrowed("more than 8 filters chained on one group"),
             });
         }
         for filter in group.filters() {
@@ -1151,7 +1186,7 @@ impl TreeInspector {
         }
         if primitives.len() > MAX_FILTER_PRIMITIVES {
             return Err(SvgWarning::FilterLimitExceeded {
-                reason: "more than 16 primitives in one filter",
+                reason: Cow::Borrowed("more than 16 primitives in one filter"),
             });
         }
         self.total_filter_primitives = self
@@ -1159,7 +1194,7 @@ impl TreeInspector {
             .saturating_add(primitives.len());
         if self.total_filter_primitives > MAX_SVG_FILTER_PRIMITIVES {
             return Err(SvgWarning::FilterLimitExceeded {
-                reason: "more than 64 filter primitives in one SVG",
+                reason: Cow::Borrowed("more than 64 filter primitives in one SVG"),
             });
         }
         let (sx, sy) = transform.get_scale();
@@ -1169,7 +1204,7 @@ impl TreeInspector {
         let fh = f64::from(frect.height()) * f64::from(sy);
         if !fw.is_finite() || !fh.is_finite() || fw < 0.0 || fh < 0.0 {
             return Err(SvgWarning::FilterLimitExceeded {
-                reason: "filter region is non-finite",
+                reason: Cow::Borrowed("filter region is non-finite"),
             });
         }
         let region_cap = self.max_image_pixels.min(MAX_FILTER_REGION_PIXELS).min(
@@ -1180,7 +1215,7 @@ impl TreeInspector {
         let region_area = fw.ceil() * fh.ceil();
         if !region_area.is_finite() || region_area > region_cap as f64 {
             return Err(SvgWarning::FilterLimitExceeded {
-                reason: "filter region is too large",
+                reason: Cow::Borrowed("filter region is too large"),
             });
         }
         let region_pixels = (region_area as u64).max(1);
@@ -1256,7 +1291,7 @@ impl TreeInspector {
                         || ry > MAX_BLUR_STD_DEV
                     {
                         return Err(SvgWarning::FilterLimitExceeded {
-                            reason: "blur radius exceeds the limit of 256 pixels",
+                            reason: Cow::Borrowed("blur radius exceeds the limit of 256 pixels"),
                         });
                     }
                     self.charge_ops(region_pixels.saturating_mul(12))?;
@@ -1271,7 +1306,7 @@ impl TreeInspector {
                         || ry > MAX_BLUR_STD_DEV
                     {
                         return Err(SvgWarning::FilterLimitExceeded {
-                            reason: "blur radius exceeds the limit of 256 pixels",
+                            reason: Cow::Borrowed("blur radius exceeds the limit of 256 pixels"),
                         });
                     }
                     self.charge_ops(region_pixels.saturating_mul(14))?;
@@ -1286,7 +1321,9 @@ impl TreeInspector {
                         || ry > MAX_MORPHOLOGY_RADIUS
                     {
                         return Err(SvgWarning::FilterLimitExceeded {
-                            reason: "morphology radius exceeds the limit of 32 pixels",
+                            reason: Cow::Borrowed(
+                                "morphology radius exceeds the limit of 32 pixels",
+                            ),
                         });
                     }
                     let kx = (rx.ceil() as u64).saturating_mul(2).saturating_add(1);
@@ -1306,7 +1343,9 @@ impl TreeInspector {
                         || entries.is_none_or(|n| n > MAX_CONVOLVE_ENTRIES)
                     {
                         return Err(SvgWarning::FilterLimitExceeded {
-                            reason: "convolution matrix exceeds the limit of 15×15 (at most 81 entries)",
+                            reason: Cow::Borrowed(
+                                "convolution matrix exceeds the limit of 15×15 (at most 81 entries)",
+                            ),
                         });
                     }
                     let entries = u64::from(entries.unwrap_or(MAX_CONVOLVE_ENTRIES));
@@ -1315,7 +1354,7 @@ impl TreeInspector {
                 usvg::filter::Kind::Turbulence(fe) => {
                     if fe.num_octaves() > MAX_TURBULENCE_OCTAVES {
                         return Err(SvgWarning::FilterLimitExceeded {
-                            reason: "turbulence octaves exceed the limit of 10",
+                            reason: Cow::Borrowed("turbulence octaves exceed the limit of 10"),
                         });
                     }
                     self.charge_ops(
@@ -1465,7 +1504,13 @@ mod tests {
     ) -> Result<Inspection, SvgWarning> {
         let tree = usvg::Tree::from_str(svg, &usvg::Options::default()).unwrap();
         let transform = tiny_skia::Transform::from_scale(scale, scale);
-        inspect_tree(&tree, (out_w, out_h), transform, 100_000_000)
+        inspect_tree(
+            &tree,
+            (out_w, out_h),
+            transform,
+            100_000_000,
+            Some(64_000_000),
+        )
     }
 
     #[test]

@@ -1152,7 +1152,7 @@ fn crop_excludes_offscreen_filter_pattern_warning_names_actual_limit_and_aliases
     );
     assert_eq!(emb_crop.svg_fallbacks.count, 1);
 
-    // 5. Overflowing isolated `<g opacity="0.5">` whose `5w x 5h` layer exceeds 320M intermediate
+    // 5. Overflowing isolated `<g opacity="0.5">` whose `5w x 5h` layer exceeds 256M intermediate
     //    pixels is refused before rendering.
     let huge_layer = "<svg xmlns='http://www.w3.org/2000/svg' width='1000' height='1000'>\
         <defs><linearGradient id='hl'><stop offset='0' stop-color='#D02020'/>\

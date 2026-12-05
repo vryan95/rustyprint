@@ -330,7 +330,9 @@ pub(crate) enum SvgWarning {
     /// A filter in an SVG exceeds a rendering ceiling (primitive count, parameter bound, region
     /// size, intermediate buffer memory, or operation count) and the SVG was refused before
     /// rendering.
-    FilterLimitExceeded { reason: &'static str },
+    FilterLimitExceeded {
+        reason: std::borrow::Cow<'static, str>,
+    },
     /// A filter in an SVG could not be drawn as written (no primitives, empty region, region
     /// outside the image, or out-of-region tile input).
     FilterNotDrawn { reason: &'static str },

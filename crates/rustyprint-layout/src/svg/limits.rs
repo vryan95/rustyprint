@@ -599,6 +599,11 @@ impl PixelBudget {
         }
     }
 
+    /// Configured maximum cumulative pixel budget for SVGs in this document.
+    pub(crate) fn max(&self) -> u64 {
+        self.max
+    }
+
     /// How many pixels have been drawn.
     pub fn used(&self) -> u64 {
         self.used.load(Ordering::Acquire)
