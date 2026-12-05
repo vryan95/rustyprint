@@ -670,6 +670,8 @@ fn a_malformed_svg_is_refused() {
     let full = svg("");
     for (name, bytes) in [
         ("bad.svg", svg("<g><rect></g>").into_bytes()),
+        ("cut-at-byte-10.svg", full.as_bytes()[..10].to_vec()),
+        ("cut-at-half.svg", full.as_bytes()[..full.len() / 2].to_vec()),
         ("cut.svg", full.as_bytes()[..full.len() - 3].to_vec()),
     ] {
         let rendered = render_asset(name, &bytes);
