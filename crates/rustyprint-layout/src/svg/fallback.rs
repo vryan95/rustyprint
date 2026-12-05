@@ -123,10 +123,18 @@ pub(crate) const MIN_INTERMEDIATE_ALLOWANCE: u64 = 4_000_000;
 /// and is the smallest round ceiling with clear margin over the full representative set, whose
 /// peak is 234.3 MP for a 5-primitive composite at 4096 × 4096).
 pub(crate) const MAX_INTERMEDIATE_PIXELS: u64 = 256_000_000;
-/// Maximum estimated filter pixel operations during a single `resvg::render` call
-/// (calibrated against release render timings across representative page-size and 4096 × 4096
-/// filters at ~200–300 M ops/s).
-pub(crate) const MAX_FILTER_OPS: u64 = 2_500_000_000;
+/// Maximum cumulative estimated filter and pattern-tile operations during a single
+/// `resvg::render` call (1.8 B ops; smallest clean ceiling with a clear 1.21× margin over the
+/// heaviest representative drawing `max-1024x1024/morphology-r2` at 1.486 B ops, and >2.7× over
+/// every other representative drawing).
+pub(crate) const MAX_WORK_OPS: u64 = 1_800_000_000;
+/// Work-budget weight per pixel of each rendered `<pattern>` tile (`resvg-0.50.0/src/path.rs:179-207`
+/// re-renders tiles from scratch on every use; at weight 12, cumulative pattern tiles are capped
+/// at 150 MP when no filters are present).
+pub(crate) const PATTERN_WORK_WEIGHT: u64 = 12;
+/// Minimum per-tile work charge so deeply nested tiny-tile pattern fan-outs still hit the budget
+/// quickly.
+pub(crate) const PATTERN_BASE_OPS: u64 = 4_096;
 
 /// Computes the effective intermediate-buffer pixel ceiling from the configured `max_image_pixels`
 /// and optional document `max_svg_pixels`, scaling down when a caller lowers either limit while
@@ -724,7 +732,7 @@ fn inspect_tree(
         max_image_pixels,
         max_intermediate: effective_intermediate_limit(max_image_pixels, max_svg_pixels),
         total_filter_primitives: 0,
-        filter_ops: 0,
+        work_ops: 0,
         live_intermediate: output_pixels,
         seen_rasters: HashSet::new(),
         embedded_raster_pixels: 0,
@@ -893,7 +901,7 @@ struct TreeInspector {
     max_image_pixels: u64,
     max_intermediate: u64,
     total_filter_primitives: usize,
-    filter_ops: u64,
+    work_ops: u64,
     live_intermediate: u64,
     seen_rasters: HashSet<usize>,
     embedded_raster_pixels: u64,
@@ -929,10 +937,10 @@ impl TreeInspector {
     }
 
     fn charge_ops(&mut self, ops: u64) -> Result<(), SvgWarning> {
-        self.filter_ops = self.filter_ops.saturating_add(ops);
-        if self.filter_ops > MAX_FILTER_OPS {
+        self.work_ops = self.work_ops.saturating_add(ops);
+        if self.work_ops > MAX_WORK_OPS {
             return Err(SvgWarning::FilterLimitExceeded {
-                reason: Cow::Borrowed("filter work exceeds the limit of 2500000000 operations"),
+                reason: Cow::Borrowed("rendering work exceeds the limit of 1800000000 operations"),
             });
         }
         Ok(())
@@ -1202,6 +1210,11 @@ impl TreeInspector {
             });
         }
         let tile_pixels = tile_pixels.unwrap_or(u64::MAX);
+        self.charge_ops(
+            tile_pixels
+                .saturating_mul(PATTERN_WORK_WEIGHT)
+                .saturating_add(PATTERN_BASE_OPS),
+        )?;
         let tile_walk = Walk {
             transform: tiny_skia::Transform::from_scale(
                 iw as f32 / rect.width(),
