@@ -65,220 +65,40 @@ fn image_count(bytes: &[u8]) -> usize {
         .count()
 }
 
-/// A JSON value, as read by [`parse_json`].
-#[derive(Debug, PartialEq)]
-enum Json {
-    Null,
-    Bool(bool),
-    Number(String),
-    String(String),
-    Array(Vec<Json>),
-    Object(Vec<(String, Json)>),
-}
-
-/// Parses `text` as one complete JSON document (RFC 8259), panicking on any syntax error or
-/// on anything but whitespace after the value.
-fn parse_json(text: &str) -> Json {
-    struct Reader<'a> {
-        text: &'a str,
-        bytes: &'a [u8],
-        at: usize,
-    }
-    impl Reader<'_> {
-        fn fail(&self, what: &str) -> ! {
-            panic!("invalid JSON at byte {}: {what}: {:?}", self.at, self.text)
-        }
-        fn skip_ws(&mut self) {
-            while matches!(self.bytes.get(self.at), Some(b' ' | b'\t' | b'\n' | b'\r')) {
-                self.at += 1;
-            }
-        }
-        fn expect(&mut self, byte: u8) {
-            if self.bytes.get(self.at) != Some(&byte) {
-                self.fail(&format!("expected `{}`", byte as char));
-            }
-            self.at += 1;
-        }
-        fn literal(&mut self, word: &str, value: Json) -> Json {
-            if !self.text[self.at..].starts_with(word) {
-                self.fail(&format!("expected `{word}`"));
-            }
-            self.at += word.len();
-            value
-        }
-        fn value(&mut self) -> Json {
-            self.skip_ws();
-            let value = match self.bytes.get(self.at) {
-                Some(b'{') => {
-                    self.at += 1;
-                    let mut members = Vec::new();
-                    self.skip_ws();
-                    if self.bytes.get(self.at) == Some(&b'}') {
-                        self.at += 1;
-                    } else {
-                        loop {
-                            self.skip_ws();
-                            let key = self.string();
-                            self.skip_ws();
-                            self.expect(b':');
-                            members.push((key, self.value()));
-                            self.skip_ws();
-                            match self.bytes.get(self.at) {
-                                Some(b',') => self.at += 1,
-                                Some(b'}') => {
-                                    self.at += 1;
-                                    break;
-                                }
-                                _ => self.fail("expected `,` or `}`"),
-                            }
-                        }
-                    }
-                    Json::Object(members)
-                }
-                Some(b'[') => {
-                    self.at += 1;
-                    let mut items = Vec::new();
-                    self.skip_ws();
-                    if self.bytes.get(self.at) == Some(&b']') {
-                        self.at += 1;
-                    } else {
-                        loop {
-                            items.push(self.value());
-                            self.skip_ws();
-                            match self.bytes.get(self.at) {
-                                Some(b',') => self.at += 1,
-                                Some(b']') => {
-                                    self.at += 1;
-                                    break;
-                                }
-                                _ => self.fail("expected `,` or `]`"),
-                            }
-                        }
-                    }
-                    Json::Array(items)
-                }
-                Some(b'"') => Json::String(self.string()),
-                Some(b't') => self.literal("true", Json::Bool(true)),
-                Some(b'f') => self.literal("false", Json::Bool(false)),
-                Some(b'n') => self.literal("null", Json::Null),
-                Some(b'-' | b'0'..=b'9') => {
-                    let start = self.at;
-                    if self.bytes[self.at] == b'-' {
-                        self.at += 1;
-                    }
-                    let digits = |r: &mut Self| {
-                        let from = r.at;
-                        while r.bytes.get(r.at).is_some_and(u8::is_ascii_digit) {
-                            r.at += 1;
-                        }
-                        if r.at == from {
-                            r.fail("expected a digit");
-                        }
-                    };
-                    if self.bytes.get(self.at) == Some(&b'0') {
-                        self.at += 1;
-                    } else {
-                        digits(self);
-                    }
-                    if self.bytes.get(self.at) == Some(&b'.') {
-                        self.at += 1;
-                        digits(self);
-                    }
-                    if matches!(self.bytes.get(self.at), Some(b'e' | b'E')) {
-                        self.at += 1;
-                        if matches!(self.bytes.get(self.at), Some(b'+' | b'-')) {
-                            self.at += 1;
-                        }
-                        digits(self);
-                    }
-                    Json::Number(self.text[start..self.at].to_owned())
-                }
-                _ => self.fail("expected a value"),
-            };
-            self.skip_ws();
-            value
-        }
-        fn string(&mut self) -> String {
-            self.expect(b'"');
-            let mut out = String::new();
-            loop {
-                let Some(c) = self.text[self.at..].chars().next() else {
-                    self.fail("unterminated string");
-                };
-                self.at += c.len_utf8();
-                match c {
-                    '"' => return out,
-                    '\\' => {
-                        let escape = self.bytes.get(self.at).copied();
-                        self.at += 1;
-                        match escape {
-                            Some(b'"') => out.push('"'),
-                            Some(b'\\') => out.push('\\'),
-                            Some(b'/') => out.push('/'),
-                            Some(b'b') => out.push('\u{8}'),
-                            Some(b'f') => out.push('\u{c}'),
-                            Some(b'n') => out.push('\n'),
-                            Some(b'r') => out.push('\r'),
-                            Some(b't') => out.push('\t'),
-                            Some(b'u') => {
-                                let hex = self.text.get(self.at..self.at + 4).unwrap_or("");
-                                let unit = u32::from_str_radix(hex, 16)
-                                    .unwrap_or_else(|_| self.fail("bad \\u escape"));
-                                self.at += 4;
-                                out.push(char::from_u32(unit).unwrap_or('\u{fffd}'));
-                            }
-                            _ => self.fail("bad escape"),
-                        }
-                    }
-                    c if (c as u32) < 0x20 => self.fail("control character in string"),
-                    c => out.push(c),
-                }
-            }
-        }
-    }
-    let mut reader = Reader {
-        text,
-        bytes: text.as_bytes(),
-        at: 0,
-    };
-    let value = reader.value();
-    if reader.at != text.len() {
-        reader.fail("trailing data after the value");
-    }
-    value
-}
-
-/// Parses a whole `--report` file and checks its structure: an object with exactly
-/// `warnings` (an array of strings) and `svg_fallbacks` (an object with exactly the
-/// non-negative integers `count` and `pixels`). Returns the warnings and the two counts.
+/// Parses a whole `--report` file and checks its structure: an object with exactly the keys
+/// `warnings` (an array of strings) and `svg_fallbacks` (an object with exactly the keys
+/// `count` and `pixels`, each a non-negative integer). Returns the warnings and the two counts.
 fn parse_report(report: &str) -> (Vec<String>, u64, u64) {
-    let Json::Object(top) = parse_json(report) else {
-        panic!("report is not a JSON object: {report}");
-    };
-    let keys: Vec<&str> = top.iter().map(|(k, _)| k.as_str()).collect();
-    assert_eq!(keys, ["warnings", "svg_fallbacks"], "report keys: {report}");
-    let Json::Array(items) = &top[0].1 else {
-        panic!("`warnings` is not an array: {report}");
-    };
-    let warnings = items
+    let value: serde_json::Value =
+        serde_json::from_str(report).unwrap_or_else(|e| panic!("invalid JSON ({e}): {report}"));
+    let top = value
+        .as_object()
+        .unwrap_or_else(|| panic!("report is not a JSON object: {report}"));
+    let mut keys: Vec<&str> = top.keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    assert_eq!(keys, ["svg_fallbacks", "warnings"], "report keys: {report}");
+    let warnings = top["warnings"]
+        .as_array()
+        .unwrap_or_else(|| panic!("`warnings` is not an array: {report}"))
         .iter()
-        .map(|item| match item {
-            Json::String(s) => s.clone(),
-            other => panic!("warning is not a string ({other:?}): {report}"),
+        .map(|w| {
+            w.as_str()
+                .unwrap_or_else(|| panic!("warning is not a string ({w}): {report}"))
+                .to_owned()
         })
         .collect();
-    let Json::Object(fallbacks) = &top[1].1 else {
-        panic!("`svg_fallbacks` is not an object: {report}");
-    };
-    let keys: Vec<&str> = fallbacks.iter().map(|(k, _)| k.as_str()).collect();
+    let fallbacks = top["svg_fallbacks"]
+        .as_object()
+        .unwrap_or_else(|| panic!("`svg_fallbacks` is not an object: {report}"));
+    let mut keys: Vec<&str> = fallbacks.keys().map(String::as_str).collect();
+    keys.sort_unstable();
     assert_eq!(keys, ["count", "pixels"], "svg_fallbacks keys: {report}");
-    let int = |value: &Json| match value {
-        Json::Number(n) => n
-            .parse::<u64>()
-            .unwrap_or_else(|e| panic!("`{n}` is not a non-negative integer ({e}): {report}")),
-        other => panic!("expected an integer, got {other:?}: {report}"),
+    let int = |key: &str| {
+        fallbacks[key]
+            .as_u64()
+            .unwrap_or_else(|| panic!("`{key}` is not a non-negative integer: {report}"))
     };
-    (warnings, int(&fallbacks[0].1), int(&fallbacks[1].1))
+    (warnings, int("count"), int("pixels"))
 }
 
 /// The `count` and `pixels` of a `--report` file, after checking the whole file.
