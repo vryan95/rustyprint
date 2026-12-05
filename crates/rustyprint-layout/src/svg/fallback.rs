@@ -694,6 +694,14 @@ struct Inspection {
 ///
 /// Returns `Err(SvgWarning)` when a limit/ceiling is exceeded (the whole SVG must be refused
 /// before rendering), or `Ok(Inspection)` with any non-fatal B1 warnings.
+#[derive(Clone, Copy)]
+struct Walk {
+    transform: tiny_skia::Transform,
+    visible: Option<tiny_skia::Rect>,
+    target_px: u64,
+    layer_bound: u64,
+}
+
 fn inspect_tree(
     tree: &usvg::Tree,
     output_size: (u32, u32),
@@ -701,36 +709,78 @@ fn inspect_tree(
     max_image_pixels: u64,
     max_svg_pixels: Option<u64>,
 ) -> Result<Inspection, SvgWarning> {
-    let output_pixels = dims_pixels(output_size);
-    let max_intermediate = effective_intermediate_limit(max_image_pixels, max_svg_pixels);
+    let output_pixels = u64::from(output_size.0).saturating_mul(u64::from(output_size.1));
+    // `resvg-0.50.0/src/lib.rs:39,86-97` sets `max_bbox` to `5w × 5h`; starting at the enclosing
+    // square `(5 * max(w, h))^2` keeps `max(W, H) <= sqrt(layer_bound)` under rotations/skews.
+    let walk = Walk {
+        transform: root_transform,
+        visible: tiny_skia::Rect::from_xywh(0.0, 0.0, output_size.0 as f32, output_size.1 as f32),
+        target_px: output_pixels,
+        layer_bound: square_bound(output_size).saturating_mul(25),
+    };
     let mut inspector = TreeInspector {
+        output_size,
         output_pixels,
         max_image_pixels,
-        max_intermediate,
+        max_intermediate: effective_intermediate_limit(max_image_pixels, max_svg_pixels),
         total_filter_primitives: 0,
         filter_ops: 0,
         live_intermediate: output_pixels,
-        peak_intermediate: output_pixels,
         seen_rasters: HashSet::new(),
         embedded_raster_pixels: 0,
         warnings: Vec::new(),
     };
-    let canvas = tiny_skia::Rect::from_xywh(0.0, 0.0, output_size.0 as f32, output_size.1 as f32);
-    inspector.group(
-        tree.root(),
-        root_transform,
-        canvas,
-        output_size,
-        output_size,
-    )?;
+    inspector.group(tree.root(), walk)?;
     Ok(Inspection {
         warnings: inspector.warnings,
         embedded_raster_pixels: inspector.embedded_raster_pixels,
     })
 }
 
-fn dims_pixels(dims: (u32, u32)) -> u64 {
-    u64::from(dims.0).saturating_mul(u64::from(dims.1))
+fn square_bound(dims: (u32, u32)) -> u64 {
+    let side = u64::from(dims.0.max(dims.1));
+    side.saturating_mul(side)
+}
+
+/// Extracts `inv_rest` (`resvg-0.50.0/src/render.rs:62-76`) for a filtered group.
+fn filter_inv_rest(transform: tiny_skia::Transform) -> Option<tiny_skia::Transform> {
+    let sx = transform.sx.hypot(transform.ky);
+    let sy = transform.kx.hypot(transform.sy);
+    if !sx.is_finite() || !sy.is_finite() || sx == 0.0 || sy == 0.0 {
+        return None;
+    }
+    tiny_skia::Transform::from_row(
+        transform.sx / sx,
+        transform.ky / sx,
+        transform.kx / sy,
+        transform.sy / sy,
+        0.0,
+        0.0,
+    )
+    .invert()
+}
+
+/// Monotonically grows `layer_bound` for `max_bbox.transform(inv_rest).round_out()`
+/// (`resvg-0.50.0/src/render.rs:78`), using `g = max(|a|+|c|, |b|+|d|) >= 1` (+2 px/axis rounding).
+fn grow_layer_bound(layer_bound: u64, inv_rest: tiny_skia::Transform) -> u64 {
+    let row_x = f64::from(inv_rest.sx.abs()) + f64::from(inv_rest.kx.abs());
+    let row_y = f64::from(inv_rest.ky.abs()) + f64::from(inv_rest.sy.abs());
+    let g = row_x.max(row_y).max(1.0);
+    if !g.is_finite() {
+        return u64::MAX;
+    }
+    let axis_aligned =
+        (inv_rest.kx == 0.0 && inv_rest.ky == 0.0) || (inv_rest.sx == 0.0 && inv_rest.sy == 0.0);
+    if axis_aligned && g <= 1.0 + 1e-6 {
+        return layer_bound;
+    }
+    let next_side = ((layer_bound as f64).sqrt() * g + 2.0).ceil();
+    let next_area = next_side * next_side;
+    if !next_area.is_finite() || next_area >= u64::MAX as f64 {
+        u64::MAX
+    } else {
+        (next_area as u64).max(layer_bound)
+    }
 }
 
 fn intersect_rect(a: tiny_skia::Rect, b: tiny_skia::Rect) -> Option<tiny_skia::Rect> {
@@ -838,13 +888,13 @@ fn visible_content_bbox(
 }
 
 struct TreeInspector {
+    output_size: (u32, u32),
     output_pixels: u64,
     max_image_pixels: u64,
     max_intermediate: u64,
     total_filter_primitives: usize,
     filter_ops: u64,
     live_intermediate: u64,
-    peak_intermediate: u64,
     seen_rasters: HashSet<usize>,
     embedded_raster_pixels: u64,
     warnings: Vec<SvgWarning>,
@@ -857,10 +907,13 @@ impl TreeInspector {
         }
     }
 
-    fn push_intermediate(&mut self, pixels: u64) -> Result<(), SvgWarning> {
-        self.live_intermediate = self.live_intermediate.saturating_add(pixels);
-        self.peak_intermediate = self.peak_intermediate.max(self.live_intermediate);
-        if self.peak_intermediate > self.max_intermediate {
+    fn with_intermediate(
+        &mut self,
+        pixels: u64,
+        f: impl FnOnce(&mut Self) -> Result<(), SvgWarning>,
+    ) -> Result<(), SvgWarning> {
+        let next = self.live_intermediate.saturating_add(pixels);
+        if next > self.max_intermediate {
             return Err(SvgWarning::FilterLimitExceeded {
                 reason: Cow::Owned(format!(
                     "intermediate rendering buffers exceed the limit of {} pixels",
@@ -868,11 +921,11 @@ impl TreeInspector {
                 )),
             });
         }
-        Ok(())
-    }
-
-    fn pop_intermediate(&mut self, pixels: u64) {
-        self.live_intermediate = self.live_intermediate.saturating_sub(pixels);
+        let prev = self.live_intermediate;
+        self.live_intermediate = next;
+        let res = f(self);
+        self.live_intermediate = prev;
+        res
     }
 
     fn charge_ops(&mut self, ops: u64) -> Result<(), SvgWarning> {
@@ -885,47 +938,33 @@ impl TreeInspector {
         Ok(())
     }
 
-    /// Estimates the dimensions of an isolated group's `sub_pixmap` in `resvg`
-    /// (`resvg/src/render.rs:106-152`, clamped to `max_bbox` = `5 * max_bbox_dims`).
-    fn layer_dims(
-        group: &usvg::Group,
-        transform: tiny_skia::Transform,
-        max_bbox_dims: (u32, u32),
-    ) -> (u32, u32) {
-        let max_w = (f64::from(max_bbox_dims.0) * 5.0).min(f64::from(u32::MAX));
-        let max_h = (f64::from(max_bbox_dims.1) * 5.0).min(f64::from(u32::MAX));
-        let Some(bbox) = group
-            .layer_bounding_box()
-            .and_then(|r| r.transform(transform))
-        else {
-            return max_bbox_dims;
+    /// Upper bound on an isolated group's layer pixel area (`resvg-0.50.0/src/render.rs:106-152`).
+    fn layer_extent(group: &usvg::Group, transform: tiny_skia::Transform, layer_bound: u64) -> u64 {
+        let Some(raw_bbox) = group.layer_bounding_box() else {
+            return 0;
         };
-        let w = f64::from(bbox.width()).ceil() + 4.0;
-        let h = f64::from(bbox.height()).ceil() + 4.0;
-        if w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0 {
-            (w.clamp(1.0, max_w) as u32, h.clamp(1.0, max_h) as u32)
+        let Some(bbox) = raw_bbox.transform(transform) else {
+            return layer_bound;
+        };
+        let pad = if group.filters().is_empty() { 4.0 } else { 0.0 };
+        let w = (f64::from(bbox.width()).ceil() + pad).max(1.0);
+        let h = (f64::from(bbox.height()).ceil() + pad).max(1.0);
+        let area = w * h;
+        if !area.is_finite() || area >= layer_bound as f64 {
+            layer_bound
         } else {
-            (max_w as u32, max_h as u32)
+            (area as u64).max(1)
         }
     }
 
-    fn group(
-        &mut self,
-        group: &usvg::Group,
-        parent_transform: tiny_skia::Transform,
-        visible_area: Option<tiny_skia::Rect>,
-        parent_target_dims: (u32, u32),
-        max_bbox_dims: (u32, u32),
-    ) -> Result<(), SvgWarning> {
+    fn group(&mut self, group: &usvg::Group, parent: Walk) -> Result<(), SvgWarning> {
         rustyprint_dom::budget::check_deadline();
-        let transform = parent_transform.pre_concat(group.transform());
-        let mut visible_area = if group.opacity().get() > 0.0 {
-            visible_area
-        } else {
-            None
-        };
+        let transform = parent.transform.pre_concat(group.transform());
+        let mut visible = (group.opacity().get() > 0.0)
+            .then_some(parent.visible)
+            .flatten();
         if let Some(clip) = group.clip_path() {
-            visible_area = visible_area
+            visible = visible
                 .and_then(|v| clip_bounds(clip, transform).and_then(|c| intersect_rect(v, c)));
         }
         if let Some(mask) = group.mask() {
@@ -935,218 +974,199 @@ impl TreeInspector {
                     .and_then(|r| r.transform(transform))
                     .and_then(|lr| intersect_rect(mr.to_rect(), lr.to_rect()))
             });
-            visible_area =
-                visible_area.and_then(|v| mask_bounds.and_then(|m| intersect_rect(v, m)));
+            visible = visible.and_then(|v| mask_bounds.and_then(|m| intersect_rect(v, m)));
         }
-        let isolated = if group.should_isolate() {
-            let dims = Self::layer_dims(group, transform, max_bbox_dims);
-            let layer_px = dims_pixels(dims);
-            self.push_intermediate(layer_px)?;
-            Some((dims, layer_px))
-        } else {
-            None
+        let mut child_walk = Walk {
+            transform,
+            visible,
+            ..parent
         };
-        let target_dims = match isolated {
-            Some((dims, _)) => dims,
-            None => parent_target_dims,
-        };
-        let result = self.group_inner(group, transform, target_dims, max_bbox_dims, visible_area);
-        if let Some((_, layer_px)) = isolated {
-            self.pop_intermediate(layer_px);
-        }
-        result
-    }
-
-    fn group_inner(
-        &mut self,
-        group: &usvg::Group,
-        transform: tiny_skia::Transform,
-        target_dims: (u32, u32),
-        max_bbox_dims: (u32, u32),
-        visible_area: Option<tiny_skia::Rect>,
-    ) -> Result<(), SvgWarning> {
-        if group.filters().len() > MAX_FILTERS_PER_GROUP {
-            return Err(SvgWarning::FilterLimitExceeded {
-                reason: Cow::Borrowed("more than 8 filters chained on one group"),
-            });
-        }
-        for filter in group.filters() {
-            self.filter(group, filter, transform, max_bbox_dims, visible_area)?;
-        }
-        if let Some(clip) = group.clip_path() {
-            self.clip_path(clip, transform, target_dims, max_bbox_dims)?;
-        }
-        if let Some(mask) = group.mask() {
-            self.mask(mask, transform, target_dims, max_bbox_dims, visible_area)?;
-        }
-        for child in group.children() {
-            match child {
-                usvg::Node::Group(inner) => {
-                    self.group(inner, transform, visible_area, target_dims, max_bbox_dims)?
-                }
-                usvg::Node::Path(path) => self.path(path, transform, visible_area)?,
-                usvg::Node::Image(image) => {
-                    self.image(image, transform, visible_area, target_dims)?
-                }
-                usvg::Node::Text(text) => self.group(
-                    text.flattened(),
-                    transform,
-                    visible_area,
-                    target_dims,
-                    max_bbox_dims,
-                )?,
+        let charge_px = if group.should_isolate() {
+            if !group.filters().is_empty() {
+                let Some(inv_rest) = filter_inv_rest(transform) else {
+                    return Ok(());
+                };
+                child_walk.layer_bound = grow_layer_bound(child_walk.layer_bound, inv_rest);
+                child_walk.transform = inv_rest.pre_concat(transform);
+                child_walk.visible = visible.and_then(|v| v.transform(inv_rest));
             }
-        }
-        Ok(())
+            let layer_px = Self::layer_extent(group, child_walk.transform, child_walk.layer_bound);
+            child_walk.target_px = layer_px;
+            layer_px
+        } else {
+            0
+        };
+        self.with_intermediate(charge_px, |this| {
+            if group.filters().len() > MAX_FILTERS_PER_GROUP {
+                return Err(SvgWarning::FilterLimitExceeded {
+                    reason: Cow::Borrowed("more than 8 filters chained on one group"),
+                });
+            }
+            let filter_walk = Walk {
+                transform,
+                visible,
+                ..child_walk
+            };
+            for filter in group.filters() {
+                this.filter(group, filter, filter_walk)?;
+            }
+            if let Some(clip) = group.clip_path() {
+                this.clip_path(clip, child_walk.target_px, child_walk.layer_bound)?;
+            }
+            if let Some(mask) = group.mask() {
+                this.mask(mask, child_walk)?;
+            }
+            for child in group.children() {
+                match child {
+                    usvg::Node::Group(inner) => this.group(inner, child_walk)?,
+                    usvg::Node::Path(path) => this.path(path, child_walk)?,
+                    usvg::Node::Image(image) => this.image(image, child_walk)?,
+                    usvg::Node::Text(text) => this.group(text.flattened(), child_walk)?,
+                }
+            }
+            Ok(())
+        })
     }
 
     fn clip_path(
         &mut self,
         clip: &usvg::ClipPath,
-        transform: tiny_skia::Transform,
-        target_dims: (u32, u32),
-        max_bbox_dims: (u32, u32),
+        target_px: u64,
+        layer_bound: u64,
     ) -> Result<(), SvgWarning> {
         rustyprint_dom::budget::check_deadline();
-        let target_px = dims_pixels(target_dims);
-        // `resvg/src/clip.rs:11,25`: clip_pixmap (4 B/px) + alpha mask (1 B/px) ≈ 1.25x target.
-        let clip_px = target_px.saturating_add(target_px / 4);
-        self.push_intermediate(clip_px)?;
-        let res = (|| {
-            // Paints and filters inside `<clipPath>` are ignored by SVG, so pass `None` to
-            // suppress paint/filter warnings while still enforcing memory and CPU ceilings.
-            self.group(
-                clip.root(),
-                transform.pre_concat(clip.transform()),
-                None,
-                target_dims,
-                max_bbox_dims,
-            )?;
+        let base = target_px.min(layer_bound);
+        // `resvg-0.50.0/src/clip.rs:11,25`: clip_pixmap (4 B/px) + alpha mask (1 B/px) = 1.25x.
+        self.with_intermediate(base.saturating_add(base / 4), |this| {
+            this.clip_children(clip.root(), base, layer_bound)?;
             if let Some(nested) = clip.clip_path() {
-                self.clip_path(nested, transform, target_dims, max_bbox_dims)?;
+                this.clip_path(nested, base, layer_bound)?;
             }
             Ok(())
-        })();
-        self.pop_intermediate(clip_px);
-        res
+        })
     }
 
-    fn mask(
+    fn clip_children(
         &mut self,
-        mask: &usvg::Mask,
-        transform: tiny_skia::Transform,
-        target_dims: (u32, u32),
-        max_bbox_dims: (u32, u32),
-        visible_area: Option<tiny_skia::Rect>,
+        parent: &usvg::Group,
+        target_px: u64,
+        layer_bound: u64,
     ) -> Result<(), SvgWarning> {
+        for child in parent.children() {
+            match child {
+                usvg::Node::Group(g) => {
+                    if let Some(inner_clip) = g.clip_path() {
+                        // `resvg-0.50.0/src/clip.rs:76` allocates a full target-sized pixmap.
+                        self.with_intermediate(target_px, |this| {
+                            this.clip_children(g, target_px, layer_bound)?;
+                            this.clip_path(inner_clip, target_px, layer_bound)
+                        })?;
+                    } else {
+                        self.clip_children(g, target_px, layer_bound)?;
+                    }
+                }
+                usvg::Node::Text(t) => self.clip_children(t.flattened(), target_px, layer_bound)?,
+                usvg::Node::Path(_) | usvg::Node::Image(_) => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn mask(&mut self, mask: &usvg::Mask, walk: Walk) -> Result<(), SvgWarning> {
         rustyprint_dom::budget::check_deadline();
-        let target_px = dims_pixels(target_dims);
-        // `resvg/src/mask.rs:17,22,44`: mask_pixmap (4 B/px) + 2 masks (2 B/px) ≈ 1.5x target.
-        let mask_px = target_px.saturating_add(target_px / 2);
-        self.push_intermediate(mask_px)?;
-        let res = (|| {
-            self.group(
-                mask.root(),
-                transform,
-                visible_area,
-                target_dims,
-                max_bbox_dims,
-            )?;
+        let base = walk.target_px.min(walk.layer_bound);
+        let child = Walk {
+            target_px: base,
+            ..walk
+        };
+        // `resvg-0.50.0/src/mask.rs:17,22,44`: mask_pixmap (4 B/px) + 2 masks (2 B/px) = 1.5x.
+        self.with_intermediate(base.saturating_add(base / 2), |this| {
+            this.group(mask.root(), child)?;
             if let Some(nested) = mask.mask() {
-                self.mask(nested, transform, target_dims, max_bbox_dims, visible_area)?;
+                this.mask(nested, child)?;
             }
             Ok(())
-        })();
-        self.pop_intermediate(mask_px);
-        res
+        })
     }
 
-    fn path(
-        &mut self,
-        path: &usvg::Path,
-        transform: tiny_skia::Transform,
-        visible_area: Option<tiny_skia::Rect>,
-    ) -> Result<(), SvgWarning> {
+    fn path(&mut self, path: &usvg::Path, walk: Walk) -> Result<(), SvgWarning> {
         if !path.is_visible() {
             return Ok(());
         }
         if let Some(fill) = path.fill() {
-            let fill_visible = fill.opacity().get() > 0.0
+            let vis = (fill.opacity().get() > 0.0
                 && intersects_visible(
-                    path.bounding_box().and_then(|r| r.transform(transform)),
-                    visible_area,
-                );
+                    path.bounding_box()
+                        .and_then(|r| r.transform(walk.transform)),
+                    walk.visible,
+                ))
+            .then_some(walk.visible)
+            .flatten();
             self.paint(
                 fill.paint(),
-                transform,
-                fill_visible.then_some(visible_area).flatten(),
+                Walk {
+                    visible: vis,
+                    ..walk
+                },
             )?;
         }
         if let Some(stroke) = path.stroke() {
-            let stroke_visible = stroke.opacity().get() > 0.0
+            let vis = (stroke.opacity().get() > 0.0
                 && intersects_visible(
                     path.stroke_bounding_box()
                         .or_else(|| path.bounding_box())
-                        .and_then(|r| r.transform(transform)),
-                    visible_area,
-                );
+                        .and_then(|r| r.transform(walk.transform)),
+                    walk.visible,
+                ))
+            .then_some(walk.visible)
+            .flatten();
             self.paint(
                 stroke.paint(),
-                transform,
-                stroke_visible.then_some(visible_area).flatten(),
+                Walk {
+                    visible: vis,
+                    ..walk
+                },
             )?;
         }
         Ok(())
     }
 
-    fn paint(
-        &mut self,
-        paint: &usvg::Paint,
-        transform: tiny_skia::Transform,
-        visible_area: Option<tiny_skia::Rect>,
-    ) -> Result<(), SvgWarning> {
-        let visible = visible_area.is_some();
+    fn paint(&mut self, paint: &usvg::Paint, walk: Walk) -> Result<(), SvgWarning> {
+        let visible = walk.visible.is_some();
         match paint {
             usvg::Paint::Color(_) => Ok(()),
             usvg::Paint::LinearGradient(lg) => {
-                let len = (lg.x2() - lg.x1()).hypot(lg.y2() - lg.y1());
                 if visible
                     && (lg.stops().is_empty()
                         || lg.transform().invert().is_none()
-                        || !len.is_finite())
+                        || !(lg.x2() - lg.x1()).hypot(lg.y2() - lg.y1()).is_finite())
                 {
                     self.warn(SvgWarning::UnreadableValue);
                 }
                 Ok(())
             }
             usvg::Paint::RadialGradient(rg) => {
-                let len = (rg.cx() - rg.fx()).hypot(rg.cy() - rg.fy());
                 if visible
                     && (rg.stops().is_empty()
                         || rg.transform().invert().is_none()
-                        || !len.is_finite())
+                        || !(rg.cx() - rg.fx()).hypot(rg.cy() - rg.fy()).is_finite())
                 {
                     self.warn(SvgWarning::UnreadableValue);
                 }
                 Ok(())
             }
-            usvg::Paint::Pattern(pattern) => self.pattern(pattern, transform, visible_area),
+            usvg::Paint::Pattern(pattern) => self.pattern(pattern, walk),
         }
     }
 
-    fn pattern(
-        &mut self,
-        pattern: &usvg::Pattern,
-        transform: tiny_skia::Transform,
-        visible_area: Option<tiny_skia::Rect>,
-    ) -> Result<(), SvgWarning> {
+    fn pattern(&mut self, pattern: &usvg::Pattern, walk: Walk) -> Result<(), SvgWarning> {
         rustyprint_dom::budget::check_deadline();
-        // Mirrors `resvg/src/path.rs:184-194` tile size calculation.
-        let (sx, sy) = transform.pre_concat(pattern.transform()).get_scale();
+        // `resvg-0.50.0/src/path.rs:184-199`: tile is not clamped to `max_bbox`, and
+        // `render_nodes` keeps the parent `ctx.max_bbox` (so `layer_bound` never shrinks).
+        let (sx, sy) = walk.transform.pre_concat(pattern.transform()).get_scale();
         let rect = pattern.rect();
         let tw = (f64::from(rect.width()) * f64::from(sx)).round();
         let th = (f64::from(rect.height()) * f64::from(sy)).round();
-        let over_image_limit = self.max_image_pixels <= MAX_PATTERN_TILE_PIXELS;
         let tile_cap = self.max_image_pixels.min(MAX_PATTERN_TILE_PIXELS);
         if !tw.is_finite()
             || !th.is_finite()
@@ -1157,18 +1177,16 @@ impl TreeInspector {
                 width: u32::MAX,
                 height: u32::MAX,
                 max_pixels: tile_cap,
-                over_image_limit,
+                over_image_limit: self.max_image_pixels <= MAX_PATTERN_TILE_PIXELS,
             });
         }
         if tw < 1.0 || th < 1.0 {
-            // `resvg/src/path.rs:190-193`: IntSize::from_wh returns None -> shape silently skipped.
-            if visible_area.is_some() {
+            if walk.visible.is_some() {
                 self.warn(SvgWarning::PatternNotDrawn);
             }
             return Ok(());
         }
-        let iw = tw as u32;
-        let ih = th as u32;
+        let (iw, ih) = (tw as u32, th as u32);
         let tile_pixels = u64::from(iw).checked_mul(u64::from(ih));
         if tile_pixels.is_none_or(|p| p > tile_cap) {
             let over_image = tile_pixels.is_none_or(|p| p > self.max_image_pixels);
@@ -1184,32 +1202,33 @@ impl TreeInspector {
             });
         }
         let tile_pixels = tile_pixels.unwrap_or(u64::MAX);
-        self.push_intermediate(tile_pixels)?;
-        let tile_ts =
-            tiny_skia::Transform::from_scale(iw as f32 / rect.width(), ih as f32 / rect.height());
-        let tile_visible =
-            visible_area.and_then(|_| tiny_skia::Rect::from_xywh(0.0, 0.0, iw as f32, ih as f32));
-        let res = self.group(pattern.root(), tile_ts, tile_visible, (iw, ih), (iw, ih));
-        self.pop_intermediate(tile_pixels);
-        res
+        let tile_walk = Walk {
+            transform: tiny_skia::Transform::from_scale(
+                iw as f32 / rect.width(),
+                ih as f32 / rect.height(),
+            ),
+            visible: walk
+                .visible
+                .and_then(|_| tiny_skia::Rect::from_xywh(0.0, 0.0, iw as f32, ih as f32)),
+            target_px: tile_pixels,
+            layer_bound: walk.layer_bound.max(square_bound((iw, ih))),
+        };
+        self.with_intermediate(tile_pixels, |this| this.group(pattern.root(), tile_walk))
     }
 
     fn filter(
         &mut self,
         group: &usvg::Group,
         filter: &usvg::filter::Filter,
-        transform: tiny_skia::Transform,
-        canvas_dims: (u32, u32),
-        visible_area: Option<tiny_skia::Rect>,
+        walk: Walk,
     ) -> Result<(), SvgWarning> {
         rustyprint_dom::budget::check_deadline();
         let frect = filter.rect();
-        let content_meets_visible = visible_area.is_some()
-            && intersects_visible(visible_content_bbox(group, transform), visible_area);
-        let mapped_filter = frect.transform(transform);
-        let filter_meets_visible =
-            intersects_visible(mapped_filter.map(|r| r.to_rect()), visible_area);
-        let any_visible = content_meets_visible || filter_meets_visible;
+        let content_meets_visible = walk.visible.is_some()
+            && intersects_visible(visible_content_bbox(group, walk.transform), walk.visible);
+        let mapped_filter = frect.transform(walk.transform);
+        let any_visible = content_meets_visible
+            || intersects_visible(mapped_filter.map(|r| r.to_rect()), walk.visible);
         let primitives = filter.primitives();
         if primitives.is_empty() {
             if any_visible {
@@ -1232,9 +1251,7 @@ impl TreeInspector {
                 reason: Cow::Borrowed("more than 64 filter primitives in one SVG"),
             });
         }
-        let (sx, sy) = transform.get_scale();
-        // Simple region bounds check: check scaled region area and whether it intersects the
-        // output canvas `[0, w) × [0, h)`.
+        let (sx, sy) = walk.transform.get_scale();
         let fw = f64::from(frect.width()) * f64::from(sx);
         let fh = f64::from(frect.height()) * f64::from(sy);
         if !fw.is_finite() || !fh.is_finite() || fw < 0.0 || fh < 0.0 {
@@ -1253,72 +1270,57 @@ impl TreeInspector {
                 reason: Cow::Borrowed("filter region is too large"),
             });
         }
-        let region_pixels = (region_area as u64).max(1);
+        let region_pixels = (region_area as u64).max(1).min(walk.layer_bound);
         let region_dims = (
             fw.ceil().clamp(1.0, f64::from(u32::MAX)) as u32,
             fh.ceil().clamp(1.0, f64::from(u32::MAX)) as u32,
         );
-        // Only warn for a filter region outside the image when the filtered element's own
-        // visible content meets the visible area (so off-canvas artboard leftovers stay silent).
         if content_meets_visible {
-            let canvas_w = canvas_dims.0 as f32;
-            let canvas_h = canvas_dims.1 as f32;
-            let outside = match mapped_filter {
-                Some(mapped) => {
-                    mapped.right() <= 0.0
-                        || mapped.left() >= canvas_w
-                        || mapped.bottom() <= 0.0
-                        || mapped.top() >= canvas_h
-                }
-                None => true,
-            };
-            if outside {
+            let (cw, ch) = (self.output_size.0 as f32, self.output_size.1 as f32);
+            if mapped_filter.is_none_or(|m| {
+                m.right() <= 0.0 || m.left() >= cw || m.bottom() <= 0.0 || m.top() >= ch
+            }) {
                 self.warn(SvgWarning::FilterNotDrawn {
                     reason: "its region lies outside the image",
                 });
             }
         }
-        // `resvg/src/filter/mod.rs:386-525` keeps every primitive's result pixmap alive until
-        // the filter finishes, plus up to 2 working buffers (e.g. `iir_blur` f64 buffer).
+        // `resvg-0.50.0/src/filter/mod.rs:386-525` keeps every primitive result + up to 2 scratch buffers.
         let filter_mem = region_pixels.saturating_mul((primitives.len() as u64).saturating_add(3));
-        self.push_intermediate(filter_mem)?;
-        let prim_visible = any_visible.then_some(visible_area).flatten();
-        let res = self.filter_primitives(
-            filter,
-            transform,
-            (sx, sy),
-            region_pixels,
-            region_dims,
-            prim_visible,
-        );
-        self.pop_intermediate(filter_mem);
-        res
+        let prim_walk = Walk {
+            transform: tiny_skia::Transform::from_scale(sx, sy),
+            visible: any_visible.then_some(walk.visible).flatten(),
+            target_px: region_pixels,
+            layer_bound: walk.layer_bound.max(square_bound(region_dims)),
+        };
+        self.with_intermediate(filter_mem, |this| {
+            this.filter_primitives(filter, (sx, sy), prim_walk)
+        })
     }
 
     fn filter_primitives(
         &mut self,
         filter: &usvg::filter::Filter,
-        transform: tiny_skia::Transform,
         scale: (f32, f32),
-        region_pixels: u64,
-        region_dims: (u32, u32),
-        visible_area: Option<tiny_skia::Rect>,
+        walk: Walk,
     ) -> Result<(), SvgWarning> {
-        let visible = visible_area.is_some();
+        let visible = walk.visible.is_some();
         let (sx, sy) = scale;
+        let region_pixels = walk.target_px;
         let frect = filter.rect();
         let mut defined: Vec<(&str, usvg::NonZeroRect)> = Vec::new();
         for primitive in filter.primitives() {
             rustyprint_dom::budget::check_deadline();
             let prect = primitive.rect();
-            let pw = (f64::from(prect.width()) * f64::from(sx)).round();
-            let ph = (f64::from(prect.height()) * f64::from(sy)).round();
-            if visible && (pw < 1.0 || ph < 1.0) {
+            if visible
+                && ((f64::from(prect.width()) * f64::from(sx)).round() < 1.0
+                    || (f64::from(prect.height()) * f64::from(sy)).round() < 1.0)
+            {
                 self.warn(SvgWarning::FilterNotDrawn {
                     reason: "a filter primitive has an empty subregion",
                 });
             }
-            let check_input = |input: &usvg::filter::Input, warnings: &mut Vec<SvgWarning>| {
+            let check_in = |input: &usvg::filter::Input, warnings: &mut Vec<SvgWarning>| {
                 if let usvg::filter::Input::Reference(name) = input
                     && !defined.iter().any(|(n, _)| *n == name.as_str())
                     && visible
@@ -1327,41 +1329,20 @@ impl TreeInspector {
                     warnings.push(SvgWarning::BrokenReference);
                 }
             };
-            match primitive.kind() {
+            let ops_weight: u64 = match primitive.kind() {
                 usvg::filter::Kind::GaussianBlur(fe) => {
-                    check_input(fe.input(), &mut self.warnings);
-                    let rx = fe.std_dev_x().get() * sx;
-                    let ry = fe.std_dev_y().get() * sy;
-                    if !rx.is_finite()
-                        || !ry.is_finite()
-                        || rx > MAX_BLUR_STD_DEV
-                        || ry > MAX_BLUR_STD_DEV
-                    {
-                        return Err(SvgWarning::FilterLimitExceeded {
-                            reason: Cow::Borrowed("blur radius exceeds the limit of 256 pixels"),
-                        });
-                    }
-                    self.charge_ops(region_pixels.saturating_mul(12))?;
+                    check_in(fe.input(), &mut self.warnings);
+                    check_blur_radius(fe.std_dev_x().get() * sx, fe.std_dev_y().get() * sy)?;
+                    12
                 }
                 usvg::filter::Kind::DropShadow(fe) => {
-                    check_input(fe.input(), &mut self.warnings);
-                    let rx = fe.std_dev_x().get() * sx;
-                    let ry = fe.std_dev_y().get() * sy;
-                    if !rx.is_finite()
-                        || !ry.is_finite()
-                        || rx > MAX_BLUR_STD_DEV
-                        || ry > MAX_BLUR_STD_DEV
-                    {
-                        return Err(SvgWarning::FilterLimitExceeded {
-                            reason: Cow::Borrowed("blur radius exceeds the limit of 256 pixels"),
-                        });
-                    }
-                    self.charge_ops(region_pixels.saturating_mul(14))?;
+                    check_in(fe.input(), &mut self.warnings);
+                    check_blur_radius(fe.std_dev_x().get() * sx, fe.std_dev_y().get() * sy)?;
+                    14
                 }
                 usvg::filter::Kind::Morphology(fe) => {
-                    check_input(fe.input(), &mut self.warnings);
-                    let rx = fe.radius_x().get() * sx;
-                    let ry = fe.radius_y().get() * sy;
+                    check_in(fe.input(), &mut self.warnings);
+                    let (rx, ry) = (fe.radius_x().get() * sx, fe.radius_y().get() * sy);
                     if !rx.is_finite()
                         || !ry.is_finite()
                         || rx > MAX_MORPHOLOGY_RADIUS
@@ -1375,15 +1356,11 @@ impl TreeInspector {
                     }
                     let kx = (rx.ceil() as u64).saturating_mul(2).saturating_add(1);
                     let ky = (ry.ceil() as u64).saturating_mul(2).saturating_add(1);
-                    // Each morphology tap is a simple channel min/max (~4× cheaper per tap than
-                    // a general pixel-op unit calibrated against box blur).
-                    let weight = kx.saturating_mul(ky).saturating_add(3) / 4;
-                    self.charge_ops(region_pixels.saturating_mul(weight.max(1)))?;
+                    (kx.saturating_mul(ky).saturating_add(3) / 4).max(1)
                 }
                 usvg::filter::Kind::ConvolveMatrix(fe) => {
-                    check_input(fe.input(), &mut self.warnings);
-                    let cols = fe.matrix().columns();
-                    let rows = fe.matrix().rows();
+                    check_in(fe.input(), &mut self.warnings);
+                    let (cols, rows) = (fe.matrix().columns(), fe.matrix().rows());
                     let entries = cols.checked_mul(rows);
                     if cols > MAX_CONVOLVE_ORDER
                         || rows > MAX_CONVOLVE_ORDER
@@ -1395,8 +1372,7 @@ impl TreeInspector {
                             ),
                         });
                     }
-                    let entries = u64::from(entries.unwrap_or(MAX_CONVOLVE_ENTRIES));
-                    self.charge_ops(region_pixels.saturating_mul(entries))?;
+                    u64::from(entries.unwrap_or(MAX_CONVOLVE_ENTRIES))
                 }
                 usvg::filter::Kind::Turbulence(fe) => {
                     if fe.num_octaves() > MAX_TURBULENCE_OCTAVES {
@@ -1404,118 +1380,99 @@ impl TreeInspector {
                             reason: Cow::Borrowed("turbulence octaves exceed the limit of 10"),
                         });
                     }
-                    self.charge_ops(
-                        region_pixels
-                            .saturating_mul(8)
-                            .saturating_mul(u64::from(fe.num_octaves().max(1))),
-                    )?;
+                    u64::from(fe.num_octaves().max(1)).saturating_mul(8)
                 }
                 usvg::filter::Kind::Tile(fe) => {
-                    check_input(fe.input(), &mut self.warnings);
+                    check_in(fe.input(), &mut self.warnings);
                     if visible
                         && let usvg::filter::Input::Reference(name) = fe.input()
-                        && let Some((_, in_rect)) =
+                        && let Some((_, r)) =
                             defined.iter().rev().find(|(n, _)| *n == name.as_str())
+                        && (r.right() <= frect.left()
+                            || r.left() >= frect.right()
+                            || r.bottom() <= frect.top()
+                            || r.top() >= frect.bottom())
                     {
-                        let disjoint = in_rect.right() <= frect.left()
-                            || in_rect.left() >= frect.right()
-                            || in_rect.bottom() <= frect.top()
-                            || in_rect.top() >= frect.bottom();
-                        if disjoint {
-                            self.warn(SvgWarning::FilterNotDrawn {
-                                reason: "a tile primitive references an out-of-region input",
-                            });
-                        }
+                        self.warn(SvgWarning::FilterNotDrawn {
+                            reason: "a tile primitive references an out-of-region input",
+                        });
                     }
-                    self.charge_ops(region_pixels.saturating_mul(4))?;
+                    4
                 }
                 usvg::filter::Kind::Image(fe) => {
-                    self.group(fe.root(), transform, visible_area, region_dims, region_dims)?;
-                    self.charge_ops(region_pixels.saturating_mul(4))?;
+                    // `resvg-0.50.0/src/filter/mod.rs:881-895`: `layer_bound` never shrinks.
+                    self.group(fe.root(), walk)?;
+                    4
                 }
                 usvg::filter::Kind::Blend(fe) => {
-                    check_input(fe.input1(), &mut self.warnings);
-                    check_input(fe.input2(), &mut self.warnings);
-                    self.charge_ops(region_pixels.saturating_mul(4))?;
+                    check_in(fe.input1(), &mut self.warnings);
+                    check_in(fe.input2(), &mut self.warnings);
+                    4
                 }
                 usvg::filter::Kind::Composite(fe) => {
-                    check_input(fe.input1(), &mut self.warnings);
-                    check_input(fe.input2(), &mut self.warnings);
-                    self.charge_ops(region_pixels.saturating_mul(4))?;
+                    check_in(fe.input1(), &mut self.warnings);
+                    check_in(fe.input2(), &mut self.warnings);
+                    4
                 }
                 usvg::filter::Kind::DisplacementMap(fe) => {
-                    check_input(fe.input1(), &mut self.warnings);
-                    check_input(fe.input2(), &mut self.warnings);
-                    self.charge_ops(region_pixels.saturating_mul(4))?;
+                    check_in(fe.input1(), &mut self.warnings);
+                    check_in(fe.input2(), &mut self.warnings);
+                    4
                 }
                 usvg::filter::Kind::Merge(fe) => {
                     for input in fe.inputs() {
-                        check_input(input, &mut self.warnings);
+                        check_in(input, &mut self.warnings);
                     }
-                    let count = u64::try_from(fe.inputs().len().max(1)).unwrap_or(u64::MAX);
-                    self.charge_ops(region_pixels.saturating_mul(count))?;
+                    u64::try_from(fe.inputs().len().max(1)).unwrap_or(u64::MAX)
                 }
                 usvg::filter::Kind::Offset(fe) => {
-                    check_input(fe.input(), &mut self.warnings);
-                    self.charge_ops(region_pixels.saturating_mul(2))?;
+                    check_in(fe.input(), &mut self.warnings);
+                    2
                 }
                 usvg::filter::Kind::ComponentTransfer(fe) => {
-                    check_input(fe.input(), &mut self.warnings);
-                    self.charge_ops(region_pixels.saturating_mul(4))?;
+                    check_in(fe.input(), &mut self.warnings);
+                    4
                 }
                 usvg::filter::Kind::ColorMatrix(fe) => {
-                    check_input(fe.input(), &mut self.warnings);
-                    self.charge_ops(region_pixels.saturating_mul(4))?;
+                    check_in(fe.input(), &mut self.warnings);
+                    4
                 }
                 usvg::filter::Kind::DiffuseLighting(fe) => {
-                    check_input(fe.input(), &mut self.warnings);
-                    self.charge_ops(region_pixels.saturating_mul(6))?;
+                    check_in(fe.input(), &mut self.warnings);
+                    6
                 }
                 usvg::filter::Kind::SpecularLighting(fe) => {
-                    check_input(fe.input(), &mut self.warnings);
-                    self.charge_ops(region_pixels.saturating_mul(6))?;
+                    check_in(fe.input(), &mut self.warnings);
+                    6
                 }
-                usvg::filter::Kind::Flood(_) => {
-                    self.charge_ops(region_pixels)?;
-                }
-            }
+                usvg::filter::Kind::Flood(_) => 1,
+            };
+            self.charge_ops(region_pixels.saturating_mul(ops_weight))?;
             defined.push((primitive.result(), prect));
         }
         Ok(())
     }
 
-    fn image(
-        &mut self,
-        image: &usvg::Image,
-        transform: tiny_skia::Transform,
-        visible_area: Option<tiny_skia::Rect>,
-        target_dims: (u32, u32),
-    ) -> Result<(), SvgWarning> {
+    fn image(&mut self, image: &usvg::Image, walk: Walk) -> Result<(), SvgWarning> {
         if !image.is_visible() {
             return Ok(());
         }
         match image.kind() {
             usvg::ImageKind::SVG(sub) => {
-                // `resvg/src/image.rs:42-43` allocates a `sub_pixmap` matching its active
-                // destination pixmap and calls `resvg::render`, which resets `max_bbox` to
-                // `5 * sub_pixmap` dimensions.
-                let sub_px = dims_pixels(target_dims);
-                self.push_intermediate(sub_px)?;
-                let res = self.group(
-                    sub.root(),
-                    transform,
-                    visible_area,
-                    target_dims,
-                    target_dims,
-                );
-                self.pop_intermediate(sub_px);
-                res
+                // `resvg-0.50.0/src/image.rs:42-43` allocates a target-sized `sub_pixmap` and
+                // calls `resvg::render` (`lib.rs:39,86-97`), growing `max_bbox` by 5× per axis (25× area).
+                let sub_px = walk.target_px.min(walk.layer_bound);
+                let sub_walk = Walk {
+                    target_px: sub_px,
+                    layer_bound: walk.layer_bound.saturating_mul(25),
+                    ..walk
+                };
+                self.with_intermediate(sub_px, |this| this.group(sub.root(), sub_walk))
             }
             usvg::ImageKind::PNG(bytes)
             | usvg::ImageKind::JPEG(bytes)
             | usvg::ImageKind::GIF(bytes)
             | usvg::ImageKind::WEBP(bytes) => {
-                let ptr = Arc::as_ptr(bytes) as usize;
                 let dims = if bytes.starts_with(b"GIF") {
                     crate::images::gif_first_frame(bytes)
                         .or_else(|| crate::images::dimensions(bytes))
@@ -1531,19 +1488,25 @@ impl TreeInspector {
                             max_pixels: self.max_image_pixels,
                         });
                     }
-                    if self.seen_rasters.insert(ptr) {
+                    if self.seen_rasters.insert(Arc::as_ptr(bytes) as usize) {
                         self.embedded_raster_pixels =
                             self.embedded_raster_pixels.saturating_add(img_pixels);
                     }
-                    // Decode peak: RGBA pixmap + optional format decode buffer (2x).
-                    let scratch = img_pixels.saturating_mul(2);
-                    self.push_intermediate(scratch)?;
-                    self.pop_intermediate(scratch);
+                    self.with_intermediate(img_pixels.saturating_mul(2), |_| Ok(()))?;
                 }
                 Ok(())
             }
         }
     }
+}
+
+fn check_blur_radius(rx: f32, ry: f32) -> Result<(), SvgWarning> {
+    if !rx.is_finite() || !ry.is_finite() || rx > MAX_BLUR_STD_DEV || ry > MAX_BLUR_STD_DEV {
+        return Err(SvgWarning::FilterLimitExceeded {
+            reason: Cow::Borrowed("blur radius exceeds the limit of 256 pixels"),
+        });
+    }
+    Ok(())
 }
 
 #[cfg(test)]
