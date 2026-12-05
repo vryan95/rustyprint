@@ -718,4 +718,30 @@ mod loader_tests {
             "SVG has an invalid size"
         );
     }
+
+    #[test]
+    fn a_file_that_cannot_be_drawn_within_the_limit_on_an_image() {
+        let text = "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='20'/>";
+        assert_eq!(
+            warnings("d.svg", text.as_bytes(), |images| images.with_max_pixels(0)),
+            [
+                "an SVG was left blank: it cannot be drawn within the limit `max_image_pixels` \
+                 of 0 pixels (in the SVG image `d.svg`)"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_file_left_blank_when_the_pixels_for_svgs_are_used_up() {
+        let text = "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='20'/>";
+        assert_eq!(
+            warnings("e.svg", text.as_bytes(), |images| images
+                .with_max_svg_pixels(1)),
+            [
+                "an SVG was left blank: it has to be drawn to pixels, and the limit \
+                 `max_svg_pixels` of 1 pixels for such drawings is used up (in the SVG image \
+                 `e.svg`)"
+            ]
+        );
+    }
 }

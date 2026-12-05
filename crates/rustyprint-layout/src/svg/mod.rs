@@ -2987,6 +2987,41 @@ mod shape_count_tests {
         assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
+    /// A `<use>` fragment is resolved as usvg resolves it: an id ending in a Unicode space is
+    /// matched by the same spelling, and counted and left blank like the plain id, while a
+    /// fragment that names no element draws nothing and is not counted.
+    #[test]
+    fn use_fragment_is_counted_as_usvg_reads_it() {
+        let text = "a".repeat(1_000);
+        let doc = |id: &str, href: &str| {
+            let uses = format!("<use xlink:href='#{href}'/>").repeat(5_000);
+            format!("{ROOT}><defs><text id='{id}'>{text}</text></defs>{uses}</svg>")
+        };
+        let plain = doc("t", "t");
+        let count = shapes(&plain);
+        assert!(count > MAX_SHAPES, "{count}");
+        assert!(blanked(&plain));
+
+        let matching = doc("t&#x3000;", "t&#x3000;");
+        assert_eq!(
+            shapes(&matching),
+            count,
+            "U+3000 spelled alike in id and fragment"
+        );
+        assert!(blanked(&matching), "U+3000 spelled alike is left blank");
+
+        let unmatched = doc("t", "t&#x3000;");
+        assert!(
+            shapes(&unmatched) < MAX_SHAPES,
+            "a fragment naming no element is not counted: {}",
+            shapes(&unmatched)
+        );
+        assert!(
+            !blanked(&unmatched),
+            "a fragment naming no element is not left blank"
+        );
+    }
+
     /// `d` and `points` are counted as usvg reads them: one in another namespace, before or
     /// after the one it reads, is skipped. 4,000 `<use>` of a shape of 300 segments, each
     /// written in 15 characters, which is over [`MAX_SHAPES`] as written.
