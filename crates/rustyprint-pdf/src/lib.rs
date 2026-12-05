@@ -13,8 +13,8 @@ use pdf_writer::types::{
 };
 use pdf_writer::{Content, Filter, Finish, Name, Pdf, Rect, Ref, Str, TextStr};
 use rustyprint_layout::Rect as LayoutRect;
-use rustyprint_layout::display::Group;
 use rustyprint_layout::display::PrintMarks;
+use rustyprint_layout::display::{ActualTextMark, Group};
 use rustyprint_layout::display::{
     Bookmark, Destination, Document, LinkTarget, Page, Shading, ShadingKind,
 };
@@ -343,6 +343,7 @@ impl Writer {
         // it was before each open clip and transform.
         let mut to_page = scope.to_page;
         let mut before: Vec<Matrix> = Vec::new();
+        let mut open_actual_text = false;
         let mut index = 0;
         while index < items.len() {
             let item = &items[index];
@@ -370,6 +371,13 @@ impl Writer {
             let check_drawable =
                 scope.svg_scoped || matches!(item, DisplayItem::StrokePath { shape: Some(_), .. });
             if check_drawable && !item.is_drawable() {
+                if let DisplayItem::Text(run) = item
+                    && matches!(run.actual_text, Some(ActualTextMark::End))
+                    && open_actual_text
+                {
+                    content.end_marked_content();
+                    open_actual_text = false;
+                }
                 match stack_action {
                     GraphicsStackAction::OpenClip | GraphicsStackAction::OpenTransform(_) => {
                         before.push(to_page);
@@ -390,6 +398,19 @@ impl Writer {
                 GraphicsStackAction::OpenClip => before.push(to_page),
                 GraphicsStackAction::Close => to_page = before.pop().unwrap_or(to_page),
                 GraphicsStackAction::Neutral => {}
+            }
+            if let DisplayItem::Text(run) = item
+                && let Some(ActualTextMark::Span(text) | ActualTextMark::Begin(text)) =
+                    &run.actual_text
+            {
+                if open_actual_text {
+                    content.end_marked_content();
+                }
+                content
+                    .begin_marked_content_with_properties(Name(b"Span"))
+                    .properties()
+                    .actual_text(TextStr(text));
+                open_actual_text = true;
             }
             let alpha = item_alpha(item);
             if alpha < 255 {
@@ -626,6 +647,19 @@ impl Writer {
             if alpha < 255 {
                 content.restore_state();
             }
+            if let DisplayItem::Text(run) = item
+                && matches!(
+                    run.actual_text,
+                    Some(ActualTextMark::Span(_) | ActualTextMark::End)
+                )
+                && open_actual_text
+            {
+                content.end_marked_content();
+                open_actual_text = false;
+            }
+        }
+        if open_actual_text {
+            content.end_marked_content();
         }
     }
 
@@ -961,20 +995,36 @@ impl Writer {
                     advance(a).total_cmp(&advance(b))
                 })
                 .expect("clusters are not empty");
+            let suppress_cluster_actual = match &run.actual_text {
+                Some(
+                    ActualTextMark::Span(_)
+                    | ActualTextMark::Begin(_)
+                    | ActualTextMark::Continue
+                    | ActualTextMark::End,
+                ) => true,
+                Some(ActualTextMark::IsolateMarks) | None => false,
+            };
+            let isolate_marks =
+                matches!(run.actual_text, Some(ActualTextMark::IsolateMarks)) && cluster.len() > 1;
             let mut mapped = cluster.len() == 1;
             let cluster_start = items.len();
             for (i, glyph) in cluster.iter().enumerate() {
                 let glyph_rise = -glyph.y_offset * PX_TO_PT;
-                if glyph_rise != rise {
-                    rise = glyph_rise;
-                    items.push(Positioned::Rise(rise));
-                }
                 let (cid, maps_to_text) =
                     resource.use_glyph(glyph.id, if i == base { text } else { "" });
                 mapped &= maps_to_text;
                 let width = resource.width(glyph.id);
                 let x_offset = glyph.x_offset * to_em;
                 let advance = glyph.x_advance * to_em;
+                if isolate_marks && i != base {
+                    items.push(Positioned::ActualText(String::new()));
+                } else if isolate_marks && i == base && !maps_to_text && !text.is_empty() {
+                    items.push(Positioned::ActualText(text.to_owned()));
+                }
+                if glyph_rise != rise {
+                    rise = glyph_rise;
+                    items.push(Positioned::Rise(rise));
+                }
                 if x_offset != 0.0 {
                     items.push(Positioned::Adjust(-x_offset));
                 }
@@ -983,9 +1033,12 @@ impl Writer {
                 if adjust.abs() > 1e-3 {
                     items.push(Positioned::Adjust(adjust));
                 }
+                if isolate_marks && (i != base || (!maps_to_text && !text.is_empty())) {
+                    items.push(Positioned::EndActualText);
+                }
             }
             // Text the font's ToUnicode map cannot give is copied from the content instead.
-            if !mapped && !text.is_empty() {
+            if !suppress_cluster_actual && !isolate_marks && !mapped && !text.is_empty() {
                 items.insert(cluster_start, Positioned::ActualText(text.to_owned()));
                 items.push(Positioned::EndActualText);
             }

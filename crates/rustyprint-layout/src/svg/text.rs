@@ -23,7 +23,7 @@ use unicode_bidi::{BidiClass, BidiInfo, Level, bidi_class};
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::Font;
-use crate::display::{Color, Point, TextRun};
+use crate::display::{ActualTextMark, Color, Point, TextRun};
 use crate::fonts::FontChoice;
 use crate::text::{Feature, ShapeOptions, shape_range};
 
@@ -1331,6 +1331,8 @@ pub(crate) fn layout_real_text<E>(
             last_y = y + last_shift.1;
 
             // Emit visible runs in LOGICAL reading order at their computed visual coordinates.
+            let mut chunk_runs: Vec<TextRun> = Vec::new();
+            let mut visible_text = String::new();
             for p in pieces {
                 if !p.span.is_visible() || p.span.fill().is_none() || p.color.is_transparent() {
                     continue;
@@ -1338,7 +1340,8 @@ pub(crate) fn layout_real_text<E>(
                 let Some(slice) = chunk_text.get(p.range) else {
                     continue;
                 };
-                runs.push(TextRun {
+                visible_text.push_str(slice);
+                chunk_runs.push(TextRun {
                     origin: Point::new(p.x_pos, p.y_pos),
                     font: p.font,
                     size: p.size,
@@ -1351,8 +1354,38 @@ pub(crate) fn layout_real_text<E>(
                     fill: true,
                     stroke_first: false,
                     upright: None,
+                    actual_text: None,
                 });
             }
+            if !chunk_runs.is_empty() && !visible_text.is_empty() {
+                let has_strong_rtl = visible_text
+                    .chars()
+                    .any(|c| matches!(bidi_class(c), BidiClass::R | BidiClass::AL));
+                if has_strong_rtl {
+                    for run in &mut chunk_runs {
+                        run.actual_text = Some(ActualTextMark::IsolateMarks);
+                    }
+                } else {
+                    let logical: Arc<str> = Arc::from(visible_text);
+                    if chunk_runs.len() == 1 {
+                        if let Some(only) = chunk_runs.first_mut() {
+                            only.actual_text = Some(ActualTextMark::Span(logical));
+                        }
+                    } else {
+                        let last_idx = chunk_runs.len().saturating_sub(1);
+                        for (idx, run) in chunk_runs.iter_mut().enumerate() {
+                            run.actual_text = Some(if idx == 0 {
+                                ActualTextMark::Begin(logical.clone())
+                            } else if idx == last_idx {
+                                ActualTextMark::End
+                            } else {
+                                ActualTextMark::Continue
+                            });
+                        }
+                    }
+                }
+            }
+            runs.extend(chunk_runs);
         } else {
             last_x = x;
             last_y = y;

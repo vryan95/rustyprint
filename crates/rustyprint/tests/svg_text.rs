@@ -67,6 +67,9 @@ fn render_data(svg: &str, options: &RenderOptions) -> Output {
 struct PdfTextInfo {
     /// Text runs in content stream order, each with `(text, x_pt, y_pt, tr_mode)`.
     runs: Vec<(String, f32, f32, i64)>,
+    /// Underlying glyph-level text decoded purely from `ToUnicode` (ignoring `/ActualText`),
+    /// each with `(glyph_text, effective_matrix)`.
+    glyph_runs: Vec<(String, [f32; 6])>,
     /// Number of filled path operators (`f` / `f*`) outside clip paths.
     path_fills: usize,
     /// Embedded font descriptor names (subset fonts have a 6-letter `XXXXXX+` prefix).
@@ -129,6 +132,7 @@ fn inspect_pdf_text(pdf_bytes: &[u8]) -> PdfTextInfo {
 
     struct WalkState {
         runs: Vec<(String, f32, f32, i64)>,
+        glyph_runs: Vec<(String, [f32; 6])>,
         path_fills: usize,
     }
 
@@ -186,6 +190,7 @@ fn inspect_pdf_text(pdf_bytes: &[u8]) -> PdfTextInfo {
         let mut tr_mode: i64 = 0;
         let mut tm = [1.0f32, 0.0, 0.0, 1.0, 0.0, 0.0];
         let mut run_text = String::new();
+        let mut raw_glyph_text = String::new();
         let mut actual_text_depth = 0usize;
         let mut outer_actual_depth = 0usize;
         let mut outer_actual_text: Option<String> = None;
@@ -245,12 +250,19 @@ fn inspect_pdf_text(pdf_bytes: &[u8]) -> PdfTextInfo {
                     in_text = true;
                     tm = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
                     run_text.clear();
+                    raw_glyph_text.clear();
                     actual_text_depth = 0;
                 }
                 "ET" => {
                     if in_text {
-                        let px = cur_ctm[0] * tm[4] + cur_ctm[2] * tm[5] + cur_ctm[4];
-                        let py = cur_ctm[1] * tm[4] + cur_ctm[3] * tm[5] + cur_ctm[5];
+                        let eff = mul(cur_ctm, tm);
+                        let px = eff[4];
+                        let py = eff[5];
+                        if !raw_glyph_text.is_empty() {
+                            state
+                                .glyph_runs
+                                .push((std::mem::take(&mut raw_glyph_text), eff));
+                        }
                         if outer_actual_depth > 0 {
                             if outer_first_pos.is_none() {
                                 outer_first_pos = Some((px, py, tr_mode));
@@ -333,7 +345,7 @@ fn inspect_pdf_text(pdf_bytes: &[u8]) -> PdfTextInfo {
                         }
                     }
                 }
-                "TJ" | "Tj" if actual_text_depth == 0 && outer_actual_depth == 0 => {
+                "TJ" | "Tj" => {
                     if let Some(arg) = op.operands.first() {
                         let strings: Vec<&Object> = match arg {
                             Object::Array(items) => items.iter().collect(),
@@ -345,7 +357,10 @@ fn inspect_pdf_text(pdf_bytes: &[u8]) -> PdfTextInfo {
                                     if pair.len() == 2 {
                                         let cid = u16::from_be_bytes([pair[0], pair[1]]);
                                         if let Some(t) = cur_map.get(&cid) {
-                                            run_text.push_str(t);
+                                            raw_glyph_text.push_str(t);
+                                            if actual_text_depth == 0 && outer_actual_depth == 0 {
+                                                run_text.push_str(t);
+                                            }
                                         }
                                     }
                                 }
@@ -373,6 +388,7 @@ fn inspect_pdf_text(pdf_bytes: &[u8]) -> PdfTextInfo {
     let content = pdf.get_page_content(page_id);
     let mut state = WalkState {
         runs: Vec::new(),
+        glyph_runs: Vec::new(),
         path_fills: 0,
     };
     walk_stream(
@@ -384,7 +400,11 @@ fn inspect_pdf_text(pdf_bytes: &[u8]) -> PdfTextInfo {
         [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
         &mut state,
     );
-    let WalkState { runs, path_fills } = state;
+    let WalkState {
+        runs,
+        glyph_runs,
+        path_fills,
+    } = state;
 
     let embedded_fonts = pdf
         .objects
@@ -415,6 +435,7 @@ fn inspect_pdf_text(pdf_bytes: &[u8]) -> PdfTextInfo {
 
     PdfTextInfo {
         runs,
+        glyph_runs,
         path_fills,
         embedded_fonts,
         image_count,
@@ -890,17 +911,30 @@ fn must_mixed_direction_and_unicode_bidi_on_spans() {
         assert_all_runs_visible(&info, mode);
         assert_subset_fonts_embedded(&info, mode);
 
-        // Verify bidi-override actually emitted "ABC" with reversed visual glyph order ("CBA" in ToUnicode stream).
+        // Verify bidi-override extracts the logical string "Pre ABC Post" while its
+        // underlying glyph run is shaped visually reversed ("CBA").
         assert!(
-            info.runs.iter().any(|(t, ..)| t == "CBA"),
-            "{mode}: expected bidi-override RTL 'ABC' to shape visually as 'CBA', runs = {:?}",
+            info.runs.iter().any(|(t, ..)| t == "Pre ABC Post"),
+            "{mode}: expected logical 'Pre ABC Post' in extracted runs, got {:?}",
             info.runs
+        );
+        assert!(
+            info.glyph_runs.iter().any(|(t, _)| t == "CBA"),
+            "{mode}: expected bidi-override RTL 'ABC' to shape visually as 'CBA', glyph_runs = {:?}",
+            info.glyph_runs
         );
 
         if let Some(extracted) = pdftotext_raw(&output.pdf) {
             let lines: Vec<&str> = extracted.lines().map(str::trim).collect();
             assert_eq!(lines[0], "Hello مرحبا world", "{mode}: line 0");
             assert_eq!(lines[1], "مرحبا ABC عالم", "{mode}: line 1");
+            assert_eq!(lines[2], "Pre ABC Post", "{mode}: line 2");
+        }
+        if let Some(extracted) = pdftotext_exact(&output.pdf, false) {
+            assert!(
+                extracted.contains("Pre ABC Post"),
+                "{mode}: pdftotext default missing logical 'Pre ABC Post': {extracted:?}"
+            );
         }
     }
 

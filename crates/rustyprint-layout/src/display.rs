@@ -780,6 +780,25 @@ pub struct TextRun {
     /// For text on a turned line of vertical text, how its glyphs stand upright. Painting
     /// turns them; backends never see it.
     pub upright: Option<Upright>,
+    /// Explicit PDF `/ActualText` replacement-text marking for SVG text chunks.
+    /// Always `None` for host document text.
+    pub actual_text: Option<ActualTextMark>,
+}
+
+/// How a [`TextRun`] participates in PDF `/ActualText` replacement-text marking.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ActualTextMark {
+    /// Wraps this single run in `/Span << /ActualText ... >> BDC ... EMC`.
+    Span(Arc<str>),
+    /// Opens `/Span << /ActualText ... >> BDC` before this run; closed by a later [`Self::End`].
+    Begin(Arc<str>),
+    /// Continues inside an open chunk `/ActualText` span without emitting nested `/ActualText`.
+    Continue,
+    /// Continues inside an open chunk `/ActualText` span and closes it (`EMC`) after this run.
+    End,
+    /// Isolates non-base mark glyphs in multi-glyph clusters with empty `/ActualText` so
+    /// raised marks (such as Arabic dots) do not split word extraction.
+    IsolateMarks,
 }
 
 /// How the glyphs of a run of vertical text stand upright on a line that is turned a
@@ -824,6 +843,7 @@ impl TextRun {
             fill: true,
             stroke_first: false,
             upright: None,
+            actual_text: None,
         }
     }
 
