@@ -3580,4 +3580,166 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn precheck_text_glyphs_multiplies_expansion_factor_into_expanded_chars() {
+        let simple_ttf =
+            include_bytes!("../../../../tests/fixtures/css-at-rules/assets/simple.ttf");
+        // Build a 4x expanding GSUB font (2 chained 2x MultipleSubst lookups on 'A', gid 2).
+        let lookups = 2usize;
+        let num_tables = u16::from_be_bytes([simple_ttf[4], simple_ttf[5]]) as usize;
+        let mut tables: Vec<([u8; 4], Vec<u8>)> = Vec::with_capacity(num_tables + 1);
+        for i in 0..num_tables {
+            let rec = 12 + i * 16;
+            let tag = [
+                simple_ttf[rec],
+                simple_ttf[rec + 1],
+                simple_ttf[rec + 2],
+                simple_ttf[rec + 3],
+            ];
+            let offset = u32::from_be_bytes([
+                simple_ttf[rec + 8],
+                simple_ttf[rec + 9],
+                simple_ttf[rec + 10],
+                simple_ttf[rec + 11],
+            ]) as usize;
+            let length = u32::from_be_bytes([
+                simple_ttf[rec + 12],
+                simple_ttf[rec + 13],
+                simple_ttf[rec + 14],
+                simple_ttf[rec + 15],
+            ]) as usize;
+            let mut data = simple_ttf[offset..offset + length].to_vec();
+            if &tag == b"head" && data.len() >= 12 {
+                data[8..12].copy_from_slice(&[0, 0, 0, 0]);
+            }
+            tables.push((tag, data));
+        }
+
+        let mut gsub = Vec::new();
+        let push_u16 = |buf: &mut Vec<u8>, v: u16| buf.extend_from_slice(&v.to_be_bytes());
+        push_u16(&mut gsub, 1);
+        push_u16(&mut gsub, 0);
+        let script_off_pos = gsub.len();
+        push_u16(&mut gsub, 0);
+        let feat_off_pos = gsub.len();
+        push_u16(&mut gsub, 0);
+        let lookup_off_pos = gsub.len();
+        push_u16(&mut gsub, 0);
+
+        let script_off = gsub.len() as u16;
+        push_u16(&mut gsub, 1);
+        gsub.extend_from_slice(b"DFLT");
+        for v in [8u16, 4, 0, 0, 0xFFFF, 1, 0] {
+            push_u16(&mut gsub, v);
+        }
+
+        let feat_off = gsub.len() as u16;
+        push_u16(&mut gsub, 1);
+        gsub.extend_from_slice(b"ccmp");
+        push_u16(&mut gsub, 8);
+        push_u16(&mut gsub, 0);
+        push_u16(&mut gsub, lookups as u16);
+        for idx in 0..lookups {
+            push_u16(&mut gsub, idx as u16);
+        }
+
+        let lookup_off = gsub.len() as u16;
+        push_u16(&mut gsub, lookups as u16);
+        let lk_table_off = (2 + lookups * 2) as u16;
+        for _ in 0..lookups {
+            push_u16(&mut gsub, lk_table_off);
+        }
+        // MultipleSubst lookup (type 2) expanding gid 2 ('A') -> [2, 2].
+        for v in [2u16, 0, 1, 8, 1, 8, 1, 14, 1, 1, 2, 2, 2, 2] {
+            push_u16(&mut gsub, v);
+        }
+        gsub[script_off_pos..script_off_pos + 2].copy_from_slice(&script_off.to_be_bytes());
+        gsub[feat_off_pos..feat_off_pos + 2].copy_from_slice(&feat_off.to_be_bytes());
+        gsub[lookup_off_pos..lookup_off_pos + 2].copy_from_slice(&lookup_off.to_be_bytes());
+
+        tables.push((*b"GSUB", gsub));
+        tables.sort_by_key(|(tag, _)| *tag);
+
+        let count = tables.len() as u16;
+        let es = count.ilog2() as u16;
+        let sr = 16u16 << es;
+        let rs = count * 16 - sr;
+        let checksum = |bytes: &[u8]| -> u32 {
+            let mut sum = 0u32;
+            for chunk in bytes.chunks(4) {
+                let mut b = [0u8; 4];
+                b[..chunk.len()].copy_from_slice(chunk);
+                sum = sum.wrapping_add(u32::from_be_bytes(b));
+            }
+            sum
+        };
+        let dir_size = 12 + tables.len() * 16;
+        let mut font_bytes = Vec::new();
+        font_bytes.extend_from_slice(&simple_ttf[0..4]);
+        font_bytes.extend_from_slice(&count.to_be_bytes());
+        font_bytes.extend_from_slice(&sr.to_be_bytes());
+        font_bytes.extend_from_slice(&es.to_be_bytes());
+        font_bytes.extend_from_slice(&rs.to_be_bytes());
+        let mut offset = dir_size;
+        let mut head_off = None;
+        for (tag, data) in &tables {
+            if tag == b"head" {
+                head_off = Some(offset);
+            }
+            font_bytes.extend_from_slice(tag);
+            font_bytes.extend_from_slice(&checksum(data).to_be_bytes());
+            font_bytes.extend_from_slice(&(offset as u32).to_be_bytes());
+            font_bytes.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            offset += (data.len() + 3) & !3;
+        }
+        for (_, data) in &tables {
+            font_bytes.extend_from_slice(data);
+            while !font_bytes.len().is_multiple_of(4) {
+                font_bytes.push(0);
+            }
+        }
+        if let Some(ho) = head_off {
+            let adj = 0xB1B0_AFBAu32.wrapping_sub(checksum(&font_bytes));
+            font_bytes[ho + 8..ho + 12].copy_from_slice(&adj.to_be_bytes());
+        }
+
+        let mut face = rustyprint_css::font_rules::FaceDescriptors::default().face;
+        face.family = Arc::from("Exp4");
+        face.sources.push(FontSource::Data(Arc::from(font_bytes)));
+        let mut rules = rustyprint_css::font_rules::FontRules::default();
+        rules.faces.push(face);
+        let mut cv = rustyprint_css::ComputedValues::initial();
+        cv.font_rules = rustyprint_css::font_rules::FontRulesRef(Arc::new(rules));
+        let style = SvgTextStyle::plain(Arc::new(cv));
+
+        let svg = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='40'>\
+             <text x='5' y='20' font-family='Exp4'>{}</text></svg>",
+            "A".repeat(100)
+        );
+        let xml = roxmltree::Document::parse(&svg).expect("valid xml");
+
+        // expanded_chars (100) <= remaining_glyphs (200, 399) < expanded_chars * 4 (400):
+        // must be refused pre-conversion. Fails immediately if `* max_factor` is removed.
+        for limit in [200u64, 399u64] {
+            let res = precheck_text_glyphs(&xml, &style, 100, 100, limit, limit);
+            assert!(
+                matches!(
+                    res,
+                    Err(SvgError::LimitExceeded {
+                        limit: SvgLimit::Glyphs,
+                        max,
+                    }) if max == limit
+                ),
+                "100 chars * 4x = 400 must be refused at limit {limit}, got {res:?}"
+            );
+        }
+
+        // At limit 400 (== 100 * 4), precheck must accept.
+        assert!(
+            precheck_text_glyphs(&xml, &style, 100, 100, 400, 400).is_ok(),
+            "100 chars * 4x = 400 must fit at limit 400"
+        );
+    }
 }
