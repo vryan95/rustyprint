@@ -77,10 +77,16 @@ fn render_asset(name: &str, bytes: &[u8]) -> Rendered {
 /// Checks that an SVG was refused with exactly `warning`, and that the rest was drawn.
 #[track_caller]
 fn assert_refused(rendered: &Rendered, warning: &str) {
-    assert_eq!(rendered.warnings, [warning]);
-    assert!(!rendered.svg_drawn, "the refused SVG is not drawn");
-    assert_eq!(rendered.images, 0, "nothing is drawn in its place");
-    assert!(rendered.rest_drawn, "the rest of the page is drawn");
+    assert_refused_case("", rendered, warning);
+}
+
+/// [`assert_refused`], naming the case `case` in every failure message.
+#[track_caller]
+fn assert_refused_case(case: &str, rendered: &Rendered, warning: &str) {
+    assert_eq!(rendered.warnings, [warning], "{case}");
+    assert!(!rendered.svg_drawn, "{case}: the refused SVG is not drawn");
+    assert_eq!(rendered.images, 0, "{case}: nothing is drawn in its place");
+    assert!(rendered.rest_drawn, "{case}: the rest of the page is drawn");
 }
 
 /// Checks that an SVG was drawn as shapes without a warning.
@@ -375,12 +381,13 @@ fn an_external_entity_is_refused() {
     assert_untouched(&listener);
 
     // Unreferenced external entity declarations (PUBLIC and NDATA forms) are also refused.
-    for decl in [
-        r#"<!ENTITY ext PUBLIC "-//X//Y" "file:///defs">"#,
-        r#"<!ENTITY ext SYSTEM "file:///defs" NDATA png>"#,
+    for (case, decl) in [
+        ("public", r#"<!ENTITY ext PUBLIC "-//X//Y" "file:///defs">"#),
+        ("ndata", r#"<!ENTITY ext SYSTEM "file:///defs" NDATA png>"#),
     ] {
         let doc = format!("<!DOCTYPE svg [{decl}]>{}", svg(""));
-        assert_refused(
+        assert_refused_case(
+            case,
             &render_asset("ext.svg", doc.as_bytes()),
             "could not decode image `ext.svg`: the SVG declares the external entity `ext`, which \
              is not read",
@@ -390,12 +397,13 @@ fn an_external_entity_is_refused() {
 
 #[test]
 fn a_parameter_entity_is_refused() {
-    for decl in [
-        r#"<!ENTITY % p "<!ENTITY q 'x'>"> %p;"#,
-        r#"<!ENTITY % p SYSTEM "file:///defs">"#,
+    for (case, decl) in [
+        ("internal", r#"<!ENTITY % p "<!ENTITY q 'x'>"> %p;"#),
+        ("external", r#"<!ENTITY % p SYSTEM "file:///defs">"#),
     ] {
         let file = format!("<!DOCTYPE svg [{decl}]>{}", svg(""));
-        assert_refused(
+        assert_refused_case(
+            case,
             &render_asset("param.svg", file.as_bytes()),
             "could not decode image `param.svg`: the SVG declares the parameter entity `p`, which \
              is not read",
@@ -472,12 +480,13 @@ fn many_entity_declarations_are_refused() {
 
 #[test]
 fn an_entity_that_refers_to_itself_is_refused() {
-    for subset in [
-        r#"<!ENTITY a "&a;">"#,
-        r#"<!ENTITY a "&b;"><!ENTITY b "&a;">"#,
+    for (case, subset) in [
+        ("self", r#"<!ENTITY a "&a;">"#),
+        ("mutual", r#"<!ENTITY a "&b;"><!ENTITY b "&a;">"#),
     ] {
         let file = format!("<!DOCTYPE svg [{subset}]>{}", svg("<desc>&a;</desc>"));
-        assert_refused(
+        assert_refused_case(
+            case,
             &render_asset("loop.svg", file.as_bytes()),
             "could not decode image `loop.svg`: the SVG's entity `a` refers to itself",
         );
@@ -671,7 +680,10 @@ fn a_malformed_svg_is_refused() {
     for (name, bytes) in [
         ("bad.svg", svg("<g><rect></g>").into_bytes()),
         ("cut-at-byte-10.svg", full.as_bytes()[..10].to_vec()),
-        ("cut-at-half.svg", full.as_bytes()[..full.len() / 2].to_vec()),
+        (
+            "cut-at-half.svg",
+            full.as_bytes()[..full.len() / 2].to_vec(),
+        ),
         ("cut.svg", full.as_bytes()[..full.len() - 3].to_vec()),
     ] {
         let rendered = render_asset(name, &bytes);
