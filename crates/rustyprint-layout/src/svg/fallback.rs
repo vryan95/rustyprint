@@ -1645,4 +1645,61 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn nested_svg_isolated_layer_uses_active_destination_max_bbox() {
+        // Outer 200×200 (800×800 output) -> outer overflowing isolated group clamps to 5w×5h
+        // = 4000×4000 (16 MP). Inside it, a nested SVG renders via `resvg::render` into that
+        // 4000×4000 pixmap, resetting `max_bbox` to 5×4000 = 20000×20000 (400 MP > 256 MP).
+        let inner = "<svg xmlns='http://www.w3.org/2000/svg' width='200' height='200'>\
+            <g opacity='0.6'><rect x='-10000' y='-10000' width='30000' height='30000' \
+            fill='lime'/></g></svg>";
+        let inner_b64 = base64_encode_test(inner.as_bytes());
+        let outer = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='200' height='200'>\
+             <g opacity='0.6'><rect x='-2000' y='-2000' width='5000' height='5000' fill='red'/>\
+             <image width='200' height='200' href='data:image/svg+xml;base64,{inner_b64}'/>\
+             </g></svg>"
+        );
+        let err = inspect_svg_at(&outer, 800, 800, 4.0)
+            .err()
+            .expect("nested overflowing isolated layer (400 MP) must be refused");
+        assert!(
+            err.to_string().contains("intermediate rendering buffers"),
+            "unexpected refusal: {err}"
+        );
+    }
+
+    fn base64_encode_test(input: &[u8]) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+        for chunk in input.chunks(3) {
+            let b0 = u32::from(chunk[0]);
+            let b1 = if chunk.len() > 1 {
+                u32::from(chunk[1])
+            } else {
+                0
+            };
+            let b2 = if chunk.len() > 2 {
+                u32::from(chunk[2])
+            } else {
+                0
+            };
+            let n = (b0 << 16) | (b1 << 8) | b2;
+            out.push(TABLE[((n >> 18) & 63) as usize] as char);
+            out.push(TABLE[((n >> 12) & 63) as usize] as char);
+            out.push(if chunk.len() > 1 {
+                TABLE[((n >> 6) & 63) as usize] as char
+            } else {
+                '='
+            });
+            out.push(if chunk.len() > 2 {
+                TABLE[(n & 63) as usize] as char
+            } else {
+                '='
+            });
+        }
+        out
+    }
 }
