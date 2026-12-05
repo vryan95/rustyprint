@@ -11,7 +11,8 @@ use std::net::TcpListener;
 
 use rustyprint::{Assets, Remote, RenderOptions, render};
 use svg_support::{
-    MARK, MARK_COLOR, TempDir, base64_encode as base64, fill_colors, image_count, solid_png,
+    MARK, MARK_COLOR, TempDir, base64_encode as base64, fill_colors, image_count,
+    page_referenced_rgb_images, solid_png,
 };
 
 /// The default limit on the size of one SVG, in bytes.
@@ -973,6 +974,82 @@ fn a_sound_png_in_an_svg_is_drawn() {
     assert!(rendered.warnings.is_empty(), "{:?}", rendered.warnings);
     assert!(rendered.svg_drawn);
     assert_eq!(rendered.images, 1);
+}
+
+#[test]
+fn a_sound_webp_in_an_svg_is_drawn() {
+    let color = [32u8, 160, 48];
+    let webp = {
+        let pixels =
+            image::RgbaImage::from_pixel(2, 2, image::Rgba([color[0], color[1], color[2], 255]));
+        let mut out = Vec::new();
+        image::codecs::webp::WebPEncoder::new_lossless(&mut out)
+            .encode(&pixels, 2, 2, image::ExtendedColorType::Rgba8)
+            .expect("WebP encodes");
+        out
+    };
+    let mut options = RenderOptions::default();
+    options.assets.files.insert(
+        "webp.svg".into(),
+        svg_holding("image/webp", &webp, false).into_bytes(),
+    );
+    let output = render(&format!("<img src='webp.svg'>{MARK}"), &options).expect("renders");
+    assert!(output.warnings.is_empty(), "{:?}", output.warnings);
+    let colors = fill_colors(&output.pdf);
+    assert!(colors.contains(&SVG_COLOR), "the SVG is drawn as shapes");
+    assert!(
+        colors.contains(&MARK_COLOR),
+        "the rest of the page is drawn"
+    );
+    let images = page_referenced_rgb_images(&output.pdf);
+    assert_eq!(images.len(), 1, "the WebP is embedded as one image");
+    let (width, height, rgb) = &images[0];
+    assert_eq!((*width, *height), (2, 2));
+    assert!(
+        rgb.chunks(3).all(|px| px == color),
+        "the embedded image holds the WebP's pixels: {rgb:?}"
+    );
+    assert_eq!(
+        (output.svg_fallbacks.count, output.svg_fallbacks.pixels),
+        (1, 4),
+        "the embedded raster is reported once with its pixel area"
+    );
+}
+
+/// `bytes` in a gzip member whose deflate data is one stored (uncompressed) block, as an
+/// SVGZ file holds an SVG.
+fn gzip_stored(bytes: &[u8]) -> Vec<u8> {
+    let crc = bytes.iter().fold(0xFFFF_FFFFu32, |mut crc, &byte| {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            crc = if crc & 1 == 1 {
+                (crc >> 1) ^ 0xEDB8_8320
+            } else {
+                crc >> 1
+            };
+        }
+        crc
+    });
+    let len = u16::try_from(bytes.len()).expect("one stored block");
+    let mut out = vec![0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 255, 1];
+    out.extend_from_slice(&len.to_le_bytes());
+    out.extend_from_slice(&(!len).to_le_bytes());
+    out.extend_from_slice(bytes);
+    out.extend_from_slice(&(!crc).to_le_bytes());
+    out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+    out
+}
+
+#[test]
+fn a_compressed_svgz_is_refused() {
+    let svgz = gzip_stored(svg("").as_bytes());
+    for name in ["icon.svgz", "icon.svg"] {
+        let rendered = render_asset(name, &svgz);
+        assert_refused(
+            &rendered,
+            &format!("could not decode image `{name}`: The image format could not be determined"),
+        );
+    }
 }
 
 #[test]
