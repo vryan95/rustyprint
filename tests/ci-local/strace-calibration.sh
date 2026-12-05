@@ -31,7 +31,7 @@ echo "strace options: -f -yy -s 256 -e ${TRACE_SET}"
 
 echo "=== positive control"
 docker run --rm "${TRACE_FLAGS[@]}" -e TRACE_SET="${TRACE_SET}" "${IMAGE}" bash -euo pipefail -c '
-cat > /tmp/probe.c << "EOF"
+cat > /tmp/control.c << "EOF"
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <netdb.h>
@@ -64,22 +64,22 @@ int main(void) {
     memset(&hints, 0, sizeof hints);
     hints.ai_family = AF_INET;
     hints.ai_socktype = SOCK_STREAM;
-    if (getaddrinfo("trace-probe.invalid", "80", &hints, &res) == 0 && res != NULL) {
+    if (getaddrinfo("trace-control.invalid", "80", &hints, &res) == 0 && res != NULL) {
         freeaddrinfo(res);
     }
     return 0;
 }
 EOF
 printf "sentinel\n" > /tmp/trace-sentinel.txt
-cc -O2 -Wall -Wextra /tmp/probe.c -o /tmp/probe
-strace -f -yy -s 256 -e "$TRACE_SET" -o /tmp/trace.log /tmp/probe
+cc -O2 -Wall -Wextra /tmp/control.c -o /tmp/control
+strace -f -yy -s 256 -e "$TRACE_SET" -o /tmp/trace.log /tmp/control
 echo "--- openat of the known file"
 grep -E "openat\(.*\"/tmp/trace-sentinel\.txt\"" /tmp/trace.log
 echo "--- connect to the closed port"
 grep -E "connect\(.*sin_port=htons\(1\).*127\.0\.0\.1.*ECONNREFUSED" /tmp/trace.log
 echo "--- DNS query sent (to port 53)"
 grep -E "connect\(.*htons\(53\)" /tmp/trace.log
-grep -E "(sendto|sendmsg|sendmmsg)\(.*trace-probe" /tmp/trace.log
+grep -E "(sendto|sendmsg|sendmmsg)\(.*trace-control" /tmp/trace.log
 echo "positive control: PASS"
 '
 

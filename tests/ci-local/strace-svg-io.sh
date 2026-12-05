@@ -93,12 +93,12 @@ cd /render
 
 # 3. Positive controls: prove strace captures network (open, closed, DNS) and sentinel opens.
 echo "=== positive control: network (open port, closed port, DNS)"
-printf "<!doctype html><img src=\"http://127.0.0.1:%s/p.png\"><img src=\"http://127.0.0.1:1/q.png\"><img src=\"http://probe.invalid/r.png\">\n" "$PORT" > pos-net.html
+printf "<!doctype html><img src=\"http://127.0.0.1:%s/p.png\"><img src=\"http://127.0.0.1:1/q.png\"><img src=\"http://control.invalid/r.png\">\n" "$PORT" > pos-net.html
 strace -f -yy -s 256 -e "$TRACE_SET" -o /tmp/pos-net.log \
-  rustyprint pos-net.html -o pos-net.pdf --allow-host 127.0.0.1 --allow-host probe.invalid --allow-http 2>/tmp/pos-net.err || true
+  rustyprint pos-net.html -o pos-net.pdf --allow-host 127.0.0.1 --allow-host control.invalid --allow-http 2>/tmp/pos-net.err || true
 grep -qE "connect\(.*htons\(${PORT}\).*127\.0\.0\.1" /tmp/pos-net.log || { echo "FAIL: open-port connect not seen"; exit 1; }
 grep -qE "connect\(.*htons\(1\).*127\.0\.0\.1" /tmp/pos-net.log || { echo "FAIL: closed-port connect not seen"; exit 1; }
-grep -qE "(connect\(.*htons\(53\)|(sendto|sendmsg|sendmmsg)\(.*probe)" /tmp/pos-net.log || { echo "FAIL: DNS lookup not seen"; exit 1; }
+grep -qE "(connect\(.*htons\(53\)|(sendto|sendmsg|sendmmsg)\(.*control)" /tmp/pos-net.log || { echo "FAIL: DNS lookup not seen"; exit 1; }
 [ -s /tmp/listener.hits ] || { echo "FAIL: listener recorded no hit on positive control"; exit 1; }
 echo "positive control (network): PASS (open connect, ECONNREFUSED, DNS, listener hit all observed)"
 
@@ -183,7 +183,7 @@ run_svg_file_case() {
   rm -f /render/out.pdf
   strace -f -yy -s 256 -e "$TRACE_SET" -o /tmp/case.log \
     rustyprint in.html -o out.pdf --assets /render/assets \
-      --allow-host 127.0.0.1 --allow-host probe.invalid --allow-http 2>/tmp/case.err
+      --allow-host 127.0.0.1 --allow-host control.invalid --allow-http 2>/tmp/case.err
   check_trace "$label" "$expect_warning"
   echo "  PASS: $label"
 }
@@ -196,7 +196,7 @@ run_inline_case() {
   rm -f /render/out.pdf
   strace -f -yy -s 256 -e "$TRACE_SET" -o /tmp/case.log \
     rustyprint in.html -o out.pdf --assets /render/assets \
-      --allow-host 127.0.0.1 --allow-host probe.invalid --allow-http 2>/tmp/case.err
+      --allow-host 127.0.0.1 --allow-host control.invalid --allow-http 2>/tmp/case.err
   check_trace "$label" "$expect_warning"
   echo "  PASS: $label"
 }
@@ -204,7 +204,7 @@ run_inline_case() {
 echo "=== negative SVG cases (external references: http, https, protocol-relative)"
 for scheme_spec in \
   "http|http://127.0.0.1:${PORT}/leak" \
-  "https|https://probe.invalid/leak" \
+  "https|https://control.invalid/leak" \
   "proto|//127.0.0.1:${PORT}/leak"; do
   sname="${scheme_spec%%|*}"
   base="${scheme_spec#*|}"
