@@ -651,7 +651,9 @@ pub(crate) fn parse_document_within(
             text::DocumentTextMeta::default(),
         )
     } else {
-        text::precheck_text_chars(
+        text::precheck_text_glyphs(
+            effective_xml,
+            &effective_style,
             report.expanded_text_chars,
             remaining.glyphs,
             configured.glyphs,
@@ -765,16 +767,22 @@ fn convert_xml(
             base_fonts,
         );
         let has_local_faces = !loaded.faces.is_empty();
-        text::precheck_text_chars(expanded_text_chars, limits.glyphs, configured.glyphs)?;
-        let mut left_out = loss::scan(doc, false);
-        if loaded.ignored && !left_out.contains(&SvgWarning::FontFaceIgnored) {
-            left_out.push(SvgWarning::FontFaceIgnored);
-        }
         let nested_style = fonts::with_svg_faces(
             Arc::new(ComputedValues::initial()),
             loaded.faces,
             loaded.variable_fonts,
         );
+        text::precheck_text_glyphs(
+            doc,
+            &nested_style,
+            expanded_text_chars,
+            limits.glyphs,
+            configured.glyphs,
+        )?;
+        let mut left_out = loss::scan(doc, false);
+        if loaded.ignored && !left_out.contains(&SvgWarning::FontFaceIgnored) {
+            left_out.push(SvgWarning::FontFaceIgnored);
+        }
         let mut nested_meta =
             text::extract_metadata(doc, rustyprint_css::properties::types::Direction::Ltr);
         let has_text_meta = !nested_meta.entries.is_empty();

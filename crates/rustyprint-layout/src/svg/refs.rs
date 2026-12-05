@@ -3714,6 +3714,33 @@ pub(super) fn count_text_element_chars<'a, 'input>(
         .map_or(0, |s| u64::try_from(s.chars().count()).unwrap_or(u64::MAX))
 }
 
+/// Collects the normalized character data of a `<text>` element (including `<tspan>`, `<a>`,
+/// `<textPath>`, and `<tref>` targets), applying SVG whitespace normalization and trimming
+/// outer non-preserved spaces.
+pub(super) fn collect_text_element_string<'a, 'input>(
+    text_node: roxmltree::Node<'a, 'input>,
+    id_map: &HashMap<&'a str, roxmltree::Node<'a, 'input>>,
+) -> String {
+    let initial_preserve = text_node
+        .ancestors()
+        .find_map(|a| a.attribute((XML_NS, "space")))
+        .is_some_and(|v| v.trim() == "preserve");
+    let mut text = String::new();
+    let mut spans: Vec<(std::ops::Range<usize>, bool)> = Vec::new();
+    let mut in_ws = false;
+    collect_text_element_data(
+        text_node,
+        id_map,
+        initial_preserve,
+        0,
+        &mut text,
+        &mut spans,
+        &mut in_ws,
+    );
+    let (trim_start, trim_end) = trim_outer_non_preserved(&text, &spans);
+    text.get(trim_start..trim_end).unwrap_or("").to_owned()
+}
+
 fn collect_text_element_data<'a, 'input>(
     node: roxmltree::Node<'a, 'input>,
     id_map: &HashMap<&'a str, roxmltree::Node<'a, 'input>>,

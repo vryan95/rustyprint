@@ -11,11 +11,12 @@
 //! meters shaped glyphs against `max_svg_glyphs` as they are produced, and emits `TextRun`s
 //! in logical reading order at their computed visual coordinates.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::Arc;
 
 use resvg::usvg::{self, roxmltree};
+use rustyprint_css::font_rules::FontSource;
 use rustyprint_css::properties::types::{
     Direction, Display, FontStyle, FontSynthesisStyle, Synthesis, UnicodeBidi,
 };
@@ -27,8 +28,9 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use crate::Font;
 use crate::display::{ActualTextMark, Color, Point, TextRun};
+use crate::font::Instance;
 use crate::fonts::FontChoice;
-use crate::text::{Feature, ShapeOptions, shape_range_checked};
+use crate::text::{Feature, ShapeOptions, count_shaped_glyphs, shape_range_checked};
 
 use super::error::{SvgError, SvgWarning};
 use super::fonts::{Fonts, SvgTextStyle, font_style, select_guarded};
@@ -238,27 +240,373 @@ fn meta_compatible(entry: &TextMeta, text: &usvg::Text, full_text: &str) -> bool
     true
 }
 
-/// Pre-conversion check that the expanded `<text>` character count from [`refs::check`]
-/// (including `<use>`, `<pattern>`, `<mask>`, `<clipPath>`, `<marker>`, `<filter>`/`<feImage>`,
-/// duplicate `id`s, and `<tref>`) cannot enormously exceed `remaining_glyphs` before `usvg`
-/// lays out text.
+/// Maximum Unicode scalar values per single shaping call when measuring declared-font
+/// expansion before `usvg` conversion.
 ///
-/// Allows 4× headroom plus 256 characters for bundled-font SVGs so legitimate ligature
-/// compression (e.g. `ffi` -> 1 glyph) or small hidden text is never falsely rejected while
-/// enormous text bombs stop before shaping.
-pub(crate) fn precheck_text_chars(
+/// HarfRust caps a single shaping call's output at `max(input_len * 256, 65_536)` glyphs.
+/// At 2,000 characters per window, a worst-case 256× expanding font produces at most
+/// 512,000 glyphs (~20–45 MiB) in one call and stops immediately on the first window once
+/// `expanded_chars * expansion_factor > remaining_glyphs`.
+const PRECHECK_WINDOW_CHARS: usize = 2_000;
+
+/// Pre-conversion check of SVG text glyphs against `remaining_glyphs`, using the expanded
+/// character count computed by [`refs::check`] (which follows every reference kind).
+///
+/// - For SVGs using only bundled fonts (no `FontSource::Data` faces in `text_style`), checks
+///   `expanded_chars` against `remaining_glyphs * 4 + 256` with zero extra shaping.
+/// - For SVGs that declare local `@font-face` rules (or inline `<svg>` inheriting host
+///   `@font-face` rules), shapes every `<text>` element in `xml` (in bounded windows of at
+///   most [`PRECHECK_WINDOW_CHARS`] characters, with no reference walk) against every
+///   declared non-bundled face under every shaping condition SVG text routes can pass (both
+///   text directions, `@font-face` `font-feature-settings`, `smcp` when `small-caps` is
+///   present and supported, and variation settings when the face is variable). Multiplies
+///   the worst-case rounded-up expansion factor (`ceil(glyphs / chars)`, at least 1) into
+///   `expanded_chars` and stops immediately as soon as the product exceeds `remaining_glyphs`
+///   or HarfRust reports truncation (`!allocation_successful()`).
+pub(crate) fn precheck_text_glyphs(
+    xml: &roxmltree::Document,
+    text_style: &SvgTextStyle,
     expanded_chars: u64,
     remaining_glyphs: u64,
     configured_glyphs: u64,
 ) -> Result<(), SvgError> {
-    let cap = remaining_glyphs.saturating_mul(4).saturating_add(256);
-    if expanded_chars > cap {
-        return Err(SvgError::LimitExceeded {
-            limit: SvgLimit::Glyphs,
-            max: configured_glyphs,
-        });
+    let limit_err = || SvgError::LimitExceeded {
+        limit: SvgLimit::Glyphs,
+        max: configured_glyphs,
+    };
+
+    let declared_faces = collect_declared_font_conditions(xml, text_style);
+    if declared_faces.is_empty() {
+        let cap = remaining_glyphs.saturating_mul(4).saturating_add(256);
+        if expanded_chars > cap {
+            return Err(limit_err());
+        }
+        return Ok(());
+    }
+
+    if expanded_chars == 0 {
+        return Ok(());
+    }
+    if expanded_chars > remaining_glyphs {
+        return Err(limit_err());
+    }
+
+    let unique_texts = collect_all_document_texts(xml);
+    let mut max_factor = 1u64;
+    for text in &unique_texts {
+        for (font, features) in &declared_faces {
+            for rtl in [false, true] {
+                let shape_opts = ShapeOptions {
+                    rtl,
+                    language: None,
+                    features,
+                };
+                let mut cursor = 0usize;
+                while cursor < text.len() {
+                    rustyprint_dom::budget::check_deadline();
+                    let Some(rem) = text.get(cursor..) else {
+                        break;
+                    };
+                    let win_len = next_precheck_window_len(rem);
+                    let win_end = cursor + win_len;
+                    let Some(win_slice) = text.get(cursor..win_end) else {
+                        break;
+                    };
+                    let Some(glyphs) =
+                        count_shaped_glyphs(font, text, cursor..win_end, &shape_opts)
+                    else {
+                        return Err(limit_err());
+                    };
+                    let win_chars = u64::try_from(win_slice.chars().count()).unwrap_or(1).max(1);
+                    let ratio = u64::try_from(glyphs)
+                        .unwrap_or(u64::MAX)
+                        .div_ceil(win_chars)
+                        .max(1);
+                    max_factor = max_factor.max(ratio);
+                    if expanded_chars.saturating_mul(max_factor) > remaining_glyphs {
+                        return Err(limit_err());
+                    }
+                    cursor = win_end;
+                }
+            }
+        }
     }
     Ok(())
+}
+
+/// Collects deduplicated normalized character data from every `<text>` element anywhere in
+/// `xml` (whether or not anything refers to it, without following references other than
+/// `<tref>`'s own text content).
+fn collect_all_document_texts(xml: &roxmltree::Document) -> Vec<String> {
+    let mut has_tref = false;
+    let mut text_nodes = Vec::new();
+    for node in xml.descendants() {
+        if node.is_element() && in_svg_ns(node) {
+            match node.tag_name().name() {
+                "text" => text_nodes.push(node),
+                "tref" => has_tref = true,
+                _ => {}
+            }
+        }
+    }
+    if text_nodes.is_empty() {
+        return Vec::new();
+    }
+    let mut by_id: HashMap<&str, roxmltree::Node<'_, '_>> = HashMap::new();
+    if has_tref {
+        for node in xml.descendants() {
+            if node.is_element()
+                && let Some(id) = node.attribute("id")
+            {
+                by_id.entry(id).or_insert(node);
+            }
+        }
+    }
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out = Vec::new();
+    for node in text_nodes {
+        rustyprint_dom::budget::check_deadline();
+        let s = refs::collect_text_element_string(node, &by_id);
+        if !s.is_empty() && seen.insert(s.clone()) {
+            out.push(s);
+        }
+    }
+    out
+}
+
+type VariationSet = Vec<([u8; 4], f32)>;
+
+/// Collects each non-bundled declared font face in `text_style` paired with each OpenType
+/// feature list and variation instance that the SVG text routes (real-text and `usvg`
+/// outline) can pass to HarfRust.
+fn collect_declared_font_conditions(
+    xml: &roxmltree::Document,
+    text_style: &SvgTextStyle,
+) -> Vec<(Font, Vec<Feature>)> {
+    let faces = &text_style.style.font_rules.faces;
+    if faces.is_empty() {
+        return Vec::new();
+    }
+
+    let mut has_small_caps: Option<bool> = None;
+    let mut doc_variations: Option<Vec<VariationSet>> = None;
+    let mut loaded_by_bytes: Vec<(Arc<[u8]>, Font)> = Vec::new();
+    let mut out: Vec<(Font, Vec<Feature>)> = Vec::new();
+
+    for face in faces {
+        rustyprint_dom::budget::check_deadline();
+        let Some(data) = face.sources.iter().find_map(|src| match src {
+            FontSource::Data(bytes) => Some(bytes),
+            FontSource::Local(_) => None,
+        }) else {
+            continue;
+        };
+        let base_font = if let Some((_, cached)) = loaded_by_bytes
+            .iter()
+            .find(|(bytes, _)| Arc::ptr_eq(bytes, data) || bytes.as_ref() == data.as_ref())
+        {
+            cached.clone()
+        } else {
+            let Ok(parsed) = Font::from_file(data, 0) else {
+                continue;
+            };
+            loaded_by_bytes.push((data.clone(), parsed.clone()));
+            parsed
+        };
+
+        // Variation instances: non-variable fonts have no axes, so only the base instance exists.
+        let mut font_instances: Vec<Font> = vec![base_font.clone()];
+        if !base_font.axes().is_empty() {
+            let mut face_vars: Vec<([u8; 4], f32)> = face.variation_settings.to_vec();
+            for &(tag, val) in text_style.style.font_variation_settings.iter() {
+                face_vars.retain(|(t, _)| *t != tag);
+                face_vars.push((tag, val));
+            }
+            if !face_vars.is_empty() {
+                let inst = base_font.with_instance(Instance {
+                    variations: face_vars,
+                    ..Instance::default()
+                });
+                if !font_instances.contains(&inst) {
+                    font_instances.push(inst);
+                }
+            }
+            let extra_vars =
+                doc_variations.get_or_insert_with(|| collect_svg_variation_settings(xml));
+            for vars in extra_vars {
+                let inst = base_font.with_instance(Instance {
+                    variations: vars.clone(),
+                    ..Instance::default()
+                });
+                if !font_instances.contains(&inst) {
+                    font_instances.push(inst);
+                }
+            }
+        }
+
+        // Feature sets passed by the SVG text routes:
+        // - `&[]`: `usvg` outline route default (and real-text default when face has no features).
+        // - `face.feature_settings`: real-text route (`svg/text.rs::layout_real_text`).
+        // - `[smcp=1]`: `usvg` outline route when `font-variant="small-caps"` is present and the
+        //   font defines an `smcp` feature. (`kern=0` is GPOS-only and cannot change glyph count.)
+        let mut feature_sets: Vec<Vec<Feature>> = vec![Vec::new()];
+        if !face.feature_settings.is_empty() {
+            let face_feats: Vec<Feature> = face
+                .feature_settings
+                .iter()
+                .map(|s| Feature::new(&s.tag, s.value))
+                .collect();
+            if !feature_sets.contains(&face_feats) {
+                feature_sets.push(face_feats);
+            }
+        }
+        if base_font.has_feature(b"smcp")
+            && *has_small_caps.get_or_insert_with(|| svg_mentions_small_caps(xml))
+        {
+            let smcp = vec![Feature::new(b"smcp", 1)];
+            if !feature_sets.contains(&smcp) {
+                feature_sets.push(smcp);
+            }
+        }
+
+        for font in font_instances {
+            for features in &feature_sets {
+                if !out.iter().any(|(existing_font, existing_feats)| {
+                    existing_font == &font && existing_feats == features
+                }) {
+                    out.push((font.clone(), features.clone()));
+                }
+            }
+        }
+    }
+
+    out
+}
+
+fn contains_ascii_ignore_case(haystack: &str, needle: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    if n.is_empty() || h.len() < n.len() {
+        return false;
+    }
+    h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
+}
+
+fn svg_mentions_small_caps(xml: &roxmltree::Document) -> bool {
+    for node in xml.descendants() {
+        if !node.is_element() {
+            continue;
+        }
+        if refs::is_style_sheet(node) {
+            for child in node.children().filter(roxmltree::Node::is_text) {
+                if child
+                    .text()
+                    .is_some_and(|t| contains_ascii_ignore_case(t, "small-caps"))
+                {
+                    return true;
+                }
+            }
+            continue;
+        }
+        for attr in node.attributes() {
+            if matches!(attr.name(), "font-variant" | "font" | "style")
+                && contains_ascii_ignore_case(attr.value(), "small-caps")
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn collect_svg_variation_settings(xml: &roxmltree::Document) -> Vec<VariationSet> {
+    let mut out: Vec<VariationSet> = Vec::new();
+    let mut push_decl = |value: &str| {
+        if let Ok(decls) = parse_declaration("font-variation-settings", value) {
+            for decl in decls {
+                if let PropertyDeclaration::Value(SpecifiedValue::FontVariationSettings(vars)) =
+                    decl
+                    && !vars.is_empty()
+                {
+                    let vec: Vec<([u8; 4], f32)> = vars.iter().copied().collect();
+                    if !out.contains(&vec) {
+                        out.push(vec);
+                    }
+                }
+            }
+        }
+    };
+    for node in xml.descendants() {
+        if !node.is_element() {
+            continue;
+        }
+        if refs::is_style_sheet(node) {
+            let css: String = node
+                .children()
+                .filter(roxmltree::Node::is_text)
+                .filter_map(|c| c.text())
+                .collect();
+            if contains_ascii_ignore_case(&css, "font-variation-settings") {
+                let sheet = simplecss::StyleSheet::parse(&css);
+                for rule in &sheet.rules {
+                    for decl in &rule.declarations {
+                        if decl.name == "font-variation-settings" {
+                            push_decl(decl.value);
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        if let Some(attr) = refs::usvg_attr(node, "font-variation-settings") {
+            push_decl(attr.value());
+        }
+        if let Some(style_attr) = refs::usvg_attr(node, "style")
+            && contains_ascii_ignore_case(style_attr.value(), "font-variation-settings")
+        {
+            for decl in simplecss::DeclarationTokenizer::from(style_attr.value()) {
+                if decl.name == "font-variation-settings" {
+                    push_decl(decl.value);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Returns the byte length of the next shaping window in `slice` (non-empty), bounded to at
+/// most [`PRECHECK_WINDOW_CHARS`] Unicode scalar values.
+///
+/// Prefers splitting at a whitespace boundary in the upper half of the window, falling back
+/// to the last grapheme cluster boundary that fits (or the `PRECHECK_WINDOW_CHARS`-th scalar
+/// value if a single pathological grapheme cluster itself exceeds the cap).
+fn next_precheck_window_len(slice: &str) -> usize {
+    let mut chars = 0usize;
+    let mut last_grapheme_end = 0usize;
+    let mut last_ws_end: Option<usize> = None;
+    let half = PRECHECK_WINDOW_CHARS / 2;
+    for (idx, grapheme) in slice.grapheme_indices(true) {
+        let g_chars = grapheme.chars().count();
+        if chars.saturating_add(g_chars) > PRECHECK_WINDOW_CHARS {
+            if let Some(ws_end) = last_ws_end {
+                return ws_end;
+            }
+            if last_grapheme_end > 0 {
+                return last_grapheme_end;
+            }
+            return slice
+                .char_indices()
+                .nth(PRECHECK_WINDOW_CHARS)
+                .map_or(slice.len(), |(i, _)| i);
+        }
+        chars += g_chars;
+        let end = idx + grapheme.len();
+        last_grapheme_end = end;
+        if chars >= half && grapheme.chars().any(char::is_whitespace) {
+            last_ws_end = Some(end);
+        }
+    }
+    slice.len()
 }
 
 /// Extracts expanded `<text>` bidirectional and positioning metadata from `xml` without
@@ -2037,7 +2385,13 @@ mod tests {
                 "{label}: expanded_text_chars = {}, expected >= 500",
                 report.expanded_text_chars
             );
-            let res = precheck_text_chars(report.expanded_text_chars, 10, 10);
+            let res = precheck_text_glyphs(
+                &xml,
+                &SvgTextStyle::plain(Arc::new(rustyprint_css::ComputedValues::initial())),
+                report.expanded_text_chars,
+                10,
+                10,
+            );
             assert!(
                 matches!(
                     res,
