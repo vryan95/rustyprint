@@ -1,5 +1,4 @@
-//! Relocated SVG CSS tests (moved from tag-existing inline `#[cfg(test)]` modules in
-//! `presentational.rs` and `properties/mod.rs` to preserve C1).
+//! CSS parsing, presentational-attribute, and document-scope tests for SVG properties.
 
 use rustyprint_css::page::PageKey;
 use rustyprint_css::presentational::presentational_hints;
@@ -80,52 +79,6 @@ fn svg_only_properties_are_gated_on_inline_svg() {
         font_metrics: None,
         load_font: None,
     };
-
-    let html_only = Document::parse(
-        r#"<style>
-            @function --pick() {
-                @supports (stroke-width: 2) { result: rgb(255, 0, 0); }
-                result: rgb(0, 0, 255);
-            }
-            @keyframes k { from { fill: red; } to { fill: blue; } }
-            @page { fill: red; }
-            p {
-                color: rgb(0, 0, 255);
-                fill: red;
-                stroke: navy;
-                paint-order: stroke fill;
-            }
-            @supports (fill: red) { p { color: rgb(255, 0, 0); } }
-            @supports (stroke: red) and (paint-order: stroke fill) { .kept { opacity: 0.5; } }
-            .cond { color: if(supports(fill: red): rgb(255, 0, 0); else: rgb(0, 128, 0)); }
-            .fn { color: --pick(); }
-        </style>
-        <p style="stroke-width: 2">text</p>
-        <div class="kept"></div>
-        <div class="cond"></div>
-        <div class="fn"></div>"#,
-    );
-    let styles = compute_styles(&html_only, &opts);
-    let messages: Vec<&str> = styles
-        .warnings
-        .iter()
-        .map(|w| w.warning.message.as_str())
-        .collect();
-    assert!(
-        messages.contains(&"unsupported property `fill`"),
-        "expected unsupported property `fill` warning: {messages:?}"
-    );
-    assert!(
-        messages.contains(&"unsupported property `stroke-width`"),
-        "expected unsupported property `stroke-width` warning: {messages:?}"
-    );
-    assert!(
-        !messages
-            .iter()
-            .any(|m| m.contains("stroke`") || m.contains("paint-order")),
-        "existing text stroke and paint-order must remain supported: {messages:?}"
-    );
-
     let find = |doc: &Document, tag: &str, class: Option<&str>| {
         doc.descendants(doc.root())
             .find(|&n| {
@@ -133,42 +86,141 @@ fn svg_only_properties_are_gated_on_inline_svg() {
                     &*e.name.local == tag && class.is_none_or(|c| e.attr("class") == Some(c))
                 })
             })
-            .expect("element exists")
+            .unwrap_or_else(|| panic!("element {tag} ({class:?}) exists"))
     };
-    let p = styles.get(find(&html_only, "p", None)).expect("p style");
-    assert_eq!(p.color.to_rgba8(), [0, 0, 255, 255]);
-    let kept = styles
-        .get(find(&html_only, "div", Some("kept")))
-        .expect("kept style");
-    assert_eq!(kept.opacity, 0.5);
-    let cond = styles
-        .get(find(&html_only, "div", Some("cond")))
-        .expect("cond style");
-    assert_eq!(cond.color.to_rgba8(), [0, 128, 0, 255]);
-    let func = styles
-        .get(find(&html_only, "div", Some("fn")))
-        .expect("fn style");
-    assert_eq!(func.color.to_rgba8(), [0, 0, 255, 255]);
 
-    // With an inline <svg> element in the document, SVG-only properties are recognized.
-    let with_svg = Document::parse(
-        r#"<style>
-            p { color: rgb(0, 0, 255); fill: red; }
+    let base_markup = r#"<style>
+            @function --pick() {
+                result: rgb(0, 0, 255);
+                @supports (stroke-width: 2) { result: rgb(255, 0, 0); }
+            }
+            @keyframes k { from { fill: red; } to { fill: blue; } }
+            @page { fill: red; }
+            p { color: rgb(0, 0, 255); fill: red; stroke: navy; paint-order: stroke fill; }
             @supports (fill: red) { p { color: rgb(255, 0, 0); } }
+            @supports (stroke: red) and (paint-order: stroke fill) { .kept { opacity: 0.5; } }
             .cond { color: if(supports(fill: red): rgb(255, 0, 0); else: rgb(0, 128, 0)); }
+            .fn { color: --pick(); }
         </style>
-        <p style="stroke-width: 2">text</p>
+        <p style="stroke-width: 2"><span>text</span></p>
+        <div class="kept"></div>
         <div class="cond"></div>
-        <svg width="10" height="10"><rect width="10" height="10"/></svg>"#,
+        <div class="fn"></div>"#;
+
+    // Case 1: HTML-only applicability — SVG-only properties warn and fail `@supports`, while
+    // shared text `stroke` and `paint-order` remain supported.
+    let html_only = Document::parse(base_markup);
+    let html_styles = compute_styles(&html_only, &opts);
+    let messages: Vec<&str> = html_styles
+        .warnings
+        .iter()
+        .map(|w| w.warning.message.as_str())
+        .collect();
+    assert!(
+        messages.contains(&"unsupported property `fill`"),
+        "html-only: expected unsupported property `fill` warning: {messages:?}"
     );
-    let styles = compute_styles(&with_svg, &opts);
-    assert!(styles.warnings.is_empty(), "{:?}", styles.warnings);
-    let p = styles.get(find(&with_svg, "p", None)).expect("p style");
-    assert_eq!(p.color.to_rgba8(), [255, 0, 0, 255]);
-    let cond = styles
-        .get(find(&with_svg, "div", Some("cond")))
-        .expect("cond style");
-    assert_eq!(cond.color.to_rgba8(), [255, 0, 0, 255]);
+    assert!(
+        messages.contains(&"unsupported property `stroke-width`"),
+        "html-only: expected unsupported property `stroke-width` warning: {messages:?}"
+    );
+    assert!(
+        !messages
+            .iter()
+            .any(|m| m.contains("stroke`") || m.contains("paint-order")),
+        "html-only: text stroke and paint-order must remain supported: {messages:?}"
+    );
+    assert_eq!(
+        html_styles
+            .get(find(&html_only, "p", None))
+            .unwrap()
+            .color
+            .to_rgba8(),
+        [0, 0, 255, 255],
+        "html-only: @supports(fill: red) must be false"
+    );
+    assert_eq!(
+        html_styles
+            .get(find(&html_only, "div", Some("kept")))
+            .unwrap()
+            .opacity,
+        0.5,
+        "html-only: @supports(stroke/paint-order) must remain true"
+    );
+    assert_eq!(
+        html_styles
+            .get(find(&html_only, "div", Some("cond")))
+            .unwrap()
+            .color
+            .to_rgba8(),
+        [0, 128, 0, 255],
+        "html-only: if(supports(fill: red)) must take else branch"
+    );
+    assert_eq!(
+        html_styles
+            .get(find(&html_only, "div", Some("fn")))
+            .unwrap()
+            .color
+            .to_rgba8(),
+        [0, 0, 255, 255],
+        "html-only: @function @supports(stroke-width) must be false"
+    );
+    assert_eq!(
+        html_styles
+            .get(find(&html_only, "span", None))
+            .unwrap()
+            .get_property("fill"),
+        None,
+        "html-only: child must not inherit hidden SVG-only fill"
+    );
+
+    // Case 2: Document containing inline `<svg>` — SVG-only properties apply, pass `@supports`,
+    // and inherit down the tree without warnings.
+    let with_svg = Document::parse(&format!(
+        r#"{base_markup}<svg width="10" height="10"><rect width="10" height="10"/></svg>"#
+    ));
+    let svg_styles = compute_styles(&with_svg, &opts);
+    assert!(
+        svg_styles.warnings.is_empty(),
+        "with-inline-svg: {:?}",
+        svg_styles.warnings
+    );
+    assert_eq!(
+        svg_styles
+            .get(find(&with_svg, "p", None))
+            .unwrap()
+            .color
+            .to_rgba8(),
+        [255, 0, 0, 255],
+        "with-inline-svg: @supports(fill: red) must be true"
+    );
+    assert_eq!(
+        svg_styles
+            .get(find(&with_svg, "div", Some("cond")))
+            .unwrap()
+            .color
+            .to_rgba8(),
+        [255, 0, 0, 255],
+        "with-inline-svg: if(supports(fill: red)) must take true branch"
+    );
+    assert_eq!(
+        svg_styles
+            .get(find(&with_svg, "div", Some("fn")))
+            .unwrap()
+            .color
+            .to_rgba8(),
+        [255, 0, 0, 255],
+        "with-inline-svg: @function @supports(stroke-width) must be true"
+    );
+    assert_eq!(
+        svg_styles
+            .get(find(&with_svg, "span", None))
+            .unwrap()
+            .get_property("fill")
+            .as_deref(),
+        Some("rgb(255, 0, 0)"),
+        "with-inline-svg: child must inherit declared SVG fill"
+    );
 }
 
 #[test]
