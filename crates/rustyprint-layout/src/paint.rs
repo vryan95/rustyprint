@@ -372,10 +372,7 @@ fn paint_contents<'f>(
             );
         }
     } else if let Some(replaced) = &fragment.replaced
-        && replaced
-            .picture
-            .as_ref()
-            .is_some_and(Picture::is_svg_element)
+        && paints_when_hidden(replaced)
     {
         // The drawing of a hidden `<svg>` element holds only what is made visible inside it.
         let content = areas(&shape, fragment.border, fragment.padding).content;
@@ -578,10 +575,12 @@ fn border_shape(style: &ComputedValues, areas: &BoxAreas) -> Option<(Path, Vec<D
 
 /// What the replaced content of `fragment` paints in its content box, as painting the box
 /// paints it, with the box's border box at `fragment.rect`: no background, border or effect
-/// of the box.
+/// of the box. Nothing if the box is hidden and its content is not painted then.
 pub(crate) fn replaced_content(fragment: &BoxFragment, images: &Images) -> Vec<DisplayItem> {
     let mut items = Vec::new();
-    if let Some(replaced) = &fragment.replaced {
+    if let Some(replaced) = &fragment.replaced
+        && (fragment.style.visibility == Visibility::Visible || paints_when_hidden(replaced))
+    {
         let rect = fragment.rect;
         let decorated = match fragment.legend {
             Some(gap) => Rect::new(rect.x, rect.y + gap.y, rect.width, rect.height - gap.y),
@@ -592,6 +591,15 @@ pub(crate) fn replaced_content(fragment: &BoxFragment, images: &Images) -> Vec<D
         paint_replaced(&fragment.style, replaced, content.rect, images, &mut items);
     }
     items
+}
+
+/// Whether the replaced content of a box with `visibility` other than `visible` is still
+/// painted: the drawing of an `<svg>` element, which holds what is made visible inside it.
+fn paints_when_hidden(replaced: &Replaced) -> bool {
+    replaced
+        .picture
+        .as_ref()
+        .is_some_and(Picture::is_svg_element)
 }
 
 /// Paints the content of a replaced element in its content box: an image fitted by

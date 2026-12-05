@@ -497,11 +497,15 @@ fn check_layout(
                 _ => None,
             });
             if let Some(Some(drawing)) = placed {
-                // An image item the picture does not paint itself, such as the composite
-                // image of a filter that replaces the box's paint, is measured as for any
-                // other box.
-                if let Some(image) = image(&own) {
-                    return image_metric(metric, Some(image), block.rect, wanted);
+                // The box paints the picture's shapes if the picture's own items appear,
+                // unchanged and in order, in the box's paint. Otherwise the box's paint has
+                // replaced them, as a filter does with one composite image of the whole box,
+                // and its first image item the picture does not paint itself is measured as
+                // for any other box. A raster background never counts while the shapes are
+                // painted.
+                let vectors = painted.windows(own.len()).any(|run| run == own.as_slice());
+                if !vectors {
+                    return image_metric(metric, image(&own), block.rect, wanted);
                 }
                 if metric != "image" {
                     return Err(format!(
