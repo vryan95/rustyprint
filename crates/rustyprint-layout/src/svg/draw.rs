@@ -319,16 +319,20 @@ impl Painter<'_> {
         Ok(())
     }
 
+    fn skip_group_text_nodes(&mut self, group: &usvg::Group) {
+        self.text_meta_cursor = self
+            .text_meta_cursor
+            .saturating_add(count_group_text_nodes(group));
+    }
+
     fn group(&mut self, group: &usvg::Group) -> Result<(), Refused> {
         rustyprint_dom::budget::check_deadline();
         let opacity = group.opacity().get();
         // What is wholly transparent paints nothing, and its text is not text of the page.
-        // Advance the text-node index past any text inside the skipped subtree so later
+        // Advance the text-node index past any text inside any skipped subtree so later
         // nodes stay aligned with `DocumentTextMeta::bound`.
         if opacity == 0.0 {
-            self.text_meta_cursor = self
-                .text_meta_cursor
-                .saturating_add(count_group_text_nodes(group));
+            self.skip_group_text_nodes(group);
             return Ok(());
         }
         if !group.filters().is_empty() {
@@ -342,6 +346,7 @@ impl Painter<'_> {
         let transform = matrix(group.transform());
         if !drawable(&transform) {
             self.left_out = true;
+            self.skip_group_text_nodes(group);
             return Ok(());
         }
         if transform != IDENTITY {
@@ -357,11 +362,13 @@ impl Painter<'_> {
             if !found {
                 // Clipped to nothing.
                 self.items.truncate(start);
+                self.skip_group_text_nodes(group);
                 return Ok(());
             }
             if clips.iter().any(|(path, _)| !path.is_drawable()) {
                 self.left_out = true;
                 self.items.truncate(start);
+                self.skip_group_text_nodes(group);
                 return Ok(());
             }
             for (path, rule) in clips {
