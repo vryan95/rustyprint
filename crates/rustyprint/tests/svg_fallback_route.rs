@@ -1147,7 +1147,7 @@ fn crop_excludes_offscreen_filter_pattern_warning_names_actual_limit_and_aliases
 }
 
 #[test]
-fn ordinary_page_size_drop_shadow_draws_without_warning() {
+fn ordinary_drop_shadow_draws_without_warning() {
     // Compact 60×60 rounded rectangle with drop shadow; page-scale acceptance lives in the
     // filter inspector tests in fallback.rs.
     let svg =
@@ -1978,15 +1978,16 @@ fn inline_overflow_visible_checks_stroked_curves_before_bounding_box() {
 }
 
 #[test]
-fn page_size_real_drawings_render_with_zero_warnings() {
-    // Compact dashed-and-filtered drawing verifying positive end-to-end rasterization and ink;
-    // page-scale inspector ceilings are validated cheaply in fallback.rs.
+fn compact_dashed_and_blurred_drawing_renders_with_zero_warnings() {
+    // An opaque orange rectangle blurred by 1.5 px and a straight blue line dashed `6 4`,
+    // drawn through the pixel route at 4 device pixels per CSS pixel. Page-scale inspector
+    // ceilings are validated cheaply in fallback.rs.
     let svg = b"<svg xmlns='http://www.w3.org/2000/svg' width='80' height='60'>\
         <defs><filter id='b'><feGaussianBlur stdDeviation='1.5'/></filter></defs>\
         <rect width='80' height='60' fill='#ffffff'/>\
-        <rect x='8' y='8' width='30' height='16' rx='3' fill='#cc4422' filter='url(#b)'/>\
-        <path d='M8 42 C24 26 44 54 72 36' fill='none' stroke='#224488' stroke-width='3' \
-        stroke-linecap='round' stroke-dasharray='5 3'/></svg>"
+        <rect x='8' y='8' width='30' height='16' fill='#cc4422' filter='url(#b)'/>\
+        <path d='M8 45 H72' fill='none' stroke='#224488' stroke-width='3' \
+        stroke-dasharray='6 4'/></svg>"
         .to_vec();
     let mut opts = RenderOptions::default();
     opts.assets.files.insert("drawing.svg".into(), svg);
@@ -1996,20 +1997,29 @@ fn page_size_real_drawings_render_with_zero_warnings() {
     assert_eq!(primary_image_dimensions(&out.pdf), vec![(320, 240)]);
     let imgs = page_referenced_rgb_images(&out.pdf);
     assert_eq!(imgs.len(), 1);
-    let has_orange = imgs[0]
-        .2
-        .as_chunks::<3>()
-        .0
-        .iter()
-        .any(|px| px[0] > 180 && px[1] < 100 && px[2] < 60);
-    let has_blue = imgs[0]
-        .2
-        .as_chunks::<3>()
-        .0
-        .iter()
-        .any(|px| px[2] > 110 && px[0] < 70);
+    let (w, _, ref rgb) = imgs[0];
+    // The pixel at CSS point `(x, y)`.
+    let px = |x: f32, y: f32| -> [u8; 3] {
+        let i = (((y * 4.0) as u32 * w + (x * 4.0) as u32) * 3) as usize;
+        [rgb[i], rgb[i + 1], rgb[i + 2]]
+    };
+    let is_blue = |p: [u8; 3]| p[2] > 110 && p[0] < 70;
+    // Dashes cover x = 8..14, 18..24, …; gaps x = 14..18, 24..28, ….
+    for x in [11.0, 21.0] {
+        assert!(is_blue(px(x, 45.0)), "dash at x={x}: {:?}", px(x, 45.0));
+    }
+    for x in [16.0, 26.0] {
+        assert_eq!(px(x, 45.0), [255, 255, 255], "gap at x={x} must be blank");
+    }
+    let inside = px(23.0, 16.0);
     assert!(
-        has_orange && has_blue,
-        "expected both filtered orange rect and dashed blue curve ink"
+        inside[0] > 180 && inside[1] < 100 && inside[2] < 60,
+        "orange inside the blurred rectangle, got {inside:?}"
+    );
+    // 1.5 CSS px outside the right edge, the blur spreads orange onto the white background.
+    let outside = px(39.5, 16.0);
+    assert!(
+        outside[2] < 245 && i16::from(outside[0]) - i16::from(outside[2]) > 20,
+        "expected blurred orange outside the shape edge, got {outside:?}"
     );
 }
