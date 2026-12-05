@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use rustyprint_css::ComputedValues;
 use rustyprint_css::properties::types::{
-    Direction, FadeSource, Gradient, ImageSetOption, ImageValue, fade_fractions,
+    Direction, FadeSource, Gradient, ImageSetOption, ImageValue, Overflow, fade_fractions,
 };
 use rustyprint_css::values::Color as CssColor;
 
@@ -15,18 +15,18 @@ use crate::boxes::BlockBox;
 use crate::display::{Color, DisplayItem, Rect, Shading};
 use crate::fragment::BoxFragment;
 use crate::fragment::ElementBox;
-use crate::images::{ElementImage, Image, Images, natural_size, orientation};
+use crate::images::{ElementImage, FilePicture, Image, Images, natural_size, orientation};
 use crate::paginate::LaidPage;
+use crate::svg::SvgPicture;
 
 /// The image types `image-set()` options may name and that can be decoded.
-const SUPPORTED_TYPES: [&str; 7] = [
+const SUPPORTED_TYPES: [&str; 6] = [
     "image/png",
     "image/jpeg",
     "image/gif",
     "image/webp",
     "image/bmp",
     "image/x-bmp",
-    "image/svg+xml",
 ];
 
 /// An image ready to paint.
@@ -47,6 +47,8 @@ pub enum Picture {
     Fade(Vec<(Picture, f32)>),
     /// `element()`: an element as painted.
     Element(ElementImage),
+    /// An `<svg>` element, or an SVG file.
+    Svg(Arc<SvgPicture>),
     /// The document of an `iframe`.
     Frame(Frame),
 }
@@ -76,27 +78,33 @@ impl Picture {
     pub fn resolve(value: &ImageValue, images: &Images, style: &ComputedValues) -> Option<Self> {
         match value {
             ImageValue::None | ImageValue::SpecifiedGradient(_) => None,
-            ImageValue::Url(url) => url_picture(url, images),
+            ImageValue::Url(url) => url_picture(url, images, false),
             ImageValue::Gradient(gradient) => Some(Picture::Gradient(gradient.clone())),
             ImageValue::Image(function) => {
+                // A directional image flips in an element of the other direction.
+                let flip = function
+                    .rtl
+                    .is_some_and(|rtl| rtl != (style.direction == Direction::Rtl));
                 let loaded = function
                     .src
                     .as_ref()
-                    .and_then(|src| url_picture(src, images));
+                    .and_then(|src| url_picture(src, images, flip));
                 match loaded {
                     Some(Picture::Raster {
                         image, dppx, crop, ..
-                    }) => {
-                        // A directional image flips in an element of the other direction.
-                        let flip = function
-                            .rtl
-                            .is_some_and(|rtl| rtl != (style.direction == Direction::Rtl));
-                        Some(Picture::Raster {
-                            image,
-                            dppx,
-                            flip,
-                            crop,
-                        })
+                    }) => Some(Picture::Raster {
+                        image,
+                        dppx,
+                        flip,
+                        crop,
+                    }),
+                    Some(Picture::Svg(svg)) => {
+                        let svg = if flip {
+                            Arc::new(svg.with_flip(true))
+                        } else {
+                            svg
+                        };
+                        Some(Picture::Svg(svg))
                     }
                     Some(other) => Some(other),
                     None => function
@@ -128,6 +136,9 @@ impl Picture {
                             flip,
                             crop,
                         }),
+                        Picture::Svg(svg) => {
+                            Some(Picture::Svg(Arc::new(svg.with_dppx(option.resolution))))
+                        }
                         other => Some(other),
                     }
                 })
@@ -152,6 +163,41 @@ impl Picture {
         }
     }
 
+    /// The picture of the image file at `url`, or `None` if it cannot be shown.
+    pub(crate) fn file(url: &str, images: &Images) -> Option<Self> {
+        Some(match images.picture(url)? {
+            FilePicture::Image(image) => Picture::raster(image),
+            FilePicture::Svg(svg) => Picture::Svg(svg),
+        })
+    }
+
+    /// Whether it is the picture of an `<svg>` element, where a hidden element may hold
+    /// what its own style makes visible.
+    pub(crate) fn is_svg_element(&self) -> bool {
+        match self {
+            Picture::Svg(svg) => svg.is_element(),
+            Picture::Raster { .. }
+            | Picture::Gradient(_)
+            | Picture::Color(_)
+            | Picture::Fade(_)
+            | Picture::Element(_)
+            | Picture::Frame(_) => false,
+        }
+    }
+
+    /// Whether the picture has a shape and no size of its own.
+    pub(crate) fn shape_only(&self) -> bool {
+        match self {
+            Picture::Raster { image, .. } => image.shape_only,
+            Picture::Svg(svg) => svg.shape_only(),
+            Picture::Gradient(_)
+            | Picture::Color(_)
+            | Picture::Fade(_)
+            | Picture::Element(_)
+            | Picture::Frame(_) => false,
+        }
+    }
+
     /// The width over the height of an image that has a shape and no size of its own, such
     /// as an SVG image with only a `viewBox`.
     pub fn shape(&self) -> Option<f32> {
@@ -162,13 +208,39 @@ impl Picture {
                 .natural
                 .filter(|&(w, h)| w > 0.0 && h > 0.0)
                 .map(|(w, h)| w / h),
-            _ => None,
+            Picture::Svg(svg) if svg.shape_only() => {
+                svg.intrinsic().ratio.filter(|r| *r > 0.0 && r.is_finite())
+            }
+            Picture::Raster { .. }
+            | Picture::Svg(_)
+            | Picture::Gradient(_)
+            | Picture::Color(_)
+            | Picture::Fade(_)
+            | Picture::Element(_)
+            | Picture::Frame(_) => None,
+        }
+    }
+
+    /// Any single-axis intrinsic width or height when the image does not establish both
+    /// dimensions (for example, an SVG with `width="100"` and no `height` or `viewBox`).
+    pub(crate) fn intrinsic_axes(&self) -> (Option<f32>, Option<f32>) {
+        match self {
+            Picture::Svg(svg) => svg.intrinsic_axes(),
+            Picture::Raster { .. }
+            | Picture::Gradient(_)
+            | Picture::Color(_)
+            | Picture::Fade(_)
+            | Picture::Element(_)
+            | Picture::Frame(_) => (None, None),
         }
     }
 
     /// The natural size in CSS pixels, where an image with a shape and no size of its own
     /// is the largest of its shape that fits in `area` (CSS Images 3 § 5.3.1).
     pub fn size_in(&self, style: &ComputedValues, area: (f32, f32)) -> Option<(f32, f32)> {
+        if let Picture::Svg(svg) = self {
+            return svg.size_in(area);
+        }
         match self.shape() {
             Some(ratio) if area.0 / ratio <= area.1 => Some((area.0, area.0 / ratio)),
             Some(ratio) => Some((area.1 * ratio, area.1)),
@@ -201,6 +273,7 @@ impl Picture {
             }
             Picture::Gradient(_) | Picture::Color(_) | Picture::Frame(_) => None,
             Picture::Element(element) => Some(element.size),
+            Picture::Svg(svg) => svg.natural_size(),
             // The weighted average of the sizes of the images that have one (§ 2.6).
             Picture::Fade(layers) => {
                 let sized: Vec<((f32, f32), f32)> = layers
@@ -225,7 +298,31 @@ impl Picture {
     /// Paints the image filling `rect`. An SVG image keeps its shape in it as its
     /// `preserveAspectRatio` says.
     pub fn paint(&self, style: &ComputedValues, rect: Rect, items: &mut Vec<DisplayItem>) {
-        self.paint_faded(style, rect, 1.0, true, items);
+        self.paint_faded(style, rect, 1.0, true, None, false, None, items);
+    }
+
+    /// Paints the image for `shape-outside` alpha sampling: SVG images use their rasterised
+    /// picture so silhouettes honour shape outlines, clips, and transforms identically
+    /// regardless of whether the SVG paints via the vector or pixel route.
+    pub(crate) fn paint_for_shape(
+        &self,
+        style: &ComputedValues,
+        rect: Rect,
+        items: &mut Vec<DisplayItem>,
+    ) {
+        self.paint_faded(style, rect, 1.0, true, None, true, None, items);
+    }
+
+    /// Paints the image filling `rect`, converting an unsized, viewBox-less SVG file against
+    /// `(rect.width, rect.height)` through `images`.
+    pub(crate) fn paint_in(
+        &self,
+        style: &ComputedValues,
+        rect: Rect,
+        images: &Images,
+        items: &mut Vec<DisplayItem>,
+    ) {
+        self.paint_faded(style, rect, 1.0, true, None, false, Some(images), items);
     }
 
     /// Paints the image stretched to `rect` along each axis, an SVG image too: for a rect
@@ -236,15 +333,93 @@ impl Picture {
         rect: Rect,
         items: &mut Vec<DisplayItem>,
     ) {
-        self.paint_faded(style, rect, 1.0, false, items);
+        self.paint_faded(style, rect, 1.0, false, None, false, None, items);
     }
 
+    /// Paints the image stretched from its chosen `source_size` viewport into `rect`, so an
+    /// unsized, viewBox-less SVG sliced by `border-image` converts against `source_size` and
+    /// maps each slice with both scales.
+    pub(crate) fn paint_stretched_from(
+        &self,
+        style: &ComputedValues,
+        source_size: (f32, f32),
+        rect: Rect,
+        images: &Images,
+        items: &mut Vec<DisplayItem>,
+    ) {
+        self.paint_faded(
+            style,
+            rect,
+            1.0,
+            false,
+            Some(source_size),
+            false,
+            Some(images),
+            items,
+        );
+    }
+
+    /// Paints an inline `<svg>` element directly into its used content box `rect`. A
+    /// viewBox-less inline `<svg>` is converted against `(rect.width, rect.height)` so
+    /// percentage lengths resolve against its used viewport while user units stay 1:1.
+    pub(crate) fn paint_inline_svg(
+        &self,
+        style: &ComputedValues,
+        rect: Rect,
+        images: &Images,
+        items: &mut Vec<DisplayItem>,
+    ) {
+        let Picture::Svg(svg) = self else {
+            return;
+        };
+        let clip = style.overflow_x != Overflow::Visible || style.overflow_y != Overflow::Visible;
+        if let Some((markup, elem_style, warnings)) = svg.deferred_parts() {
+            if rect.width <= 0.0 || rect.height <= 0.0 {
+                for warning in warnings {
+                    images.warn(warning.text_in(crate::svg::Source::Element));
+                }
+                return;
+            }
+            if let Some(resolved) = images.svg_element_in_viewport(
+                markup,
+                (rect.width, rect.height),
+                elem_style,
+                warnings,
+            ) {
+                resolved.paint(
+                    rect,
+                    true,
+                    clip,
+                    style.image_rendering.smooth(),
+                    Some(images),
+                    items,
+                );
+            }
+            return;
+        }
+        if rect.width <= 0.0 || rect.height <= 0.0 {
+            return;
+        }
+        svg.paint(
+            rect,
+            true,
+            clip,
+            style.image_rendering.smooth(),
+            Some(images),
+            items,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn paint_faded(
         &self,
         style: &ComputedValues,
         rect: Rect,
         opacity: f32,
         fit: bool,
+        source_size: Option<(f32, f32)>,
+        force_svg_pixels: bool,
+        images: Option<&Images>,
         items: &mut Vec<DisplayItem>,
     ) {
         if rect.width <= 0.0 || rect.height <= 0.0 || opacity <= 0.0 {
@@ -316,6 +491,12 @@ impl Picture {
                 if w <= 0.0 || h <= 0.0 {
                     return;
                 }
+                // Each copy repeats the SVG content recorded with it.
+                if let Some(svg) = &element.svg
+                    && !svg.charge_copy()
+                {
+                    return;
+                }
                 items.push(DisplayItem::PushClip(rect));
                 items.push(DisplayItem::PushTransform([
                     rect.width / w,
@@ -335,6 +516,47 @@ impl Picture {
                 items.push(DisplayItem::PopClip);
                 items.push(DisplayItem::PopClip);
             }
+            Picture::Svg(svg) => {
+                let resolved = match (svg.deferred_file_parts(), images) {
+                    (Some((source_id, bytes, url)), Some(images)) => {
+                        let viewport = match source_size {
+                            Some((sw, sh)) if sw > 0.0 && sh > 0.0 => (sw, sh),
+                            Some(_) | None => (rect.width, rect.height),
+                        };
+                        let Some(pic) =
+                            images.svg_file_in_viewport(url, source_id, bytes, viewport)
+                        else {
+                            return;
+                        };
+                        Some(Arc::new(pic.with_modifiers_from(svg)))
+                    }
+                    (Some(_), None) => return,
+                    (None, _) => None,
+                };
+                let target = resolved.as_deref().unwrap_or(svg);
+                let start = items.len();
+                let clip = !target.is_element()
+                    || style.overflow_x != Overflow::Visible
+                    || style.overflow_y != Overflow::Visible;
+                if force_svg_pixels {
+                    target.paint_pixels(rect, fit, clip, style.image_rendering.smooth(), items);
+                } else {
+                    target.paint_from_area(
+                        rect,
+                        source_size,
+                        fit,
+                        clip,
+                        style.image_rendering.smooth(),
+                        images,
+                        items,
+                    );
+                }
+                if opacity < 1.0 {
+                    for item in &mut items[start..] {
+                        fade(item, opacity);
+                    }
+                }
+            }
             Picture::Fade(layers) => {
                 // Each layer is drawn over the ones before, so its opacity is its fraction
                 // of what the layers above leave: exact for opaque images.
@@ -347,27 +569,50 @@ impl Picture {
                     } else {
                         1.0
                     };
-                    picture.paint_faded(style, rect, opacity * layer_opacity, fit, items);
+                    picture.paint_faded(
+                        style,
+                        rect,
+                        opacity * layer_opacity,
+                        fit,
+                        source_size,
+                        force_svg_pixels,
+                        images,
+                        items,
+                    );
                 }
             }
         }
     }
 }
 
-/// The image at a URL, which may end in a `#xywh=` media fragment.
-fn url_picture(url: &str, images: &Images) -> Option<Picture> {
-    let (file, crop) = match url.split_once('#') {
+/// The image at a URL, which may end in a `#xywh=` spatial media fragment. Both SVG and
+/// raster files share one loading path; an SVG with `#xywh=` or a horizontal flip renders
+/// through the single SVG pixel fallback route.
+fn url_picture(url: &str, images: &Images, flip: bool) -> Option<Picture> {
+    let (file, fragment) = match url.split_once('#') {
         Some((file, fragment)) => (file, Some(fragment)),
         None => (url, None),
     };
-    let image = images.get(file)?;
-    let crop = crop.and_then(|fragment| media_fragment(fragment, &image));
-    Some(Picture::Raster {
-        image,
-        dppx: None,
-        flip: false,
-        crop,
-    })
+    let svg_crop = fragment.and_then(crate::svg::fallback::parse_crop);
+    let needs_pixels = svg_crop.is_some() || flip;
+    match images.picture_with_pixel_need(file, needs_pixels)? {
+        FilePicture::Image(image) => {
+            let crop = fragment.and_then(|frag| media_fragment(frag, &image));
+            Some(Picture::Raster {
+                image,
+                dppx: None,
+                flip: false,
+                crop,
+            })
+        }
+        FilePicture::Svg(svg) => {
+            let svg = match svg_crop {
+                Some(crop) => Arc::new(svg.with_crop(crop)),
+                None => svg,
+            };
+            Some(Picture::Svg(svg))
+        }
+    }
 }
 
 /// The region of a spatial media fragment, `xywh=[pixel:|percent:]x,y,w,h`, in image pixels
@@ -431,8 +676,12 @@ fn fade(item: &mut DisplayItem, opacity: f32) {
     match item {
         DisplayItem::Gradient { shading, .. } => {
             let mut faded = Shading::clone(shading);
-            for (_, color) in &mut faded.stops {
-                color.a = scale(color.a);
+            if let Some(svg) = &mut faded.svg {
+                svg.alpha = scale(svg.alpha);
+            } else {
+                for (_, color) in &mut faded.stops {
+                    color.a = scale(color.a);
+                }
             }
             *shading = Arc::new(faded);
         }
@@ -504,6 +753,7 @@ pub fn register_elements(document: &Document, pages: &[LaidPage], images: &Image
             continue;
         };
         let (x, y) = (block.rect.x, block.rect.y);
+        let before = images.svg_painted();
         let painted: Vec<DisplayItem> = crate::paint_fragment(&block, images)
             .iter()
             .map(|item| item.translated(-x, -y))
@@ -513,6 +763,7 @@ pub fn register_elements(document: &Document, pages: &[LaidPage], images: &Image
             ElementImage {
                 items: painted.into(),
                 size: (block.rect.width, block.rect.height),
+                svg: images.svg_copies(before),
             },
         );
     }

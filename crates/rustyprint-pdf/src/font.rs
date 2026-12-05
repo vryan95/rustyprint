@@ -194,3 +194,36 @@ impl FontResource {
             .collect()
     }
 }
+
+/// Checks whether face `index` of `data` can be subsetted by the PDF writer over all
+/// `num_glyphs` glyphs without error, at `variations` (calling `subsetter::subset` when
+/// empty and `subsetter::subset_with_variations` otherwise, mirroring `FontResource::write`).
+///
+/// Used to validate untrusted SVG `@font-face` fonts up front so a font the PDF writer
+/// cannot subset is ignored cleanly instead of failing whole-document PDF writing.
+pub fn can_subset_font(
+    data: &[u8],
+    index: u32,
+    num_glyphs: u16,
+    variations: &[([u8; 4], f32)],
+) -> bool {
+    let mut remapper = GlyphRemapper::new();
+    for gid in 1..num_glyphs {
+        remapper.remap(gid);
+    }
+    let variations: Vec<(subsetter::Tag, f32)> = variations
+        .iter()
+        .map(|(tag, value)| (subsetter::Tag::new(tag), *value))
+        .collect();
+    // Guard against panics inside `subsetter` on malformed font tables. The closure only
+    // borrows immutable slices and the local `GlyphRemapper`, so an unwind cannot leave
+    // shared state half-updated.
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if variations.is_empty() {
+            subsetter::subset(data, index, &remapper).is_ok()
+        } else {
+            subsetter::subset_with_variations(data, index, &variations, &remapper).is_ok()
+        }
+    }))
+    .unwrap_or(false)
+}

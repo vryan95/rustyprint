@@ -21,12 +21,12 @@ use std::time::{Duration, Instant};
 use rustyprint_css::StyleOptions;
 use rustyprint_dom::Document;
 use rustyprint_dom::budget::{self, Budget, Exceeded};
-use rustyprint_layout::{Images, PageOptions, layout};
+use rustyprint_layout::{Images, PageOptions, SvgLimits, layout};
 
 pub use assets::Assets;
 pub use options::{page_size, parse_length, parse_margin};
 pub use remote::Remote;
-pub use rustyprint_layout::{Sides, Size};
+pub use rustyprint_layout::{Sides, Size, SvgFallbacks};
 
 /// Options for a single render.
 #[derive(Debug, Clone, PartialEq)]
@@ -41,6 +41,9 @@ pub struct RenderOptions {
     pub margin: Sides,
     /// Files the document can refer to, such as linked stylesheets and images.
     pub assets: Assets,
+    /// When `true`, refuse SVG features that require rasterisation (emitting a warning) rather
+    /// than drawing them to pixels. Default: `false`.
+    pub svg_vector_only: bool,
     /// Bounds on the work a render may do.
     pub limits: Limits,
 }
@@ -53,6 +56,7 @@ impl Default for RenderOptions {
             page_size: Size::A4,
             margin: Sides::all(2.0 * options::CM),
             assets: Assets::default(),
+            svg_vector_only: false,
             limits: Limits::default(),
         }
     }
@@ -70,7 +74,8 @@ impl RenderOptions {
 
 /// Bounds on the work a render may do. Exceeding one fails the render with
 /// [`Error::LimitExceeded`] or [`Error::Timeout`], except that images over `max_image_pixels`
-/// are skipped with a warning.
+/// are skipped with a warning, and so are `<svg>` elements and SVG image files past
+/// `max_svg_pixels`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Limits {
     /// Size of the HTML in bytes.
@@ -83,6 +88,30 @@ pub struct Limits {
     pub max_pages: usize,
     /// Width times height of an image.
     pub max_image_pixels: u64,
+    /// Cumulative SVG bytes across distinct SVGs in a document. Default: 8 MiB (8,388,608).
+    pub max_svg_bytes: usize,
+    /// Maximum nesting depth of elements (including nested `<svg>` and `<use>` chains) within
+    /// a single SVG; capped at 256 internally. Default: 256.
+    pub max_svg_depth: usize,
+    /// Cumulative XML elements across distinct SVGs in a document. Default: 100,000.
+    pub max_svg_elements: usize,
+    /// Cumulative elements instantiated by `<use>` expansion across distinct SVGs in a
+    /// document. Default: 100,000.
+    pub max_svg_use_elements: u64,
+    /// Cumulative path segments across SVGs in a document. Default: 2,000,000.
+    pub max_svg_path_segments: u64,
+    /// Cumulative glyphs across SVGs in a document. Default: 500,000.
+    pub max_svg_glyphs: u64,
+    /// Pixels drawn, in all, for the `<svg>` elements and SVG image files that cannot be
+    /// drawn as shapes, such as ones with gradients or filters, of a document. One that
+    /// needs more than are left is left blank with a warning.
+    ///
+    /// A pixel takes four bytes while it is drawn, and as many again for each filter, mask
+    /// or transparent group it is drawn through; a fifth is added if the drawing is not
+    /// opaque. Drawn, it takes three bytes, or four if not opaque, until its page is
+    /// written, so the default of 64 megapixels is some 256 MB at the most for a
+    /// document.
+    pub max_svg_pixels: u64,
     /// How long a render may take; `None` for no deadline.
     pub timeout: Option<Duration>,
 }
@@ -95,6 +124,13 @@ impl Default for Limits {
             max_depth: 512,
             max_pages: 2_000,
             max_image_pixels: 100_000_000,
+            max_svg_bytes: SvgLimits::DEFAULT.bytes,
+            max_svg_depth: SvgLimits::DEFAULT.depth,
+            max_svg_elements: SvgLimits::DEFAULT.elements,
+            max_svg_use_elements: SvgLimits::DEFAULT.use_elements,
+            max_svg_path_segments: SvgLimits::DEFAULT.path_segments,
+            max_svg_glyphs: SvgLimits::DEFAULT.glyphs,
+            max_svg_pixels: 64_000_000,
             timeout: Some(Duration::from_secs(60)),
         }
     }
@@ -136,6 +172,19 @@ pub struct Output {
     /// Problems found in the document's CSS, as `source:line: message`, and problems loading
     /// images.
     pub warnings: Vec<String>,
+    /// Rendered SVG-derived raster images (pixel fallbacks and embedded rasters) committed into
+    /// the document. The reporting unit is the rendered image: an image rendered once is counted
+    /// once and its pixels once, however many times and with whatever placement settings (such as
+    /// interpolation or `image-rendering`) it appears in the PDF.
+    pub svg_fallbacks: SvgFallbacks,
+}
+
+#[cfg(feature = "serde")]
+impl Output {
+    /// Serialises warnings and SVG pixel fallback totals as JSON for the CLI `--report` flag.
+    pub fn report_json(&self) -> String {
+        json::report_json(self)
+    }
 }
 
 /// Errors returned by [`render`].
@@ -238,7 +287,24 @@ fn render_on_this_thread(html: &str, options: &RenderOptions) -> Result<Output, 
     let load = |url: &str| get(url).and_then(|bytes| String::from_utf8(bytes).ok());
     let load_font = |url: &str| get(url);
     let load_file = |url: &str| get(url);
-    let images = Images::new(&load_file).with_max_pixels(options.limits.max_image_pixels);
+    let load_image = |url: &str, max_svg_bytes: usize| match &base {
+        Some(base) => loader.get_image(&rustyprint_dom::resolve_url(base, url), max_svg_bytes),
+        None => loader.get_image(url, max_svg_bytes),
+    };
+    let images = Images::new(&load_file)
+        .with_image_loader(&load_image)
+        .with_svg_font_validator(rustyprint_pdf::can_subset_font)
+        .with_max_pixels(options.limits.max_image_pixels)
+        .with_max_svg_pixels(options.limits.max_svg_pixels)
+        .with_svg_limits(SvgLimits {
+            bytes: options.limits.max_svg_bytes,
+            depth: options.limits.max_svg_depth,
+            elements: options.limits.max_svg_elements,
+            use_elements: options.limits.max_svg_use_elements,
+            path_segments: options.limits.max_svg_path_segments,
+            glyphs: options.limits.max_svg_glyphs,
+        })
+        .with_svg_vector_only(options.svg_vector_only);
     let styles = rustyprint_layout::style(
         &document,
         &StyleOptions {
@@ -262,8 +328,13 @@ fn render_on_this_thread(html: &str, options: &RenderOptions) -> Result<Output, 
     if options.title.is_some() {
         laid_out.title = options.title.clone();
     }
+    let svg_fallbacks = images.svg_fallbacks();
     let pdf = rustyprint_pdf::write(&laid_out).map_err(|e| Error::Internal(e.to_string()))?;
-    Ok(Output { pdf, warnings })
+    Ok(Output {
+        pdf,
+        warnings,
+        svg_fallbacks,
+    })
 }
 
 #[cfg(test)]
@@ -537,8 +608,109 @@ mod tests {
                 (side(b"Width"), side(b"Height"))
             })
             .collect();
-        // Opaque, so there is no soft mask: the SVG alone, drawn 1024 pixels wide.
-        assert_eq!(sizes, [(1024, 256)]);
+        // The SVG is drawn as a vector path filled with its color, not a raster image.
+        assert_eq!(sizes, []);
+        let page = *doc.get_pages().values().next().unwrap();
+        let content = lopdf::content::Content::decode(&doc.get_page_content(page)).unwrap();
+        let color = content.operations.iter().find(|o| o.operator == "rg");
+        let color: Vec<f32> = color
+            .expect("a fill color")
+            .operands
+            .iter()
+            .map(|operand| operand.as_float().unwrap())
+            .collect();
+        let expected = [0x1F, 0x4E, 0x9C].map(|channel| f32::from(channel as u8) / 255.0);
+        assert!(
+            color
+                .iter()
+                .zip(expected)
+                .all(|(c, e)| (c - e).abs() < 0.01),
+            "{color:?}"
+        );
+        assert_eq!(
+            content
+                .operations
+                .iter()
+                .filter(|o| o.operator == "f")
+                .count(),
+            1
+        );
+        // The filled path, through the transforms of the content stream, covers the box
+        // the image is laid out in: 80 by 20 CSS pixels at the top left of the body, 8px
+        // inside the 2cm page margins, in points from the bottom left of the page.
+        let (left, top, right, bottom) = filled_bounds(&content).expect("a filled path");
+        let pt = |px: f32| px * 0.75;
+        let x = pt(options::CM * 2.0 + 8.0);
+        let y = pt(Size::A4.height) - pt(options::CM * 2.0 + 8.0);
+        let near = |actual: f32, expected: f32| (actual - expected).abs() < 0.1;
+        assert!(
+            near(left, x)
+                && near(top, y)
+                && near(right, x + pt(80.0))
+                && near(bottom, y - pt(20.0)),
+            "filled path at ({left}, {top})-({right}, {bottom}), expected ({x}, {y})-({}, {})",
+            x + pt(80.0),
+            y - pt(20.0)
+        );
+    }
+
+    /// The bounds of the first filled path in `content`, as `(left, top, right, bottom)` in
+    /// page space, with every point of the path mapped through the transforms in effect.
+    fn filled_bounds(content: &lopdf::content::Content) -> Option<(f32, f32, f32, f32)> {
+        type Matrix = [f32; 6];
+        let multiply = |m: Matrix, n: Matrix| -> Matrix {
+            [
+                m[0] * n[0] + m[1] * n[2],
+                m[0] * n[1] + m[1] * n[3],
+                m[2] * n[0] + m[3] * n[2],
+                m[2] * n[1] + m[3] * n[3],
+                m[4] * n[0] + m[5] * n[2] + n[4],
+                m[4] * n[1] + m[5] * n[3] + n[5],
+            ]
+        };
+        let mut ctm: Matrix = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+        let mut saved = Vec::new();
+        let mut points: Vec<(f32, f32)> = Vec::new();
+        for operation in &content.operations {
+            let numbers: Vec<f32> = operation
+                .operands
+                .iter()
+                .filter_map(|operand| operand.as_float().ok())
+                .collect();
+            let mut add = |pairs: &[f32]| {
+                for &[x, y] in pairs.as_chunks::<2>().0 {
+                    points.push((
+                        ctm[0] * x + ctm[2] * y + ctm[4],
+                        ctm[1] * x + ctm[3] * y + ctm[5],
+                    ));
+                }
+            };
+            match operation.operator.as_str() {
+                "m" | "l" | "c" | "v" | "y" => add(&numbers),
+                "re" => {
+                    let [x, y, w, h] = numbers[..] else {
+                        return None;
+                    };
+                    add(&[x, y, x + w, y, x + w, y + h, x, y + h]);
+                }
+                "q" => saved.push(ctm),
+                "Q" => ctm = saved.pop()?,
+                "cm" => ctm = multiply(numbers.clone().try_into().ok()?, ctm),
+                "n" => points.clear(),
+                "f" | "f*" if !points.is_empty() => {
+                    let xs = points.iter().map(|p| p.0);
+                    let ys = points.iter().map(|p| p.1);
+                    return Some((
+                        xs.clone().fold(f32::INFINITY, f32::min),
+                        ys.clone().fold(f32::NEG_INFINITY, f32::max),
+                        xs.fold(f32::NEG_INFINITY, f32::max),
+                        ys.fold(f32::INFINITY, f32::min),
+                    ));
+                }
+                _ => {}
+            }
+        }
+        None
     }
 
     #[test]

@@ -489,6 +489,7 @@ fn place_letter(
         fill: true,
         stroke_first: false,
         upright: None,
+        actual_text: None,
     };
     let advance: f32 = run.glyphs.iter().map(|g| g.x_advance).sum();
     let left = x - b.padding.left - b.border.left;

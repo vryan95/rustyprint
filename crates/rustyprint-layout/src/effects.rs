@@ -216,6 +216,7 @@ pub(crate) fn wrap(
                 blend,
                 isolated: true,
                 mask,
+                svg_scoped_bbox: false,
             }),
             items,
             DisplayItem::PopGroup,

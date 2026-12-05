@@ -5,6 +5,7 @@
  */
 
 @namespace "http://www.w3.org/1999/xhtml";
+@namespace svg "http://www.w3.org/2000/svg";
 
 /* Hidden elements */
 
@@ -698,4 +699,10 @@ details[open] > summary:first-of-type {
 
 details::details-content {
   display: block;
+}
+
+/* SVG elements establish viewports that clip by default (SVG 2 § 14.3) */
+
+svg|svg {
+  overflow: hidden;
 }

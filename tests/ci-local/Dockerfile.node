@@ -1,0 +1,16 @@
+# Installs an official Node.js release tarball (SHA-256 verified) on top of the Rust base.
+
+ARG RUST_BASE=rustyprint-ci-rust:arm64
+FROM ${RUST_BASE}
+
+ARG NODE_VERSION=v22.23.5
+ARG NODE_ARCH=linux-arm64
+ARG NODE_SHA256=2babb9eb5264860d540849f4b064a6fbdebcdc323657d9d382ce23d313fd5e09
+
+RUN curl -fsSL -o /tmp/node.tar.xz \
+      "https://nodejs.org/dist/${NODE_VERSION}/node-${NODE_VERSION}-${NODE_ARCH}.tar.xz" \
+    && echo "${NODE_SHA256}  /tmp/node.tar.xz" | sha256sum -c - \
+    && tar -xf /tmp/node.tar.xz --strip-components=1 -C /usr/local \
+    && rm -f /tmp/node.tar.xz \
+    && node --version \
+    && npm --version

@@ -7,6 +7,7 @@ mod background;
 mod border_image;
 pub mod boxes;
 mod color_glyphs;
+pub mod data_url;
 pub mod display;
 mod effects;
 mod filter;
@@ -51,9 +52,10 @@ pub use display::{
 pub use font::{Font, FontError, VerticalMetrics};
 pub use fonts::{FontChoice, font_metrics, select, select_font};
 pub use fragment::{Sides, Turn};
-pub use images::{Image, ImageData, Images};
+pub use images::{HARD_MAX_SVG_DEPTH, Image, ImageData, Images, SvgLimits};
 pub use margins::MarginBoxFragment;
 pub use paginate::LaidPage;
+pub use svg::{SvgFallbacks, SvgFontValidator};
 pub use text::{Glyph, shape};
 
 /// The page box: its size and margins, in CSS pixels.
@@ -224,6 +226,31 @@ pub fn links_and_bookmarks(
 /// backgrounds are positioned in the box's border box.
 pub fn paint_fragment(fragment: &fragment::BoxFragment, images: &Images) -> Vec<DisplayItem> {
     effects::resolve_backdrops(paint::paint(fragment, images, fragment.rect).items)
+}
+
+/// The display items the replaced content of a box paints in its content box, as
+/// [`paint_fragment`] paints them, without the box's backgrounds, borders or effects.
+///
+/// For the tests of this workspace, which measure where a replaced picture is placed: it is
+/// not part of the documented API, and nothing else may depend on it.
+#[doc(hidden)]
+pub fn paint_replaced_content(
+    fragment: &fragment::BoxFragment,
+    images: &Images,
+) -> Vec<DisplayItem> {
+    paint::replaced_content(fragment, images)
+}
+
+/// Draws display items to pixels: what they paint inside `rect`, with the engine's own
+/// drawing of filters and masks, at two pixels for each CSS pixel. `None` if `rect` is empty.
+///
+/// For the tests of this crate, which look at what a drawing shows: it is not part of the
+/// documented API, and nothing else may depend on it.
+#[doc(hidden)]
+pub fn rasterize(items: &[DisplayItem], rect: Rect) -> Option<Image> {
+    let mut raster = raster::Raster::new(rect)?;
+    raster::draw(items, &mut raster);
+    Some(raster.to_image())
 }
 
 /// The document's title for PDF metadata: the text of its first `<title>`, with whitespace

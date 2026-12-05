@@ -15,6 +15,7 @@ pub mod selector;
 mod serialize;
 pub mod stylesheet;
 pub mod supports;
+pub mod svg_urls;
 pub mod syntax;
 pub mod values;
 
