@@ -18,11 +18,13 @@ use std::sync::Arc;
 use resvg::usvg::{self, roxmltree};
 use rustyprint_css::font_rules::FontSource;
 use rustyprint_css::properties::types::{
-    Direction, Display, FontStyle, FontSynthesisStyle, Synthesis, UnicodeBidi,
+    Direction, Display, FontSize, FontStyle, FontSynthesisStyle, SpecifiedLengthPercentage,
+    Synthesis, UnicodeBidi,
 };
 use rustyprint_css::properties::{
-    CssWideKeyword, PropertyDeclaration, SpecifiedValue, parse_declaration,
+    CssWideKeyword, LonghandId, PropertyDeclaration, SpecifiedValue, parse_declaration,
 };
+use rustyprint_css::values::LengthUnit as CssLengthUnit;
 use unicode_bidi::{BidiClass, BidiInfo, Level, bidi_class};
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -67,7 +69,7 @@ const TEMPLATE_TAGS: &[&str] = &[
 
 /// An open or close boundary of a `<tspan>` or `<a>` element inside a `<text>` element,
 /// at a UTF-8 byte offset within the `<text>` element's normalized text.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct BidiEdge {
     pub pos: usize,
     pub start: bool,
@@ -153,8 +155,11 @@ impl DocumentTextMeta {
             return;
         }
 
-        // General path: bind only when a source entry matches uniquely and monotonically.
-        // Never borrow another element's metadata when the match is ambiguous.
+        // General path: bind when matching is certain, including indistinguishable candidates
+        // that carry identical layout metadata (for example repeated identical tick labels when
+        // an unrelated node elsewhere caused the lists to differ in length). Never borrow
+        // metadata when candidates differ in data or when more rendered nodes claim an entry
+        // than there are matching source entries.
         let mut bound = vec![BoundMeta::Uncertain; texts.len()];
         let mut entry_claim_count = vec![0usize; self.entries.len()];
         let mut candidates: Vec<Vec<usize>> = Vec::with_capacity(texts.len());
@@ -171,16 +176,41 @@ impl DocumentTextMeta {
             candidates.push(matching);
         }
 
+        let mut used_entries = vec![false; self.entries.len()];
         let mut last_entry: Option<usize> = None;
         for (i, matching) in candidates.into_iter().enumerate() {
-            if let [only_j] = matching.as_slice()
-                && entry_claim_count.get(*only_j).copied() == Some(1)
-                && last_entry.is_none_or(|prev| *only_j > prev)
-                && let Some(entry) = self.entries.get(*only_j)
+            let Some(&first_j) = matching.first() else {
+                continue;
+            };
+            let Some(first_entry) = self.entries.get(first_j) else {
+                continue;
+            };
+            let all_identical = matching.iter().all(|&j| {
+                self.entries
+                    .get(j)
+                    .is_some_and(|e| meta_data_equal(first_entry, e))
+            });
+            if !all_identical {
+                continue;
+            }
+            let claims_fit = matching.iter().all(|&j| {
+                entry_claim_count.get(j).copied().unwrap_or(usize::MAX) <= matching.len()
+            });
+            if !claims_fit {
+                continue;
+            }
+            let chosen_j = matching.iter().copied().find(|&j| {
+                !used_entries.get(j).copied().unwrap_or(true)
+                    && last_entry.is_none_or(|prev| j > prev)
+            });
+            if let Some(j) = chosen_j
+                && let Some(entry) = self.entries.get(j)
                 && let Some(slot) = bound.get_mut(i)
+                && let Some(used) = used_entries.get_mut(j)
             {
                 *slot = BoundMeta::Matched(entry.clone());
-                last_entry = Some(*only_j);
+                *used = true;
+                last_entry = Some(j);
             }
         }
         self.bound = bound;
@@ -213,6 +243,14 @@ fn collect_tree_texts<'a>(group: &'a usvg::Group, out: &mut Vec<&'a usvg::Text>)
             usvg::Node::Path(_) | usvg::Node::Image(_) => {}
         }
     }
+}
+
+fn meta_data_equal(a: &TextMeta, b: &TextMeta) -> bool {
+    a.direction == b.direction
+        && a.unicode_bidi == b.unicode_bidi
+        && a.edges == b.edges
+        && a.span_directions == b.span_directions
+        && a.has_multi_shift == b.has_multi_shift
 }
 
 fn meta_compatible(entry: &TextMeta, text: &usvg::Text, full_text: &str) -> bool {
@@ -618,16 +656,25 @@ pub(crate) fn extract_metadata(
     let texts = refs::style_texts(xml);
     let sheet = refs::resolve_css(&texts);
     let mut by_id: HashMap<&str, roxmltree::Node<'_, '_>> = HashMap::new();
+    let mut by_id_last: HashMap<&str, roxmltree::Node<'_, '_>> = HashMap::new();
     for node in xml.descendants() {
-        if node.is_element()
-            && let Some(id) = node.attribute("id")
-        {
-            by_id.entry(id).or_insert(node);
+        if node.is_element() {
+            if let Some(id) = node.attribute("id") {
+                by_id.entry(id).or_insert(node);
+            }
+            if in_svg_ns(node)
+                && node.tag_name().name() != "style"
+                && let Some(id) = refs::usvg_attr(node, "id").map(|a| a.value())
+                && !id.is_empty()
+            {
+                by_id_last.insert(id, node);
+            }
         }
     }
     let mut extractor = MetaExtractor {
         sheet: &sheet,
         by_id,
+        by_id_last,
         entries: Vec::new(),
         open_uses: Vec::new(),
         steps: 0,
@@ -655,6 +702,7 @@ enum XmlSpace {
 struct MetaExtractor<'a, 'input> {
     sheet: &'a simplecss::StyleSheet<'a>,
     by_id: HashMap<&'a str, roxmltree::Node<'a, 'input>>,
+    by_id_last: HashMap<&'a str, roxmltree::Node<'a, 'input>>,
     entries: Vec<TextMeta>,
     open_uses: Vec<roxmltree::NodeId>,
     steps: usize,
@@ -665,6 +713,33 @@ impl<'a, 'input> MetaExtractor<'a, 'input> {
         self.steps = self.steps.saturating_add(1);
         if self.steps.is_multiple_of(DEADLINE_STRIDE) {
             rustyprint_dom::budget::check_deadline();
+        }
+    }
+
+    /// Mirrors `usvg`'s `resolve_text_flow_path`: a `<textPath>` draws only when its inline
+    /// `path` attribute parses to a non-empty path or its `href` resolves (last-wins) to a
+    /// path/basic shape with a valid transform.
+    fn text_path_resolves(&self, node: roxmltree::Node<'a, 'input>) -> bool {
+        if let Some(path_data) = refs::usvg_attr(node, "path")
+            && svgtypes::PathParser::from(path_data.value()).any(|seg| seg.is_ok())
+        {
+            return true;
+        }
+        let Some(href_id) = refs::usvg_attr(node, "href").and_then(|a| refs::href_id(a.value()))
+        else {
+            return false;
+        };
+        let Some(&target) = self.by_id_last.get(href_id) else {
+            return false;
+        };
+        if !in_svg_ns(target) || !has_valid_transform(target) {
+            return false;
+        }
+        match target.tag_name().name() {
+            "path" => refs::usvg_attr(target, "d")
+                .is_some_and(|d| svgtypes::PathParser::from(d.value()).any(|seg| seg.is_ok())),
+            "rect" | "circle" | "ellipse" | "line" | "polyline" | "polygon" => true,
+            _ => false,
         }
     }
 
@@ -696,7 +771,7 @@ impl<'a, 'input> MetaExtractor<'a, 'input> {
         let dir = resolve_direction(props.direction, inherited_dir);
         let bidi = resolve_unicode_bidi(props.unicode_bidi, inherited_bidi);
         let space = props.xml_space.unwrap_or(inherited_space);
-        let font_zero = props.font_size_zero.unwrap_or(inherited_font_zero);
+        let font_zero = resolve_font_size_zero(props.font_size_zero, inherited_font_zero);
 
         if tag == "text" {
             let meta = self.collect_text(node, dir, bidi, space, font_zero);
@@ -732,7 +807,8 @@ impl<'a, 'input> MetaExtractor<'a, 'input> {
                             let target_dir = resolve_direction(target_props.direction, dir);
                             let target_bidi = resolve_unicode_bidi(target_props.unicode_bidi, bidi);
                             let target_space = target_props.xml_space.unwrap_or(space);
-                            let target_font_zero = target_props.font_size_zero.unwrap_or(font_zero);
+                            let target_font_zero =
+                                resolve_font_size_zero(target_props.font_size_zero, font_zero);
                             for child in target.children() {
                                 self.walk_element(
                                     child,
@@ -792,7 +868,7 @@ impl<'a, 'input> MetaExtractor<'a, 'input> {
             parent_bidi: UnicodeBidi,
             parent_space: XmlSpace,
             parent_font_zero: bool,
-            parent_skipped: bool,
+            parent_cond_skipped: bool,
             depth: usize,
             pieces: &mut Vec<RawPiece>,
             pending_opens: &mut Vec<(Direction, UnicodeBidi)>,
@@ -808,7 +884,8 @@ impl<'a, 'input> MetaExtractor<'a, 'input> {
                 if child.is_text() {
                     if let Some(raw) = child.text() {
                         let trimmed = trim_svg_text(raw, parent_space);
-                        let opens = if parent_skipped {
+                        let piece_skipped = parent_cond_skipped || parent_font_zero;
+                        let opens = if piece_skipped {
                             Vec::new()
                         } else {
                             std::mem::take(pending_opens)
@@ -818,7 +895,7 @@ impl<'a, 'input> MetaExtractor<'a, 'input> {
                             space: parent_space,
                             depth,
                             direction: parent_dir,
-                            skipped: parent_skipped,
+                            skipped: piece_skipped,
                             open_spans: opens,
                             close_spans: Vec::new(),
                         });
@@ -850,13 +927,16 @@ impl<'a, 'input> MetaExtractor<'a, 'input> {
                 }
                 let child_dir = resolve_direction(props.direction, parent_dir);
                 let child_space = props.xml_space.unwrap_or(parent_space);
-                let child_font_zero = props.font_size_zero.unwrap_or(parent_font_zero);
-                let child_skipped = parent_skipped || child_font_zero || !condition_passes(child);
+                let child_font_zero =
+                    resolve_font_size_zero(props.font_size_zero, parent_font_zero);
+                let invalid_text_path = tag == "textPath" && !extractor.text_path_resolves(child);
+                let child_cond_skipped =
+                    parent_cond_skipped || !condition_passes(child) || invalid_text_path;
                 let child_bidi = resolve_unicode_bidi(props.unicode_bidi, parent_bidi);
 
                 let before_opens = pending_opens.len();
-                let before_pieces = pieces.len();
-                if !child_skipped && child_bidi != UnicodeBidi::Normal {
+                let before_non_skipped = pieces.iter().filter(|p| !p.skipped).count();
+                if !child_cond_skipped && child_bidi != UnicodeBidi::Normal {
                     pending_opens.push((child_dir, child_bidi));
                 }
 
@@ -872,7 +952,8 @@ impl<'a, 'input> MetaExtractor<'a, 'input> {
                             .collect();
                         if !raw.is_empty() {
                             let trimmed = trim_svg_text(&raw, child_space);
-                            let opens = if child_skipped {
+                            let tref_skipped = child_cond_skipped || child_font_zero;
+                            let opens = if tref_skipped {
                                 Vec::new()
                             } else {
                                 std::mem::take(pending_opens)
@@ -882,7 +963,7 @@ impl<'a, 'input> MetaExtractor<'a, 'input> {
                                 space: child_space,
                                 depth: depth + 1,
                                 direction: child_dir,
-                                skipped: child_skipped,
+                                skipped: tref_skipped,
                                 open_spans: opens,
                                 close_spans: Vec::new(),
                             });
@@ -896,7 +977,7 @@ impl<'a, 'input> MetaExtractor<'a, 'input> {
                         child_bidi,
                         child_space,
                         child_font_zero,
-                        child_skipped,
+                        child_cond_skipped,
                         depth + 1,
                         pieces,
                         pending_opens,
@@ -906,9 +987,10 @@ impl<'a, 'input> MetaExtractor<'a, 'input> {
                     );
                 }
 
-                if !child_skipped && child_bidi != UnicodeBidi::Normal {
-                    if pieces.len() > before_pieces {
-                        if let Some(last) = pieces.last_mut() {
+                if !child_cond_skipped && child_bidi != UnicodeBidi::Normal {
+                    let after_non_skipped = pieces.iter().filter(|p| !p.skipped).count();
+                    if after_non_skipped > before_non_skipped {
+                        if let Some(last) = pieces.iter_mut().rev().find(|p| !p.skipped) {
                             last.close_spans.push((child_dir, child_bidi));
                         }
                     } else if pending_opens.len() > before_opens {
@@ -925,7 +1007,7 @@ impl<'a, 'input> MetaExtractor<'a, 'input> {
             root_bidi,
             root_space,
             root_font_zero,
-            root_font_zero,
+            false,
             0,
             &mut pieces,
             &mut pending_opens,
@@ -1107,7 +1189,7 @@ impl<'a, 'input> MetaExtractor<'a, 'input> {
         let mut dir_val: Option<(Cascaded<Direction>, bool)> = None;
         let mut bidi_val: Option<(Cascaded<UnicodeBidi>, bool)> = None;
         let mut display_val: Option<(Cascaded<bool>, bool)> = None;
-        let mut font_size_val: Option<(String, bool)> = None;
+        let mut font_size_val: Option<(Cascaded<FontSizeZero>, bool)> = None;
         let mut xml_space: Option<XmlSpace> = None;
 
         // 1. Presentation attributes (lowest precedence; invalid values discarded).
@@ -1132,7 +1214,18 @@ impl<'a, 'input> MetaExtractor<'a, 'input> {
                         false,
                         false,
                     ),
-                    "font-size" => set_prop(&mut font_size_val, attr.value(), false, false),
+                    "font-size" => set_typed_prop(
+                        &mut font_size_val,
+                        parse_font_size_zero_decl(attr.value()),
+                        false,
+                        false,
+                    ),
+                    "font" => set_typed_prop(
+                        &mut font_size_val,
+                        parse_font_shorthand_size_zero_decl(attr.value()),
+                        false,
+                        false,
+                    ),
                     _ => {}
                 },
                 Some(XML_NS) if attr.name() == "space" => {
@@ -1174,7 +1267,18 @@ impl<'a, 'input> MetaExtractor<'a, 'input> {
                         decl.important,
                         true,
                     ),
-                    "font-size" => set_prop(&mut font_size_val, decl.value, decl.important, true),
+                    "font-size" => set_typed_prop(
+                        &mut font_size_val,
+                        parse_font_size_zero_decl(decl.value),
+                        decl.important,
+                        true,
+                    ),
+                    "font" => set_typed_prop(
+                        &mut font_size_val,
+                        parse_font_shorthand_size_zero_decl(decl.value),
+                        decl.important,
+                        true,
+                    ),
                     _ => {}
                 }
             }
@@ -1202,7 +1306,18 @@ impl<'a, 'input> MetaExtractor<'a, 'input> {
                         decl.important,
                         true,
                     ),
-                    "font-size" => set_prop(&mut font_size_val, decl.value, decl.important, true),
+                    "font-size" => set_typed_prop(
+                        &mut font_size_val,
+                        parse_font_size_zero_decl(decl.value),
+                        decl.important,
+                        true,
+                    ),
+                    "font" => set_typed_prop(
+                        &mut font_size_val,
+                        parse_font_shorthand_size_zero_decl(decl.value),
+                        decl.important,
+                        true,
+                    ),
                     _ => {}
                 }
             }
@@ -1219,18 +1334,24 @@ impl<'a, 'input> MetaExtractor<'a, 'input> {
             ))
             | None => false,
         };
-        let font_size_zero = font_size_val
-            .as_ref()
-            .and_then(|(v, _)| parse_font_size_is_zero(v));
 
         ElemProps {
             direction: dir_val.map(|(v, _)| v),
             unicode_bidi: bidi_val.map(|(v, _)| v),
             display_none,
-            font_size_zero,
+            font_size_zero: font_size_val.map(|(v, _)| v),
             xml_space,
         }
     }
+}
+
+#[derive(Clone, Copy)]
+enum FontSizeZero {
+    /// Absolute size or absolute keyword: `true` if `<= 0` or non-finite.
+    Absolute(bool),
+    /// Parent-relative size (`em`, `ex`, `%`, `larger`, `smaller`): `true` if the factor
+    /// itself is `<= 0` or non-finite; otherwise stays zero iff the inherited size is zero.
+    Relative(bool),
 }
 
 #[derive(Clone, Copy)]
@@ -1243,7 +1364,7 @@ struct ElemProps {
     direction: Option<Cascaded<Direction>>,
     unicode_bidi: Option<Cascaded<UnicodeBidi>>,
     display_none: bool,
-    font_size_zero: Option<bool>,
+    font_size_zero: Option<Cascaded<FontSizeZero>>,
     xml_space: Option<XmlSpace>,
 }
 
@@ -1328,19 +1449,119 @@ fn has_valid_transform(node: roxmltree::Node) -> bool {
     .is_valid()
 }
 
-fn parse_font_size_is_zero(value: &str) -> Option<bool> {
-    let trimmed = value.trim();
-    if trimmed.is_empty() {
-        return None;
+fn classify_css_font_size(fs: &FontSize) -> FontSizeZero {
+    match fs {
+        FontSize::Absolute(factor) => {
+            FontSizeZero::Absolute(!(*factor > 0.0 && factor.is_finite()))
+        }
+        FontSize::Larger | FontSize::Smaller => FontSizeZero::Relative(false),
+        FontSize::Value(SpecifiedLengthPercentage::Length(len)) => {
+            let is_zero = !(len.value > 0.0 && len.value.is_finite());
+            match len.unit {
+                CssLengthUnit::Em
+                | CssLengthUnit::Ex
+                | CssLengthUnit::Ch
+                | CssLengthUnit::Cap
+                | CssLengthUnit::Ic
+                | CssLengthUnit::Lh => FontSizeZero::Relative(is_zero),
+                CssLengthUnit::Px
+                | CssLengthUnit::Cm
+                | CssLengthUnit::Mm
+                | CssLengthUnit::Q
+                | CssLengthUnit::In
+                | CssLengthUnit::Pc
+                | CssLengthUnit::Pt
+                | CssLengthUnit::Rem
+                | CssLengthUnit::Rex
+                | CssLengthUnit::Rch
+                | CssLengthUnit::Rcap
+                | CssLengthUnit::Ric
+                | CssLengthUnit::Rlh
+                | CssLengthUnit::Vw
+                | CssLengthUnit::Vh
+                | CssLengthUnit::Vi
+                | CssLengthUnit::Vb
+                | CssLengthUnit::Vmin
+                | CssLengthUnit::Vmax
+                | CssLengthUnit::Cqw
+                | CssLengthUnit::Cqh
+                | CssLengthUnit::Cqi
+                | CssLengthUnit::Cqb
+                | CssLengthUnit::Cqmin
+                | CssLengthUnit::Cqmax => FontSizeZero::Absolute(is_zero),
+            }
+        }
+        FontSize::Value(SpecifiedLengthPercentage::Percentage(pct)) => {
+            FontSizeZero::Relative(!(*pct > 0.0 && pct.is_finite()))
+        }
+        FontSize::Value(SpecifiedLengthPercentage::Calc(_)) => FontSizeZero::Absolute(false),
     }
-    if let Ok(len) = trimmed.parse::<svgtypes::Length>() {
-        let n = len.number as f32;
-        return Some(!(n > 0.0 && n.is_finite()));
+}
+
+fn parse_font_size_zero_decl(value: &str) -> Option<Cascaded<FontSizeZero>> {
+    if let Ok(decls) = parse_declaration("font-size", value)
+        && let Some(decl) = decls.into_iter().next()
+    {
+        return match decl {
+            PropertyDeclaration::Value(SpecifiedValue::FontSize(fs)) => {
+                Some(Cascaded::Value(classify_css_font_size(&fs)))
+            }
+            PropertyDeclaration::CssWide(_, kw) => Some(Cascaded::CssWide(kw)),
+            PropertyDeclaration::Value(_)
+            | PropertyDeclaration::Unparsed { .. }
+            | PropertyDeclaration::Custom { .. } => None,
+        };
     }
-    match trimmed.to_ascii_lowercase().as_str() {
-        "xx-small" | "x-small" | "small" | "medium" | "large" | "x-large" | "xx-large"
-        | "smaller" | "larger" => Some(false),
-        _ => None,
+    // SVG presentation attributes allow unitless lengths (e.g. `font-size="16"`), parsed via
+    // `svgtypes::Length` as `usvg` does.
+    let len = value.trim().parse::<svgtypes::Length>().ok()?;
+    let n = len.number as f32;
+    let is_zero = !(n > 0.0 && n.is_finite());
+    Some(Cascaded::Value(match len.unit {
+        svgtypes::LengthUnit::Em | svgtypes::LengthUnit::Ex | svgtypes::LengthUnit::Percent => {
+            FontSizeZero::Relative(is_zero)
+        }
+        svgtypes::LengthUnit::None
+        | svgtypes::LengthUnit::Px
+        | svgtypes::LengthUnit::In
+        | svgtypes::LengthUnit::Cm
+        | svgtypes::LengthUnit::Mm
+        | svgtypes::LengthUnit::Pt
+        | svgtypes::LengthUnit::Pc => FontSizeZero::Absolute(is_zero),
+    }))
+}
+
+fn parse_font_shorthand_size_zero_decl(value: &str) -> Option<Cascaded<FontSizeZero>> {
+    let decls = parse_declaration("font", value).ok()?;
+    for decl in decls {
+        match decl {
+            PropertyDeclaration::Value(SpecifiedValue::FontSize(fs)) => {
+                return Some(Cascaded::Value(classify_css_font_size(&fs)));
+            }
+            PropertyDeclaration::CssWide(LonghandId::FontSize, kw) => {
+                return Some(Cascaded::CssWide(kw));
+            }
+            PropertyDeclaration::Value(_)
+            | PropertyDeclaration::CssWide(_, _)
+            | PropertyDeclaration::Unparsed { .. }
+            | PropertyDeclaration::Custom { .. } => {}
+        }
+    }
+    None
+}
+
+fn resolve_font_size_zero(decl: Option<Cascaded<FontSizeZero>>, inherited: bool) -> bool {
+    match decl {
+        Some(Cascaded::Value(FontSizeZero::Absolute(is_zero))) => is_zero,
+        Some(Cascaded::Value(FontSizeZero::Relative(factor_zero))) => factor_zero || inherited,
+        Some(Cascaded::CssWide(CssWideKeyword::Initial)) => false,
+        Some(Cascaded::CssWide(
+            CssWideKeyword::Inherit
+            | CssWideKeyword::Unset
+            | CssWideKeyword::Revert
+            | CssWideKeyword::RevertLayer,
+        ))
+        | None => inherited,
     }
 }
 
@@ -1359,14 +1580,6 @@ fn first_user_unit_coord(node: roxmltree::Node, attr_name: &str) -> Option<f32> 
         | svgtypes::LengthUnit::Pt
         | svgtypes::LengthUnit::Pc
         | svgtypes::LengthUnit::Percent => None,
-    }
-}
-
-fn set_prop(slot: &mut Option<(String, bool)>, value: &str, important: bool, replace: bool) {
-    match slot {
-        Some((_, true)) if !important => {}
-        Some(_) if !replace => {}
-        _ => *slot = Some((value.to_owned(), important)),
     }
 }
 
@@ -2414,7 +2627,10 @@ mod tests {
             <text x='10' y='80'>Last</text>\
             </svg>";
         let xml = roxmltree::Document::parse(svg).expect("valid xml");
-        let mut opts = usvg::Options::default();
+        let mut opts = usvg::Options {
+            font_family: "Noto Sans".into(),
+            ..usvg::Options::default()
+        };
         let font = crate::Font::bundled();
         opts.fontdb_mut().load_font_data(font.data().to_vec());
         let tree = usvg::Tree::from_xmltree(&xml, &opts).expect("tree");
@@ -2471,5 +2687,16 @@ mod tests {
         assert!(matches!(meta_diff.bound[1], BoundMeta::Uncertain));
         assert!(matches!(meta_diff.bound[2], BoundMeta::Uncertain));
         assert!(matches!(meta_diff.bound[3], BoundMeta::Matched(_)));
+
+        // Case 3: Fewer source entries than rendered texts (extractor missed one `"0"`) ->
+        // both `"0"`s stay `Uncertain` while `"First"` and `"Last"` remain `Matched`.
+        let mut meta_short = extract_metadata(&xml, Direction::Ltr);
+        meta_short.entries.remove(1);
+        meta_short.bind_tree(&tree);
+        assert_eq!(meta_short.bound.len(), 4);
+        assert!(matches!(meta_short.bound[0], BoundMeta::Matched(_)));
+        assert!(matches!(meta_short.bound[1], BoundMeta::Uncertain));
+        assert!(matches!(meta_short.bound[2], BoundMeta::Uncertain));
+        assert!(matches!(meta_short.bound[3], BoundMeta::Matched(_)));
     }
 }
