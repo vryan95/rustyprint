@@ -82,7 +82,7 @@ struct Writer {
     /// Shadings written so far, for unique resource names.
     shadings: usize,
     /// Shared PDF shading objects for opaque SVG gradients, keyed by gradient-space definition
-    /// and page height so repeated shapes share one shading dictionary and function.
+    /// so repeated shapes (including across pages) share one shading dictionary and function.
     svg_shadings: HashMap<SvgShadingKey, (String, Ref)>,
     /// Groups written so far, for unique resource names.
     groups: usize,
@@ -630,10 +630,9 @@ impl Writer {
                 }
                 DisplayItem::Gradient { rect, shading } => {
                     if let Some(svg) = shading.svg {
-                        let matrix =
-                            (svg.transform != IDENTITY).then(|| pdf_matrix(svg.transform, height));
-                        if matrix.is_none_or(|m| drawable(&m)) {
-                            let (name, id) = self.svg_shading(shading, svg, height);
+                        let matrix = svg_pdf_matrix(svg.transform, height);
+                        if drawable(&matrix) {
+                            let (name, id) = self.svg_shading(shading, svg);
                             content.save_state();
                             content.rect(
                                 rect.x * PX_TO_PT,
@@ -643,9 +642,7 @@ impl Writer {
                             );
                             content.clip_nonzero();
                             content.end_path();
-                            if let Some(m) = matrix {
-                                content.transform(m);
-                            }
+                            content.transform(matrix);
                             content.shading(Name(name.as_bytes()));
                             content.restore_state();
                             if !res.shadings.iter().any(|(_, existing)| *existing == id) {
@@ -873,13 +870,8 @@ impl Writer {
 
     /// Returns the shared PDF shading resource `(name, id)` for an opaque SVG gradient,
     /// writing the shading dictionary and stop function on first use.
-    fn svg_shading(
-        &mut self,
-        shading: &Shading,
-        svg: SvgShading,
-        page_height: f32,
-    ) -> (String, Ref) {
-        let key = SvgShadingKey::new(shading, svg, page_height);
+    fn svg_shading(&mut self, shading: &Shading, svg: SvgShading) -> (String, Ref) {
+        let key = SvgShadingKey::new(shading, svg);
         if let Some((name, id)) = self.svg_shadings.get(&key) {
             return (name.clone(), *id);
         }
@@ -890,10 +882,38 @@ impl Writer {
             .iter()
             .map(|(t, c)| (*t, vec![channel(c.r), channel(c.g), channel(c.b)]))
             .collect();
-        let id = self.shading_object(shading, &color, page_height);
+        let id = self.svg_shading_object(shading, svg, &color);
         let name = format!("Sh{index}");
         self.svg_shadings.insert(key, (name.clone(), id));
         (name, id)
+    }
+
+    /// Writes a shading dictionary in raw SVG gradient coordinates (without scaling or
+    /// page-height subtraction; the content-stream transform applies `Y_flip * G`).
+    fn svg_shading_object(
+        &mut self,
+        shading: &Shading,
+        svg: SvgShading,
+        values: &[(f32, Vec<f32>)],
+    ) -> Ref {
+        let function = self.stops_function(values);
+        let id = self.refs.next();
+        let mut dict = self.pdf.function_shading(id);
+        match shading.kind {
+            ShadingKind::Axial { start, end } => {
+                dict.shading_type(FunctionShadingType::Axial)
+                    .coords([start.x, start.y, end.x, end.y]);
+            }
+            ShadingKind::Radial { center, r0, r1, .. } => {
+                let start = svg.focal.unwrap_or(center);
+                dict.shading_type(FunctionShadingType::Radial)
+                    .coords([start.x, start.y, r0, center.x, center.y, r1]);
+            }
+        }
+        dict.color_space().device_rgb();
+        dict.function(function).extend([true, true]);
+        dict.finish();
+        id
     }
 
     /// Writes a shading, and for stops that are not all opaque a graphics state whose soft
@@ -964,10 +984,9 @@ impl Writer {
                 ]);
             }
             ShadingKind::Radial { center, r0, r1, .. } => {
-                let start = shading.svg.and_then(|svg| svg.focal).unwrap_or(center);
                 dict.shading_type(FunctionShadingType::Radial).coords([
-                    start.x * PX_TO_PT,
-                    page_height - start.y * PX_TO_PT,
+                    center.x * PX_TO_PT,
+                    page_height - center.y * PX_TO_PT,
                     r0 * PX_TO_PT,
                     center.x * PX_TO_PT,
                     page_height - center.y * PX_TO_PT,
@@ -1330,6 +1349,22 @@ fn pdf_matrix([a, b, c, d, e, f]: Matrix, height: f32) -> Matrix {
     ]
 }
 
+/// Maps raw SVG gradient coordinates `(x, y)` into the current PDF graphics state's flipped
+/// point space (`Y_flip * G`), composed in `f64` so small gradient spans with large
+/// compensating transforms do not lose precision against `height`.
+fn svg_pdf_matrix([a, b, c, d, e, f]: Matrix, height: f32) -> Matrix {
+    let s = f64::from(PX_TO_PT);
+    let h = f64::from(height);
+    [
+        (s * f64::from(a)) as f32,
+        (-s * f64::from(b)) as f32,
+        (s * f64::from(c)) as f32,
+        (-s * f64::from(d)) as f32,
+        (s * f64::from(e)) as f32,
+        (h - s * f64::from(f)) as f32,
+    ]
+}
+
 /// The shortest dash and gap, together, that are drawn as dashes, in points on the page:
 /// one dot of a 1200 dpi printer. A shorter pattern cannot be told from a solid line.
 const MIN_DASH_PERIOD: f32 = 72.0 / 1200.0;
@@ -1491,11 +1526,10 @@ enum SvgShadingKindKey {
 struct SvgShadingKey {
     kind: SvgShadingKindKey,
     stops: Vec<(u32, [u8; 3])>,
-    page_height: u32,
 }
 
 impl SvgShadingKey {
-    fn new(shading: &Shading, svg: SvgShading, page_height: f32) -> Self {
+    fn new(shading: &Shading, svg: SvgShading) -> Self {
         let kind = match shading.kind {
             ShadingKind::Axial { start, end } => SvgShadingKindKey::Axial([
                 f32_bits(start.x),
@@ -1520,11 +1554,7 @@ impl SvgShadingKey {
             .iter()
             .map(|(t, c)| (f32_bits(*t), [c.r, c.g, c.b]))
             .collect();
-        Self {
-            kind,
-            stops,
-            page_height: f32_bits(page_height),
-        }
+        Self { kind, stops }
     }
 }
 

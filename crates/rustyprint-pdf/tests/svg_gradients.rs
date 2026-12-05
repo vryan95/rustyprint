@@ -81,10 +81,10 @@ fn svg_shading_with_overflowing_pdf_matrix_is_skipped_without_untransformed_pain
             alpha: 255,
         }),
     });
-    // `c = 1e14` is within `MAX_COORDINATE` (1e15), so `DisplayItem::is_drawable()` passes,
-    // but `pdf_matrix` computes `c * page_height = 1.5e16 > MAX_COORDINATE`. The writer must
-    // skip the shading rather than paint it with an out-of-range or missing matrix, and must
-    // not allocate an unused `/Shading` resource.
+    // `f = -1e15` is within `MAX_COORDINATE` (1e15), so `DisplayItem::is_drawable()` passes,
+    // but on a tall page `svg_pdf_matrix` computes `h - 0.75 * f > MAX_COORDINATE`. The writer
+    // must skip the shading rather than paint it with an out-of-range or missing matrix, and
+    // must not allocate an unused `/Shading` resource.
     let shading_in_range = Arc::new(Shading {
         kind: ShadingKind::Axial {
             start: Point::new(0.0, 0.0),
@@ -92,7 +92,7 @@ fn svg_shading_with_overflowing_pdf_matrix_is_skipped_without_untransformed_pain
         },
         stops: vec![(0.0, Color::rgb(255, 0, 0)), (1.0, Color::rgb(0, 0, 255))],
         svg: Some(SvgShading {
-            transform: [1.0, 0.0, 1.0e14, 1.0, 0.0, 0.0],
+            transform: [1.0, 0.0, 0.0, 1.0, 0.0, -1.0e15],
             focal: None,
             alpha: 255,
         }),
@@ -118,7 +118,7 @@ fn svg_shading_with_overflowing_pdf_matrix_is_skipped_without_untransformed_pain
         pages: vec![Page::new(
             Size {
                 width: 200.0,
-                height: 200.0,
+                height: 1.0e15,
             },
             vec![DisplayItem::Gradient {
                 rect: Rect::new(0.0, 0.0, 100.0, 100.0),
