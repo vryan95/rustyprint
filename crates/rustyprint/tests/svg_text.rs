@@ -796,21 +796,64 @@ fn must_tspan_single_valued_x_y_dx_dy_and_mid_run_font_change() {
 
 #[test]
 fn must_transforms_rotation_and_nested_transforms() {
-    let svg = "<svg xmlns='http://www.w3.org/2000/svg' width='240' height='200'>\
-        <text transform='rotate(-90 30 120)' x='30' y='120' font-size='14'>AxisLabel</text>\
-        <text transform='rotate(30 120 60)' x='120' y='60' font-size='14'>Angled</text>\
+    let make_svg = |extra_attrs: &str| {
+        format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='240' height='200'>\
+        <text transform='rotate(-90 30 120)' x='30' y='120' font-size='14'{extra_attrs}>AxisLabel</text>\
+        <text transform='rotate(30 120 60)' x='120' y='60' font-size='14'{extra_attrs}>Angled</text>\
         <g transform='translate(20 130)'>\
           <g transform='rotate(10) scale(1.2 0.9) skewX(8)'>\
-            <text x='10' y='20' font-size='14'>Nested</text>\
+            <text x='10' y='20' font-size='14'{extra_attrs}>Nested</text>\
           </g>\
         </g>\
-    </svg>";
+    </svg>"
+        )
+    };
+    let svg = make_svg("");
+    let outlined_ref_svg = make_svg(" stroke='black' stroke-width='0.2'");
 
-    for (mode, output) in [
-        ("file", render_file(svg, &RenderOptions::default())),
-        ("inline", render_inline(svg, &RenderOptions::default())),
+    // Expected PDF linear matrices [a, b, c, d] = [a_s, -b_s, -c_s, d_s] (y-down SVG to y-up PDF):
+    // 1. rotate(-90): a_s = 0, b_s = -1, c_s = 1, d_s = 0 -> [0, 1, -1, 0]
+    let expected_axis = [0.0_f32, 1.0, -1.0, 0.0];
+    // 2. rotate(30): a_s = cos 30, b_s = sin 30, c_s = -sin 30, d_s = cos 30
+    let (s30, c30) = (30.0_f32.to_radians().sin(), 30.0_f32.to_radians().cos());
+    let expected_angled = [c30, -s30, s30, c30];
+    // 3. rotate(10) * scale(1.2, 0.9) * skewX(8)
+    let (s10, c10) = (10.0_f32.to_radians().sin(), 10.0_f32.to_radians().cos());
+    let t8 = 8.0_f32.to_radians().tan();
+    let a_n = c10 * 1.2;
+    let b_n = s10 * 1.2;
+    let c_n = c10 * 1.2 * t8 - s10 * 0.9;
+    let d_n = s10 * 1.2 * t8 + c10 * 0.9;
+    let expected_nested = [a_n, -b_n, -c_n, d_n];
+
+    let assert_linear = |mode: &str, label: &str, got: [f32; 6], want: [f32; 4]| {
+        for (idx, (g, w)) in got[..4].iter().zip(want.iter()).enumerate() {
+            assert!(
+                (g - w).abs() < 0.01,
+                "{mode}: {label} transform component {idx} = {g:.4}, want {w:.4} (full matrix {got:?})"
+            );
+        }
+    };
+
+    for (mode, output, ref_output) in [
+        (
+            "file",
+            render_file(&svg, &RenderOptions::default()),
+            render_file(&outlined_ref_svg, &RenderOptions::default()),
+        ),
+        (
+            "inline",
+            render_inline(&svg, &RenderOptions::default()),
+            render_inline(&outlined_ref_svg, &RenderOptions::default()),
+        ),
     ] {
         assert!(output.warnings.is_empty(), "{mode}: {:?}", output.warnings);
+        assert!(
+            ref_output.warnings.is_empty(),
+            "{mode} ref: {:?}",
+            ref_output.warnings
+        );
         assert_eq!(image_count(&output.pdf), 0, "{mode}");
         let info = inspect_pdf_text(&output.pdf);
         assert_eq!(
@@ -821,6 +864,43 @@ fn must_transforms_rotation_and_nested_transforms() {
         assert_subset_fonts_embedded(&info, mode);
         let labels: Vec<&str> = info.runs.iter().map(|(t, ..)| t.as_str()).collect();
         assert_eq!(labels, vec!["AxisLabel", "Angled", "Nested"], "{mode}");
+
+        assert_eq!(info.glyph_runs.len(), 3, "{mode}: {:?}", info.glyph_runs);
+        assert_linear(mode, "AxisLabel", info.glyph_runs[0].1, expected_axis);
+        assert_linear(mode, "Angled", info.glyph_runs[1].1, expected_angled);
+        assert_linear(mode, "Nested", info.glyph_runs[2].1, expected_nested);
+        // Nested text sits in the lower-left area (below Angled in SVG, so lower PDF y).
+        assert!(
+            info.glyph_runs[2].1[5] < info.glyph_runs[1].1[5] - 40.0,
+            "{mode}: Nested should be translated below Angled: {:?}",
+            info.glyph_runs
+        );
+
+        // Verify the outlined reference actually uses the outline path and matches painted bounds.
+        let ref_info = inspect_pdf_text(&ref_output.pdf);
+        assert!(
+            ref_info.runs.is_empty() && ref_info.path_fills > 0,
+            "{mode}: reference should be outlined"
+        );
+        if let (Some((w, h, rgb)), Some((rw, rh, rrgb))) = (
+            rasterise_pdf_96dpi(&output.pdf),
+            rasterise_pdf_96dpi(&ref_output.pdf),
+        ) {
+            assert_eq!((w, h), (rw, rh), "{mode}: page dimensions must match");
+            let real_box = ink_bbox(w, h, &rgb).expect("real transformed text has ink");
+            let ref_box = ink_bbox(rw, rh, &rrgb).expect("outlined reference has ink");
+            for (edge, a, b) in [
+                ("x0", real_box.0, ref_box.0),
+                ("y0", real_box.1, ref_box.1),
+                ("x1", real_box.2, ref_box.2),
+                ("y1", real_box.3, ref_box.3),
+            ] {
+                assert!(
+                    a.abs_diff(b) <= 3,
+                    "{mode}: transformed text {edge} = {a} differs from outlined reference {b} (real={real_box:?}, ref={ref_box:?})"
+                );
+            }
+        }
     }
 }
 
