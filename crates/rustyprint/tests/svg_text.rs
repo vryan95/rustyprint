@@ -3066,3 +3066,197 @@ fn zero_sized_shape_textpath_keeps_differing_identical_labels_real_and_anchored(
         );
     }
 }
+
+/// Builds a valid SFNT from repository `simple.ttf` with an injected `SVG ` table whose
+/// glyph 2 (`'A'`) document is `glyph_svg`.
+fn build_svg_table_ttf(glyph_svg: &[u8]) -> Vec<u8> {
+    let num_tables = u16::from_be_bytes([SIMPLE_TTF[4], SIMPLE_TTF[5]]) as usize;
+    let mut tables: Vec<([u8; 4], Vec<u8>)> = Vec::with_capacity(num_tables + 1);
+    for i in 0..num_tables {
+        let rec = 12 + i * 16;
+        let tag = [
+            SIMPLE_TTF[rec],
+            SIMPLE_TTF[rec + 1],
+            SIMPLE_TTF[rec + 2],
+            SIMPLE_TTF[rec + 3],
+        ];
+        let offset = u32::from_be_bytes([
+            SIMPLE_TTF[rec + 8],
+            SIMPLE_TTF[rec + 9],
+            SIMPLE_TTF[rec + 10],
+            SIMPLE_TTF[rec + 11],
+        ]) as usize;
+        let length = u32::from_be_bytes([
+            SIMPLE_TTF[rec + 12],
+            SIMPLE_TTF[rec + 13],
+            SIMPLE_TTF[rec + 14],
+            SIMPLE_TTF[rec + 15],
+        ]) as usize;
+        let mut data = SIMPLE_TTF[offset..offset + length].to_vec();
+        if &tag == b"head" && data.len() >= 12 {
+            data[8..12].copy_from_slice(&[0, 0, 0, 0]);
+        }
+        tables.push((tag, data));
+    }
+
+    // OpenType `SVG ` table: 10-byte header + 2-byte numEntries + 12-byte record + SVG doc.
+    let mut svg_table = Vec::with_capacity(24 + glyph_svg.len());
+    svg_table.extend_from_slice(&0u16.to_be_bytes()); // version = 0
+    svg_table.extend_from_slice(&10u32.to_be_bytes()); // svgDocumentListOffset = 10
+    svg_table.extend_from_slice(&0u32.to_be_bytes()); // reserved
+    svg_table.extend_from_slice(&1u16.to_be_bytes()); // numEntries = 1
+    svg_table.extend_from_slice(&2u16.to_be_bytes()); // startGlyphID = 2 ('A')
+    svg_table.extend_from_slice(&2u16.to_be_bytes()); // endGlyphID = 2 ('A')
+    svg_table.extend_from_slice(&14u32.to_be_bytes()); // svgDocOffset relative to doc list
+    svg_table.extend_from_slice(&(glyph_svg.len() as u32).to_be_bytes());
+    svg_table.extend_from_slice(glyph_svg);
+
+    tables.push((*b"SVG ", svg_table));
+    tables.sort_by_key(|(tag, _)| *tag);
+
+    let count = tables.len() as u16;
+    let entry_selector = count.ilog2() as u16;
+    let search_range = 16u16 << entry_selector;
+    let range_shift = count * 16 - search_range;
+
+    let checksum = |bytes: &[u8]| -> u32 {
+        let mut sum = 0u32;
+        for chunk in bytes.chunks(4) {
+            let mut b = [0u8; 4];
+            b[..chunk.len()].copy_from_slice(chunk);
+            sum = sum.wrapping_add(u32::from_be_bytes(b));
+        }
+        sum
+    };
+
+    let dir_size = 12 + tables.len() * 16;
+    let mut out = Vec::new();
+    out.extend_from_slice(&SIMPLE_TTF[0..4]);
+    out.extend_from_slice(&count.to_be_bytes());
+    out.extend_from_slice(&search_range.to_be_bytes());
+    out.extend_from_slice(&entry_selector.to_be_bytes());
+    out.extend_from_slice(&range_shift.to_be_bytes());
+
+    let mut offset = dir_size;
+    let mut head_offset = None;
+    for (tag, data) in &tables {
+        if tag == b"head" {
+            head_offset = Some(offset);
+        }
+        out.extend_from_slice(tag);
+        out.extend_from_slice(&checksum(data).to_be_bytes());
+        out.extend_from_slice(&(offset as u32).to_be_bytes());
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        offset += (data.len() + 3) & !3;
+    }
+    for (_, data) in &tables {
+        out.extend_from_slice(data);
+        while !out.len().is_multiple_of(4) {
+            out.push(0);
+        }
+    }
+    if let Some(ho) = head_offset {
+        let adj = 0xB1B0_AFBAu32.wrapping_sub(checksum(&out));
+        out[ho + 8..ho + 12].copy_from_slice(&adj.to_be_bytes());
+    }
+    out
+}
+
+#[test]
+fn declared_font_svg_table_never_reads_local_files() {
+    // 1x1 red PNG sentinel written outside any asset root.
+    const SENTINEL_PNG: &[u8] = &[
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90,
+        0x77, 0x53, 0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41, 0x54, 0x08, 0xD7, 0x63, 0xF8,
+        0xCF, 0xC0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D, 0xB0, 0x00, 0x00, 0x00,
+        0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    ];
+    let dir = make_temp_dir("svg-font-table-x2").expect("temp dir");
+    let sentinel_path = dir.join("sentinel.png");
+    std::fs::write(&sentinel_path, SENTINEL_PNG).expect("write sentinel");
+
+    let glyph_svg = format!(
+        "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'>\
+         <image href='{}' width='100' height='100'/></svg>",
+        sentinel_path.display()
+    );
+    let font_bytes = build_svg_table_ttf(glyph_svg.as_bytes());
+    let font_uri = data_uri("font/ttf", &font_bytes);
+
+    // 1) SVG-declared @font-face on outlined text, plain and with unicode-range.
+    for (label, extra_desc) in [("plain", ""), ("unicode-range", "unicode-range: U+0041;")] {
+        let svg = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='200' height='80'>\
+             <style>@font-face {{ font-family: 'SvgTabFont'; src: url('{font_uri}'); {extra_desc} }}</style>\
+             <text x='10' y='50' font-family='SvgTabFont' font-size='32' \
+                   fill='#000' stroke='#000' stroke-width='0.5'>AAA</text>\
+             </svg>"
+        );
+        let out = render_file(&svg, &RenderOptions::default());
+        assert!(
+            out.warnings.is_empty(),
+            "svg-table outline/{label}: expected 0 warnings, got {:?}",
+            out.warnings
+        );
+        let info = inspect_pdf_text(&out.pdf);
+        assert_eq!(
+            info.image_count, 0,
+            "svg-table outline/{label}: sentinel image leaked into PDF ({} images)",
+            info.image_count
+        );
+        assert!(
+            info.path_fills > 0,
+            "svg-table outline/{label}: ordinary outline glyphs must still draw"
+        );
+    }
+
+    // 2) SVG-declared @font-face on real-text route.
+    let svg_real = format!(
+        "<svg xmlns='http://www.w3.org/2000/svg' width='200' height='80'>\
+         <style>@font-face {{ font-family: 'SvgTabFont'; src: url('{font_uri}'); }}</style>\
+         <text x='10' y='50' font-family='SvgTabFont' font-size='32'>AAA</text>\
+         </svg>"
+    );
+    let out_real = render_file(&svg_real, &RenderOptions::default());
+    assert!(
+        out_real.warnings.is_empty(),
+        "svg-table real: expected 0 warnings, got {:?}",
+        out_real.warnings
+    );
+    let info_real = inspect_pdf_text(&out_real.pdf);
+    assert_eq!(
+        info_real.image_count, 0,
+        "svg-table real: sentinel image leaked into PDF"
+    );
+    assert_eq!(
+        info_real.runs.first().map(|r| r.0.as_str()),
+        Some("AAA"),
+        "svg-table real: expected real text AAA"
+    );
+
+    // 3) Inline <svg> inheriting host @font-face carrying an `SVG ` table (outlined route).
+    let html_inline = format!(
+        "<!DOCTYPE html><meta charset='utf-8'><style>\
+         @font-face {{ font-family: 'HostSvgTab'; src: url('{font_uri}'); }}\
+         </style><body>\
+         <svg xmlns='http://www.w3.org/2000/svg' width='200' height='80'>\
+         <text x='10' y='50' font-family='HostSvgTab' font-size='32' \
+               fill='#000' stroke='#000' stroke-width='0.5'>AAA</text>\
+         </svg></body>"
+    );
+    let out_inline = render(&html_inline, &RenderOptions::default()).expect("inline renders");
+    assert!(
+        out_inline.warnings.is_empty(),
+        "svg-table host inline: expected 0 warnings, got {:?}",
+        out_inline.warnings
+    );
+    let info_inline = inspect_pdf_text(&out_inline.pdf);
+    assert_eq!(
+        info_inline.image_count, 0,
+        "svg-table host inline: sentinel image leaked into PDF ({} images)",
+        info_inline.image_count
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

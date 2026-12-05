@@ -191,12 +191,13 @@ run_svg_file_case() {
 run_inline_case() {
   local label="$1"
   local html_content="$2"
+  local expect_warning="${3:-warn}"
   printf "%s" "$html_content" > /render/in.html
   rm -f /render/out.pdf
   strace -f -yy -s 256 -e "$TRACE_SET" -o /tmp/case.log \
     rustyprint in.html -o out.pdf --assets /render/assets \
       --allow-host 127.0.0.1 --allow-host probe.invalid --allow-http 2>/tmp/case.err
-  check_trace "$label"
+  check_trace "$label" "$expect_warning"
   echo "  PASS: $label"
 }
 
@@ -301,11 +302,119 @@ run_inline_case "inline-ext-font" \
 run_inline_case "inline-foreign-object" \
   "<!doctype html><html><head><style>body:has(.foreign-marker) p { background-image: url(\"http://127.0.0.1:${PORT}/has.png\"); }</style></head><body><svg width=\"40\" height=\"20\"><foreignObject width=\"20\" height=\"20\"><base href=\"http://127.0.0.1:${PORT}/\"><link rel=\"stylesheet\" href=\"http://127.0.0.1:${PORT}/fo.css\"><style>@import url(\"http://127.0.0.1:${PORT}/fo-imp.css\");</style><img src=\"http://127.0.0.1:${PORT}/fo.png\"><img src=\"/tmp/svg-io-sentinel.png\"><span class=\"foreign-marker\">x</span></foreignObject><rect x=\"20\" width=\"20\" height=\"20\" fill=\"#1F4E9C\"/></svg><p>ok</p></body></html>"
 
+echo "=== OpenType SVG-table font cases (must never open sentinel file referenced in glyph SVG)"
+cat > /tmp/mk_svg_font.c << "EOF"
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef struct { uint8_t tag[4]; uint8_t *data; uint32_t len; } Table;
+
+static uint16_t r16(const uint8_t *p) { return ((uint16_t)p[0] << 8) | p[1]; }
+static uint32_t r32(const uint8_t *p) {
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
+}
+static void w16(uint8_t *p, uint16_t v) { p[0] = v >> 8; p[1] = v; }
+static void w32(uint8_t *p, uint32_t v) {
+    p[0] = v >> 24; p[1] = v >> 16; p[2] = v >> 8; p[3] = v;
+}
+static uint32_t csum(const uint8_t *d, uint32_t n) {
+    uint32_t s = 0;
+    for (uint32_t i = 0; i < n; i += 4) {
+        uint8_t b[4] = {0, 0, 0, 0};
+        for (uint32_t j = 0; j < 4 && i + j < n; j++) b[j] = d[i + j];
+        s += r32(b);
+    }
+    return s;
+}
+static int cmp_table(const void *a, const void *b) {
+    return memcmp(((const Table *)a)->tag, ((const Table *)b)->tag, 4);
+}
+
+int main(int argc, char **argv) {
+    if (argc != 3) return 1;
+    FILE *in = fopen(argv[1], "rb");
+    if (!in) return 2;
+    fseek(in, 0, SEEK_END);
+    long sz = ftell(in);
+    fseek(in, 0, SEEK_SET);
+    uint8_t *buf = malloc((size_t)sz);
+    if (!buf || fread(buf, 1, (size_t)sz, in) != (size_t)sz) return 3;
+    fclose(in);
+
+    uint16_t nt = r16(buf + 4);
+    Table *tabs = calloc((size_t)nt + 1, sizeof(Table));
+    for (uint16_t i = 0; i < nt; i++) {
+        const uint8_t *rec = buf + 12 + i * 16;
+        memcpy(tabs[i].tag, rec, 4);
+        uint32_t off = r32(rec + 8), len = r32(rec + 12);
+        tabs[i].data = malloc(len);
+        memcpy(tabs[i].data, buf + off, len);
+        tabs[i].len = len;
+        if (memcmp(tabs[i].tag, "head", 4) == 0 && len >= 12) memset(tabs[i].data + 8, 0, 4);
+    }
+    const char *gdoc = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 100\"><image href=\"/tmp/svg-io-sentinel.png\" width=\"100\" height=\"100\"/></svg>";
+    uint32_t glen = (uint32_t)strlen(gdoc);
+    uint32_t slen = 24 + glen;
+    uint8_t *stab = calloc(slen, 1);
+    w16(stab + 0, 0); w32(stab + 2, 10); w32(stab + 6, 0);
+    w16(stab + 10, 1); w16(stab + 12, 2); w16(stab + 14, 2);
+    w32(stab + 16, 14); w32(stab + 20, glen);
+    memcpy(stab + 24, gdoc, glen);
+    memcpy(tabs[nt].tag, "SVG ", 4);
+    tabs[nt].data = stab;
+    tabs[nt].len = slen;
+    uint16_t count = nt + 1;
+    qsort(tabs, count, sizeof(Table), cmp_table);
+
+    uint32_t dir_sz = 12 + (uint32_t)count * 16;
+    uint32_t total = dir_sz;
+    for (uint16_t i = 0; i < count; i++) total += (tabs[i].len + 3u) & ~3u;
+    uint8_t *out = calloc(total, 1);
+    memcpy(out, buf, 4);
+    uint16_t es = 0; while ((1u << (es + 1)) <= count) es++;
+    uint16_t sr = (uint16_t)(16u << es);
+    w16(out + 4, count); w16(out + 6, sr); w16(out + 8, es); w16(out + 10, count * 16 - sr);
+    uint32_t off = dir_sz, head_off = 0;
+    for (uint16_t i = 0; i < count; i++) {
+        uint8_t *rec = out + 12 + i * 16;
+        memcpy(rec, tabs[i].tag, 4);
+        w32(rec + 4, csum(tabs[i].data, tabs[i].len));
+        w32(rec + 8, off);
+        w32(rec + 12, tabs[i].len);
+        if (memcmp(tabs[i].tag, "head", 4) == 0) head_off = off;
+        memcpy(out + off, tabs[i].data, tabs[i].len);
+        off += (tabs[i].len + 3u) & ~3u;
+    }
+    if (head_off) w32(out + head_off + 8, 0xB1B0AFBAu - csum(out, total));
+    FILE *fp = fopen(argv[2], "wb");
+    if (!fp || fwrite(out, 1, total, fp) != total) return 4;
+    fclose(fp);
+    return 0;
+}
+EOF
+cc -O2 -Wall -Wextra /tmp/mk_svg_font.c -o /tmp/mk_svg_font
+/tmp/mk_svg_font /work/tests/fixtures/css-at-rules/assets/simple.ttf /tmp/svg-table-font.ttf
+SVG_TAB_B64="$(base64 -w 0 /tmp/svg-table-font.ttf)"
+
+run_svg_file_case "font-svg-table-outline" \
+  "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"120\" height=\"60\"><style>@font-face{font-family:SvgTab;src:url(\"data:font/ttf;base64,${SVG_TAB_B64}\");}</style><text x=\"5\" y=\"40\" font-family=\"SvgTab\" font-size=\"24\" fill=\"#000\" stroke=\"#000\" stroke-width=\"0.5\">AAA</text></svg>" \
+  "clean"
+
+run_svg_file_case "font-svg-table-real" \
+  "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"120\" height=\"60\"><style>@font-face{font-family:SvgTab;src:url(\"data:font/ttf;base64,${SVG_TAB_B64}\");}</style><text x=\"5\" y=\"40\" font-family=\"SvgTab\" font-size=\"24\">AAA</text></svg>" \
+  "clean"
+
+run_inline_case "inline-host-font-svg-table" \
+  "<!doctype html><style>@font-face{font-family:HostSvgTab;src:url(\"data:font/ttf;base64,${SVG_TAB_B64}\");}</style><svg width=\"120\" height=\"60\"><text x=\"5\" y=\"40\" font-family=\"HostSvgTab\" font-size=\"24\" fill=\"#000\" stroke=\"#000\" stroke-width=\"0.5\">AAA</text></svg><p>ok</p>" \
+  "clean"
+
 if [ -s /tmp/listener.hits ]; then
   echo "FAIL: local listener received connections during negative SVG cases:"
   cat /tmp/listener.hits
   exit 1
 fi
 
-echo "ALL 49 STRACE SVG I/O CASES PASSED (0 network syscalls, 0 sentinel opens, 0 non-baseline file accesses, 0 listener hits)"
+echo "ALL 52 STRACE SVG I/O CASES PASSED (0 network syscalls, 0 sentinel opens, 0 non-baseline file accesses, 0 listener hits)"
 '
