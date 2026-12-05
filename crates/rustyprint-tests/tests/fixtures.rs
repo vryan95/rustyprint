@@ -467,21 +467,62 @@ fn check_layout(
                 Err(format!("expected `{wanted}`, got `{actual}`"))
             };
         }
-        // An SVG file that is drawn as shapes is no image item: its drawing is clipped to
-        // the box and placed by a transform, which says where the whole drawing is.
-        let drawing = match block.replaced.as_ref().and_then(|r| r.picture.as_ref()) {
-            Some(Picture::Svg(svg)) => painted.windows(2).find_map(|pair| match pair {
-                [
-                    DisplayItem::PushClip(_),
-                    DisplayItem::PushTransform([sx, _, _, sy, x, y]),
-                ] => {
-                    let (width, height) = svg.size();
-                    Some((Rect::new(*x, *y, sx * width, sy * height), true, 1))
+        // A replaced SVG file drawn as shapes paints no image item: its drawing is clipped
+        // and placed by a transform, which says where the whole drawing is. Only the items
+        // the picture itself paints count, never those of a background or border of the same
+        // box: they are what painting the box adds over painting it without its picture.
+        if let Some(Picture::Svg(svg)) = block.replaced.as_ref().and_then(|r| r.picture.as_ref()) {
+            let mut bare = (*block).clone();
+            if let Some(replaced) = bare.replaced.as_mut() {
+                replaced.picture = None;
+            }
+            let without = paint_fragment(&bare, images);
+            let start = painted
+                .iter()
+                .zip(&without)
+                .take_while(|(a, b)| a == b)
+                .count();
+            let own = painted
+                .len()
+                .checked_sub(without.len())
+                .map(|len| &painted[start..start + len])
+                .ok_or("painting the box without its picture paints more")?;
+            // The picture's first image item if it is drawn as pixels, or the clip and
+            // transform that place its shapes.
+            for (i, item) in own.iter().enumerate() {
+                match (item, own.get(i + 1)) {
+                    (
+                        DisplayItem::Image {
+                            rect,
+                            smooth,
+                            orientation,
+                            ..
+                        },
+                        _,
+                    ) => {
+                        let image = Some((*rect, *smooth, *orientation));
+                        return image_metric(metric, image, block.rect, wanted);
+                    }
+                    (
+                        DisplayItem::PushClip(_),
+                        Some(DisplayItem::PushTransform([sx, _, _, sy, x, y])),
+                    ) => {
+                        if metric != "image" {
+                            return Err(format!(
+                                "`layout-{metric}` describes a raster image, but this SVG is \
+                                 drawn as vector shapes"
+                            ));
+                        }
+                        let (width, height) = svg.size();
+                        let drawing = Rect::new(*x, *y, sx * width, sy * height);
+                        // Only the rectangle is read for `layout-image`.
+                        return image_metric(metric, Some((drawing, true, 1)), block.rect, wanted);
+                    }
+                    _ => {}
                 }
-                _ => None,
-            }),
-            _ => None,
-        };
+            }
+            return image_metric(metric, None, block.rect, wanted);
+        }
         let image = painted.into_iter().find_map(|item| match item {
             DisplayItem::Image {
                 rect,
@@ -491,25 +532,7 @@ fn check_layout(
             } => Some((rect, smooth, orientation)),
             _ => None,
         });
-        let image = image.or(drawing);
-        let actual = match (metric, image) {
-            (_, None) => "none".to_owned(),
-            ("image", Some((r, ..))) => format!(
-                "{} {} {} {}",
-                (r.x - block.rect.x).round(),
-                (r.y - block.rect.y).round(),
-                r.width.round(),
-                r.height.round()
-            ),
-            ("image-smooth", Some((_, smooth, _))) => smooth.to_string(),
-            ("image-orientation", Some((.., orientation))) => orientation.to_string(),
-            (other, _) => return Err(format!("unknown layout metric `{other}`")),
-        };
-        return if actual == wanted {
-            Ok(())
-        } else {
-            Err(format!("expected `{wanted}`, got `{actual}`"))
-        };
+        return image_metric(metric, image, block.rect, wanted);
     }
     let measure = |rect: &Rect, fragment: &ElementBox<'_>| -> Result<f32, String> {
         Ok(match metric {
@@ -565,6 +588,33 @@ fn check_layout(
         Err(format!("expected `{expected}` ({wanted}), got `{actual}`"))
     } else {
         Ok(())
+    }
+}
+
+/// Compares a `layout-image*` metric of the image item `image` with `wanted`.
+fn image_metric(
+    metric: &str,
+    image: Option<(Rect, bool, u8)>,
+    border_box: Rect,
+    wanted: &str,
+) -> Result<(), String> {
+    let actual = match (metric, image) {
+        (_, None) => "none".to_owned(),
+        ("image", Some((r, ..))) => format!(
+            "{} {} {} {}",
+            (r.x - border_box.x).round(),
+            (r.y - border_box.y).round(),
+            r.width.round(),
+            r.height.round()
+        ),
+        ("image-smooth", Some((_, smooth, _))) => smooth.to_string(),
+        ("image-orientation", Some((.., orientation))) => orientation.to_string(),
+        (other, _) => return Err(format!("unknown layout metric `{other}`")),
+    };
+    if actual == wanted {
+        Ok(())
+    } else {
+        Err(format!("expected `{wanted}`, got `{actual}`"))
     }
 }
 
