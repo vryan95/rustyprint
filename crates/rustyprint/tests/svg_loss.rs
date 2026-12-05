@@ -101,7 +101,19 @@ fn svg(body: &str) -> String {
 /// Checks that `svg`, which has a feature twice, gives exactly one warning holding `class`,
 /// that it names the image, and that the rest of the SVG and the page is drawn, for each way
 /// in `ways`.
+#[track_caller]
 fn one_warning(svg: &str, class: &str, ways: &[&str]) {
+    one_warning_in("", svg, class, ways);
+}
+
+/// [`one_warning`], naming the case `case` in every failure message.
+#[track_caller]
+fn one_warning_in(case: &str, svg: &str, class: &str, ways: &[&str]) {
+    let case = if case.is_empty() {
+        String::new()
+    } else {
+        format!("{case}, ")
+    };
     for (how, name, out) in three_ways(svg) {
         if !ways.contains(&how) {
             continue;
@@ -110,22 +122,22 @@ fn one_warning(svg: &str, class: &str, ways: &[&str]) {
         assert_eq!(
             found.len(),
             1,
-            "{how}: one `{class}` warning in {:?}",
+            "{case}{how}: one `{class}` warning in {:?}",
             out.warnings
         );
         assert!(
             found[0].contains(&name),
-            "{how}: {:?} does not name {name}",
+            "{case}{how}: {:?} does not name {name}",
             found[0]
         );
         let colors = colors(&out.pdf);
         assert!(
             near(&colors, SAFE_COLOR),
-            "{how}: the rest of the SVG is not drawn"
+            "{case}{how}: the rest of the SVG is not drawn"
         );
         assert!(
             near(&colors, MARK_COLOR),
-            "{how}: the page after the SVG is not drawn"
+            "{case}{how}: the page after the SVG is not drawn"
         );
     }
 }
@@ -168,16 +180,25 @@ fn smil_animation_of_a_visible_element_gives_the_first_warning_only() {
         assert!(near(&colors(&out.pdf), [0x2E, 0x8B, 0x57]), "{how}");
     }
     // Every SMIL animation tag is diagnosed as animation once per document.
-    for element in [
-        "<animate attributeName='x' to='5' dur='1s'/>",
-        "<set attributeName='x' to='5'/>",
-        "<animateTransform attributeName='transform' type='scale' to='2' dur='1s'/>",
-        "<animateMotion path='M0 0 L5 5' dur='1s'/>",
-        "<animateColor attributeName='fill' to='red' dur='1s'/>",
-        "<discard begin='1s'/>",
+    for (tag, element) in [
+        ("animate", "<animate attributeName='x' to='5' dur='1s'/>"),
+        ("set", "<set attributeName='x' to='5'/>"),
+        (
+            "animateTransform",
+            "<animateTransform attributeName='transform' type='scale' to='2' dur='1s'/>",
+        ),
+        (
+            "animateMotion",
+            "<animateMotion path='M0 0 L5 5' dur='1s'/>",
+        ),
+        (
+            "animateColor",
+            "<animateColor attributeName='fill' to='red' dur='1s'/>",
+        ),
+        ("discard", "<discard begin='1s'/>"),
     ] {
         let tag_body = format!("<rect x='20' width='5' height='5'>{element}</rect>{element}");
-        one_warning(&svg(&tag_body), ANIMATION, ALL);
+        one_warning_in(&format!("<{tag}>"), &svg(&tag_body), ANIMATION, ALL);
     }
 }
 
@@ -973,9 +994,25 @@ fn style_rules_in_print_media_queries_on_a_size_are_named() {
         no_warning(&svg(&format!(
             "<style>@media {screen} {{ .s {{ fill: {hex} }} }}</style>{status}"
         )));
-        no_warning(&svg(&format!(
+        let screen_sheet = svg(&format!(
             "<style media='{screen}'>.s {{ fill: {hex} }}</style>{status}"
-        )));
+        ));
+        no_warning(&screen_sheet);
+        // The screen sheet is left out in the file and `data:` routes: the shape keeps its own
+        // red fill and never takes the sheet's colour.
+        for (how, _, out) in three_ways(&screen_sheet) {
+            if how != "inline" {
+                let drawn = colors(&out.pdf);
+                assert!(
+                    !near(&drawn, expected_rgb),
+                    "{screen} {how}: sheet colour drawn"
+                );
+                assert!(
+                    near(&drawn, [0xAA, 0x22, 0x22]),
+                    "{screen} {how}: red not drawn"
+                );
+            }
+        }
     }
 }
 
