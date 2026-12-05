@@ -1907,3 +1907,92 @@ fn logical_text_extraction_for_arabic_overrides_shifts_and_whitespace() {
         }
     }
 }
+
+#[test]
+fn metadata_binds_by_identity_when_earlier_text_is_skipped() {
+    let control_svg = "<svg xmlns='http://www.w3.org/2000/svg' width='440' height='145' \
+        font-family='sans-serif' font-size='24'>\
+        <text x='0' y='20' direction='ltr' display='none'>مرحبا</text>\
+        <text x='95' y='62' direction='rtl'>مرحبا</text>\
+    </svg>";
+    let control = render_file(control_svg, &RenderOptions::default());
+    assert!(control.warnings.is_empty(), "{:?}", control.warnings);
+    let control_info = inspect_pdf_text(&control.pdf);
+    assert_eq!(control_info.runs.len(), 1);
+    let control_x = control_info.runs[0].1;
+
+    let skipped_variants: &[(&str, &str)] = &[
+        (
+            "zero-font-size",
+            "<text x='0' y='20' direction='ltr' font-size='0'>مرحبا</text>\
+             <text x='95' y='62' direction='rtl'>مرحبا</text>",
+        ),
+        (
+            "system-language",
+            "<text x='0' y='20' direction='ltr' systemLanguage='fr'>مرحبا</text>\
+             <text x='95' y='62' direction='rtl'>مرحبا</text>",
+        ),
+        (
+            "required-features",
+            "<text x='0' y='20' direction='ltr' requiredFeatures='http://www.w3.org/TR/SVG11/feature#Animation'>مرحبا</text>\
+             <text x='95' y='62' direction='rtl'>مرحبا</text>",
+        ),
+        (
+            "opacity-zero-group",
+            "<g opacity='0'><text x='0' y='20' direction='ltr'>مرحبا</text></g>\
+             <text x='95' y='62' direction='rtl'>مرحبا</text>",
+        ),
+    ];
+
+    for &(name, body) in skipped_variants {
+        let svg = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='440' height='145' \
+             font-family='sans-serif' font-size='24'>{body}</svg>"
+        );
+        for (mode, output) in [
+            ("file", render_file(&svg, &RenderOptions::default())),
+            ("inline", render_inline(&svg, &RenderOptions::default())),
+        ] {
+            assert!(
+                output.warnings.is_empty(),
+                "{name}/{mode}: {:?}",
+                output.warnings
+            );
+            let info = inspect_pdf_text(&output.pdf);
+            assert_eq!(info.path_fills, 0, "{name}/{mode}");
+            assert_eq!(info.runs.len(), 1, "{name}/{mode}: {:?}", info.runs);
+            let x = info.runs[0].1;
+            assert!(
+                (x - control_x).abs() < 0.25,
+                "{name}/{mode}: expected RTL anchor x≈{control_x}, got {x}"
+            );
+        }
+    }
+
+    // A skipped zero-size text with multi-valued x must not push the following single-coord text to outlines.
+    let multi_wrong_svg = "<svg xmlns='http://www.w3.org/2000/svg' width='440' height='145' \
+        font-family='sans-serif' font-size='24'>\
+        <text x='45 75' y='20' font-size='0'>AB</text>\
+        <text x='95' y='62' direction='ltr'>AB</text>\
+    </svg>";
+    for (mode, output) in [
+        (
+            "file",
+            render_file(multi_wrong_svg, &RenderOptions::default()),
+        ),
+        (
+            "inline",
+            render_inline(multi_wrong_svg, &RenderOptions::default()),
+        ),
+    ] {
+        assert!(output.warnings.is_empty(), "{mode}: {:?}", output.warnings);
+        let info = inspect_pdf_text(&output.pdf);
+        assert_eq!(
+            info.path_fills, 0,
+            "{mode}: single-coord AB must stay real text, not outlines"
+        );
+        assert_eq!(info.runs.len(), 1, "{mode}: {:?}", info.runs);
+        assert_eq!(info.runs[0].0, "AB", "{mode}");
+        assert_subset_fonts_embedded(&info, mode);
+    }
+}
