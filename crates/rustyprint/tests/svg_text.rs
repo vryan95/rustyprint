@@ -2839,3 +2839,168 @@ fn expanding_font_through_all_reference_kinds_is_refused_with_glyph_limit() {
         }
     }
 }
+
+#[test]
+fn metadata_resolves_per_span_font_size_font_shorthand_missing_textpath_and_repeated_ticks() {
+    // 1. `<text font-size="0"><tspan font-size="16">Hello</tspan></text>` followed by repeated
+    //    `"0"` tick labels inside translated groups: all three must remain real PDF text.
+    let zero_parent_svg = "<svg xmlns='http://www.w3.org/2000/svg' width='300' height='120' \
+        font-family='sans-serif' font-size='16'>\
+        <text x='10' y='30' font-size='0'><tspan font-size='16'>Hello</tspan></text>\
+        <g transform='translate(0, 40)'><text x='10' y='30'>0</text></g>\
+        <g transform='translate(0, 70)'><text x='10' y='30'>0</text></g>\
+    </svg>";
+    for (mode, out) in [
+        (
+            "file",
+            render_file(zero_parent_svg, &RenderOptions::default()),
+        ),
+        (
+            "inline",
+            render_inline(zero_parent_svg, &RenderOptions::default()),
+        ),
+    ] {
+        assert!(
+            out.warnings.is_empty(),
+            "zero-parent/{mode}: {:?}",
+            out.warnings
+        );
+        let info = inspect_pdf_text(&out.pdf);
+        assert_eq!(info.path_fills, 0, "zero-parent/{mode}: must not outline");
+        assert_subset_fonts_embedded(&info, &format!("zero-parent/{mode}"));
+        let strings: Vec<&str> = info.runs.iter().map(|(t, ..)| t.as_str()).collect();
+        assert_eq!(strings, vec!["Hello", "0", "0"], "zero-parent/{mode}");
+    }
+
+    // 2. CSS `font` shorthand overriding `font-size="0"` on `<text>` and ancestor `<g>`.
+    for (label, svg) in [
+        (
+            "text-shorthand-override",
+            "<svg xmlns='http://www.w3.org/2000/svg' width='300' height='80'>\
+             <text x='10' y='40' font-size='0' style='font: 16px sans-serif'>Hello</text>\
+             </svg>",
+        ),
+        (
+            "group-shorthand-override",
+            "<svg xmlns='http://www.w3.org/2000/svg' width='240' height='80'>\
+             <g font-size='0'><text x='10' y='40' style='font: 16px sans-serif'>Hello</text></g>\
+             </svg>",
+        ),
+    ] {
+        for (mode, out) in [
+            ("file", render_file(svg, &RenderOptions::default())),
+            ("inline", render_inline(svg, &RenderOptions::default())),
+        ] {
+            assert!(
+                out.warnings.is_empty(),
+                "{label}/{mode}: {:?}",
+                out.warnings
+            );
+            let info = inspect_pdf_text(&out.pdf);
+            assert_eq!(info.path_fills, 0, "{label}/{mode}: must not outline");
+            assert_subset_fonts_embedded(&info, &format!("{label}/{mode}"));
+            let strings: Vec<&str> = info.runs.iter().map(|(t, ..)| t.as_str()).collect();
+            assert_eq!(strings, vec!["Hello"], "{label}/{mode}");
+        }
+    }
+
+    // 3. CSS `font` shorthand setting `0px` skips the first `<text>` so a second identical RTL
+    //    `<text>` at the same coordinates stays real text anchored RTL (matching control).
+    let rtl_ctrl_svg = "<svg xmlns='http://www.w3.org/2000/svg' width='300' height='80' \
+        font-family='sans-serif' font-size='24'>\
+        <text x='95' y='62' direction='rtl'>مرحبا</text>\
+    </svg>";
+    let rtl_ctrl_x =
+        inspect_pdf_text(&render_file(rtl_ctrl_svg, &RenderOptions::default()).pdf).runs[0].1;
+    let shorthand_zero_svg = "<svg xmlns='http://www.w3.org/2000/svg' width='300' height='80' \
+        font-family='sans-serif' font-size='24'>\
+        <text x='95' y='62' style='font: 0px sans-serif' direction='ltr'>مرحبا</text>\
+        <text x='95' y='62' direction='rtl'>مرحبا</text>\
+    </svg>";
+    for (mode, out) in [
+        (
+            "file",
+            render_file(shorthand_zero_svg, &RenderOptions::default()),
+        ),
+        (
+            "inline",
+            render_inline(shorthand_zero_svg, &RenderOptions::default()),
+        ),
+    ] {
+        assert!(
+            out.warnings.is_empty(),
+            "shorthand-zero/{mode}: {:?}",
+            out.warnings
+        );
+        let info = inspect_pdf_text(&out.pdf);
+        assert_eq!(
+            info.path_fills, 0,
+            "shorthand-zero/{mode}: must not outline"
+        );
+        assert_subset_fonts_embedded(&info, &format!("shorthand-zero/{mode}"));
+        assert!(
+            (info.runs[0].1 - rtl_ctrl_x).abs() < 0.25,
+            "shorthand-zero/{mode}: expected RTL x≈{rtl_ctrl_x}, got {}",
+            info.runs[0].1
+        );
+    }
+
+    // 4. `<text><textPath href="#missing">Ghost</textPath></text>` followed by repeated `"0"`
+    //    tick labels: the broken textPath is dropped by usvg and both `"0"` labels stay real text.
+    let broken_tp_svg = "<svg xmlns='http://www.w3.org/2000/svg' width='300' height='120' \
+        font-family='sans-serif' font-size='16'>\
+        <text><textPath href='#missing'>Ghost</textPath></text>\
+        <g transform='translate(0, 40)'><text x='10' y='30'>0</text></g>\
+        <g transform='translate(0, 70)'><text x='10' y='30'>0</text></g>\
+    </svg>";
+    for (mode, out) in [
+        (
+            "file",
+            render_file(broken_tp_svg, &RenderOptions::default()),
+        ),
+        (
+            "inline",
+            render_inline(broken_tp_svg, &RenderOptions::default()),
+        ),
+    ] {
+        let info = inspect_pdf_text(&out.pdf);
+        assert_eq!(info.path_fills, 0, "broken-tp/{mode}: must not outline");
+        assert_subset_fonts_embedded(&info, &format!("broken-tp/{mode}"));
+        let strings: Vec<&str> = info.runs.iter().map(|(t, ..)| t.as_str()).collect();
+        assert_eq!(strings, vec!["0", "0"], "broken-tp/{mode}");
+    }
+
+    // 5. Chart with a dozen identical `"0"` tick labels plus one odd text of each of the three
+    //    kinds: every drawn label (12 ticks + LabelA + LabelB = 14) must stay real text.
+    let mut ticks = String::new();
+    for i in 0..12 {
+        let y = 20 + i * 18;
+        ticks.push_str(&format!(
+            "<g transform='translate(0, {y})'><text x='10' y='15'>0</text></g>"
+        ));
+    }
+    let chart_svg = format!(
+        "<svg xmlns='http://www.w3.org/2000/svg' width='360' height='320' \
+            font-family='sans-serif' font-size='14'>\
+            <text x='10' y='16' font-size='0'><tspan font-size='14'>LabelA</tspan></text>\
+            <g font-size='0'><text x='120' y='16' style='font: 14px sans-serif'>LabelB</text></g>\
+            <text><textPath href='#missing'>Ghost</textPath></text>\
+            {ticks}\
+         </svg>"
+    );
+    for (mode, out) in [
+        ("file", render_file(&chart_svg, &RenderOptions::default())),
+        (
+            "inline",
+            render_inline(&chart_svg, &RenderOptions::default()),
+        ),
+    ] {
+        let info = inspect_pdf_text(&out.pdf);
+        assert_eq!(info.path_fills, 0, "chart/{mode}: no label may be outlined");
+        assert_subset_fonts_embedded(&info, &format!("chart/{mode}"));
+        let strings: Vec<&str> = info.runs.iter().map(|(t, ..)| t.as_str()).collect();
+        let mut expected = vec!["LabelA", "LabelB"];
+        expected.extend(std::iter::repeat_n("0", 12));
+        assert_eq!(strings, expected, "chart/{mode}");
+    }
+}

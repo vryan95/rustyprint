@@ -2404,4 +2404,72 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn bind_tree_tolerates_indistinguishable_identical_candidates_and_rejects_differing_ones() {
+        let svg = "<svg xmlns='http://www.w3.org/2000/svg' width='200' height='120'>\
+            <text x='10' y='20'>First</text>\
+            <g transform='translate(0, 20)'><text x='10' y='20'>0</text></g>\
+            <g transform='translate(0, 40)'><text x='10' y='20'>0</text></g>\
+            <text x='10' y='80'>Last</text>\
+            </svg>";
+        let xml = roxmltree::Document::parse(svg).expect("valid xml");
+        let mut opts = usvg::Options::default();
+        let font = crate::Font::bundled();
+        opts.fontdb_mut().load_font_data(font.data().to_vec());
+        let tree = usvg::Tree::from_xmltree(&xml, &opts).expect("tree");
+
+        // Case 1: Extra spurious entry in `entries` forces general path, while both `"0"`
+        // entries carry identical metadata -> every drawn node must bind as `Matched`.
+        let mut meta = extract_metadata(&xml, Direction::Ltr);
+        meta.entries.insert(
+            0,
+            TextMeta {
+                elem_id: String::new(),
+                text: "Ghost".to_owned(),
+                first_x: None,
+                first_y: None,
+                direction: Direction::Ltr,
+                unicode_bidi: UnicodeBidi::Normal,
+                edges: Vec::new(),
+                span_directions: Vec::new(),
+                has_multi_shift: false,
+            },
+        );
+        meta.bind_tree(&tree);
+        assert_eq!(meta.bound.len(), 4);
+        assert!(
+            meta.bound
+                .iter()
+                .all(|b| matches!(b, BoundMeta::Matched(_))),
+            "unrelated extra entry must not demote unique or identical repeated labels: {:?}",
+            meta.bound
+        );
+
+        // Case 2: The two `"0"` candidates DIFFER in direction (LTR vs RTL) and cannot be told
+        // apart when an extra entry breaks the 1-to-1 fast path -> both `"0"`s must stay
+        // `Uncertain`, while `"First"` and `"Last"` remain `Matched`.
+        let mut meta_diff = extract_metadata(&xml, Direction::Ltr);
+        meta_diff.entries[2].direction = Direction::Rtl;
+        meta_diff.entries.insert(
+            0,
+            TextMeta {
+                elem_id: String::new(),
+                text: "Ghost".to_owned(),
+                first_x: None,
+                first_y: None,
+                direction: Direction::Ltr,
+                unicode_bidi: UnicodeBidi::Normal,
+                edges: Vec::new(),
+                span_directions: Vec::new(),
+                has_multi_shift: false,
+            },
+        );
+        meta_diff.bind_tree(&tree);
+        assert_eq!(meta_diff.bound.len(), 4);
+        assert!(matches!(meta_diff.bound[0], BoundMeta::Matched(_)));
+        assert!(matches!(meta_diff.bound[1], BoundMeta::Uncertain));
+        assert!(matches!(meta_diff.bound[2], BoundMeta::Uncertain));
+        assert!(matches!(meta_diff.bound[3], BoundMeta::Matched(_)));
+    }
 }
