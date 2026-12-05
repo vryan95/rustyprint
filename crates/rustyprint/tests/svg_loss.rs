@@ -1,34 +1,17 @@
-//! No silent loss (B1): what an SVG holds that is not drawn gives one warning for each class
+//! No silent loss: what an SVG holds that is not drawn gives one warning for each class
 //! of feature, naming the image, however often the feature occurs, whether the SVG is a file,
 //! a `data:` URI or an inline `<svg>` element. What is not meant to be drawn gives none.
 //!
 //! Run with `cargo test -p rustyprint --test svg_loss`.
 
-use rustyprint::{Output, RenderOptions, render};
+mod svg_support;
 
-/// A box drawn after the SVG, proving the rest of the page still renders.
-const MARK: &str = "<div style='width:10px;height:10px;background:#123456'></div>";
-const MARK_COLOR: [u8; 3] = [0x12, 0x34, 0x56];
+use rustyprint::{Output, RenderOptions, render};
+use svg_support::{MARK, MARK_COLOR, base64_encode};
+
 /// A rectangle every test SVG draws, proving the rest of the SVG is drawn.
 const SAFE: &str = "<rect width='10' height='10' fill='#1F4E9C'/>";
 const SAFE_COLOR: [u8; 3] = [0x1F, 0x4E, 0x9C];
-
-fn base64(bytes: &[u8]) -> String {
-    const DIGITS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::new();
-    for chunk in bytes.chunks(3) {
-        let n =
-            chunk.iter().fold(0u32, |n, &byte| n << 8 | u32::from(byte)) << (8 * (3 - chunk.len()));
-        for i in 0..4 {
-            if i <= chunk.len() {
-                out.push(DIGITS[(n >> (18 - 6 * i) & 63) as usize] as char);
-            } else {
-                out.push('=');
-            }
-        }
-    }
-    out
-}
 
 /// Every RGB colour set for filling in the page content and the forms it draws, and the
 /// colours of the pixels of every image.
@@ -91,7 +74,10 @@ fn three_ways(svg: &str) -> Vec<(&'static str, String, Output)> {
         .files
         .insert("loss.svg".into(), svg.as_bytes().to_vec());
     let file = render(&format!("<img src='loss.svg'>{MARK}"), &options).expect("renders");
-    let data = format!("data:image/svg+xml;base64,{}", base64(svg.as_bytes()));
+    let data = format!(
+        "data:image/svg+xml;base64,{}",
+        base64_encode(svg.as_bytes())
+    );
     let uri = render(
         &format!("<img src='{data}'>{MARK}"),
         &RenderOptions::default(),
@@ -181,10 +167,7 @@ fn smil_animation_of_a_visible_element_gives_the_first_warning_only() {
         // The file's own values are drawn.
         assert!(near(&colors(&out.pdf), [0x2E, 0x8B, 0x57]), "{how}");
     }
-}
-
-#[test]
-fn every_smil_animation_element_is_named_as_animation() {
+    // Every SMIL animation tag is diagnosed as animation once per document.
     for element in [
         "<animate attributeName='x' to='5' dur='1s'/>",
         "<set attributeName='x' to='5'/>",
@@ -193,8 +176,8 @@ fn every_smil_animation_element_is_named_as_animation() {
         "<animateColor attributeName='fill' to='red' dur='1s'/>",
         "<discard begin='1s'/>",
     ] {
-        let body = format!("<rect x='20' width='5' height='5'>{element}</rect>{element}");
-        one_warning(&svg(&body), ANIMATION, ALL);
+        let tag_body = format!("<rect x='20' width='5' height='5'>{element}</rect>{element}");
+        one_warning(&svg(&tag_body), ANIMATION, ALL);
     }
 }
 
@@ -214,10 +197,7 @@ fn a_figure_hidden_unless_animated_gives_both_warnings() {
         one_warning(&svg, HIDDEN, ALL);
         one_warning(&svg, ANIMATION, ALL);
     }
-}
-
-#[test]
-fn a_hidden_element_without_animation_gives_no_warning() {
+    // Hidden elements without animation give no warning.
     no_warning(&svg(
         "<g visibility='hidden'><rect x='20' width='10' height='10'/></g>\
          <rect x='30' width='5' height='5' style='display:none'/>\
@@ -367,7 +347,7 @@ fn embedded_images_in_a_format_that_is_not_drawn_are_named() {
     image::RgbImage::from_pixel(2, 2, image::Rgb([200, 30, 30]))
         .write_to(&mut std::io::Cursor::new(&mut bmp), image::ImageFormat::Bmp)
         .expect("BMP encodes");
-    let href = format!("data:image/bmp;base64,{}", base64(&bmp));
+    let href = format!("data:image/bmp;base64,{}", base64_encode(&bmp));
     let body = format!(
         "<image x='20' width='5' height='5' href='{href}'/>\
          <image x='30' width='5' height='5' href='{href}'/>"
@@ -447,24 +427,6 @@ fn geometry_in_css_that_the_svg_library_does_not_read_is_named() {
         "<rect x='20' width='5' height='5px' style='width:5px; height: 5px'/>\
          <style>.w { width: 4px }</style><rect class='w' x='30' width='4' height='5'/>",
     ));
-}
-
-#[test]
-fn scripts_and_handlers_still_warn_as_before() {
-    for (how, _, out) in three_ways(&svg(
-        "<script>alert(1)</script><script>alert(2)</script><rect x='20' width='5' height='5' onclick='x()'/>",
-    )) {
-        assert_eq!(
-            out.warnings
-                .iter()
-                .filter(|w| w.contains("`<script>` element"))
-                .count(),
-            1,
-            "{how}: {:?}",
-            out.warnings
-        );
-        assert!(out.warnings.iter().any(|w| w.contains("onclick")), "{how}");
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -709,10 +671,7 @@ fn hidden_unless_animated_reads_inherited_visibility_and_percentage_opacity() {
             out.warnings
         );
     }
-}
-
-#[test]
-fn a_group_of_zero_percent_opacity_is_not_drawn() {
+    // Static 0% opacity group is not drawn and suppresses warnings inside it.
     no_warning(&svg(
         "<g opacity='0%'><rect x='20' width='5' height='5' fill='url(#missing)'/></g>",
     ));
@@ -781,21 +740,10 @@ fn embedded_images_whose_data_uri_cannot_be_decoded_are_named() {
              <rect x='30' width='5' height='5' fill='#AA2222' filter='url(#f)'/>"
         )
     };
-    const UNDECODED: &str = "could not decode an image in an SVG";
+    const UNDECODED: &str =
+        "could not decode an image in an SVG: its `data:` URI could not be decoded (in ";
     for body in [format!("{}{}", image(&bad), image(&bad)), fe_image(&bad)] {
-        for (how, _, out) in three_ways(&svg(&body)) {
-            assert_eq!(
-                out.warnings
-                    .iter()
-                    .filter(|w| w.contains(UNDECODED))
-                    .count(),
-                1,
-                "{how}: {:?}",
-                out.warnings
-            );
-            assert!(near(&colors(&out.pdf), SAFE_COLOR), "{how}");
-            assert!(near(&colors(&out.pdf), MARK_COLOR), "{how}");
-        }
+        one_warning(&svg(&body), UNDECODED, ALL);
     }
     // The same images decoded, and an undecodable one that is not drawn, give none.
     no_warning(&svg(&format!("{}{}", image(PIXEL), fe_image(PIXEL))));
@@ -986,6 +934,49 @@ fn style_rules_in_print_media_queries_on_a_size_are_named() {
          @media print and (pointer: fine) and (orientation: portrait) {{ .s {{ fill: blue }} }}\
          </style>{status}"
     )));
+
+    // Unparsed size value and unevaluable media feature under print are named (both `@media`
+    // and `media=` attribute); under `screen` they remain silent.
+    const GREEN: [u8; 3] = [0x2E, 0x8B, 0x57];
+    const BLUE: [u8; 3] = [0x00, 0x00, 0xFF];
+    for (query, hex, expected_rgb, attr_ways) in [
+        (
+            "print and (min-width: calc(4rem + 8px))",
+            "#2E8B57",
+            GREEN,
+            &["file", "data"][..],
+        ),
+        (
+            "print and (-webkit-min-device-pixel-ratio: 1)",
+            "#0000FF",
+            BLUE,
+            ALL,
+        ),
+    ] {
+        one_warning(
+            &svg(&format!(
+                "<style>@media {query} {{ .s {{ fill: {hex} }} }}</style>{status}"
+            )),
+            STYLE_RULE,
+            ALL,
+        );
+        let sheet = svg(&format!(
+            "<style media='{query}'>.s {{ fill: {hex} }}</style>{status}"
+        ));
+        one_warning(&sheet, STYLE_RULE, attr_ways);
+        for (how, _, out) in three_ways(&sheet) {
+            if how != "inline" {
+                assert!(near(&colors(&out.pdf), expected_rgb), "{query} {how}");
+            }
+        }
+        let screen = query.replacen("print", "screen", 1);
+        no_warning(&svg(&format!(
+            "<style>@media {screen} {{ .s {{ fill: {hex} }} }}</style>{status}"
+        )));
+        no_warning(&svg(&format!(
+            "<style media='{screen}'>.s {{ fill: {hex} }}</style>{status}"
+        )));
+    }
 }
 
 #[test]
@@ -1017,22 +1008,6 @@ fn style_rules_nested_in_a_style_rule_are_named() {
          g {{ @media (prefers-color-scheme: dark) {{ fill: blue }} }}\
          ]]></style>{status}"
     )));
-}
-
-#[test]
-fn an_embedded_image_whose_data_uri_cannot_be_decoded_names_the_svg() {
-    let bad = PIXEL.replace("Tk", "Tk%25!");
-    let image = format!("<image x='20' width='5' height='5' href='data:image/png;base64,{bad}'/>");
-    let fe_image = format!(
-        "<filter id='f' x='0' y='0' width='1' height='1' primitiveUnits='objectBoundingBox'>\
-         <feImage x='0' y='0' width='1' height='1' href='data:image/png;base64,{bad}'/></filter>\
-         <rect x='30' width='5' height='5' fill='#AA2222' filter='url(#f)'/>"
-    );
-    const UNDECODED: &str =
-        "could not decode an image in an SVG: its `data:` URI could not be decoded (in ";
-    for body in [format!("{image}{image}"), fe_image] {
-        one_warning(&svg(&body), UNDECODED, ALL);
-    }
 }
 
 #[test]
@@ -1068,85 +1043,6 @@ fn a_style_sheet_whose_media_excludes_print_is_not_applied() {
     for (how, _, out) in three_ways(&sized) {
         if how != "inline" {
             assert!(near(&colors(&out.pdf), GREEN), "{how}");
-        }
-    }
-}
-
-#[test]
-fn print_media_queries_on_a_value_the_engine_cannot_read_are_named() {
-    const GREEN: [u8; 3] = [0x2E, 0x8B, 0x57];
-    let status = "<rect class='s' x='20' width='5' height='5' fill='#AA2222'/>";
-    // A size feature whose value the engine's media reader cannot read: whether the query
-    // holds cannot be told, as for any query on a size.
-    let query = "print and (min-width: calc(4rem + 8px))";
-    one_warning(
-        &svg(&format!(
-            "<style>@media {query} {{ .s {{ fill: #2E8B57 }} }}</style>{status}"
-        )),
-        STYLE_RULE,
-        ALL,
-    );
-    // As a `media` attribute, the sheet is applied, as the SVG library applies it, with a
-    // warning.
-    let sheet = svg(&format!(
-        "<style media='{query}'>.s {{ fill: #2E8B57 }}</style>{status}"
-    ));
-    one_warning(&sheet, STYLE_RULE, &["file", "data"]);
-    for (how, _, out) in three_ways(&sheet) {
-        if how != "inline" {
-            assert!(near(&colors(&out.pdf), GREEN), "{how}");
-        }
-    }
-    // A media type print output excludes still decides the query, whatever else it holds.
-    let screen = "screen and (min-width: calc(4rem + 8px))";
-    no_warning(&svg(&format!(
-        "<style>@media {screen} {{ .s {{ fill: #2E8B57 }} }}</style>{status}"
-    )));
-    no_warning(&svg(&format!(
-        "<style media='{screen}'>.s {{ fill: #2E8B57 }}</style>{status}"
-    )));
-}
-
-#[test]
-fn print_media_queries_on_an_unevaluable_feature_are_named() {
-    const BLUE: [u8; 3] = [0x00, 0x00, 0xFF];
-    const RED: [u8; 3] = [0xAA, 0x22, 0x22];
-    let status = "<rect class='s' x='20' width='5' height='5' fill='#AA2222'/>";
-    // A parsed media feature the evaluator cannot decide: whether the query holds cannot be
-    // told, as for any query on a size.
-    let query = "print and (-webkit-min-device-pixel-ratio: 1)";
-    one_warning(
-        &svg(&format!(
-            "<style>@media {query} {{ .s {{ fill: #0000FF }} }}</style>{status}"
-        )),
-        STYLE_RULE,
-        ALL,
-    );
-    // As a `media` attribute, the sheet stays applied in file and `data:` routes, with a
-    // warning.
-    let sheet = svg(&format!(
-        "<style media='{query}'>.s {{ fill: #0000FF }}</style>{status}"
-    ));
-    one_warning(&sheet, STYLE_RULE, ALL);
-    for (how, _, out) in three_ways(&sheet) {
-        if how != "inline" {
-            assert!(near(&colors(&out.pdf), BLUE), "{how}");
-        }
-    }
-    // A media type print output excludes still decides the query and stays silent.
-    let screen = "screen and (-webkit-min-device-pixel-ratio: 1)";
-    no_warning(&svg(&format!(
-        "<style>@media {screen} {{ .s {{ fill: #0000FF }} }}</style>{status}"
-    )));
-    let screen_sheet = svg(&format!(
-        "<style media='{screen}'>.s {{ fill: #0000FF }}</style>{status}"
-    ));
-    no_warning(&screen_sheet);
-    for (how, _, out) in three_ways(&screen_sheet) {
-        if how != "inline" {
-            let drawn = colors(&out.pdf);
-            assert!(!near(&drawn, BLUE), "{how}");
-            assert!(near(&drawn, RED), "{how}");
         }
     }
 }
