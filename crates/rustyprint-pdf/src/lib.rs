@@ -630,26 +630,27 @@ impl Writer {
                 }
                 DisplayItem::Gradient { rect, shading } => {
                     if let Some(svg) = shading.svg {
-                        let (name, id) = self.svg_shading(shading, svg, height);
-                        content.save_state();
-                        content.rect(
-                            rect.x * PX_TO_PT,
-                            height - rect.bottom() * PX_TO_PT,
-                            rect.width * PX_TO_PT,
-                            rect.height * PX_TO_PT,
-                        );
-                        content.clip_nonzero();
-                        content.end_path();
-                        if svg.transform != IDENTITY {
-                            let m = pdf_matrix(svg.transform, height);
-                            if m.iter().all(|v| v.is_finite()) {
+                        let matrix =
+                            (svg.transform != IDENTITY).then(|| pdf_matrix(svg.transform, height));
+                        if matrix.is_none_or(|m| drawable(&m)) {
+                            let (name, id) = self.svg_shading(shading, svg, height);
+                            content.save_state();
+                            content.rect(
+                                rect.x * PX_TO_PT,
+                                height - rect.bottom() * PX_TO_PT,
+                                rect.width * PX_TO_PT,
+                                rect.height * PX_TO_PT,
+                            );
+                            content.clip_nonzero();
+                            content.end_path();
+                            if let Some(m) = matrix {
                                 content.transform(m);
                             }
-                        }
-                        content.shading(Name(name.as_bytes()));
-                        content.restore_state();
-                        if !res.shadings.iter().any(|(_, existing)| *existing == id) {
-                            res.shadings.push((name, id));
+                            content.shading(Name(name.as_bytes()));
+                            content.restore_state();
+                            if !res.shadings.iter().any(|(_, existing)| *existing == id) {
+                                res.shadings.push((name, id));
+                            }
                         }
                     } else {
                         let resource = self.shading(shading, height);
