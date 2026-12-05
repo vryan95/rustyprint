@@ -561,9 +561,20 @@ impl Fonts {
         if let Some((_, id)) = set.loaded.iter().find(known) {
             return *id;
         }
-        let source = fontdb::Source::Binary(Arc::new(FontBytes(font.clone())));
-        let ids = Arc::make_mut(database).load_font_source(source);
-        let id = ids.get(font.index() as usize).copied();
+        let id = match has_svg_table(font) {
+            Some(false) => {
+                let source = fontdb::Source::Binary(Arc::new(FontBytes(font.clone())));
+                let ids = Arc::make_mut(database).load_font_source(source);
+                ids.get(font.index() as usize).copied()
+            }
+            Some(true) => strip_svg_table(font).and_then(|stripped| {
+                let shared: Arc<[u8]> = Arc::from(stripped);
+                let source = fontdb::Source::Binary(Arc::new(MaskedBytes(shared)));
+                let ids = Arc::make_mut(database).load_font_source(source);
+                ids.first().copied()
+            }),
+            None => None,
+        };
         set.loaded.push((font.clone(), id));
         set.database = database.clone();
         id
@@ -670,12 +681,16 @@ fn mask_font_cmap(font: &Font, include: &[(u32, u32)], excluded: &[Font]) -> Opt
         cmap.extend_from_slice(&start_gid.to_be_bytes());
     }
 
-    // Reassemble single-face SFNT replacing only the `cmap` table.
+    // Reassemble single-face SFNT replacing only the `cmap` table and omitting any OpenType
+    // `SVG ` table (which `usvg` would otherwise parse with its default file resolver).
     let records = font_ref.table_directory.table_records();
     let mut tables: Vec<([u8; 4], Vec<u8>)> = Vec::with_capacity(records.len());
     let mut replaced_cmap = false;
     for rec in records {
         let tag = rec.tag().to_be_bytes();
+        if &tag == b"SVG " {
+            continue;
+        }
         if &tag == b"cmap" {
             tables.push((tag, cmap.clone()));
             replaced_cmap = true;
@@ -695,9 +710,56 @@ fn mask_font_cmap(font: &Font, include: &[(u32, u32)], excluded: &[Font]) -> Opt
     if !replaced_cmap {
         tables.push((*b"cmap", cmap));
     }
+    assemble_single_face_sfnt(font_ref.table_directory.sfnt_version(), tables)
+}
+
+/// Reports whether the selected face of `font` carries an OpenType `SVG ` table.
+fn has_svg_table(font: &Font) -> Option<bool> {
+    let font_ref = FontRef::from_index(font.data(), font.index()).ok()?;
+    Some(
+        font_ref
+            .table_directory
+            .table_records()
+            .iter()
+            .any(|rec| &rec.tag().to_be_bytes() == b"SVG "),
+    )
+}
+
+/// Rebuilds a single-face SFNT copy of `font` with any OpenType `SVG ` table removed from its
+/// table directory so `usvg` never invokes `Tree::from_data(..., &Options::default())` on font
+/// glyph documents (X2).
+fn strip_svg_table(font: &Font) -> Option<Vec<u8>> {
+    let raw = font.data();
+    let font_ref = FontRef::from_index(raw, font.index()).ok()?;
+    let records = font_ref.table_directory.table_records();
+    let mut tables: Vec<([u8; 4], Vec<u8>)> = Vec::with_capacity(records.len());
+    for rec in records {
+        let tag = rec.tag().to_be_bytes();
+        if &tag == b"SVG " {
+            continue;
+        }
+        let off = usize::try_from(rec.offset()).ok()?;
+        let len = usize::try_from(rec.length()).ok()?;
+        let end = off.checked_add(len)?;
+        let mut slice = raw.get(off..end)?.to_vec();
+        if &tag == b"head"
+            && let Some(adj) = slice.get_mut(8..12)
+        {
+            adj.copy_from_slice(&[0, 0, 0, 0]);
+        }
+        tables.push((tag, slice));
+    }
+    assemble_single_face_sfnt(font_ref.table_directory.sfnt_version(), tables)
+}
+
+/// Assembles a valid single-face SFNT from `tables`, sorting the table directory by tag and
+/// recomputing table checksums and `head.checksumAdjustment`.
+fn assemble_single_face_sfnt(
+    sfnt_version: u32,
+    mut tables: Vec<([u8; 4], Vec<u8>)>,
+) -> Option<Vec<u8>> {
     tables.sort_by_key(|(tag, _)| *tag);
 
-    let sfnt_version = font_ref.table_directory.sfnt_version();
     let num_tables = u16::try_from(tables.len()).ok()?;
     if num_tables == 0 {
         return None;
