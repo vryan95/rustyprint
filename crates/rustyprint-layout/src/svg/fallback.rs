@@ -2208,9 +2208,12 @@ mod tests {
             ));
         }
         chart.push_str("</svg>");
+        let chart_info =
+            inspect_svg_at(&chart, 1600, 800, 4.0).expect("ordinary dashed chart must pass");
         assert!(
-            inspect_svg_at(&chart, 1600, 800, 4.0).is_ok(),
-            "ordinary dashed chart must pass"
+            chart_info.peak_intermediate < MAX_INTERMEDIATE_PIXELS,
+            "ordinary dashed chart intermediate pixels should stay below ceiling: {}",
+            chart_info.peak_intermediate
         );
     }
 
