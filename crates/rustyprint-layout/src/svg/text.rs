@@ -129,12 +129,150 @@ pub(crate) struct DocumentTextMeta {
     pub bound: Vec<BoundMeta>,
 }
 
+/// Maximum distinct coordinate groups inspected for a single text node before treating
+/// it as uncertain (bounds worst-case work even under adversarial sub-pixel collisions).
+const MAX_COMPAT_GROUPS: usize = 64;
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum CoordCell {
+    Absent,
+    Cell(i64),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum CoordKey {
+    Absent,
+    Px(u32),
+    Any,
+}
+
+fn coord_key(coord: FirstCoord) -> CoordKey {
+    match coord {
+        FirstCoord::Absent => CoordKey::Absent,
+        FirstCoord::Px(v) => CoordKey::Px((v + 0.0).to_bits()),
+        FirstCoord::Any => CoordKey::Any,
+    }
+}
+
+fn px_cell(v: f32) -> Option<i64> {
+    let scaled = (f64::from(v) * 10.0).floor();
+    if scaled.is_finite() && (-1.0e15..=1.0e15).contains(&scaled) {
+        Some(scaled as i64)
+    } else {
+        None
+    }
+}
+
+fn coord_cell(coord: FirstCoord) -> Option<CoordCell> {
+    match coord {
+        FirstCoord::Absent => Some(CoordCell::Absent),
+        FirstCoord::Px(v) => px_cell(v).map(CoordCell::Cell),
+        FirstCoord::Any => None,
+    }
+}
+
+fn actual_cells(actual: Option<f32>) -> ([Option<CoordCell>; 3], usize) {
+    match actual {
+        None => ([Some(CoordCell::Absent), None, None], 1),
+        Some(v) => match px_cell(v) {
+            Some(c) => (
+                [
+                    Some(CoordCell::Cell(c.saturating_sub(1))),
+                    Some(CoordCell::Cell(c)),
+                    Some(CoordCell::Cell(c.saturating_add(1))),
+                ],
+                3,
+            ),
+            None => ([None, None, None], 0),
+        },
+    }
+}
+
+struct EntryGroup {
+    first_x: FirstCoord,
+    first_y: FirstCoord,
+    /// Sorted indices into `DocumentTextMeta::entries` sharing exact `(text, elem_id, first_x, first_y)`.
+    indices: Vec<usize>,
+    /// Prefix count of adjacent metadata transitions under `meta_data_equal`.
+    /// All entries in `indices[l..r]` share identical metadata iff `diff_prefix[r - 1] == diff_prefix[l]`.
+    diff_prefix: Vec<usize>,
+    /// Number of rendered `usvg::Text` nodes globally compatible with this group.
+    total_claims: usize,
+}
+
+#[derive(Default)]
+struct TextBucket {
+    by_exact: HashMap<(CoordKey, CoordKey), usize>,
+    both_exact: HashMap<(CoordCell, CoordCell), Vec<usize>>,
+    x_any_y_exact: HashMap<CoordCell, Vec<usize>>,
+    x_exact_y_any: HashMap<CoordCell, Vec<usize>>,
+    both_any: Vec<usize>,
+}
+
+fn collect_compat_groups(
+    bucket: &TextBucket,
+    groups: &[EntryGroup],
+    actual_x: Option<f32>,
+    actual_y: Option<f32>,
+    out: &mut Vec<usize>,
+    work: &mut usize,
+) -> bool {
+    out.clear();
+    let (x_cells, x_len) = actual_cells(actual_x);
+    let (y_cells, y_len) = actual_cells(actual_y);
+
+    let visit = |list: &[usize], out: &mut Vec<usize>, work: &mut usize| -> bool {
+        for &gid in list {
+            *work = work.saturating_add(1);
+            if let Some(group) = groups.get(gid)
+                && coord_compatible(group.first_x, actual_x)
+                && coord_compatible(group.first_y, actual_y)
+            {
+                if out.len() >= MAX_COMPAT_GROUPS {
+                    return false;
+                }
+                out.push(gid);
+            }
+        }
+        true
+    };
+
+    for cx in x_cells.iter().take(x_len).flatten() {
+        for cy in y_cells.iter().take(y_len).flatten() {
+            if let Some(list) = bucket.both_exact.get(&(*cx, *cy))
+                && !visit(list, out, work)
+            {
+                return false;
+            }
+        }
+    }
+    for cy in y_cells.iter().take(y_len).flatten() {
+        if let Some(list) = bucket.x_any_y_exact.get(cy)
+            && !visit(list, out, work)
+        {
+            return false;
+        }
+    }
+    for cx in x_cells.iter().take(x_len).flatten() {
+        if let Some(list) = bucket.x_exact_y_any.get(cx)
+            && !visit(list, out, work)
+        {
+            return false;
+        }
+    }
+    visit(&bucket.both_any, out, work)
+}
+
 impl DocumentTextMeta {
     /// Binds every `usvg::Node::Text` in `tree.root()` (in pre-order, including inside
     /// zero-opacity groups) to its source [`TextMeta`] by identity. Any text node whose
     /// match is not certain is marked [`BoundMeta::Uncertain`] and never receives another
     /// element's metadata.
     pub(crate) fn bind_tree(&mut self, tree: &usvg::Tree) {
+        let _ = self.bind_tree_with_work(tree);
+    }
+
+    fn bind_tree_with_work(&mut self, tree: &usvg::Tree) -> usize {
         let mut texts: Vec<&usvg::Text> = Vec::new();
         collect_tree_texts(tree.root(), &mut texts);
         let full_texts: Vec<String> = texts
@@ -144,152 +282,345 @@ impl DocumentTextMeta {
 
         if texts.is_empty() {
             self.bound.clear();
-            return;
+            return 0;
         }
 
+        let mut work = 0usize;
+
         // Fast path: exact 1-to-1 structural correspondence in document pre-order.
-        if self.entries.len() == texts.len()
-            && texts
+        if self.entries.len() == texts.len() {
+            let mut all_match = true;
+            for (i, ((text, full), entry)) in texts
                 .iter()
                 .zip(full_texts.iter())
                 .zip(self.entries.iter())
-                .all(|((text, full), entry)| meta_compatible(entry, text, full))
-        {
-            self.bound = self
-                .entries
-                .iter()
-                .cloned()
-                .map(BoundMeta::Matched)
-                .collect();
-            return;
+                .enumerate()
+            {
+                if i.is_multiple_of(DEADLINE_STRIDE) {
+                    rustyprint_dom::budget::check_deadline();
+                }
+                work = work.saturating_add(1);
+                if !meta_compatible(entry, text, full) {
+                    all_match = false;
+                    break;
+                }
+            }
+            if all_match {
+                self.bound = self
+                    .entries
+                    .iter()
+                    .cloned()
+                    .map(BoundMeta::Matched)
+                    .collect();
+                return work;
+            }
         }
 
-        // General path: bind when matching is certain, including indistinguishable candidates
-        // that carry identical layout metadata (for example repeated identical tick labels when
-        // an unrelated node elsewhere caused the lists to differ in length). Never borrow
-        // metadata when candidates differ in data or when more rendered nodes claim an entry
-        // than there are matching source entries.
-        let mut bound = vec![BoundMeta::Uncertain; texts.len()];
-        let mut entry_claim_count = vec![0usize; self.entries.len()];
-        let mut candidates: Vec<Vec<usize>> = Vec::with_capacity(texts.len());
-        for (text, full) in texts.iter().zip(full_texts.iter()) {
-            let mut matching = Vec::new();
-            for (j, entry) in self.entries.iter().enumerate() {
-                if meta_compatible(entry, text, full) {
-                    matching.push(j);
-                    if let Some(count) = entry_claim_count.get_mut(j) {
-                        *count += 1;
+        // General path: index entries by `(text, elem_id)` and coordinate cells so matching,
+        // anchor monotonicity, and per-bracket tolerant binding run in linear/near-linear
+        // time and linear memory without materialising an N×N candidate table.
+        let mut buckets: HashMap<(&str, &str), TextBucket> = HashMap::new();
+        let mut groups: Vec<EntryGroup> = Vec::new();
+        for (j, entry) in self.entries.iter().enumerate() {
+            if j.is_multiple_of(DEADLINE_STRIDE) {
+                rustyprint_dom::budget::check_deadline();
+            }
+            work = work.saturating_add(1);
+            let bucket = buckets
+                .entry((entry.text.as_str(), entry.elem_id.as_str()))
+                .or_default();
+            let exact_key = (coord_key(entry.first_x), coord_key(entry.first_y));
+            if let Some(&gid) = bucket.by_exact.get(&exact_key) {
+                if let Some(group) = groups.get_mut(gid) {
+                    let prev_same = group
+                        .indices
+                        .last()
+                        .and_then(|&prev_j| self.entries.get(prev_j))
+                        .is_some_and(|prev| meta_data_equal(prev, entry));
+                    let next_diff = group
+                        .diff_prefix
+                        .last()
+                        .copied()
+                        .unwrap_or(0)
+                        .saturating_add(usize::from(!prev_same));
+                    group.indices.push(j);
+                    group.diff_prefix.push(next_diff);
+                }
+            } else {
+                let gid = groups.len();
+                groups.push(EntryGroup {
+                    first_x: entry.first_x,
+                    first_y: entry.first_y,
+                    indices: vec![j],
+                    diff_prefix: vec![0],
+                    total_claims: 0,
+                });
+                bucket.by_exact.insert(exact_key, gid);
+                match (coord_cell(entry.first_x), coord_cell(entry.first_y)) {
+                    (Some(cx), Some(cy)) => {
+                        bucket.both_exact.entry((cx, cy)).or_default().push(gid)
+                    }
+                    (None, Some(cy)) => bucket.x_any_y_exact.entry(cy).or_default().push(gid),
+                    (Some(cx), None) => bucket.x_exact_y_any.entry(cx).or_default().push(gid),
+                    (None, None) => bucket.both_any.push(gid),
+                }
+            }
+        }
+
+        // Pass 1: locate unique 1-to-1 anchors globally, then keep only those whose entry
+        // indices are strictly monotonic with every other raw unique via a forward prefix-max
+        // pass and a backward suffix-min pass.
+        let mut raw_candidates: Vec<Option<(usize, usize)>> = vec![None; texts.len()];
+        let mut compat_buf: Vec<usize> = Vec::new();
+        for (i, (text, full)) in texts.iter().zip(full_texts.iter()).enumerate() {
+            if i.is_multiple_of(DEADLINE_STRIDE) {
+                rustyprint_dom::budget::check_deadline();
+            }
+            let Some(bucket) = buckets.get(&(full.as_str(), text.id())) else {
+                continue;
+            };
+            let first_chunk = text.chunks().first();
+            let actual_x = first_chunk.and_then(usvg::TextChunk::x);
+            let actual_y = first_chunk.and_then(usvg::TextChunk::y);
+            let within_cap = collect_compat_groups(
+                bucket,
+                &groups,
+                actual_x,
+                actual_y,
+                &mut compat_buf,
+                &mut work,
+            );
+            let mut total_entries = 0usize;
+            let mut sole_pair: Option<(usize, usize)> = None;
+            for &gid in &compat_buf {
+                if let Some(group) = groups.get_mut(gid) {
+                    group.total_claims = group.total_claims.saturating_add(1);
+                    total_entries = total_entries.saturating_add(group.indices.len());
+                    if total_entries == 1
+                        && let Some(&j) = group.indices.first()
+                    {
+                        sole_pair = Some((j, gid));
                     }
                 }
             }
-            candidates.push(matching);
+            if within_cap
+                && total_entries == 1
+                && let Some(slot) = raw_candidates.get_mut(i)
+            {
+                *slot = sole_pair;
+            }
         }
 
-        // Pass 1: locate unique 1-to-1 anchors whose entry indices are strictly monotonic with
-        // every other unique 1-to-1 anchor, then narrow non-anchor candidates to the monotonic
-        // entry bracket `(lo, hi)` between neighboring anchors.
-        let raw_uniques: Vec<Option<usize>> = candidates
-            .iter()
-            .map(|m| {
-                if m.len() == 1
-                    && let Some(&j) = m.first()
-                    && entry_claim_count.get(j).copied() == Some(1)
-                {
-                    Some(j)
-                } else {
-                    None
-                }
+        let raw_uniques: Vec<Option<usize>> = raw_candidates
+            .into_iter()
+            .map(|opt| {
+                let (j, gid) = opt?;
+                (groups.get(gid).map(|g| g.total_claims) == Some(1)).then_some(j)
             })
             .collect();
-        let mut anchors: Vec<Option<usize>> = vec![None; texts.len()];
+
+        let mut ok_before = vec![false; texts.len()];
+        let mut prefix_max: Option<usize> = None;
         for (i, &opt_j) in raw_uniques.iter().enumerate() {
+            if i.is_multiple_of(DEADLINE_STRIDE) {
+                rustyprint_dom::budget::check_deadline();
+            }
+            work = work.saturating_add(1);
             if let Some(j) = opt_j {
-                let monotonic = raw_uniques.iter().enumerate().all(|(other_i, &other_opt)| {
-                    other_opt.is_none_or(|other_j| {
-                        (other_i < i && other_j < j)
-                            || (other_i == i)
-                            || (other_i > i && other_j > j)
-                    })
-                });
-                if monotonic && let Some(slot) = anchors.get_mut(i) {
+                if let Some(slot) = ok_before.get_mut(i) {
+                    *slot = prefix_max.is_none_or(|m| m < j);
+                }
+                prefix_max = Some(prefix_max.map_or(j, |m| m.max(j)));
+            }
+        }
+
+        let mut anchors: Vec<Option<usize>> = vec![None; texts.len()];
+        let mut suffix_min: Option<usize> = None;
+        for (i, &opt_j) in raw_uniques.iter().enumerate().rev() {
+            if i.is_multiple_of(DEADLINE_STRIDE) {
+                rustyprint_dom::budget::check_deadline();
+            }
+            work = work.saturating_add(1);
+            if let Some(j) = opt_j {
+                if ok_before.get(i).copied().unwrap_or(false)
+                    && suffix_min.is_none_or(|m| j < m)
+                    && let Some(slot) = anchors.get_mut(i)
+                {
                     *slot = Some(j);
                 }
+                suffix_min = Some(suffix_min.map_or(j, |m| m.min(j)));
             }
         }
 
-        let mut prev_anchor = vec![None; texts.len()];
-        let mut cur_prev: Option<usize> = None;
-        for (i, &a) in anchors.iter().enumerate() {
-            if let Some(slot) = prev_anchor.get_mut(i) {
-                *slot = cur_prev;
-            }
-            if a.is_some() {
-                cur_prev = a;
-            }
-        }
-        let mut next_anchor = vec![None; texts.len()];
-        let mut cur_next: Option<usize> = None;
-        for (i, &a) in anchors.iter().enumerate().rev() {
-            if let Some(slot) = next_anchor.get_mut(i) {
-                *slot = cur_next;
-            }
-            if a.is_some() {
-                cur_next = a;
-            }
-        }
+        // Pass 2: process each anchor-delimited bracket `(lo, hi)` independently. Distinct
+        // brackets have disjoint entry ranges `(lo, hi)`, so per-group claim counts inside
+        // the bracket equal exact per-entry claim counts without materialising all pairs.
+        let mut bound = vec![BoundMeta::Uncertain; texts.len()];
+        let mut bracket_slices: Vec<(usize, usize, usize)> = Vec::new();
+        let mut text_slice_ranges: Vec<(usize, usize)> = Vec::new();
+        let mut bracket_claims: HashMap<usize, usize> = HashMap::new();
+        let mut group_cursors: HashMap<usize, usize> = HashMap::new();
 
-        entry_claim_count.fill(0);
-        for (i, matching) in candidates.iter_mut().enumerate() {
-            if anchors.get(i).copied().flatten().is_none() {
-                let lo = prev_anchor.get(i).copied().flatten();
-                let hi = next_anchor.get(i).copied().flatten();
-                matching.retain(|&j| lo.is_none_or(|p| j > p) && hi.is_none_or(|n| j < n));
+        let mut pos = 0usize;
+        while pos < texts.len() {
+            if let Some(anchor_j) = anchors.get(pos).copied().flatten() {
+                if let Some(entry) = self.entries.get(anchor_j)
+                    && let Some(slot) = bound.get_mut(pos)
+                {
+                    *slot = BoundMeta::Matched(entry.clone());
+                }
+                pos += 1;
+                continue;
             }
-            for &j in matching.iter() {
-                if let Some(count) = entry_claim_count.get_mut(j) {
-                    *count += 1;
+
+            let mut bracket_end = pos;
+            while bracket_end < texts.len() && anchors.get(bracket_end).copied().flatten().is_none()
+            {
+                bracket_end += 1;
+            }
+            let lo = pos
+                .checked_sub(1)
+                .and_then(|p| anchors.get(p).copied().flatten());
+            let hi = anchors.get(bracket_end).copied().flatten();
+
+            bracket_slices.clear();
+            text_slice_ranges.clear();
+            bracket_claims.clear();
+            group_cursors.clear();
+
+            for i in pos..bracket_end {
+                if i.is_multiple_of(DEADLINE_STRIDE) {
+                    rustyprint_dom::budget::check_deadline();
+                }
+                let start = bracket_slices.len();
+                if let (Some(text), Some(full)) = (texts.get(i), full_texts.get(i))
+                    && let Some(bucket) = buckets.get(&(full.as_str(), text.id()))
+                {
+                    let first_chunk = text.chunks().first();
+                    let actual_x = first_chunk.and_then(usvg::TextChunk::x);
+                    let actual_y = first_chunk.and_then(usvg::TextChunk::y);
+                    let within_cap = collect_compat_groups(
+                        bucket,
+                        &groups,
+                        actual_x,
+                        actual_y,
+                        &mut compat_buf,
+                        &mut work,
+                    );
+                    if within_cap {
+                        for &gid in &compat_buf {
+                            if let Some(group) = groups.get(gid) {
+                                let l =
+                                    lo.map_or(0, |p| group.indices.partition_point(|&j| j <= p));
+                                let r = hi.map_or(group.indices.len(), |n| {
+                                    group.indices.partition_point(|&j| j < n)
+                                });
+                                work = work.saturating_add(1);
+                                if l < r {
+                                    bracket_slices.push((gid, l, r));
+                                    *bracket_claims.entry(gid).or_insert(0) += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+                let end = bracket_slices.len();
+                text_slice_ranges.push((start, end));
+            }
+
+            let mut last_entry: Option<usize> = lo;
+            for (rel_i, &(s_start, s_end)) in text_slice_ranges.iter().enumerate() {
+                let i = pos + rel_i;
+                if i.is_multiple_of(DEADLINE_STRIDE) {
+                    rustyprint_dom::budget::check_deadline();
+                }
+                let Some(slices) = bracket_slices.get(s_start..s_end) else {
+                    continue;
+                };
+                let Some(&(first_gid, first_l, _)) = slices.first() else {
+                    continue;
+                };
+                let Some(first_entry) = groups
+                    .get(first_gid)
+                    .and_then(|g| g.indices.get(first_l))
+                    .and_then(|&j| self.entries.get(j))
+                else {
+                    continue;
+                };
+
+                let mut total_matching = 0usize;
+                let mut all_identical = true;
+                for &(gid, l, r) in slices {
+                    work = work.saturating_add(1);
+                    let Some(group) = groups.get(gid) else {
+                        all_identical = false;
+                        break;
+                    };
+                    let slice_same = group.diff_prefix.get(r.saturating_sub(1))
+                        == group.diff_prefix.get(l)
+                        && group
+                            .indices
+                            .get(l)
+                            .and_then(|&j| self.entries.get(j))
+                            .is_some_and(|e| meta_data_equal(first_entry, e));
+                    if !slice_same {
+                        all_identical = false;
+                        break;
+                    }
+                    total_matching = total_matching.saturating_add(r.saturating_sub(l));
+                }
+                if !all_identical {
+                    continue;
+                }
+
+                let claims_fit = slices.iter().all(|&(gid, _, _)| {
+                    bracket_claims.get(&gid).copied().unwrap_or(usize::MAX) <= total_matching
+                });
+                if !claims_fit {
+                    continue;
+                }
+
+                let mut best: Option<(usize, usize)> = None;
+                for &(gid, l, r) in slices {
+                    let Some(group) = groups.get(gid) else {
+                        continue;
+                    };
+                    let cursor = group_cursors.entry(gid).or_insert(l);
+                    if *cursor < l {
+                        *cursor = l;
+                    }
+                    while *cursor < r {
+                        let Some(&j) = group.indices.get(*cursor) else {
+                            break;
+                        };
+                        if last_entry.is_none_or(|prev| j > prev) {
+                            if best.is_none_or(|(best_j, _)| j < best_j) {
+                                best = Some((j, gid));
+                            }
+                            break;
+                        }
+                        work = work.saturating_add(1);
+                        *cursor += 1;
+                    }
+                }
+
+                if let Some((j, best_gid)) = best
+                    && let Some(entry) = self.entries.get(j)
+                    && let Some(slot) = bound.get_mut(i)
+                {
+                    *slot = BoundMeta::Matched(entry.clone());
+                    if let Some(cursor) = group_cursors.get_mut(&best_gid) {
+                        *cursor = cursor.saturating_add(1);
+                    }
+                    last_entry = Some(j);
                 }
             }
+
+            pos = bracket_end;
         }
 
-        let mut used_entries = vec![false; self.entries.len()];
-        let mut last_entry: Option<usize> = None;
-        for (i, matching) in candidates.into_iter().enumerate() {
-            let Some(&first_j) = matching.first() else {
-                continue;
-            };
-            let Some(first_entry) = self.entries.get(first_j) else {
-                continue;
-            };
-            let all_identical = matching.iter().all(|&j| {
-                self.entries
-                    .get(j)
-                    .is_some_and(|e| meta_data_equal(first_entry, e))
-            });
-            if !all_identical {
-                continue;
-            }
-            let claims_fit = matching.iter().all(|&j| {
-                entry_claim_count.get(j).copied().unwrap_or(usize::MAX) <= matching.len()
-            });
-            if !claims_fit {
-                continue;
-            }
-            let chosen_j = matching.iter().copied().find(|&j| {
-                !used_entries.get(j).copied().unwrap_or(true)
-                    && last_entry.is_none_or(|prev| j > prev)
-            });
-            if let Some(j) = chosen_j
-                && let Some(entry) = self.entries.get(j)
-                && let Some(slot) = bound.get_mut(i)
-                && let Some(used) = used_entries.get_mut(j)
-            {
-                *slot = BoundMeta::Matched(entry.clone());
-                *used = true;
-                last_entry = Some(j);
-            }
-        }
         self.bound = bound;
+        work
     }
 
     pub(crate) fn bound_at(&self, index: usize) -> Option<&BoundMeta> {
@@ -913,12 +1244,12 @@ impl<'a, 'input> MetaExtractor<'a, 'input> {
         }
     }
 
-    /// Mirrors `usvg`'s `resolve_text_flow_path`: a `<textPath>` draws only when its inline
-    /// `path` attribute parses to a non-empty path or its `href` resolves (last-wins) to a
-    /// path/basic shape with a valid transform.
+    /// Mirrors `usvg`'s `resolve_text_flow_path` and `parser::shapes::convert`: a `<textPath>`
+    /// draws only when its inline `path` attribute parses to a non-empty path or its `href`
+    /// resolves (last-wins) to a path/basic shape with positive geometry and a valid transform.
     fn text_path_resolves(&self, node: roxmltree::Node<'a, 'input>) -> bool {
         if let Some(path_data) = refs::usvg_attr(node, "path")
-            && svgtypes::PathParser::from(path_data.value()).any(|seg| seg.is_ok())
+            && svgtypes::SimplifyingPathParser::from(path_data.value()).any(|seg| seg.is_ok())
         {
             return true;
         }
@@ -933,9 +1264,18 @@ impl<'a, 'input> MetaExtractor<'a, 'input> {
             return false;
         }
         match target.tag_name().name() {
-            "path" => refs::usvg_attr(target, "d")
-                .is_some_and(|d| svgtypes::PathParser::from(d.value()).any(|seg| seg.is_ok())),
-            "rect" | "circle" | "ellipse" | "line" | "polyline" | "polygon" => true,
+            "path" => refs::usvg_attr(target, "d").is_some_and(|d| {
+                svgtypes::SimplifyingPathParser::from(d.value()).any(|seg| seg.is_ok())
+            }),
+            "rect" => {
+                has_positive_svg_length(target, "width")
+                    && has_positive_svg_length(target, "height")
+            }
+            "circle" => has_positive_svg_length(target, "r"),
+            "ellipse" => has_positive_ellipse_radii(target),
+            "line" => true,
+            "polyline" | "polygon" => refs::usvg_attr(target, "points")
+                .is_some_and(|p| svgtypes::PointsParser::from(p.value()).take(2).count() >= 2),
             _ => false,
         }
     }
@@ -1597,6 +1937,31 @@ const USVG_SUPPORTED_FEATURES: &[&str] = &[
 
 fn in_svg_ns(node: roxmltree::Node) -> bool {
     matches!(node.tag_name().namespace(), None | Some(refs::SVG_NS))
+}
+
+fn parse_non_negative_svg_length(node: roxmltree::Node, attr: &str) -> Option<f64> {
+    let raw = refs::usvg_attr(node, attr)?.value().trim();
+    let len = raw.parse::<svgtypes::Length>().ok()?;
+    (len.number.is_finite() && !len.number.is_sign_negative()).then_some(len.number)
+}
+
+fn has_positive_svg_length(node: roxmltree::Node, attr: &str) -> bool {
+    parse_non_negative_svg_length(node, attr).is_some_and(|n| n > 0.0)
+}
+
+/// Mirrors `usvg::parser::shapes::resolve_rx_ry` + `convert_ellipse`: negative values are
+/// ignored as absent; if only one radius is present the other inherits it; both resolved
+/// radii must be strictly positive.
+fn has_positive_ellipse_radii(node: roxmltree::Node) -> bool {
+    match (
+        parse_non_negative_svg_length(node, "rx"),
+        parse_non_negative_svg_length(node, "ry"),
+    ) {
+        (None, None) => false,
+        (Some(rx), None) => rx > 0.0,
+        (None, Some(ry)) => ry > 0.0,
+        (Some(rx), Some(ry)) => rx > 0.0 && ry > 0.0,
+    }
 }
 
 fn condition_passes(node: roxmltree::Node) -> bool {
@@ -3127,6 +3492,60 @@ mod tests {
                 matches!(meta.bound[1], BoundMeta::Matched(ref m) if m.direction == Direction::Ltr),
                 "{label}: second Hello must bind LTR, got {:?}",
                 meta.bound[1]
+            );
+        }
+    }
+
+    #[test]
+    fn bind_tree_general_path_work_scales_linearly_with_many_identical_labels() {
+        let mut opts = usvg::Options {
+            font_family: "Noto Sans".into(),
+            ..usvg::Options::default()
+        };
+        let font = crate::Font::bundled();
+        opts.fontdb_mut().load_font_data(font.data().to_vec());
+
+        // Test 2,000 and 10,000 identical `"0"` labels with an extra mismatching entry forcing
+        // the general path: work must stay strictly linear (`<= 32 * n`) and every label must bind.
+        for n in [2_000usize, 10_000usize] {
+            let mut svg = String::with_capacity(n * 64 + 128);
+            svg.push_str("<svg xmlns='http://www.w3.org/2000/svg' width='200' height='200'>");
+            for i in 0..n {
+                svg.push_str(&format!(
+                    "<g transform='translate(0,{})'><text x='10' y='20'>0</text></g>",
+                    i % 200
+                ));
+            }
+            svg.push_str("</svg>");
+            let xml = roxmltree::Document::parse(&svg).expect("valid xml");
+            let tree = usvg::Tree::from_xmltree(&xml, &opts).expect("tree");
+            let mut meta = extract_metadata(&xml, Direction::Ltr);
+            meta.entries.insert(
+                0,
+                TextMeta {
+                    elem_id: String::new(),
+                    text: "Ghost".to_owned(),
+                    first_x: FirstCoord::Absent,
+                    first_y: FirstCoord::Absent,
+                    direction: Direction::Ltr,
+                    unicode_bidi: UnicodeBidi::Normal,
+                    edges: Vec::new(),
+                    span_directions: Vec::new(),
+                    has_multi_shift: false,
+                },
+            );
+            let work = meta.bind_tree_with_work(&tree);
+            assert_eq!(meta.bound.len(), n);
+            assert!(
+                meta.bound
+                    .iter()
+                    .all(|b| matches!(b, BoundMeta::Matched(_))),
+                "n={n}: every identical label must bind"
+            );
+            assert!(
+                work <= n * 32,
+                "n={n}: bind_tree work={work} exceeded linear bound {}",
+                n * 32
             );
         }
     }
