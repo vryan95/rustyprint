@@ -1895,6 +1895,16 @@ mod tests {
                 "print and (min-width: calc(1px)), print",
                 PrintMedia::Matches,
             ),
+            (
+                "unreadable-calc-not-print",
+                "not print and (width > calc(1px))",
+                PrintMedia::CannotTell,
+            ),
+            (
+                "unreadable-calc-dark-scheme",
+                "(prefers-color-scheme: dark) and (min-width: calc(1px))",
+                PrintMedia::Excluded,
+            ),
             // Unevaluable media features
             (
                 "unevaluable-feature-print",
@@ -1915,6 +1925,16 @@ mod tests {
                 "unevaluable-feature-or-print",
                 "print and (-webkit-min-device-pixel-ratio: 1), print",
                 PrintMedia::Matches,
+            ),
+            (
+                "unevaluable-feature-not-print",
+                "not print and (-webkit-min-device-pixel-ratio: 1)",
+                PrintMedia::CannotTell,
+            ),
+            (
+                "unevaluable-feature-dark-scheme",
+                "(prefers-color-scheme: dark) and (-webkit-min-device-pixel-ratio: 1)",
+                PrintMedia::Excluded,
             ),
         ] {
             assert_eq!(print_media_of(media), expected, "{case}: {media}");
