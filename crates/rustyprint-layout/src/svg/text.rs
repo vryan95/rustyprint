@@ -17,7 +17,10 @@ use std::sync::Arc;
 
 use resvg::usvg::{self, roxmltree};
 use rustyprint_css::properties::types::{
-    Direction, FontStyle, FontSynthesisStyle, Synthesis, UnicodeBidi,
+    Direction, Display, FontStyle, FontSynthesisStyle, Synthesis, UnicodeBidi,
+};
+use rustyprint_css::properties::{
+    CssWideKeyword, PropertyDeclaration, SpecifiedValue, parse_declaration,
 };
 use unicode_bidi::{BidiClass, BidiInfo, Level, bidi_class};
 use unicode_segmentation::UnicodeSegmentation;
@@ -448,6 +451,7 @@ pub(crate) fn extract_metadata(
     extractor.walk_element(
         xml.root_element(),
         initial_direction,
+        UnicodeBidi::Normal,
         XmlSpace::Default,
         false,
         0,
@@ -484,6 +488,7 @@ impl<'a, 'input> MetaExtractor<'a, 'input> {
         &mut self,
         node: roxmltree::Node<'a, 'input>,
         inherited_dir: Direction,
+        inherited_bidi: UnicodeBidi,
         inherited_space: XmlSpace,
         inherited_font_zero: bool,
         depth: usize,
@@ -504,12 +509,13 @@ impl<'a, 'input> MetaExtractor<'a, 'input> {
         if props.display_none || !condition_passes(node) || !has_valid_transform(node) {
             return;
         }
-        let dir = props.direction.unwrap_or(inherited_dir);
+        let dir = resolve_direction(props.direction, inherited_dir);
+        let bidi = resolve_unicode_bidi(props.unicode_bidi, inherited_bidi);
         let space = props.xml_space.unwrap_or(inherited_space);
         let font_zero = props.font_size_zero.unwrap_or(inherited_font_zero);
 
         if tag == "text" {
-            let meta = self.collect_text(node, dir, props.unicode_bidi, space, font_zero);
+            let meta = self.collect_text(node, dir, bidi, space, font_zero);
             if !meta.text.is_empty() {
                 self.entries.push(meta);
             }
@@ -520,7 +526,7 @@ impl<'a, 'input> MetaExtractor<'a, 'input> {
                 .children()
                 .find(|c| c.is_element() && in_svg_ns(*c) && condition_passes(*c))
             {
-                self.walk_element(chosen, dir, space, font_zero, depth + 1);
+                self.walk_element(chosen, dir, bidi, space, font_zero, depth + 1);
             }
             return;
         }
@@ -539,13 +545,15 @@ impl<'a, 'input> MetaExtractor<'a, 'input> {
                             && condition_passes(target)
                             && has_valid_transform(target)
                         {
-                            let target_dir = target_props.direction.unwrap_or(dir);
+                            let target_dir = resolve_direction(target_props.direction, dir);
+                            let target_bidi = resolve_unicode_bidi(target_props.unicode_bidi, bidi);
                             let target_space = target_props.xml_space.unwrap_or(space);
                             let target_font_zero = target_props.font_size_zero.unwrap_or(font_zero);
                             for child in target.children() {
                                 self.walk_element(
                                     child,
                                     target_dir,
+                                    target_bidi,
                                     target_space,
                                     target_font_zero,
                                     depth + 1,
@@ -553,7 +561,7 @@ impl<'a, 'input> MetaExtractor<'a, 'input> {
                             }
                         }
                     } else {
-                        self.walk_element(target, dir, space, font_zero, depth + 1);
+                        self.walk_element(target, dir, bidi, space, font_zero, depth + 1);
                     }
                     self.open_uses.pop();
                 }
@@ -562,7 +570,7 @@ impl<'a, 'input> MetaExtractor<'a, 'input> {
         }
 
         for child in node.children() {
-            self.walk_element(child, dir, space, font_zero, depth + 1);
+            self.walk_element(child, dir, bidi, space, font_zero, depth + 1);
         }
     }
 
@@ -597,6 +605,7 @@ impl<'a, 'input> MetaExtractor<'a, 'input> {
             extractor: &mut MetaExtractor<'a, 'input>,
             parent: roxmltree::Node<'a, 'input>,
             parent_dir: Direction,
+            parent_bidi: UnicodeBidi,
             parent_space: XmlSpace,
             parent_font_zero: bool,
             parent_skipped: bool,
@@ -655,11 +664,11 @@ impl<'a, 'input> MetaExtractor<'a, 'input> {
                 if element_has_multi_shift(child) {
                     *has_multi_shift = true;
                 }
-                let child_dir = props.direction.unwrap_or(parent_dir);
+                let child_dir = resolve_direction(props.direction, parent_dir);
                 let child_space = props.xml_space.unwrap_or(parent_space);
                 let child_font_zero = props.font_size_zero.unwrap_or(parent_font_zero);
                 let child_skipped = parent_skipped || child_font_zero || !condition_passes(child);
-                let child_bidi = props.unicode_bidi;
+                let child_bidi = resolve_unicode_bidi(props.unicode_bidi, parent_bidi);
 
                 let before_opens = pending_opens.len();
                 let before_pieces = pieces.len();
@@ -700,6 +709,7 @@ impl<'a, 'input> MetaExtractor<'a, 'input> {
                         extractor,
                         child,
                         child_dir,
+                        child_bidi,
                         child_space,
                         child_font_zero,
                         child_skipped,
@@ -728,6 +738,7 @@ impl<'a, 'input> MetaExtractor<'a, 'input> {
             self,
             text_node,
             root_dir,
+            root_bidi,
             root_space,
             root_font_zero,
             root_font_zero,
@@ -909,19 +920,34 @@ impl<'a, 'input> MetaExtractor<'a, 'input> {
     }
 
     fn element_props(&self, node: roxmltree::Node<'a, 'input>) -> ElemProps {
-        let mut dir_val: Option<(String, bool)> = None;
-        let mut bidi_val: Option<(String, bool)> = None;
-        let mut display_val: Option<(String, bool)> = None;
+        let mut dir_val: Option<(Cascaded<Direction>, bool)> = None;
+        let mut bidi_val: Option<(Cascaded<UnicodeBidi>, bool)> = None;
+        let mut display_val: Option<(Cascaded<bool>, bool)> = None;
         let mut font_size_val: Option<(String, bool)> = None;
         let mut xml_space: Option<XmlSpace> = None;
 
-        // 1. Presentation attributes (lowest precedence).
+        // 1. Presentation attributes (lowest precedence; invalid values discarded).
         for attr in node.attributes() {
             match attr.namespace() {
                 None | Some(refs::SVG_NS) => match attr.name() {
-                    "direction" => set_prop(&mut dir_val, attr.value(), false, false),
-                    "unicode-bidi" => set_prop(&mut bidi_val, attr.value(), false, false),
-                    "display" => set_prop(&mut display_val, attr.value(), false, false),
+                    "direction" => set_typed_prop(
+                        &mut dir_val,
+                        parse_direction_decl(attr.value()),
+                        false,
+                        false,
+                    ),
+                    "unicode-bidi" => set_typed_prop(
+                        &mut bidi_val,
+                        parse_unicode_bidi_decl(attr.value()),
+                        false,
+                        false,
+                    ),
+                    "display" => set_typed_prop(
+                        &mut display_val,
+                        parse_display_none_decl(attr.value()),
+                        false,
+                        false,
+                    ),
                     "font-size" => set_prop(&mut font_size_val, attr.value(), false, false),
                     _ => {}
                 },
@@ -946,9 +972,24 @@ impl<'a, 'input> MetaExtractor<'a, 'input> {
         for (rule, _) in matched {
             for decl in &rule.declarations {
                 match decl.name {
-                    "direction" => set_prop(&mut dir_val, decl.value, decl.important, true),
-                    "unicode-bidi" => set_prop(&mut bidi_val, decl.value, decl.important, true),
-                    "display" => set_prop(&mut display_val, decl.value, decl.important, true),
+                    "direction" => set_typed_prop(
+                        &mut dir_val,
+                        parse_direction_decl(decl.value),
+                        decl.important,
+                        true,
+                    ),
+                    "unicode-bidi" => set_typed_prop(
+                        &mut bidi_val,
+                        parse_unicode_bidi_decl(decl.value),
+                        decl.important,
+                        true,
+                    ),
+                    "display" => set_typed_prop(
+                        &mut display_val,
+                        parse_display_none_decl(decl.value),
+                        decl.important,
+                        true,
+                    ),
                     "font-size" => set_prop(&mut font_size_val, decl.value, decl.important, true),
                     _ => {}
                 }
@@ -959,30 +1000,48 @@ impl<'a, 'input> MetaExtractor<'a, 'input> {
         if let Some(style_attr) = refs::usvg_attr(node, "style") {
             for decl in simplecss::DeclarationTokenizer::from(style_attr.value()) {
                 match decl.name {
-                    "direction" => set_prop(&mut dir_val, decl.value, decl.important, true),
-                    "unicode-bidi" => set_prop(&mut bidi_val, decl.value, decl.important, true),
-                    "display" => set_prop(&mut display_val, decl.value, decl.important, true),
+                    "direction" => set_typed_prop(
+                        &mut dir_val,
+                        parse_direction_decl(decl.value),
+                        decl.important,
+                        true,
+                    ),
+                    "unicode-bidi" => set_typed_prop(
+                        &mut bidi_val,
+                        parse_unicode_bidi_decl(decl.value),
+                        decl.important,
+                        true,
+                    ),
+                    "display" => set_typed_prop(
+                        &mut display_val,
+                        parse_display_none_decl(decl.value),
+                        decl.important,
+                        true,
+                    ),
                     "font-size" => set_prop(&mut font_size_val, decl.value, decl.important, true),
                     _ => {}
                 }
             }
         }
 
-        let direction = dir_val.as_ref().and_then(|(v, _)| parse_direction(v));
-        let unicode_bidi = bidi_val
-            .as_ref()
-            .and_then(|(v, _)| parse_unicode_bidi(v))
-            .unwrap_or(UnicodeBidi::Normal);
-        let display_none = display_val
-            .as_ref()
-            .is_some_and(|(v, _)| v.trim().eq_ignore_ascii_case("none"));
+        let display_none = match display_val.map(|(v, _)| v) {
+            Some(Cascaded::Value(is_none)) => is_none,
+            Some(Cascaded::CssWide(
+                CssWideKeyword::Initial
+                | CssWideKeyword::Inherit
+                | CssWideKeyword::Unset
+                | CssWideKeyword::Revert
+                | CssWideKeyword::RevertLayer,
+            ))
+            | None => false,
+        };
         let font_size_zero = font_size_val
             .as_ref()
             .and_then(|(v, _)| parse_font_size_is_zero(v));
 
         ElemProps {
-            direction,
-            unicode_bidi,
+            direction: dir_val.map(|(v, _)| v),
+            unicode_bidi: bidi_val.map(|(v, _)| v),
             display_none,
             font_size_zero,
             xml_space,
@@ -990,9 +1049,15 @@ impl<'a, 'input> MetaExtractor<'a, 'input> {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Cascaded<T> {
+    Value(T),
+    CssWide(CssWideKeyword),
+}
+
 struct ElemProps {
-    direction: Option<Direction>,
-    unicode_bidi: UnicodeBidi,
+    direction: Option<Cascaded<Direction>>,
+    unicode_bidi: Option<Cascaded<UnicodeBidi>>,
     display_none: bool,
     font_size_zero: Option<bool>,
     xml_space: Option<XmlSpace>,
@@ -1121,23 +1186,95 @@ fn set_prop(slot: &mut Option<(String, bool)>, value: &str, important: bool, rep
     }
 }
 
-fn parse_direction(value: &str) -> Option<Direction> {
-    match value.trim().to_ascii_lowercase().as_str() {
-        "ltr" => Some(Direction::Ltr),
-        "rtl" => Some(Direction::Rtl),
-        _ => None,
+fn set_typed_prop<T: Copy>(
+    slot: &mut Option<(Cascaded<T>, bool)>,
+    parsed: Option<Cascaded<T>>,
+    important: bool,
+    replace: bool,
+) {
+    let Some(value) = parsed else {
+        return;
+    };
+    match slot {
+        Some((_, true)) if !important => {}
+        Some(_) if !replace => {}
+        _ => *slot = Some((value, important)),
     }
 }
 
-fn parse_unicode_bidi(value: &str) -> Option<UnicodeBidi> {
-    match value.trim().to_ascii_lowercase().as_str() {
-        "normal" => Some(UnicodeBidi::Normal),
-        "embed" => Some(UnicodeBidi::Embed),
-        "isolate" => Some(UnicodeBidi::Isolate),
-        "bidi-override" => Some(UnicodeBidi::BidiOverride),
-        "isolate-override" => Some(UnicodeBidi::IsolateOverride),
-        "plaintext" => Some(UnicodeBidi::Plaintext),
-        _ => None,
+fn parse_direction_decl(value: &str) -> Option<Cascaded<Direction>> {
+    let decls = parse_declaration("direction", value).ok()?;
+    match decls.into_iter().next()? {
+        PropertyDeclaration::Value(val) => {
+            if let SpecifiedValue::Direction(dir) = val {
+                Some(Cascaded::Value(dir))
+            } else {
+                None
+            }
+        }
+        PropertyDeclaration::CssWide(_, kw) => Some(Cascaded::CssWide(kw)),
+        PropertyDeclaration::Unparsed { .. } | PropertyDeclaration::Custom { .. } => None,
+    }
+}
+
+fn parse_unicode_bidi_decl(value: &str) -> Option<Cascaded<UnicodeBidi>> {
+    let decls = parse_declaration("unicode-bidi", value).ok()?;
+    match decls.into_iter().next()? {
+        PropertyDeclaration::Value(val) => {
+            if let SpecifiedValue::UnicodeBidi(bidi) = val {
+                Some(Cascaded::Value(bidi))
+            } else {
+                None
+            }
+        }
+        PropertyDeclaration::CssWide(_, kw) => Some(Cascaded::CssWide(kw)),
+        PropertyDeclaration::Unparsed { .. } | PropertyDeclaration::Custom { .. } => None,
+    }
+}
+
+fn parse_display_none_decl(value: &str) -> Option<Cascaded<bool>> {
+    let decls = parse_declaration("display", value).ok()?;
+    match decls.into_iter().next()? {
+        PropertyDeclaration::Value(val) => {
+            if let SpecifiedValue::Display(display) = val {
+                Some(Cascaded::Value(display == Display::None))
+            } else {
+                None
+            }
+        }
+        PropertyDeclaration::CssWide(_, kw) => Some(Cascaded::CssWide(kw)),
+        PropertyDeclaration::Unparsed { .. } | PropertyDeclaration::Custom { .. } => None,
+    }
+}
+
+fn resolve_direction(decl: Option<Cascaded<Direction>>, inherited: Direction) -> Direction {
+    match decl {
+        Some(Cascaded::Value(dir)) => dir,
+        Some(Cascaded::CssWide(CssWideKeyword::Initial)) => Direction::Ltr,
+        Some(Cascaded::CssWide(
+            CssWideKeyword::Inherit
+            | CssWideKeyword::Unset
+            | CssWideKeyword::Revert
+            | CssWideKeyword::RevertLayer,
+        ))
+        | None => inherited,
+    }
+}
+
+fn resolve_unicode_bidi(
+    decl: Option<Cascaded<UnicodeBidi>>,
+    inherited: UnicodeBidi,
+) -> UnicodeBidi {
+    match decl {
+        Some(Cascaded::Value(bidi)) => bidi,
+        Some(Cascaded::CssWide(CssWideKeyword::Inherit)) => inherited,
+        Some(Cascaded::CssWide(
+            CssWideKeyword::Initial
+            | CssWideKeyword::Unset
+            | CssWideKeyword::Revert
+            | CssWideKeyword::RevertLayer,
+        ))
+        | None => UnicodeBidi::Normal,
     }
 }
 
