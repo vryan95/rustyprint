@@ -2699,4 +2699,179 @@ mod tests {
         assert!(matches!(meta_short.bound[2], BoundMeta::Uncertain));
         assert!(matches!(meta_short.bound[3], BoundMeta::Matched(_)));
     }
+
+    #[test]
+    fn precheck_preserves_use_xml_space_and_collects_variable_font_axis_conditions() {
+        // 1. `<use xml:space="preserve">` referencing a whitespace-only `<text>` inside `<defs>`:
+        //    `collect_all_document_texts` must keep the preserved spaces so a space-expanding
+        //    declared font is still measured.
+        let svg_spaces = "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='40'>\
+            <defs><text id='t'>      </text></defs>\
+            <use href='#t' xml:space='preserve'/>\
+            </svg>";
+        let xml_spaces = roxmltree::Document::parse(svg_spaces).expect("valid xml");
+        let collected = collect_all_document_texts(&xml_spaces);
+        assert!(
+            collected.iter().any(|s| s == "      "),
+            "must retain preserved spaces for `<use xml:space='preserve'>`: got {collected:?}"
+        );
+
+        // 2. Variable font with `wght` axis declared via `@font-face` and `<text font-weight='700'>`:
+        //    `collect_declared_font_conditions` must include non-default axis coordinates that
+        //    the real-text and `usvg` outline routes pass to HarfRust.
+        let var_bytes: Arc<[u8]> = Arc::from(
+            include_bytes!("../../../../tests/fixtures/css-at-rules/assets/var.ttf").as_slice(),
+        );
+        let mut style = rustyprint_css::ComputedValues::initial();
+        let mut face = rustyprint_css::font_rules::FaceDescriptors::default().face;
+        face.family = Arc::from("VarFace");
+        face.sources.push(FontSource::Data(var_bytes));
+        let mut rules = rustyprint_css::font_rules::FontRules::default();
+        rules.faces.push(face);
+        style.font_rules = rustyprint_css::font_rules::FontRulesRef(Arc::new(rules));
+        let text_style = SvgTextStyle::plain(Arc::new(style));
+        let svg_var = "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='40'>\
+            <text font-family='VarFace' font-weight='700'>A</text>\
+            </svg>";
+        let xml_var = roxmltree::Document::parse(svg_var).expect("valid xml");
+        let conds = collect_declared_font_conditions(&xml_var, &text_style);
+        assert!(
+            conds.iter().any(|(font, _)| {
+                font.instance()
+                    .variations
+                    .iter()
+                    .any(|&(tag, val)| tag == *b"wght" && val >= 700.0)
+            }),
+            "variable font conditions must include non-default wght >= 700, got: {:?}",
+            conds
+                .iter()
+                .map(|(f, _)| f.instance().variations.clone())
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn metadata_ignores_font_presentation_attr_and_binds_distinguished_and_anchored_texts() {
+        let mut opts = usvg::Options {
+            font_family: "Noto Sans".into(),
+            ..usvg::Options::default()
+        };
+        let font = crate::Font::bundled();
+        opts.fontdb_mut().load_font_data(font.data().to_vec());
+
+        // 1. `font="..."` as an XML presentation attribute is ignored by `usvg`, so `MetaExtractor`
+        //    must not treat `font="0px sans-serif"` as hiding the text.
+        let svg_attr = "<svg xmlns='http://www.w3.org/2000/svg' width='200' height='60'>\
+            <text x='10' y='30' font='0px sans-serif'>Hello</text>\
+            </svg>";
+        let xml_attr = roxmltree::Document::parse(svg_attr).expect("valid xml");
+        let tree_attr = usvg::Tree::from_xmltree(&xml_attr, &opts).expect("tree");
+        let mut meta_attr = extract_metadata(&xml_attr, Direction::Ltr);
+        assert_eq!(
+            meta_attr.entries.len(),
+            1,
+            "presentation attribute `font` must not skip `<text>`"
+        );
+        meta_attr.bind_tree(&tree_attr);
+        assert!(matches!(
+            meta_attr.bound.first(),
+            Some(BoundMeta::Matched(_))
+        ));
+
+        // 2. `<text x="10" direction="rtl">0</text>` alongside two `<text>0</text>` without `x`:
+        //    absent `x` must not collide with explicit `x="10"` when an unrelated extra entry
+        //    triggers the general path.
+        let svg_coord = "<svg xmlns='http://www.w3.org/2000/svg' width='200' height='120'>\
+            <text x='10' y='20' direction='rtl'>0</text>\
+            <g transform='translate(0, 40)'><text>0</text></g>\
+            <g transform='translate(0, 60)'><text>0</text></g>\
+            </svg>";
+        let xml_coord = roxmltree::Document::parse(svg_coord).expect("valid xml");
+        let tree_coord = usvg::Tree::from_xmltree(&xml_coord, &opts).expect("tree");
+        let mut meta_coord = extract_metadata(&xml_coord, Direction::Ltr);
+        meta_coord.entries.insert(
+            0,
+            TextMeta {
+                elem_id: String::new(),
+                text: "Ghost".to_owned(),
+                first_x: None,
+                first_y: None,
+                direction: Direction::Ltr,
+                unicode_bidi: UnicodeBidi::Normal,
+                edges: Vec::new(),
+                span_directions: Vec::new(),
+                has_multi_shift: false,
+            },
+        );
+        meta_coord.bind_tree(&tree_coord);
+        assert_eq!(meta_coord.bound.len(), 3);
+        assert!(
+            matches!(
+                meta_coord.bound[0],
+                BoundMeta::Matched(ref m) if m.direction == Direction::Rtl
+            ),
+            "first `0` (x=10) must bind RTL: {:?}",
+            meta_coord.bound
+        );
+        assert!(
+            matches!(
+                meta_coord.bound[1],
+                BoundMeta::Matched(ref m) if m.direction == Direction::Ltr
+            ),
+            "second `0` (absent x) must bind LTR: {:?}",
+            meta_coord.bound
+        );
+        assert!(
+            matches!(
+                meta_coord.bound[2],
+                BoundMeta::Matched(ref m) if m.direction == Direction::Ltr
+            ),
+            "third `0` (absent x) must bind LTR: {:?}",
+            meta_coord.bound
+        );
+
+        // 3. Two differing `"0"` texts (RTL before unique `"Anchor"`, LTR after `"Anchor"`) with
+        //    an unrelated extra entry: unique anchor isolates both brackets so all three bind.
+        let svg_anchor = "<svg xmlns='http://www.w3.org/2000/svg' width='200' height='120'>\
+            <g transform='translate(0, 20)'><text direction='rtl'>0</text></g>\
+            <text x='10' y='50'>Anchor</text>\
+            <g transform='translate(0, 80)'><text direction='ltr'>0</text></g>\
+            </svg>";
+        let xml_anchor = roxmltree::Document::parse(svg_anchor).expect("valid xml");
+        let tree_anchor = usvg::Tree::from_xmltree(&xml_anchor, &opts).expect("tree");
+        let mut meta_anchor = extract_metadata(&xml_anchor, Direction::Ltr);
+        meta_anchor.entries.insert(
+            0,
+            TextMeta {
+                elem_id: String::new(),
+                text: "Ghost".to_owned(),
+                first_x: None,
+                first_y: None,
+                direction: Direction::Ltr,
+                unicode_bidi: UnicodeBidi::Normal,
+                edges: Vec::new(),
+                span_directions: Vec::new(),
+                has_multi_shift: false,
+            },
+        );
+        meta_anchor.bind_tree(&tree_anchor);
+        assert_eq!(meta_anchor.bound.len(), 3);
+        assert!(
+            matches!(
+                meta_anchor.bound[0],
+                BoundMeta::Matched(ref m) if m.direction == Direction::Rtl
+            ),
+            "pre-anchor `0` must bind RTL: {:?}",
+            meta_anchor.bound
+        );
+        assert!(matches!(meta_anchor.bound[1], BoundMeta::Matched(_)));
+        assert!(
+            matches!(
+                meta_anchor.bound[2],
+                BoundMeta::Matched(ref m) if m.direction == Direction::Ltr
+            ),
+            "post-anchor `0` must bind LTR: {:?}",
+            meta_anchor.bound
+        );
+    }
 }
