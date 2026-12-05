@@ -135,6 +135,9 @@ pub(crate) const PATTERN_WORK_WEIGHT: u64 = 12;
 /// Minimum per-tile work charge so deeply nested tiny-tile pattern fan-outs still hit the budget
 /// quickly.
 pub(crate) const PATTERN_BASE_OPS: u64 = 4_096;
+/// Work-budget weight per pixel of each allocated intermediate layer, clip, mask, or nested SVG
+/// pixmap so repeated layers inside patterns cannot bypass the work ceiling.
+pub(crate) const LAYER_WORK_WEIGHT: u64 = 4;
 
 /// Computes the effective intermediate-buffer pixel ceiling from the configured `max_image_pixels`
 /// and optional document `max_svg_pixels`, scaling down when a caller lowers either limit while
@@ -999,6 +1002,7 @@ impl TreeInspector {
                 child_walk.visible = visible.and_then(|v| v.transform(inv_rest));
             }
             let layer_px = Self::layer_extent(group, child_walk.transform, child_walk.layer_bound);
+            self.charge_ops(layer_px.saturating_mul(LAYER_WORK_WEIGHT))?;
             child_walk.target_px = layer_px;
             layer_px
         } else {
@@ -1044,6 +1048,7 @@ impl TreeInspector {
     ) -> Result<(), SvgWarning> {
         rustyprint_dom::budget::check_deadline();
         let base = target_px.min(layer_bound);
+        self.charge_ops(base.saturating_mul(LAYER_WORK_WEIGHT))?;
         // `resvg-0.50.0/src/clip.rs:11,25`: clip_pixmap (4 B/px) + alpha mask (1 B/px) = 1.25x.
         self.with_intermediate(base.saturating_add(base / 4), |this| {
             this.clip_children(clip.root(), base, layer_bound)?;
@@ -1083,6 +1088,7 @@ impl TreeInspector {
     fn mask(&mut self, mask: &usvg::Mask, walk: Walk) -> Result<(), SvgWarning> {
         rustyprint_dom::budget::check_deadline();
         let base = walk.target_px.min(walk.layer_bound);
+        self.charge_ops(base.saturating_mul(LAYER_WORK_WEIGHT))?;
         let child = Walk {
             target_px: base,
             ..walk
@@ -1475,6 +1481,7 @@ impl TreeInspector {
                 // `resvg-0.50.0/src/image.rs:42-43` allocates a target-sized `sub_pixmap` and
                 // calls `resvg::render` (`lib.rs:39,86-97`), growing `max_bbox` by 5× per axis (25× area).
                 let sub_px = walk.target_px.min(walk.layer_bound);
+                self.charge_ops(sub_px.saturating_mul(LAYER_WORK_WEIGHT))?;
                 let sub_walk = Walk {
                     target_px: sub_px,
                     layer_bound: walk.layer_bound.saturating_mul(25),
