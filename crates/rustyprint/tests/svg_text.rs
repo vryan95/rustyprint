@@ -3420,3 +3420,292 @@ fn nested_svg_images_and_rollback_reuse_respect_glyph_budget() {
         "first 2 cached reuses must draw and 3rd must be refused"
     );
 }
+
+#[test]
+fn ordinary_declared_font_clipped_narrow_textpath_and_two_weights_draw_cleanly() {
+    let noto_reg = include_bytes!("../../../fonts/NotoSans-Regular.ttf");
+    let noto_bold = include_bytes!("../../../fonts/NotoSans-Bold.ttf");
+    let reg_uri = data_uri("font/ttf", noto_reg);
+    let bold_uri = data_uri("font/ttf", noto_bold);
+
+    // 1) Diagram with 10 short clipped labels in an empty <clipPath> + visible title,
+    //    using a declared font: must draw cleanly with 0 warnings and embedded declared font.
+    let mut clipped = format!(
+        "<svg xmlns='http://www.w3.org/2000/svg' width='320' height='120'>\
+         <style>@font-face {{ font-family: 'DeclSans'; src: url('{reg_uri}'); }}</style>\
+         <defs><clipPath id='emptyClip'/></defs>\
+         <text x='10' y='30' font-family='DeclSans' font-size='18'>Chart Title</text>\
+         <g clip-path='url(#emptyClip)'>"
+    );
+    for i in 0..10 {
+        let y = 45 + i * 8;
+        clipped.push_str(&format!(
+            "<text x='10' y='{y}' font-family='DeclSans' font-size='12'>Clipped label #{i:02} ok</text>"
+        ));
+    }
+    clipped.push_str("</g></svg>");
+    let out_clipped = render_file(&clipped, &RenderOptions::default());
+    assert!(
+        out_clipped.warnings.is_empty(),
+        "10 short clipped labels in declared font must draw with 0 warnings, got {:?}",
+        out_clipped.warnings
+    );
+    let info_clipped = inspect_pdf_text(&out_clipped.pdf);
+    assert_subset_fonts_embedded(&info_clipped, "clipped-declared");
+    assert!(
+        info_clipped
+            .runs
+            .iter()
+            .any(|r| r.0.contains("Chart Title")),
+        "visible title must be drawn as real text"
+    );
+
+    // 2) Narrow text ("iiii") near the end of a <textPath> in a declared font: must draw
+    //    with 0 warnings and visible outlines (path_fills > 0).
+    let textpath = format!(
+        "<svg xmlns='http://www.w3.org/2000/svg' width='200' height='80'>\
+         <style>@font-face {{ font-family: 'DeclSans'; src: url('{reg_uri}'); }}</style>\
+         <defs><path id='p' d='M 10,50 L 110,50'/></defs>\
+         <text font-family='DeclSans' font-size='20' fill='#112233'>\
+           <textPath href='#p' startOffset='80'>iiii</textPath>\
+         </text></svg>"
+    );
+    let out_tp = render_file(&textpath, &RenderOptions::default());
+    assert!(
+        out_tp.warnings.is_empty(),
+        "narrow textPath in declared font must draw with 0 warnings, got {:?}",
+        out_tp.warnings
+    );
+    let info_tp = inspect_pdf_text(&out_tp.pdf);
+    assert!(
+        info_tp.path_fills > 0,
+        "narrow textPath in declared font must draw visible glyphs"
+    );
+
+    // 3) Label set in two declared weights (400 and 700): draws with 0 warnings, both weights
+    //    embedded as subset fonts, real text preserved.
+    let two_weights = format!(
+        "<svg xmlns='http://www.w3.org/2000/svg' width='320' height='80'>\
+         <style>\
+           @font-face {{ font-family: 'BrandSans'; font-weight: 400; src: url('{reg_uri}'); }}\
+           @font-face {{ font-family: 'BrandSans'; font-weight: 700; src: url('{bold_uri}'); }}\
+         </style>\
+         <text x='10' y='45' font-family='BrandSans' font-size='18'>\
+           <tspan font-weight='400'>Regular </tspan>\
+           <tspan font-weight='700'>Bold</tspan>\
+         </text></svg>"
+    );
+    let out_w = render_file(&two_weights, &RenderOptions::default());
+    assert!(
+        out_w.warnings.is_empty(),
+        "two declared weights must draw with 0 warnings, got {:?}",
+        out_w.warnings
+    );
+    let info_w = inspect_pdf_text(&out_w.pdf);
+    assert_subset_fonts_embedded(&info_w, "two-weights");
+    assert!(
+        info_w.embedded_fonts.len() >= 2,
+        "expected both declared weights embedded, got {:?}",
+        info_w.embedded_fonts
+    );
+    let joined_w: String = info_w.runs.iter().map(|r| r.0.as_str()).collect();
+    assert_eq!(joined_w, "Regular Bold");
+}
+
+#[test]
+fn known_limitation_opsz_variable_font_still_refused_by_max_svg_glyphs_after_conversion() {
+    let var_ttf = include_bytes!("../../../tests/fixtures/css-at-rules/assets/var.ttf");
+    // Build a variable font with FeatureVariations activating 16x expansion on 'A' (gid 2)
+    // only at opsz=24 (normalized [0.2, 0.35]), which the pre-conversion screen does not probe.
+    let lookups = 4usize;
+    let make_mult = || {
+        let cov = [0u8, 1, 0, 1, 0, 2];
+        let seq = [0u8, 2, 0, 2, 0, 2];
+        let mut sub = Vec::new();
+        for v in [1u16, 8, 1, 14] {
+            sub.extend_from_slice(&v.to_be_bytes());
+        }
+        sub.extend_from_slice(&cov);
+        sub.extend_from_slice(&seq);
+        let mut lk = Vec::new();
+        for v in [2u16, 0, 1, 8] {
+            lk.extend_from_slice(&v.to_be_bytes());
+        }
+        lk.extend_from_slice(&sub);
+        lk
+    };
+    let lookup_bytes: Vec<Vec<u8>> = (0..lookups).map(|_| make_mult()).collect();
+    let mut script_list = Vec::new();
+    script_list.extend_from_slice(&1u16.to_be_bytes());
+    script_list.extend_from_slice(b"DFLT");
+    for v in [8u16, 4, 0, 0, 0xFFFF, 1, 0] {
+        script_list.extend_from_slice(&v.to_be_bytes());
+    }
+    let mut feat_list = Vec::new();
+    feat_list.extend_from_slice(&1u16.to_be_bytes());
+    feat_list.extend_from_slice(b"calt");
+    for v in [8u16, 0, 0] {
+        feat_list.extend_from_slice(&v.to_be_bytes());
+    }
+    let mut lookup_list = Vec::new();
+    lookup_list.extend_from_slice(&(lookups as u16).to_be_bytes());
+    let mut cur = 2 + 2 * lookups;
+    for lk in &lookup_bytes {
+        lookup_list.extend_from_slice(&(cur as u16).to_be_bytes());
+        cur += lk.len();
+    }
+    for lk in &lookup_bytes {
+        lookup_list.extend_from_slice(lk);
+    }
+    let f2dot14 = |v: f32| -> i16 { (v * 16384.0).round().clamp(-16384.0, 16384.0) as i16 };
+    let mut cond = Vec::new();
+    cond.extend_from_slice(&1u16.to_be_bytes());
+    cond.extend_from_slice(&2u16.to_be_bytes());
+    cond.extend_from_slice(&f2dot14(0.2).to_be_bytes());
+    cond.extend_from_slice(&f2dot14(0.35).to_be_bytes());
+    let mut cond_set = Vec::new();
+    cond_set.extend_from_slice(&1u16.to_be_bytes());
+    cond_set.extend_from_slice(&6u32.to_be_bytes());
+    cond_set.extend_from_slice(&cond);
+    let mut alt_feat = Vec::new();
+    alt_feat.extend_from_slice(&0u16.to_be_bytes());
+    alt_feat.extend_from_slice(&(lookups as u16).to_be_bytes());
+    for i in 0..lookups {
+        alt_feat.extend_from_slice(&(i as u16).to_be_bytes());
+    }
+    let mut fts = Vec::new();
+    for v in [1u16, 0, 1, 0] {
+        fts.extend_from_slice(&v.to_be_bytes());
+    }
+    fts.extend_from_slice(&12u32.to_be_bytes());
+    fts.extend_from_slice(&alt_feat);
+    let mut fv = Vec::new();
+    fv.extend_from_slice(&1u16.to_be_bytes());
+    fv.extend_from_slice(&0u16.to_be_bytes());
+    fv.extend_from_slice(&1u32.to_be_bytes());
+    fv.extend_from_slice(&16u32.to_be_bytes());
+    fv.extend_from_slice(&(16 + cond_set.len() as u32).to_be_bytes());
+    fv.extend_from_slice(&cond_set);
+    fv.extend_from_slice(&fts);
+    let s_off = 14u16;
+    let f_off = s_off + script_list.len() as u16;
+    let l_off = f_off + feat_list.len() as u16;
+    let fv_off = u32::from(l_off) + lookup_list.len() as u32;
+    let mut gsub = Vec::new();
+    gsub.extend_from_slice(&1u16.to_be_bytes());
+    gsub.extend_from_slice(&1u16.to_be_bytes());
+    gsub.extend_from_slice(&s_off.to_be_bytes());
+    gsub.extend_from_slice(&f_off.to_be_bytes());
+    gsub.extend_from_slice(&l_off.to_be_bytes());
+    gsub.extend_from_slice(&fv_off.to_be_bytes());
+    gsub.extend_from_slice(&script_list);
+    gsub.extend_from_slice(&feat_list);
+    gsub.extend_from_slice(&lookup_list);
+    gsub.extend_from_slice(&fv);
+
+    let num_tables = u16::from_be_bytes([var_ttf[4], var_ttf[5]]) as usize;
+    let mut tables: Vec<([u8; 4], Vec<u8>)> = Vec::with_capacity(num_tables + 1);
+    for i in 0..num_tables {
+        let rec = 12 + i * 16;
+        let tag = [
+            var_ttf[rec],
+            var_ttf[rec + 1],
+            var_ttf[rec + 2],
+            var_ttf[rec + 3],
+        ];
+        if &tag == b"GSUB" {
+            continue;
+        }
+        let offset = u32::from_be_bytes([
+            var_ttf[rec + 8],
+            var_ttf[rec + 9],
+            var_ttf[rec + 10],
+            var_ttf[rec + 11],
+        ]) as usize;
+        let length = u32::from_be_bytes([
+            var_ttf[rec + 12],
+            var_ttf[rec + 13],
+            var_ttf[rec + 14],
+            var_ttf[rec + 15],
+        ]) as usize;
+        let mut data = var_ttf[offset..offset + length].to_vec();
+        if &tag == b"head" && data.len() >= 12 {
+            data[8..12].copy_from_slice(&[0, 0, 0, 0]);
+        }
+        tables.push((tag, data));
+    }
+    tables.push((*b"GSUB", gsub));
+    tables.sort_by_key(|(tag, _)| *tag);
+    let count = tables.len() as u16;
+    let es = count.ilog2() as u16;
+    let sr = 16u16 << es;
+    let rs = count * 16 - sr;
+    let checksum = |bytes: &[u8]| -> u32 {
+        let mut sum = 0u32;
+        for chunk in bytes.chunks(4) {
+            let mut b = [0u8; 4];
+            b[..chunk.len()].copy_from_slice(chunk);
+            sum = sum.wrapping_add(u32::from_be_bytes(b));
+        }
+        sum
+    };
+    let dir_size = 12 + tables.len() * 16;
+    let mut opsz_ttf = Vec::new();
+    opsz_ttf.extend_from_slice(&var_ttf[0..4]);
+    opsz_ttf.extend_from_slice(&count.to_be_bytes());
+    opsz_ttf.extend_from_slice(&sr.to_be_bytes());
+    opsz_ttf.extend_from_slice(&es.to_be_bytes());
+    opsz_ttf.extend_from_slice(&rs.to_be_bytes());
+    let mut offset = dir_size;
+    let mut head_off = None;
+    for (tag, data) in &tables {
+        if tag == b"head" {
+            head_off = Some(offset);
+        }
+        opsz_ttf.extend_from_slice(tag);
+        opsz_ttf.extend_from_slice(&checksum(data).to_be_bytes());
+        opsz_ttf.extend_from_slice(&(offset as u32).to_be_bytes());
+        opsz_ttf.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        offset += (data.len() + 3) & !3;
+    }
+    for (_, data) in &tables {
+        opsz_ttf.extend_from_slice(data);
+        while !opsz_ttf.len().is_multiple_of(4) {
+            opsz_ttf.push(0);
+        }
+    }
+    if let Some(ho) = head_off {
+        let adj = 0xB1B0_AFBAu32.wrapping_sub(checksum(&opsz_ttf));
+        opsz_ttf[ho + 8..ho + 12].copy_from_slice(&adj.to_be_bytes());
+    }
+
+    let uri = data_uri("font/ttf", &opsz_ttf);
+    let mut opts = RenderOptions::default();
+    opts.limits.max_svg_glyphs = 500;
+    let text = "A".repeat(100); // 100 * 16 = 1,600 > 500
+
+    for (route, extra) in [
+        ("real", ""),
+        ("outline", "stroke='#000' stroke-width='0.5'"),
+    ] {
+        let svg = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='300' height='80'>\
+             <style>@font-face {{ font-family: 'VarOpsz'; src: url('{uri}'); }}</style>\
+             <text x='10' y='50' font-family='VarOpsz' font-size='24' {extra}>{text}</text>\
+             </svg>"
+        );
+        let out = render_file(&svg, &opts);
+        assert!(
+            out.warnings.iter().any(|w| w.contains("max_svg_glyphs")),
+            "opsz known-limitation/{route}: must still be refused by max_svg_glyphs, got {:?}",
+            out.warnings
+        );
+        let info = inspect_pdf_text(&out.pdf);
+        assert!(
+            info.runs.is_empty() && info.path_fills == 0,
+            "opsz known-limitation/{route}: nothing over the limit may be drawn (runs={}, fills={})",
+            info.runs.len(),
+            info.path_fills
+        );
+    }
+}
