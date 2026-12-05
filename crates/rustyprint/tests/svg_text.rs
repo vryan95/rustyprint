@@ -3260,3 +3260,91 @@ fn declared_font_svg_table_never_reads_local_files() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn single_text_chunk_over_cap_is_refused_while_20k_and_multi_chunk_draw() {
+    // 1) Ordinary 20,000-character single <text> with bundled font still draws cleanly.
+    let ok_20k = "a".repeat(20_000);
+    let svg_20k = format!(
+        "<svg xmlns='http://www.w3.org/2000/svg' width='400' height='80'>\
+         <text x='10' y='40' font-family='sans-serif' font-size='12'>{ok_20k}</text>\
+         </svg>"
+    );
+    let out_20k = render_file(&svg_20k, &RenderOptions::default());
+    assert!(
+        out_20k.warnings.is_empty(),
+        "20k single chunk must draw without warning, got {:?}",
+        out_20k.warnings
+    );
+    let info_20k = inspect_pdf_text(&out_20k.pdf);
+    let extracted_20k: usize = info_20k.runs.iter().map(|r| r.0.len()).sum();
+    assert_eq!(
+        extracted_20k, 20_000,
+        "20k single chunk must draw all 20,000 chars"
+    );
+
+    // 2) Single chunk over the 40,000-character cap (direct and via <use>) is refused before
+    //    conversion with the existing `max_svg_glyphs` warning.
+    let big_chunk = "a".repeat(45_000);
+    let svg_direct = format!(
+        "<svg xmlns='http://www.w3.org/2000/svg' width='400' height='80'>\
+         <text x='10' y='40' font-family='sans-serif' font-size='12'>{big_chunk}</text>\
+         </svg>"
+    );
+    let out_direct = render_file(&svg_direct, &RenderOptions::default());
+    assert!(
+        out_direct
+            .warnings
+            .iter()
+            .any(|w| w.contains("max_svg_glyphs")),
+        "45k single chunk must be refused with max_svg_glyphs, got {:?}",
+        out_direct.warnings
+    );
+    assert!(
+        inspect_pdf_text(&out_direct.pdf).runs.is_empty(),
+        "refused 45k single chunk must not draw"
+    );
+
+    let svg_via_use = format!(
+        "<svg xmlns='http://www.w3.org/2000/svg' width='400' height='80'>\
+         <defs><text id='big' x='10' y='40' font-family='sans-serif' font-size='12'>{big_chunk}</text></defs>\
+         <use href='#big'/>\
+         </svg>"
+    );
+    let out_use = render_file(&svg_via_use, &RenderOptions::default());
+    assert!(
+        out_use
+            .warnings
+            .iter()
+            .any(|w| w.contains("max_svg_glyphs")),
+        "45k single chunk via <use> must be refused with max_svg_glyphs, got {:?}",
+        out_use.warnings
+    );
+
+    // 3) 50,000 characters split across five 10,000-character <tspan x/y> chunks still draws.
+    let line = "b".repeat(10_000);
+    let mut multi = String::from(
+        "<svg xmlns='http://www.w3.org/2000/svg' width='400' height='120'>\
+         <text font-family='sans-serif' font-size='12'>",
+    );
+    for idx in 0..5 {
+        let y = 20 + idx * 20;
+        multi.push_str(&format!("<tspan x='10' y='{y}'>{line}</tspan>"));
+    }
+    multi.push_str("</text></svg>");
+    let out_multi = render_file(&multi, &RenderOptions::default());
+    assert!(
+        out_multi.warnings.is_empty(),
+        "5x10k multi-chunk text must draw without warning, got {:?}",
+        out_multi.warnings
+    );
+    let extracted_multi: usize = inspect_pdf_text(&out_multi.pdf)
+        .runs
+        .iter()
+        .map(|r| r.0.len())
+        .sum();
+    assert_eq!(
+        extracted_multi, 50_000,
+        "5x10k multi-chunk text must draw all 50,000 chars"
+    );
+}
