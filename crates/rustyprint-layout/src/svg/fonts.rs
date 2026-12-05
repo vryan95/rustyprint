@@ -10,7 +10,7 @@ use rustyprint_css::ComputedValues;
 use rustyprint_css::font_rules::{
     FaceDescriptors, FontFace, FontRules, FontRulesRef, FontSource, SourceSpec, looks_like_font,
 };
-use rustyprint_css::properties::types::{FamilyName, FontStyle, GenericFamily};
+use rustyprint_css::properties::types::{FamilyName, FontOpticalSizing, FontStyle, GenericFamily};
 use skrifa::raw::{FileRef, TableProvider};
 use skrifa::{FontRef, MetadataProvider};
 use usvg::fontdb;
@@ -818,7 +818,15 @@ fn assemble_single_face_sfnt(
 
 /// The style of page text in the font an SVG asks for, where `style` is the style of the
 /// SVG: the engine chooses the font from it as it does for page text.
-pub(crate) fn font_style(style: &ComputedValues, font: &usvg::Font) -> ComputedValues {
+///
+/// When `font_size` / `optical_sizing` are provided (from a resolved `usvg::TextSpan`), they
+/// are propagated so variable fonts shape at the span's optical size (`opsz`) on both routes.
+pub(crate) fn font_style(
+    style: &ComputedValues,
+    font: &usvg::Font,
+    font_size: Option<f32>,
+    optical_sizing: Option<usvg::FontOpticalSizing>,
+) -> ComputedValues {
     let mut wanted = style.clone();
     wanted.font_family = font.families().iter().map(family_name).collect();
     wanted.font_weight = f32::from(font.weight());
@@ -838,6 +846,39 @@ pub(crate) fn font_style(style: &ComputedValues, font: &usvg::Font) -> ComputedV
         usvg::FontStyle::Italic => FontStyle::Italic,
         usvg::FontStyle::Oblique => FontStyle::Oblique(14.0),
     };
+    if let Some(size) = font_size {
+        wanted.font_size = size;
+    }
+    if let Some(opt) = optical_sizing {
+        wanted.font_optical_sizing = match opt {
+            usvg::FontOpticalSizing::Auto => FontOpticalSizing::Auto,
+            usvg::FontOpticalSizing::None => FontOpticalSizing::None,
+        };
+    }
+    // Propagate explicit SVG `font-variation-settings` (entries in `font.variations()` beyond
+    // `usvg`'s own auto-mapped `wght`/`wdth`/`ital`/`slnt` defaults).
+    let mut explicit_vars: Vec<([u8; 4], f32)> = Vec::new();
+    for v in font.variations() {
+        let is_auto = match &v.tag {
+            b"wght" => (v.value - wanted.font_weight).abs() < 1e-4,
+            b"wdth" => wanted.font_width != 100.0 && (v.value - wanted.font_width).abs() < 1e-4,
+            b"ital" => font.style() == usvg::FontStyle::Italic && (v.value - 1.0).abs() < 1e-4,
+            b"slnt" => font.style() == usvg::FontStyle::Oblique && (v.value - (-12.0)).abs() < 1e-4,
+            _ => false,
+        };
+        if !is_auto {
+            explicit_vars.retain(|(tag, _)| *tag != v.tag);
+            explicit_vars.push((v.tag, v.value));
+        }
+    }
+    if !explicit_vars.is_empty() {
+        let mut merged: Vec<([u8; 4], f32)> = wanted.font_variation_settings.to_vec();
+        for (tag, val) in explicit_vars {
+            merged.retain(|(t, _)| *t != tag);
+            merged.push((tag, val));
+        }
+        wanted.font_variation_settings = merged.into();
+    }
     wanted
 }
 
@@ -949,7 +990,7 @@ pub(super) fn font_resolver(
     usvg::FontResolver {
         select_font: Box::new(move |font, database| {
             rustyprint_dom::budget::check_deadline();
-            let wanted = font_style(&select_style.style, font);
+            let wanted = font_style(&select_style.style, font, None, None);
             let (choice, ignored) = select_guarded(&select_style, wanted.clone(), &select_fonts);
             if ignored {
                 record_ignored(&select_warnings);

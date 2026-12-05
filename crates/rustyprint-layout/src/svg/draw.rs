@@ -21,7 +21,9 @@ use crate::images::Image;
 use super::error::SvgWarning;
 use super::fonts::{Fonts, SvgTextStyle};
 use super::limits::SvgLimit;
-use super::text::{DocumentTextMeta, RealTextOutcome, count_group_text_nodes, layout_real_text};
+use super::text::{
+    DocumentTextMeta, RealTextOutcome, SpanFontKey, count_group_text_nodes, layout_real_text,
+};
 
 /// What a drawing needs besides the SVG.
 pub(crate) struct Context<'a> {
@@ -286,8 +288,8 @@ struct Painter<'a> {
     segments_used: u64,
     /// Glyphs emitted so far for this SVG.
     glyphs_used: u64,
-    /// The engine's choice for each font the text asks for.
-    fonts: HashMap<usvg::Font, FontChoice>,
+    /// The engine's choice for each `(usvg::Font, font_size, optical_sizing)` the text asks for.
+    fonts: HashMap<SpanFontKey, FontChoice>,
 }
 
 impl Painter<'_> {

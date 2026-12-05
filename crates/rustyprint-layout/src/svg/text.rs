@@ -2447,6 +2447,18 @@ pub(crate) enum RealTextOutcome {
     ShapingTruncated,
 }
 
+/// Cache key for a resolved `usvg::TextSpan`'s font selection: font properties, font size
+/// bits (for variable-font `opsz`), and optical sizing mode.
+pub(crate) type SpanFontKey = (usvg::Font, u32, bool);
+
+fn span_font_key(span: &usvg::TextSpan) -> SpanFontKey {
+    (
+        span.font().clone(),
+        span.font_size().get().to_bits(),
+        span.font_optical_sizing() == usvg::FontOpticalSizing::Auto,
+    )
+}
+
 /// Attempts to lay out `text` as real PDF text runs in logical reading order at visual
 /// coordinates, charging produced glyphs as they are shaped via `charge_glyphs`.
 ///
@@ -2461,7 +2473,7 @@ pub(crate) fn layout_real_text<E>(
     meta_cursor: &mut usize,
     style: &SvgTextStyle,
     doc_fonts: &Fonts,
-    font_cache: &mut HashMap<usvg::Font, FontChoice>,
+    font_cache: &mut HashMap<SpanFontKey, FontChoice>,
     warn: &mut dyn FnMut(SvgWarning),
     charge_glyphs: &mut dyn FnMut(usize) -> Result<(), E>,
 ) -> Result<RealTextOutcome, E> {
@@ -2561,15 +2573,21 @@ pub(crate) fn layout_real_text<E>(
                     anchor_shift_x: outline_rtl_anchor_shift(text, matched_meta),
                 });
             };
-            let wanted = font_style(&style.style, span.font());
-            if !font_cache.contains_key(span.font()) {
+            let wanted = font_style(
+                &style.style,
+                span.font(),
+                Some(span.font_size().get()),
+                Some(span.font_optical_sizing()),
+            );
+            let cache_key = span_font_key(span);
+            if !font_cache.contains_key(&cache_key) {
                 let (choice, was_ignored) = select_guarded(style, wanted.clone(), doc_fonts);
                 if was_ignored {
                     warn(SvgWarning::FontFaceIgnored);
                 }
-                font_cache.insert(span.font().clone(), choice);
+                font_cache.insert(cache_key.clone(), choice);
             }
-            let Some(choice) = font_cache.get(span.font()).cloned() else {
+            let Some(choice) = font_cache.get(&cache_key).cloned() else {
                 continue;
             };
             let (shift_x, shift_y) = span_shifts.get(span_idx).copied().unwrap_or((0.0, 0.0));
