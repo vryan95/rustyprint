@@ -1074,3 +1074,76 @@ fn css_gradients_are_byte_identical_to_baseline() {
         "CSS gradient PDF bytes changed vs 5e184a9"
     );
 }
+
+#[test]
+fn shape_outside_svg_gradient_matches_pixel_route_silhouette() {
+    let svg = "<svg xmlns='http://www.w3.org/2000/svg' width='220' height='140' viewBox='0 0 220 140'>\
+        <defs>\
+          <linearGradient id='g'>\
+            <stop stop-color='#ff0020'/>\
+            <stop offset='.42' stop-color='#10eb29'/>\
+            <stop offset='1' stop-color='#1618ff'/>\
+          </linearGradient>\
+        </defs>\
+        <circle cx='110' cy='70' r='62' fill='url(#g)'/>\
+      </svg>";
+    let words = vec!["word"; 42].join(" ");
+    let html = format!(
+        "<!doctype html>\
+         <style>@page{{size:260px 190px;margin:0}}body{{margin:13px 15px}}</style>\
+         <div style='float:left;width:110px;height:70px;shape-outside:url(shape.svg);\
+                     shape-image-threshold:.45;background:#ffeecc'></div>\
+         <p style='margin:0;font:12px/14px serif'>{words}</p>"
+    );
+
+    let mut vec_opts = RenderOptions::default();
+    vec_opts
+        .assets
+        .files
+        .insert("shape.svg".into(), svg.as_bytes().to_vec());
+    let vec_out = rendered(&html, &vec_opts);
+    assert!(vec_out.warnings.is_empty(), "{:?}", vec_out.warnings);
+    assert_eq!(vec_out.svg_fallbacks.count, 0);
+    assert_eq!(image_count(&vec_out.pdf), 0);
+
+    let mut px_opts = RenderOptions::default();
+    px_opts
+        .assets
+        .files
+        .insert("shape.svg".into(), force_pixel_route(svg).into_bytes());
+    let px_out = rendered(&html, &px_opts);
+    assert!(px_out.warnings.is_empty(), "{:?}", px_out.warnings);
+
+    // Since shape.svg only defines the float silhouette (not painted on the page),
+    // the wrapped text layout and resulting PDF must be byte-identical to the pixel route.
+    assert!(
+        vec_out.pdf == px_out.pdf,
+        "shape-outside text wrapping with native SVG gradient must match pixel-route silhouette"
+    );
+
+    // Strict svg_vector_only mode must also wrap identically without warning.
+    let mut strict_opts = vec_opts.clone();
+    strict_opts.svg_vector_only = true;
+    let strict_out = rendered(&html, &strict_opts);
+    assert!(strict_out.warnings.is_empty(), "{:?}", strict_out.warnings);
+    assert!(
+        strict_out.pdf == px_out.pdf,
+        "strict mode shape-outside must match pixel-route silhouette"
+    );
+
+    // When the same SVG is also painted on the page via <img>, the image still takes the
+    // native shading route (0 fallback images) while the float still wraps around the circle.
+    let both_html = format!(
+        "<!doctype html>\
+         <style>@page{{size:260px 260px;margin:0}}body{{margin:13px 15px}}</style>\
+         <div style='float:left;width:110px;height:70px;shape-outside:url(shape.svg);\
+                     shape-image-threshold:.45;background:#ffeecc'></div>\
+         <p style='margin:0;font:12px/14px serif'>{words}</p>\
+         <img src='shape.svg' width='110' height='70' style='clear:both;display:block'>"
+    );
+    let both_out = rendered(&both_html, &vec_opts);
+    assert!(both_out.warnings.is_empty(), "{:?}", both_out.warnings);
+    assert_eq!(both_out.svg_fallbacks.count, 0);
+    assert_eq!(image_count(&both_out.pdf), 0);
+    assert!(shading_object_count(&both_out.pdf) >= 1);
+}
