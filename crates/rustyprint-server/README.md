@@ -57,9 +57,9 @@ curl -F index.html=@invoice.html -F img/logo.png=@brand/logo.png \
 
 ### Options and the server's limits
 
-The options are those of [render-options.schema.json](../../schema/render-options.schema.json), the same as the CLI's `--options` and the Ruby and .NET packages take. The server's configuration decides what a request may ask for:
+The options are those of [render-options.schema.json](../../schema/render-options.schema.json), the same as the CLI's `--options` and the Ruby, .NET and Node.js packages take. The server's configuration decides what a request may ask for:
 
-- **`limits`:** each limit the request leaves out is the server's (`RUSTYPRINT_LIMITS`). A request may lower a limit but not raise it: each limit is the lower of the request's and the server's, and a request's `"timeout_ms": null` does not lift the server's deadline.
+- **`limits`:** each limit the request leaves out is the server's (`RUSTYPRINT_LIMITS`). A request may lower a limit but not raise it: each limit is the lower of the request's and the server's, and a request's `"timeout_ms": null` does not lift the server's deadline. Exceeding a document limit answers `422`; exceeding `max_image_pixels` or any `max_svg_*` limit skips that image or SVG with a warning while the rest of the document renders.
 - **`svg_vector_only`:** when `RUSTYPRINT_SVG_VECTOR_ONLY=true`, every render enforces strict vector-only SVG output even if a request sets `"svg_vector_only": false`.
 - **`remote`:** every host in `allowed_hosts` must be one the server allows (`RUSTYPRINT_ALLOWED_HOSTS`): one listed, or a subdomain of a listed `*.example.com`. A request may ask for `*.example.com` only if the server lists exactly that. `allow_http` needs `RUSTYPRINT_ALLOW_HTTP=true`. The fetch limits (`timeout_ms`, `max_bytes`, `max_redirects`, `max_fetches`) are at most their defaults. Without `remote`, nothing is fetched.
 - **Files:** relative and root-relative URLs resolve against the request's own files first, then the server's shared files (`RUSTYPRINT_ASSETS_DIR`).
