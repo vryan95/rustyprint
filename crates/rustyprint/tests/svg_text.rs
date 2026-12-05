@@ -1996,3 +1996,61 @@ fn metadata_binds_by_identity_when_earlier_text_is_skipped() {
         assert_subset_fonts_embedded(&info, mode);
     }
 }
+
+#[test]
+fn outlined_rtl_text_anchors_to_resolved_direction() {
+    for anchor in ["start", "middle", "end"] {
+        let control_svg = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='440' height='145' \
+             font-family='sans-serif' font-size='24'>\
+             <text x='95' y='62' direction='rtl' text-anchor='{anchor}'>مرحبا</text>\
+             </svg>"
+        );
+        let stroked_svg = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='440' height='145' \
+             font-family='sans-serif' font-size='24'>\
+             <text x='95' y='62' direction='rtl' text-anchor='{anchor}' \
+              stroke='black' stroke-width='0.5'>مرحبا</text>\
+             </svg>"
+        );
+        for (mode, control_out, stroked_out) in [
+            (
+                "file",
+                render_file(&control_svg, &RenderOptions::default()),
+                render_file(&stroked_svg, &RenderOptions::default()),
+            ),
+            (
+                "inline",
+                render_inline(&control_svg, &RenderOptions::default()),
+                render_inline(&stroked_svg, &RenderOptions::default()),
+            ),
+        ] {
+            assert!(
+                control_out.warnings.is_empty(),
+                "{anchor}/{mode}: {:?}",
+                control_out.warnings
+            );
+            assert!(
+                stroked_out.warnings.is_empty(),
+                "{anchor}/{mode}: {:?}",
+                stroked_out.warnings
+            );
+            let stroked_info = inspect_pdf_text(&stroked_out.pdf);
+            assert!(
+                stroked_info.runs.is_empty() && stroked_info.path_fills > 0,
+                "{anchor}/{mode}: stroked text should use outline route"
+            );
+            if let (Some((cw, ch, crgb)), Some((sw, sh, srgb))) = (
+                rasterise_pdf_96dpi(&control_out.pdf),
+                rasterise_pdf_96dpi(&stroked_out.pdf),
+            ) {
+                let cb = ink_bbox(cw, ch, &crgb).expect("control has ink");
+                let sb = ink_bbox(sw, sh, &srgb).expect("stroked has ink");
+                assert!(
+                    cb.0.abs_diff(sb.0) <= 2 && cb.2.abs_diff(sb.2) <= 2,
+                    "{anchor}/{mode}: stroked RTL bbox {sb:?} must match unstroked control {cb:?}"
+                );
+            }
+        }
+    }
+}
