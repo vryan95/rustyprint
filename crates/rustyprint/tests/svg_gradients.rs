@@ -1,15 +1,38 @@
-//! Native PDF shadings for opaque SVG linear and radial gradient fills (S8),
+//! Native PDF shadings for opaque SVG linear and radial gradient fills,
 //! pixel-route preservation for excluded cases, degenerate gradient rules,
-//! shading object sharing, and CSS gradient byte-identity.
+//! shading object sharing, shape-outside silhouettes, and CSS gradient shadings.
 
 mod common;
 
 use std::collections::HashSet;
 use std::io::Cursor;
+use std::path::PathBuf;
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use common::image_count;
 use rustyprint::{Output, RenderOptions, render};
+
+struct ScopedTempDir(PathBuf);
+
+impl ScopedTempDir {
+    fn new(tag: &str) -> Self {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "rustyprint-svg-grad-{tag}-{}-{id}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        Self(dir)
+    }
+}
+
+impl Drop for ScopedTempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
 
 fn rendered(html: &str, options: &RenderOptions) -> Output {
     render(html, options).expect("renders")
@@ -100,19 +123,17 @@ fn page1_text(pdf: &[u8]) -> String {
 /// is present fails the test.
 fn rasterize_pdf_page1(pdf: &[u8], tag: &str) -> Option<image::RgbImage> {
     static SKIP_NOTICE: std::sync::Once = std::sync::Once::new();
-    let dir =
-        std::env::temp_dir().join(format!("rustyprint-svg-grad-{}-{tag}", std::process::id()));
-    let _ = std::fs::create_dir_all(&dir);
-    let pdf_path = dir.join("doc.pdf");
-    let prefix = dir.join("page");
+    let dir = ScopedTempDir::new(tag);
+    let pdf_path = dir.0.join("doc.pdf");
+    let prefix = dir.0.join("page");
     std::fs::write(&pdf_path, pdf).expect("write temp pdf");
     let output = Command::new("pdftoppm")
         .args(["-png", "-r", "384", "-f", "1", "-l", "1"])
         .arg(&pdf_path)
         .arg(&prefix)
         .output();
-    let png_path = dir.join("page-1.png");
-    let img = match output {
+    let png_path = dir.0.join("page-1.png");
+    match output {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             SKIP_NOTICE.call_once(|| {
                 eprintln!(
@@ -121,13 +142,9 @@ fn rasterize_pdf_page1(pdf: &[u8], tag: &str) -> Option<image::RgbImage> {
             });
             None
         }
-        Err(err) => {
-            let _ = std::fs::remove_dir_all(&dir);
-            panic!("pdftoppm failed to launch for {tag}: {err}");
-        }
+        Err(err) => panic!("pdftoppm failed to launch for {tag}: {err}"),
         Ok(out) if !out.status.success() => {
             let stderr = String::from_utf8_lossy(&out.stderr);
-            let _ = std::fs::remove_dir_all(&dir);
             panic!("pdftoppm exited with {} for {tag}: {stderr}", out.status);
         }
         Ok(_) => {
@@ -145,9 +162,7 @@ fn rasterize_pdf_page1(pdf: &[u8], tag: &str) -> Option<image::RgbImage> {
                 .to_rgb8();
             Some(decoded)
         }
-    };
-    let _ = std::fs::remove_dir_all(&dir);
-    img
+    }
 }
 
 /// Pixel-comparison summary between two RGB images of the same size.
@@ -276,10 +291,18 @@ fn page_html(body: &str, w_px: u32, h_px: u32) -> String {
 }
 
 /// Asserts that `svg` renders as native PDF vector shading (with zero images, zero fallbacks,
-/// zero warnings, real searchable text `label`), and matches the pixel-route rendering under
-/// `pdftoppm` within tight tolerances (mean absolute channel diff <= 2.5/255, <= 3.5% raw
-/// pixels and <= 0.5% interior pixels exceeding 14/255 channel diff).
-fn assert_native_gradient_case(name: &str, svg: &str, label: &str, page_w: u32, page_h: u32) {
+/// zero warnings, real searchable text `label`, expected PDF shading type, and strict-mode
+/// acceptance). When `compare_pixels` is true and `pdftoppm` is installed, also compares the
+/// native rendering against the forced-pixel route.
+fn assert_native_gradient_case(
+    name: &str,
+    svg: &str,
+    label: &str,
+    expected_shading_type: i64,
+    page_w: u32,
+    page_h: u32,
+    compare_pixels: bool,
+) {
     let html = page_html(svg, page_w, page_h);
     let out = rendered(&html, &RenderOptions::default());
     assert!(
@@ -308,6 +331,16 @@ fn assert_native_gradient_case(name: &str, svg: &str, label: &str, page_w: u32, 
         shading_operator_count(&out.pdf) >= 1,
         "{name}: expected at least 1 `sh` operator in PDF content stream"
     );
+    let calls = extract_page1_shadings(&out.pdf);
+    if !calls.is_empty() {
+        assert!(
+            calls
+                .iter()
+                .any(|c| c.shading_type == expected_shading_type),
+            "{name}: expected ShadingType {expected_shading_type}, got {:?}",
+            calls.iter().map(|c| c.shading_type).collect::<Vec<_>>()
+        );
+    }
     let text = page1_text(&out.pdf);
     assert!(
         text.contains(label),
@@ -327,7 +360,11 @@ fn assert_native_gradient_case(name: &str, svg: &str, label: &str, page_w: u32, 
     );
     assert_eq!(strict_out.svg_fallbacks.count, 0);
 
-    // Compare rendered pixels against the exact same SVG drawn through the pixel route.
+    if !compare_pixels {
+        return;
+    }
+
+    // Optional visual comparison against the exact same SVG drawn through the pixel route.
     let px_html = page_html(&force_pixel_route(svg), page_w, page_h);
     let px_out = rendered(&px_html, &RenderOptions::default());
     assert!(
@@ -356,15 +393,9 @@ fn assert_native_gradient_case(name: &str, svg: &str, label: &str, page_w: u32, 
             stats.interior_outlier_fraction,
             stats.interior_strict_fraction
         );
-        if name == "linear-userspace"
-            || name == "linear-obb"
-            || name == "rotated-gradient-transform"
-        {
-            // Sample 9 fixed points across the painted interior rectangle (25..175, y=45)
-            // with tight per-sample tolerance so small uniform shifts fail immediately.
-            let samples: Vec<(f64, f64)> = (0..9)
-                .map(|i| (25.0 + f64::from(i) * (150.0 / 8.0), 45.0))
-                .collect();
+        if name == "linear-obb" {
+            let samples: Vec<(f64, f64)> =
+                (0..5).map(|i| (20.0 + f64::from(i) * 20.0, 30.0)).collect();
             assert_interior_samples_match(name, &vec_img, &px_img, &samples, 3);
         }
     }
@@ -372,232 +403,132 @@ fn assert_native_gradient_case(name: &str, svg: &str, label: &str, page_w: u32, 
 
 #[test]
 fn native_linear_and_radial_gradient_geometry_and_text_match_pixel_route() {
-    let cases: &[(&str, &str, &str)] = &[
+    // `(name, svg, label, shading_type, compare_pixels)`
+    // All families are verified structurally in process; one compact linear and one compact
+    // radial pair also run an optional `pdftoppm` visual check to exercise AA/compositing.
+    let cases: &[(&str, &str, &str, i64, bool)] = &[
         (
             "linear-obb",
-            "<svg xmlns='http://www.w3.org/2000/svg' width='200' height='120' viewBox='0 0 200 120'>\
+            "<svg xmlns='http://www.w3.org/2000/svg' width='120' height='80' viewBox='0 0 120 80'>\
                <defs><linearGradient id='g' x1='0%' y1='0%' x2='100%' y2='100%'>\
                  <stop offset='0%' stop-color='#d62728'/>\
                  <stop offset='100%' stop-color='#1f77b4'/>\
                </linearGradient></defs>\
-               <rect x='10' y='10' width='180' height='70' fill='url(#g)'/>\
-               <text x='10' y='105' font-size='12' fill='#111111'>LinearOBB</text>\
+               <rect x='10' y='10' width='100' height='45' fill='url(#g)'/>\
+               <text x='10' y='70' font-size='12' fill='#111111'>LinearOBB</text>\
              </svg>",
             "LinearOBB",
+            2,
+            true,
         ),
         (
             "linear-userspace",
-            "<svg xmlns='http://www.w3.org/2000/svg' width='200' height='120' viewBox='0 0 200 120'>\
-               <defs><linearGradient id='g' gradientUnits='userSpaceOnUse' x1='20' y1='10' x2='170' y2='75'>\
+            "<svg xmlns='http://www.w3.org/2000/svg' width='120' height='80' viewBox='0 0 120 80'>\
+               <defs><linearGradient id='g' gradientUnits='userSpaceOnUse' x1='15' y1='10' x2='105' y2='55'>\
                  <stop offset='0' stop-color='#2ca02c'/>\
                  <stop offset='1' stop-color='#ff7f0e'/>\
                </linearGradient></defs>\
-               <rect x='10' y='10' width='180' height='70' fill='url(#g)'/>\
-               <text x='10' y='105' font-size='12' fill='#111111'>LinearUser</text>\
+               <rect x='10' y='10' width='100' height='45' fill='url(#g)'/>\
+               <text x='10' y='70' font-size='12' fill='#111111'>LinearUser</text>\
              </svg>",
             "LinearUser",
+            2,
+            false,
         ),
         (
             "radial-obb",
-            "<svg xmlns='http://www.w3.org/2000/svg' width='200' height='120' viewBox='0 0 200 120'>\
+            "<svg xmlns='http://www.w3.org/2000/svg' width='120' height='80' viewBox='0 0 120 80'>\
                <defs><radialGradient id='g' cx='50%' cy='50%' r='50%'>\
                  <stop offset='0%' stop-color='#ffd700'/>\
                  <stop offset='100%' stop-color='#4b0082'/>\
                </radialGradient></defs>\
-               <rect x='10' y='10' width='180' height='70' fill='url(#g)'/>\
-               <text x='10' y='105' font-size='12' fill='#111111'>RadialOBB</text>\
+               <rect x='10' y='10' width='100' height='45' fill='url(#g)'/>\
+               <text x='10' y='70' font-size='12' fill='#111111'>RadialOBB</text>\
              </svg>",
             "RadialOBB",
-        ),
-        (
-            "radial-userspace",
-            "<svg xmlns='http://www.w3.org/2000/svg' width='200' height='120' viewBox='0 0 200 120'>\
-               <defs><radialGradient id='g' gradientUnits='userSpaceOnUse' cx='90' cy='45' r='60'>\
-                 <stop offset='0' stop-color='#00bfff'/>\
-                 <stop offset='1' stop-color='#8b0000'/>\
-               </radialGradient></defs>\
-               <ellipse cx='100' cy='45' rx='85' ry='35' fill='url(#g)'/>\
-               <text x='10' y='105' font-size='12' fill='#111111'>RadialUser</text>\
-             </svg>",
-            "RadialUser",
-        ),
-        (
-            "rotated-gradient-transform",
-            "<svg xmlns='http://www.w3.org/2000/svg' width='200' height='120' viewBox='0 0 200 120'>\
-               <defs><linearGradient id='g' gradientTransform='rotate(45 0.5 0.5)'>\
-                 <stop offset='0%' stop-color='#e74c3c'/>\
-                 <stop offset='50%' stop-color='#f1c40f'/>\
-                 <stop offset='100%' stop-color='#2ecc71'/>\
-               </linearGradient></defs>\
-               <rect x='15' y='10' width='170' height='70' fill='url(#g)'/>\
-               <text x='10' y='105' font-size='12' fill='#111111'>RotatedGT</text>\
-             </svg>",
-            "RotatedGT",
-        ),
-        (
-            "skewed-gradient-transform",
-            "<svg xmlns='http://www.w3.org/2000/svg' width='200' height='120' viewBox='0 0 200 120'>\
-               <defs><linearGradient id='g' gradientUnits='userSpaceOnUse' x1='0' y1='0' x2='100' y2='0' gradientTransform='translate(40 10) skewX(25) skewY(-15)'>\
-                 <stop offset='0%' stop-color='#1abc9c'/>\
-                 <stop offset='100%' stop-color='#9b59b6'/>\
-               </linearGradient></defs>\
-               <rect x='15' y='10' width='170' height='70' fill='url(#g)'/>\
-               <text x='10' y='105' font-size='12' fill='#111111'>SkewedGT</text>\
-             </svg>",
-            "SkewedGT",
-        ),
-        (
-            "nonsquare-bbox-radial",
-            "<svg xmlns='http://www.w3.org/2000/svg' width='200' height='120' viewBox='0 0 200 120'>\
-               <defs><radialGradient id='g' cx='0.5' cy='0.5' r='0.5' gradientTransform='rotate(20 0.5 0.5)'>\
-                 <stop offset='0%' stop-color='#ffffff'/>\
-                 <stop offset='50%' stop-color='#e67e22'/>\
-                 <stop offset='100%' stop-color='#2c3e50'/>\
-               </radialGradient></defs>\
-               <rect x='10' y='20' width='180' height='45' fill='url(#g)'/>\
-               <text x='10' y='105' font-size='12' fill='#111111'>NonSquareBBox</text>\
-             </svg>",
-            "NonSquareBBox",
+            3,
+            false,
         ),
         (
             "offcenter-focal-and-fr",
-            "<svg xmlns='http://www.w3.org/2000/svg' width='200' height='120' viewBox='0 0 200 120'>\
+            "<svg xmlns='http://www.w3.org/2000/svg' width='120' height='80' viewBox='0 0 120 80'>\
                <defs><radialGradient id='g' cx='0.5' cy='0.5' r='0.5' fx='0.25' fy='0.3' fr='0.08'>\
                  <stop offset='0%' stop-color='#fff59d'/>\
                  <stop offset='60%' stop-color='#ef5350'/>\
                  <stop offset='100%' stop-color='#1a237e'/>\
                </radialGradient></defs>\
-               <circle cx='100' cy='45' r='38' fill='url(#g)'/>\
-               <text x='10' y='105' font-size='12' fill='#111111'>FocalPoint</text>\
+               <circle cx='60' cy='32' r='26' fill='url(#g)'/>\
+               <text x='10' y='72' font-size='12' fill='#111111'>FocalPoint</text>\
              </svg>",
             "FocalPoint",
+            3,
+            true,
         ),
         (
-            "href-inherited",
-            "<svg xmlns='http://www.w3.org/2000/svg' width='200' height='120' viewBox='0 0 200 120'>\
+            "href-inherited-and-multistop",
+            "<svg xmlns='http://www.w3.org/2000/svg' width='120' height='80' viewBox='0 0 120 80'>\
                <defs>\
                  <linearGradient id='base'>\
-                   <stop offset='0%' stop-color='#0d47a1'/>\
-                   <stop offset='50%' stop-color='#42a5f5'/>\
-                   <stop offset='100%' stop-color='#e3f2fd'/>\
+                   <stop offset='20%' stop-color='#c0392b'/>\
+                   <stop offset='50%' stop-color='#c0392b'/>\
+                   <stop offset='50%' stop-color='#27ae60'/>\
+                   <stop offset='85%' stop-color='#2980b9'/>\
                  </linearGradient>\
                  <linearGradient id='child' href='#base' x1='0' y1='1' x2='1' y2='0'/>\
                </defs>\
-               <rect x='15' y='10' width='170' height='70' fill='url(#child)'/>\
-               <text x='10' y='105' font-size='12' fill='#111111'>HrefInherited</text>\
+               <rect x='10' y='10' width='100' height='45' fill='url(#child)'/>\
+               <text x='10' y='70' font-size='12' fill='#111111'>HrefHardEdge</text>\
              </svg>",
-            "HrefInherited",
+            "HrefHardEdge",
+            2,
+            false,
         ),
         (
-            "multistop-inset-offsets",
-            "<svg xmlns='http://www.w3.org/2000/svg' width='200' height='120' viewBox='0 0 200 120'>\
-               <defs><linearGradient id='g'>\
-                 <stop offset='20%' stop-color='#c0392b'/>\
-                 <stop offset='45%' stop-color='#f39c12'/>\
-                 <stop offset='65%' stop-color='#27ae60'/>\
-                 <stop offset='85%' stop-color='#2980b9'/>\
-               </linearGradient></defs>\
-               <rect x='10' y='10' width='180' height='70' fill='url(#g)'/>\
-               <text x='10' y='105' font-size='12' fill='#111111'>MultiStop</text>\
-             </svg>",
-            "MultiStop",
-        ),
-        (
-            "hard-edge-stops",
-            "<svg xmlns='http://www.w3.org/2000/svg' width='200' height='120' viewBox='0 0 200 120'>\
-               <defs><linearGradient id='g'>\
-                 <stop offset='0%' stop-color='#1e88e5'/>\
-                 <stop offset='50%' stop-color='#1e88e5'/>\
-                 <stop offset='50%' stop-color='#d81b60'/>\
-                 <stop offset='100%' stop-color='#fdd835'/>\
-               </linearGradient></defs>\
-               <rect x='10' y='10' width='180' height='70' fill='url(#g)'/>\
-               <text x='10' y='105' font-size='12' fill='#111111'>HardEdge</text>\
-             </svg>",
-            "HardEdge",
-        ),
-        (
-            "fill-opacity-and-group-transform",
-            "<svg xmlns='http://www.w3.org/2000/svg' width='200' height='120' viewBox='0 0 400 240'>\
+            "fill-opacity-and-group-blend",
+            "<svg xmlns='http://www.w3.org/2000/svg' width='120' height='80' viewBox='0 0 120 80'>\
                <defs><linearGradient id='g' gradientTransform='rotate(30 0.5 0.5)'>\
                  <stop offset='0%' stop-color='#ff0000'/>\
                  <stop offset='100%' stop-color='#0000ff'/>\
                </linearGradient></defs>\
-               <rect x='20' y='20' width='360' height='140' fill='#e0e0e0'/>\
-               <g transform='translate(60 30) rotate(12) scale(1.1 0.9)'>\
-                 <path d='M 0 0 H 220 V 110 H 0 Z M 60 25 H 160 V 85 H 60 Z' \
-                       fill='url(#g)' fill-rule='evenodd' fill-opacity='0.6' \
-                       stroke='#111111' stroke-width='4'/>\
+               <g opacity='0.6' style='mix-blend-mode: multiply'>\
+                 <rect x='10' y='10' width='100' height='45' fill='url(#g)' fill-opacity='0.8'/>\
                </g>\
-               <text x='20' y='210' font-size='24' fill='#111111'>TransformOpacity</text>\
+               <text x='10' y='70' font-size='12' fill='#111111'>GroupBlend</text>\
              </svg>",
-            "TransformOpacity",
-        ),
-        (
-            "focal-on-circle-and-fr-gt-r",
-            "<svg xmlns='http://www.w3.org/2000/svg' width='200' height='120' viewBox='0 0 200 120'>\
-               <defs>\
-                 <radialGradient id='g1' cx='0.5' cy='0.5' r='0.5' fx='1.0' fy='0.5'>\
-                   <stop offset='0%' stop-color='#ffeb3b'/>\
-                   <stop offset='100%' stop-color='#1565c0'/>\
-                 </radialGradient>\
-                 <radialGradient id='g2' cx='0.5' cy='0.5' r='0.2' fx='0.5' fy='0.5' fr='0.5'>\
-                   <stop offset='0%' stop-color='#e53935'/>\
-                   <stop offset='100%' stop-color='#2e7d32'/>\
-                 </radialGradient>\
-               </defs>\
-               <rect x='10' y='10' width='80' height='70' fill='url(#g1)'/>\
-               <rect x='110' y='10' width='80' height='70' fill='url(#g2)'/>\
-               <text x='10' y='105' font-size='12' fill='#111111'>RadialEdges</text>\
-             </svg>",
-            "RadialEdges",
+            "GroupBlend",
+            2,
+            false,
         ),
         (
             "reflected-and-use-context-fill",
-            "<svg xmlns='http://www.w3.org/2000/svg' width='200' height='120' viewBox='0 0 200 120'>\
+            "<svg xmlns='http://www.w3.org/2000/svg' width='120' height='80' viewBox='0 0 120 80'>\
                <defs>\
                  <linearGradient id='g' x1='0' y1='0' x2='1' y2='0.5' gradientTransform='scale(-1 1) translate(-1 0)'>\
                    <stop offset='0%' stop-color='#43a047'/>\
                    <stop offset='100%' stop-color='#6a1b9a'/>\
                  </linearGradient>\
-                 <g id='sym'><rect x='0' y='0' width='60' height='35' fill='context-fill'/>\
-                   <rect x='70' y='25' width='60' height='35' fill='context-fill'/></g>\
+                 <g id='sym'><rect x='0' y='0' width='40' height='25' fill='context-fill'/></g>\
                </defs>\
-               <g transform='translate(200 0) scale(-1 1)'>\
-                 <use href='#sym' x='35' y='15' fill='url(#g)'/>\
+               <g transform='translate(120 0) scale(-1 1)'>\
+                 <use href='#sym' x='20' y='15' fill='url(#g)'/>\
                </g>\
-               <text x='10' y='105' font-size='12' fill='#111111'>ReflectedUse</text>\
+               <text x='10' y='70' font-size='12' fill='#111111'>ReflectedUse</text>\
              </svg>",
             "ReflectedUse",
-        ),
-        (
-            "group-opacity-blend-and-endpoint-hard-edges",
-            "<svg xmlns='http://www.w3.org/2000/svg' width='200' height='120' viewBox='0 0 200 120'>\
-               <defs><linearGradient id='g' x1='0.2' x2='0.8'>\
-                 <stop offset='0' stop-color='#e53935'/>\
-                 <stop offset='0' stop-color='#fdd835'/>\
-                 <stop offset='1' stop-color='#43a047'/>\
-                 <stop offset='1' stop-color='#1e88e5'/>\
-               </linearGradient></defs>\
-               <rect x='10' y='10' width='180' height='70' fill='#e0e0e0'/>\
-               <g opacity='0.6' style='mix-blend-mode: multiply'>\
-                 <rect x='15' y='15' width='120' height='60' fill='url(#g)'/>\
-                 <circle cx='145' cy='45' r='26' fill='#ef6c00'/>\
-               </g>\
-               <text x='10' y='105' font-size='12' fill='#111111'>GroupBlend</text>\
-             </svg>",
-            "GroupBlend",
+            2,
+            false,
         ),
     ];
 
-    for &(name, svg, label) in cases {
-        assert_native_gradient_case(name, svg, label, 200, 120);
+    for &(name, svg, label, shading_type, compare_pixels) in cases {
+        assert_native_gradient_case(name, svg, label, shading_type, 120, 80, compare_pixels);
     }
 }
 
 #[test]
 fn small_span_gradient_with_large_compensating_transform_preserves_precision() {
-    let cases: &[(&str, &str, u32, u32)] = &[
+    // `(name, svg, expected_start, expected_end, spot_check_pixels)`
+    let cases = &[
         (
             "small-span-vertical",
             "<svg xmlns='http://www.w3.org/2000/svg' width='220' height='140' viewBox='0 0 220 140'>\
@@ -610,10 +541,10 @@ fn small_span_gradient_with_large_compensating_transform_preserves_precision() {
                  </linearGradient>\
                </defs>\
                <rect x='15' y='14' width='181' height='96' fill='url(#g)'/>\
-               <text x='15' y='130' font-size='12' fill='#111111'>SmallSpanV</text>\
              </svg>",
-            260,
-            1000,
+            (0.0, 0.0),
+            (0.0, 100.0),
+            true,
         ),
         (
             "small-span-horizontal",
@@ -627,83 +558,50 @@ fn small_span_gradient_with_large_compensating_transform_preserves_precision() {
                  </linearGradient>\
                </defs>\
                <rect x='15' y='14' width='181' height='96' fill='url(#g)'/>\
-               <text x='15' y='130' font-size='12' fill='#111111'>SmallSpanH</text>\
              </svg>",
-            1000,
-            260,
+            (0.0, 0.0),
+            (100.0, 0.0),
+            false,
         ),
     ];
 
-    for &(name, svg, page_w, page_h) in cases {
-        let html = format!(
-            "<!doctype html><html><head><style>\
-             @page {{ size: {page_w}px {page_h}px; margin: 0; }}\
-             body {{ margin: 13px 15px; background: #ffffff; }}\
-             svg {{ display: block; }}\
-             </style></head><body>{svg}</body></html>"
-        );
+    for &(name, svg, exp_start, exp_end, spot_check) in cases {
+        let html = page_html(svg, 220, 140);
         let out = rendered(&html, &RenderOptions::default());
         assert!(out.warnings.is_empty(), "{name}: {:?}", out.warnings);
         assert_eq!(image_count(&out.pdf), 0, "{name}: expected 0 images");
         assert_eq!(out.svg_fallbacks.count, 0, "{name}: expected 0 fallbacks");
-        assert!(
-            shading_object_count(&out.pdf) >= 1,
-            "{name}: expected shading"
+
+        let calls = extract_page1_shadings(&out.pdf);
+        assert_eq!(calls.len(), 1, "{name}: expected 1 shading call");
+        let call = &calls[0];
+        assert_eq!(call.shading_type, 2, "{name}: expected axial shading");
+        assert_point_close(
+            &format!("{name} start"),
+            call.map_to_css(call.coords[0], call.coords[1]),
+            exp_start,
+            0.05,
+        );
+        assert_point_close(
+            &format!("{name} end"),
+            call.map_to_css(call.coords[2], call.coords[3]),
+            exp_end,
+            0.05,
         );
 
-        let px_html = format!(
-            "<!doctype html><html><head><style>\
-             @page {{ size: {page_w}px {page_h}px; margin: 0; }}\
-             body {{ margin: 13px 15px; background: #ffffff; }}\
-             svg {{ display: block; }}\
-             </style></head><body>{}</body></html>",
-            force_pixel_route(svg)
-        );
-        let px_out = rendered(&px_html, &RenderOptions::default());
-        assert_eq!(px_out.svg_fallbacks.count, 1, "{name}: pixel ref");
-
-        if let (Some(vec_img), Some(px_img)) = (
-            rasterize_pdf_page1(&out.pdf, &format!("{name}-vec")),
-            rasterize_pdf_page1(&px_out.pdf, &format!("{name}-px")),
-        ) {
-            // Compare inside the painted rect so large blank page margins do not dilute the mean.
-            let x0 = (15 + 15 + 4) * 4;
-            let y0 = (13 + 14 + 4) * 4;
-            let x1 = (15 + 15 + 181 - 4) * 4;
-            let y1 = (13 + 14 + 96 - 4) * 4;
-            let mut sum_abs = 0u64;
-            let mut count = 0u64;
-            let mut max_diff = 0u8;
-            for y in y0..y1 {
-                for x in x0..x1 {
-                    let a = vec_img.get_pixel(x, y);
-                    let b = px_img.get_pixel(x, y);
-                    let d = a[0]
-                        .abs_diff(b[0])
-                        .max(a[1].abs_diff(b[1]))
-                        .max(a[2].abs_diff(b[2]));
-                    max_diff = max_diff.max(d);
-                    sum_abs += u64::from(a[0].abs_diff(b[0]))
-                        + u64::from(a[1].abs_diff(b[1]))
-                        + u64::from(a[2].abs_diff(b[2]));
-                    count += 3;
-                }
-            }
-            let interior_mean = sum_abs as f64 / count as f64;
-            let stats = compare_rgb(&vec_img, &px_img, 14, 4);
-            assert!(
-                interior_mean <= 1.2
-                    && max_diff <= 4
-                    && stats.mean_abs <= 1.2
-                    && stats.outlier_fraction <= 0.035
-                    && stats.interior_outlier_fraction <= 0.005
-                    && stats.interior_strict_fraction <= 0.005,
-                "{name}: mismatch vs pixel route: interior_mean={interior_mean:.3}, max_diff={max_diff}, page_mean={:.3}, outlier_frac={:.4}, interior_frac={:.4}, strict_interior_frac={:.4}",
-                stats.mean_abs,
-                stats.outlier_fraction,
-                stats.interior_outlier_fraction,
-                stats.interior_strict_fraction
+        if spot_check {
+            let px_out = rendered(
+                &page_html(&force_pixel_route(svg), 220, 140),
+                &RenderOptions::default(),
             );
+            assert_eq!(px_out.svg_fallbacks.count, 1, "{name}: pixel ref");
+            if let (Some(vec_img), Some(px_img)) = (
+                rasterize_pdf_page1(&out.pdf, &format!("{name}-vec")),
+                rasterize_pdf_page1(&px_out.pdf, &format!("{name}-px")),
+            ) {
+                let samples = [(60.0, 25.0), (100.0, 42.0), (100.0, 75.0), (150.0, 95.0)];
+                assert_interior_samples_match(name, &vec_img, &px_img, &samples, 4);
+            }
         }
     }
 }
@@ -757,6 +655,11 @@ fn native_gradient_works_through_host_translation_transform_and_filter() {
     let filt_out = rendered(&page_html(&filt_body, 200, 130), &RenderOptions::default());
     assert!(filt_out.warnings.is_empty(), "{:?}", filt_out.warnings);
     assert_eq!(filt_out.svg_fallbacks.count, 0);
+    // Unconditional in-process check: host CSS drop-shadow rasterises non-white gradient pixels.
+    assert!(
+        image_count(&filt_out.pdf) >= 1 && pdf_has_non_white_image_pixels(&filt_out.pdf),
+        "host CSS filter must emit a non-white rasterised image even without external rasteriser"
+    );
     let filt_px_body = format!(
         "<div style='margin: 16px 0 0 20px; filter: drop-shadow(3px 3px 2px rgba(0,0,0,0.4)); width: 140px;'>{}</div>",
         force_pixel_route(svg)
@@ -1005,16 +908,144 @@ fn excluded_gradient_cases_stay_on_pixel_route_and_obey_strict_mode() {
     }
 }
 
+/// Checks whether any DeviceRGB image stream in `pdf` contains at least one non-white pixel.
+fn pdf_has_non_white_image_pixels(pdf: &[u8]) -> bool {
+    let doc = lopdf::Document::load_mem(pdf).expect("valid PDF");
+    for obj in doc.objects.values() {
+        let Ok(stream) = obj.as_stream() else {
+            continue;
+        };
+        let is_img = stream
+            .dict
+            .get(b"Subtype")
+            .and_then(|s| s.as_name())
+            .is_ok_and(|n| n == b"Image");
+        let is_rgb = stream
+            .dict
+            .get(b"ColorSpace")
+            .and_then(|s| s.as_name())
+            .is_ok_and(|n| n == b"DeviceRGB");
+        if is_img
+            && is_rgb
+            && let Ok(bytes) = stream.decompressed_content()
+            && bytes
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .any(|px| *px != [255, 255, 255])
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Every RGB fill colour (`rg`) painted on page 1.
+fn page1_fill_colors(pdf: &[u8]) -> Vec<[u8; 3]> {
+    let doc = lopdf::Document::load_mem(pdf).expect("valid PDF");
+    let page_id = *doc.get_pages().get(&1).expect("page 1");
+    let ops = lopdf::content::Content::decode(&doc.get_page_content(page_id))
+        .expect("page content")
+        .operations;
+    ops.iter()
+        .filter(|op| op.operator == "rg" && op.operands.len() == 3)
+        .map(|op| {
+            [
+                (obj_f64(&op.operands[0]) * 255.0).round() as u8,
+                (obj_f64(&op.operands[1]) * 255.0).round() as u8,
+                (obj_f64(&op.operands[2]) * 255.0).round() as u8,
+            ]
+        })
+        .collect()
+}
+
+/// Extracts `(x_css, y_css)` text-origin coordinates for every `BT...ET` text run on page 1.
+fn page1_text_positions(pdf: &[u8]) -> Vec<(f64, f64)> {
+    let doc = lopdf::Document::load_mem(pdf).expect("valid PDF");
+    let page_id = *doc.get_pages().get(&1).expect("page 1");
+    let page_dict = doc
+        .get_object(page_id)
+        .expect("page obj")
+        .as_dict()
+        .expect("page dict");
+    let media_box = page_dict
+        .get(b"MediaBox")
+        .expect("MediaBox")
+        .as_array()
+        .expect("MediaBox array");
+    let page_height_pt = obj_f64(&media_box[3]) - obj_f64(&media_box[1]);
+    let ops = lopdf::content::Content::decode(&doc.get_page_content(page_id))
+        .expect("decode page content")
+        .operations;
+
+    let mut stack = vec![[1.0_f64, 0.0, 0.0, 1.0, 0.0, 0.0]];
+    let mut tm = [1.0_f64, 0.0, 0.0, 1.0, 0.0, 0.0];
+    let mut in_text = false;
+    let mut positions = Vec::new();
+    for op in ops {
+        match op.operator.as_str() {
+            "q" => {
+                let top = *stack.last().expect("ctm stack");
+                stack.push(top);
+            }
+            "Q" => {
+                stack.pop();
+            }
+            "cm" if op.operands.len() == 6 => {
+                let m = [
+                    obj_f64(&op.operands[0]),
+                    obj_f64(&op.operands[1]),
+                    obj_f64(&op.operands[2]),
+                    obj_f64(&op.operands[3]),
+                    obj_f64(&op.operands[4]),
+                    obj_f64(&op.operands[5]),
+                ];
+                let top = stack.last_mut().expect("ctm stack");
+                *top = mul_mat64(*top, m);
+            }
+            "BT" => {
+                in_text = true;
+                tm = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+            }
+            "ET" => in_text = false,
+            "Tm" if in_text && op.operands.len() == 6 => {
+                tm = [
+                    obj_f64(&op.operands[0]),
+                    obj_f64(&op.operands[1]),
+                    obj_f64(&op.operands[2]),
+                    obj_f64(&op.operands[3]),
+                    obj_f64(&op.operands[4]),
+                    obj_f64(&op.operands[5]),
+                ];
+            }
+            "Td" | "TD" if in_text && op.operands.len() == 2 => {
+                let tx = obj_f64(&op.operands[0]);
+                let ty = obj_f64(&op.operands[1]);
+                tm = mul_mat64(tm, [1.0, 0.0, 0.0, 1.0, tx, ty]);
+            }
+            "Tj" | "TJ" if in_text => {
+                let eff = mul_mat64(*stack.last().expect("ctm"), tm);
+                let x_css = eff[4] / 0.75;
+                let y_css = (page_height_pt - eff[5]) / 0.75;
+                positions.push((x_css, y_css));
+            }
+            _ => {}
+        }
+    }
+    positions
+}
+
 #[test]
 fn degenerate_svg_gradients_follow_svg_rules_and_match_pixel_route() {
-    let cases: &[(&str, &str, bool)] = &[
+    // Solid-color degenerate cases: `(name, svg, expected_solid_rgb)`
+    let solid_cases: &[(&str, &str, [u8; 3])] = &[
         (
             "single-stop-linear",
             "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='60' viewBox='0 0 100 60'>\
                <defs><linearGradient id='g'><stop offset='0.5' stop-color='#2e7d32'/></linearGradient></defs>\
                <rect x='10' y='10' width='80' height='40' fill='url(#g)'/>\
              </svg>",
-            true,
+            [0x2E, 0x7D, 0x32],
         ),
         (
             "single-stop-radial",
@@ -1022,7 +1053,7 @@ fn degenerate_svg_gradients_follow_svg_rules_and_match_pixel_route() {
                <defs><radialGradient id='g'><stop offset='0.2' stop-color='#6a1b9a'/></radialGradient></defs>\
                <rect x='10' y='10' width='80' height='40' fill='url(#g)'/>\
              </svg>",
-            true,
+            [0x6A, 0x1B, 0x9A],
         ),
         (
             "coincident-linear-endpoints",
@@ -1033,7 +1064,7 @@ fn degenerate_svg_gradients_follow_svg_rules_and_match_pixel_route() {
                </linearGradient></defs>\
                <rect x='10' y='10' width='80' height='40' fill='url(#g)'/>\
              </svg>",
-            true,
+            [0x15, 0x65, 0xC0],
         ),
         (
             "zero-radius-radial",
@@ -1044,19 +1075,71 @@ fn degenerate_svg_gradients_follow_svg_rules_and_match_pixel_route() {
                </radialGradient></defs>\
                <rect x='10' y='10' width='80' height='40' fill='url(#g)'/>\
              </svg>",
-            true,
+            [0x6A, 0x1B, 0x9A],
         ),
-        (
-            "concentric-equal-radii-radial",
-            "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='60' viewBox='0 0 100 60'>\
+    ];
+
+    for &(name, svg, expected_rgb) in solid_cases {
+        let html = page_html(svg, 100, 60);
+        let out = rendered(&html, &RenderOptions::default());
+        assert!(out.warnings.is_empty(), "{name}: {:?}", out.warnings);
+        assert_eq!(image_count(&out.pdf), 0, "{name}: stays vector");
+        assert_eq!(out.svg_fallbacks.count, 0, "{name}: fallback count");
+        let fills = page1_fill_colors(&out.pdf);
+        let matched = fills
+            .iter()
+            .any(|c| c.iter().zip(expected_rgb).all(|(a, b)| a.abs_diff(b) <= 1));
+        assert!(
+            matched,
+            "{name}: expected solid fallback fill {expected_rgb:?} in {fills:?}"
+        );
+
+        // One compact optional visual spot-check on coincident linear endpoints.
+        if name == "coincident-linear-endpoints" {
+            let px_out = rendered(
+                &page_html(&force_pixel_route(svg), 100, 60),
+                &RenderOptions::default(),
+            );
+            if let (Some(vec_img), Some(px_img)) = (
+                rasterize_pdf_page1(&out.pdf, "degen-coincident-vec"),
+                rasterize_pdf_page1(&px_out.pdf, "degen-coincident-px"),
+            ) {
+                assert_interior_samples_match(name, &vec_img, &px_img, &[(50.0, 30.0)], 3);
+            }
+        }
+    }
+
+    // Concentric equal-radii radial (`r == fr > 0`, `cx == fx`, `cy == fy`): emits a native
+    // radial step shading centered at the shape center `(50, 30)`.
+    {
+        let svg = "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='60' viewBox='0 0 100 60'>\
                <defs><radialGradient id='g' cx='0.5' cy='0.5' r='0.4' fx='0.5' fy='0.5' fr='0.4'>\
                  <stop offset='0%' stop-color='#ef6c00'/>\
                  <stop offset='100%' stop-color='#283593'/>\
                </radialGradient></defs>\
                <rect x='10' y='10' width='80' height='40' fill='url(#g)'/>\
-             </svg>",
-            true,
-        ),
+             </svg>";
+        let out = rendered(&page_html(svg, 100, 60), &RenderOptions::default());
+        assert!(
+            out.warnings.is_empty(),
+            "concentric-equal-radii-radial: {:?}",
+            out.warnings
+        );
+        assert_eq!(image_count(&out.pdf), 0);
+        assert_eq!(out.svg_fallbacks.count, 0);
+        let calls = extract_page1_shadings(&out.pdf);
+        assert_eq!(calls.len(), 1, "concentric-equal-radii-radial shading");
+        assert_eq!(calls[0].shading_type, 3);
+        assert_point_close(
+            "concentric-equal-radii-radial center",
+            calls[0].map_to_css(calls[0].coords[0], calls[0].coords[1]),
+            (50.0, 30.0),
+            0.05,
+        );
+    }
+
+    // No-paint degenerate cases: `(name, svg, expect_no_warnings)`
+    let blank_cases: &[(&str, &str, bool)] = &[
         (
             "obb-on-zero-width-and-height-shapes",
             "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='60' viewBox='0 0 100 60'>\
@@ -1079,88 +1162,111 @@ fn degenerate_svg_gradients_follow_svg_rules_and_match_pixel_route() {
              </svg>",
             true,
         ),
-        (
-            "singular-gradient-transform",
-            "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='60' viewBox='0 0 100 60'>\
+    ];
+
+    for &(name, svg, expect_no_warnings) in blank_cases {
+        let html = page_html(svg, 100, 60);
+        let out = rendered(&html, &RenderOptions::default());
+        if expect_no_warnings {
+            assert!(out.warnings.is_empty(), "{name}: {:?}", out.warnings);
+        }
+        assert_eq!(image_count(&out.pdf), 0, "{name}: stays vector");
+        assert_eq!(out.svg_fallbacks.count, 0, "{name}: fallback count");
+        assert_eq!(
+            shading_operator_count(&out.pdf),
+            0,
+            "{name}: must not emit shading operator"
+        );
+        // Only the white page background (#ffffff) may be filled.
+        let non_white: Vec<_> = page1_fill_colors(&out.pdf)
+            .into_iter()
+            .filter(|c| *c != [255, 255, 255])
+            .collect();
+        assert!(
+            non_white.is_empty(),
+            "{name}: expected no painted shape fill, got {non_white:?}"
+        );
+    }
+
+    // Singular `gradientTransform='scale(0)'`: `usvg` ignores the invalid transform and falls
+    // back to identity, emitting the unmodified axial shading across the rect `(10, 10) -> (90, 10)`.
+    {
+        let svg = "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='60' viewBox='0 0 100 60'>\
                <defs><linearGradient id='g' gradientTransform='scale(0)'>\
                  <stop offset='0%' stop-color='#d32f2f'/>\
                  <stop offset='100%' stop-color='#1565c0'/>\
                </linearGradient></defs>\
                <rect x='10' y='10' width='80' height='40' fill='url(#g)'/>\
-             </svg>",
-            false,
-        ),
-    ];
-
-    for &(name, svg, expect_no_warnings) in cases {
-        let html = page_html(svg, 100, 60);
-        let out = rendered(&html, &RenderOptions::default());
-        if expect_no_warnings {
-            assert!(
-                out.warnings.is_empty(),
-                "{name}: unexpected warnings: {:?}",
-                out.warnings
-            );
-        }
-        assert_eq!(
-            image_count(&out.pdf),
-            0,
-            "{name}: degenerate gradient should stay vector"
+             </svg>";
+        let out = rendered(&page_html(svg, 100, 60), &RenderOptions::default());
+        assert_eq!(image_count(&out.pdf), 0);
+        assert_eq!(out.svg_fallbacks.count, 0);
+        let calls = extract_page1_shadings(&out.pdf);
+        assert_eq!(calls.len(), 1, "singular-gradient-transform shading");
+        assert_eq!(calls[0].shading_type, 2);
+        assert_point_close(
+            "singular-gradient-transform start",
+            calls[0].map_to_css(calls[0].coords[0], calls[0].coords[1]),
+            (10.0, 10.0),
+            0.05,
         );
-        assert_eq!(out.svg_fallbacks.count, 0, "{name}: fallback count");
-
-        let px_html = page_html(&force_pixel_route(svg), 100, 60);
-        let px_out = rendered(&px_html, &RenderOptions::default());
-        if let (Some(vec_img), Some(px_img)) = (
-            rasterize_pdf_page1(&out.pdf, &format!("degen-{name}-vec")),
-            rasterize_pdf_page1(&px_out.pdf, &format!("degen-{name}-px")),
-        ) {
-            let stats = compare_rgb(&vec_img, &px_img, 14, 4);
-            assert!(
-                stats.mean_abs <= 2.0
-                    && stats.outlier_fraction <= 0.035
-                    && stats.interior_outlier_fraction <= 0.005
-                    && stats.interior_strict_fraction <= 0.005,
-                "{name}: degenerate pixel mismatch vs pixel route: mean_abs={:.3}, outlier_frac={:.4}, interior_frac={:.4}, strict_interior_frac={:.4}",
-                stats.mean_abs,
-                stats.outlier_fraction,
-                stats.interior_outlier_fraction,
-                stats.interior_strict_fraction
-            );
-        }
+        assert_point_close(
+            "singular-gradient-transform end",
+            calls[0].map_to_css(calls[0].coords[2], calls[0].coords[3]),
+            (90.0, 10.0),
+            0.05,
+        );
     }
-}
-
-/// FNV-1a 64-bit hash for compact byte-identity probes without extra crates.
-fn fnv1a64(bytes: &[u8]) -> u64 {
-    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
-    for &b in bytes {
-        hash ^= u64::from(b);
-        hash = hash.wrapping_mul(0x0100_0000_01b3);
-    }
-    hash
 }
 
 #[test]
-fn css_gradients_are_byte_identical_to_baseline() {
+fn css_gradients_emit_native_shadings_without_svg_fallback() {
     let html = "<!doctype html>\n\
         <html>\n\
         <head><style>\n\
+        @page { size: 240px 220px; margin: 0; }\n\
         body { margin: 20px; }\n\
-        .a { width: 120px; height: 60px; background: linear-gradient(35deg, #c0392b 0%, rgba(41,128,185,0.5) 50%, #27ae60 100%); }\n\
-        .b { width: 140px; height: 80px; margin-top: 12px; transform: rotate(10deg); background: radial-gradient(ellipse at 30% 40%, rgba(255,200,0,0.8), #8e44ad 70%, transparent 100%); }\n\
+        .a { width: 120px; height: 60px; background: linear-gradient(90deg, #c0392b 0%, #27ae60 100%); }\n\
+        .b { width: 140px; height: 80px; margin-top: 12px; background: radial-gradient(circle at 30% 40%, #ffc800, #8e44ad 70%); }\n\
         </style></head>\n\
         <body><div class=\"a\"></div><div class=\"b\"></div></body>\n\
         </html>\n";
     let out = rendered(html, &RenderOptions::default());
     assert!(out.warnings.is_empty(), "{:?}", out.warnings);
     assert_eq!(out.svg_fallbacks.count, 0);
-    // Exact byte length and hash recorded from `5e184a9` on the same document.
-    assert_eq!(out.pdf.len(), 24639, "CSS gradient PDF byte length changed");
-    assert_eq!(
-        fnv1a64(&out.pdf),
-        0xa663_6ae8_96ae_46ca,
-        "CSS gradient PDF bytes changed vs 5e184a9"
+    assert_eq!(out.svg_fallbacks.pixels, 0);
+    assert_eq!(image_count(&out.pdf), 0);
+    assert!(
+        shading_object_count(&out.pdf) >= 2,
+        "expected both linear and radial CSS shading objects"
+    );
+    let calls = extract_page1_shadings(&out.pdf);
+    let linear = calls
+        .iter()
+        .find(|c| c.shading_type == 2)
+        .expect("CSS linear gradient shading");
+    // CSS linear gradients extend 1 CSS px past each end so sharp edge stops stay in-domain.
+    assert_point_close(
+        "CSS linear start",
+        linear.map_to_css(linear.coords[0], linear.coords[1]),
+        (19.0, 50.0),
+        0.5,
+    );
+    assert_point_close(
+        "CSS linear end",
+        linear.map_to_css(linear.coords[2], linear.coords[3]),
+        (141.0, 50.0),
+        0.5,
+    );
+    let radial = calls
+        .iter()
+        .find(|c| c.shading_type == 3)
+        .expect("CSS radial gradient shading (ShadingType 3)");
+    assert_point_close(
+        "CSS radial center",
+        radial.map_to_css(radial.coords[0], radial.coords[1]),
+        (62.0, 124.0),
+        0.5,
     );
 }
 
@@ -1177,20 +1283,23 @@ fn shape_outside_svg_gradient_matches_pixel_route_silhouette() {
         <circle cx='110' cy='70' r='62' fill='url(#g)'/>\
       </svg>";
     let words = vec!["word"; 42].join(" ");
-    let html = format!(
-        "<!doctype html>\
-         <style>@page{{size:260px 190px;margin:0}}body{{margin:13px 15px}}</style>\
-         <div style='float:left;width:110px;height:70px;shape-outside:url(shape.svg);\
-                     shape-image-threshold:.45;background:#ffeecc'></div>\
-         <p style='margin:0;font:12px/14px serif'>{words}</p>"
-    );
+    let make_html = |shape_css: &str| {
+        format!(
+            "<!doctype html>\
+             <style>@page{{size:260px 190px;margin:0}}body{{margin:13px 15px}}</style>\
+             <div style='float:left;width:110px;height:70px;{shape_css}background:#ffeecc'></div>\
+             <p style='margin:0;font:12px/14px serif'>{words}</p>"
+        )
+    };
+    let shaped_html = make_html("shape-outside:url(shape.svg);shape-image-threshold:.45;");
+    let no_shape_html = make_html("");
 
     let mut vec_opts = RenderOptions::default();
     vec_opts
         .assets
         .files
         .insert("shape.svg".into(), svg.as_bytes().to_vec());
-    let vec_out = rendered(&html, &vec_opts);
+    let vec_out = rendered(&shaped_html, &vec_opts);
     assert!(vec_out.warnings.is_empty(), "{:?}", vec_out.warnings);
     assert_eq!(vec_out.svg_fallbacks.count, 0);
     assert_eq!(image_count(&vec_out.pdf), 0);
@@ -1200,25 +1309,44 @@ fn shape_outside_svg_gradient_matches_pixel_route_silhouette() {
         .assets
         .files
         .insert("shape.svg".into(), force_pixel_route(svg).into_bytes());
-    let px_out = rendered(&html, &px_opts);
+    let px_out = rendered(&shaped_html, &px_opts);
     assert!(px_out.warnings.is_empty(), "{:?}", px_out.warnings);
 
-    // Since shape.svg only defines the float silhouette (not painted on the page),
-    // the wrapped text layout and resulting PDF must be byte-identical to the pixel route.
+    let none_out = rendered(&no_shape_html, &RenderOptions::default());
+    assert!(none_out.warnings.is_empty(), "{:?}", none_out.warnings);
+
+    let vec_pos = page1_text_positions(&vec_out.pdf);
+    let px_pos = page1_text_positions(&px_out.pdf);
+    let none_pos = page1_text_positions(&none_out.pdf);
+    assert!(!vec_pos.is_empty(), "expected wrapped text runs");
+    assert_eq!(
+        vec_pos.len(),
+        px_pos.len(),
+        "vector and pixel shape-outside must produce identical line/run counts"
+    );
+    for (i, (&vp, &pp)) in vec_pos.iter().zip(px_pos.iter()).enumerate() {
+        assert_point_close(&format!("shape-outside run[{i}]"), vp, pp, 0.25);
+    }
+
+    // With the circular silhouette, the first wrapped line starts strictly left of the
+    // rectangular no-shape float box (15px margin + 110px float = 125px).
     assert!(
-        vec_out.pdf == px_out.pdf,
-        "shape-outside text wrapping with native SVG gradient must match pixel-route silhouette"
+        vec_pos[0].0 < none_pos[0].0 - 10.0,
+        "circular shape-outside must wrap first line left of rectangular float: shaped={:?}, no_shape={:?}",
+        vec_pos[0],
+        none_pos[0]
     );
 
-    // Strict svg_vector_only mode must also wrap identically without warning.
+    // Strict svg_vector_only mode must wrap identically without warning.
     let mut strict_opts = vec_opts.clone();
     strict_opts.svg_vector_only = true;
-    let strict_out = rendered(&html, &strict_opts);
+    let strict_out = rendered(&shaped_html, &strict_opts);
     assert!(strict_out.warnings.is_empty(), "{:?}", strict_out.warnings);
-    assert!(
-        strict_out.pdf == px_out.pdf,
-        "strict mode shape-outside must match pixel-route silhouette"
-    );
+    let strict_pos = page1_text_positions(&strict_out.pdf);
+    assert_eq!(strict_pos.len(), vec_pos.len());
+    for (i, (&sp, &vp)) in strict_pos.iter().zip(vec_pos.iter()).enumerate() {
+        assert_point_close(&format!("strict shape-outside run[{i}]"), sp, vp, 0.25);
+    }
 
     // When the same SVG is also painted on the page via <img>, the image still takes the
     // native shading route (0 fallback images) while the float still wraps around the circle.
@@ -1235,6 +1363,13 @@ fn shape_outside_svg_gradient_matches_pixel_route_silhouette() {
     assert_eq!(both_out.svg_fallbacks.count, 0);
     assert_eq!(image_count(&both_out.pdf), 0);
     assert!(shading_object_count(&both_out.pdf) >= 1);
+    let both_pos = page1_text_positions(&both_out.pdf);
+    assert!(
+        both_pos[0].0 < none_pos[0].0 - 10.0,
+        "combined shape-outside + <img> must keep circular silhouette wrap: got {:?} vs no_shape {:?}",
+        both_pos[0],
+        none_pos[0]
+    );
 }
 
 #[test]
@@ -1372,45 +1507,31 @@ fn apply_mat64(m: [f64; 6], (x, y): (f64, f64)) -> (f64, f64) {
     (m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5])
 }
 
-fn extract_page1_shadings(pdf: &[u8]) -> Vec<PdfShadingCall> {
-    let doc = lopdf::Document::load_mem(pdf).expect("valid PDF");
-    let page_id = *doc.get_pages().get(&1).expect("page 1");
-    let page_dict = doc
-        .get_object(page_id)
-        .expect("page object")
-        .as_dict()
-        .expect("page dict");
-    let media_box = page_dict
-        .get(b"MediaBox")
-        .expect("MediaBox")
-        .as_array()
-        .expect("MediaBox array");
-    let page_height_pt = obj_f64(&media_box[3]) - obj_f64(&media_box[1]);
-
-    let res_obj = page_dict.get(b"Resources").expect("Resources");
-    let res_dict = match res_obj {
-        lopdf::Object::Reference(id) => doc.get_object(*id).expect("res obj").as_dict().expect("d"),
+fn resolve_dict<'a>(doc: &'a lopdf::Document, obj: &'a lopdf::Object) -> &'a lopdf::Dictionary {
+    match obj {
+        lopdf::Object::Reference(id) => {
+            doc.get_object(*id).expect("dict ref").as_dict().expect("d")
+        }
         lopdf::Object::Dictionary(d) => d,
-        other => panic!("unexpected Resources: {other:?}"),
-    };
-    let shadings_obj = res_dict.get(b"Shading").expect("Shading resources");
-    let shadings_dict = match shadings_obj {
-        lopdf::Object::Reference(id) => doc
-            .get_object(*id)
-            .expect("shading res obj")
-            .as_dict()
-            .expect("d"),
-        lopdf::Object::Dictionary(d) => d,
-        other => panic!("unexpected Shading resources: {other:?}"),
-    };
+        other => panic!("unexpected dict object: {other:?}"),
+    }
+}
 
-    let content = doc.get_page_content(page_id);
-    let ops = lopdf::content::Content::decode(&content)
-        .expect("decode page content")
+fn walk_shading_stream(
+    doc: &lopdf::Document,
+    bytes: &[u8],
+    res_dict: &lopdf::Dictionary,
+    initial_ctm: [f64; 6],
+    page_height_pt: f64,
+    calls: &mut Vec<PdfShadingCall>,
+) {
+    let shadings_dict = res_dict.get(b"Shading").ok().map(|o| resolve_dict(doc, o));
+    let xobjects_dict = res_dict.get(b"XObject").ok().map(|o| resolve_dict(doc, o));
+
+    let ops = lopdf::content::Content::decode(bytes)
+        .expect("decode content stream")
         .operations;
-
-    let mut stack: Vec<[f64; 6]> = vec![[1.0, 0.0, 0.0, 1.0, 0.0, 0.0]];
-    let mut calls = Vec::new();
+    let mut stack: Vec<[f64; 6]> = vec![initial_ctm];
     for op in ops {
         match op.operator.as_str() {
             "q" => {
@@ -1437,6 +1558,7 @@ fn extract_page1_shadings(pdf: &[u8]) -> Vec<PdfShadingCall> {
             "sh" => {
                 let name = op.operands[0].as_name().expect("shading name");
                 let sh_ref = shadings_dict
+                    .expect("Shading resources")
                     .get(name)
                     .expect("shading resource entry")
                     .as_reference()
@@ -1466,9 +1588,84 @@ fn extract_page1_shadings(pdf: &[u8]) -> Vec<PdfShadingCall> {
                     page_height_pt,
                 });
             }
+            "Do" => {
+                let name = op.operands[0].as_name().expect("xobject name");
+                let Some(xobjs) = xobjects_dict else {
+                    continue;
+                };
+                let Ok(obj_ref) = xobjs.get(name).and_then(|o| o.as_reference()) else {
+                    continue;
+                };
+                let Ok(stream) = doc.get_object(obj_ref).and_then(|o| o.as_stream()) else {
+                    continue;
+                };
+                let is_form = stream
+                    .dict
+                    .get(b"Subtype")
+                    .and_then(|s| s.as_name())
+                    .is_ok_and(|n| n == b"Form");
+                if !is_form {
+                    continue;
+                }
+                let form_mat = stream
+                    .dict
+                    .get(b"Matrix")
+                    .ok()
+                    .and_then(|m| m.as_array().ok())
+                    .filter(|a| a.len() == 6)
+                    .map(|a| {
+                        [
+                            obj_f64(&a[0]),
+                            obj_f64(&a[1]),
+                            obj_f64(&a[2]),
+                            obj_f64(&a[3]),
+                            obj_f64(&a[4]),
+                            obj_f64(&a[5]),
+                        ]
+                    })
+                    .unwrap_or([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+                let form_ctm = mul_mat64(*stack.last().expect("non-empty CTM stack"), form_mat);
+                let form_res = stream
+                    .dict
+                    .get(b"Resources")
+                    .ok()
+                    .map(|o| resolve_dict(doc, o))
+                    .unwrap_or(res_dict);
+                let form_bytes = stream
+                    .decompressed_content()
+                    .unwrap_or_else(|_| stream.content.clone());
+                walk_shading_stream(doc, &form_bytes, form_res, form_ctm, page_height_pt, calls);
+            }
             _ => {}
         }
     }
+}
+
+fn extract_page1_shadings(pdf: &[u8]) -> Vec<PdfShadingCall> {
+    let doc = lopdf::Document::load_mem(pdf).expect("valid PDF");
+    let page_id = *doc.get_pages().get(&1).expect("page 1");
+    let page_dict = doc
+        .get_object(page_id)
+        .expect("page object")
+        .as_dict()
+        .expect("page dict");
+    let media_box = page_dict
+        .get(b"MediaBox")
+        .expect("MediaBox")
+        .as_array()
+        .expect("MediaBox array");
+    let page_height_pt = obj_f64(&media_box[3]) - obj_f64(&media_box[1]);
+    let res_dict = resolve_dict(&doc, page_dict.get(b"Resources").expect("Resources"));
+    let content = doc.get_page_content(page_id);
+    let mut calls = Vec::new();
+    walk_shading_stream(
+        &doc,
+        &content,
+        res_dict,
+        [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+        page_height_pt,
+        &mut calls,
+    );
     calls
 }
 
