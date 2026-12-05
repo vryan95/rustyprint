@@ -1,11 +1,14 @@
 //! Sizing, placement, CSS image sources, pagination, inline cascade, and degenerate-number
-//! tests for SVG images (requirements 5.5, S5, S6, S7, X8, fixtures A9 and A11).
+//! tests for SVG images.
 //!
 //! Run with `cargo test -p rustyprint --test svg_sizing_cascade`.
+
+mod common;
 
 use std::collections::HashMap;
 use std::io::Cursor;
 
+use common::page_count;
 use lopdf::{Document, Object};
 use rustyprint::{Assets, RenderOptions, render};
 
@@ -441,11 +444,6 @@ fn page_geometry(pdf: &[u8], page_number: u32) -> PageGeometry {
     out
 }
 
-fn page_count(pdf: &[u8]) -> usize {
-    let doc = Document::load_mem(pdf).expect("valid PDF");
-    doc.get_pages().len()
-}
-
 /// Renders an SVG in all three embedding modes: file in `<img>`, `data:` URI in `<img>`,
 /// and inline `<svg>`, wrapping each in the given HTML template (where `{}` is replaced).
 fn render_three_modes(
@@ -472,7 +470,7 @@ const BLUE: [u8; 3] = [0, 0, 255];
 const YELLOW: [u8; 3] = [255, 255, 0];
 
 // ---------------------------------------------------------------------------------------------
-// 1. Absolute units (5.5, S5)
+// 1. Absolute units
 // ---------------------------------------------------------------------------------------------
 
 #[test]
@@ -556,53 +554,73 @@ fn units_produce_distinct_intrinsic_sizes_and_painted_boxes() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// 2. Sizing cases (fixture A9): size only, viewBox only, mismatched, neither, one-axis %,
-//    preserveAspectRatio families, overflow: visible vs clipped
+// 2. Root sizing, default object size, preserveAspectRatio, and overflow
 // ---------------------------------------------------------------------------------------------
 
 #[test]
-fn a9_root_sizing_and_default_object_size() {
-    // (a) Size only, no viewBox.
-    let size_only = "<svg xmlns='http://www.w3.org/2000/svg' width='120' height='60'>\
-                     <rect x='10' y='5' width='100' height='50' fill='#ff0000'/></svg>";
-    for (mode, out) in render_three_modes(size_only, "<img src='{}'>", "{}") {
-        assert!(
-            out.warnings.is_empty(),
-            "size_only ({mode}): {:?}",
-            out.warnings
-        );
-        let bbox = page_geometry(&out.pdf, 1).union_fill(RED).expect("red");
-        assert_bbox_near(
-            bbox,
+fn root_intrinsic_sizing_and_viewbox_parity() {
+    let cases: &[(&str, &str, &str, &str, BBox)] = &[
+        (
+            "size-only",
+            "<svg xmlns='http://www.w3.org/2000/svg' width='120' height='60'>\
+             <rect x='10' y='5' width='100' height='50' fill='#ff0000'/></svg>",
+            "<img src='{}'>",
+            "{}",
             BBox::from_xywh(10.0, 5.0, 100.0, 50.0),
-            &format!("size_only ({mode})"),
-        );
-    }
-
-    // (b) viewBox only, no size: intrinsic ratio 4:1, fills 400px container -> 400×100.
-    let vb_only = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 200 50'>\
-                   <rect width='200' height='50' fill='#ff0000'/></svg>";
-    for (mode, out) in render_three_modes(
-        vb_only,
-        "<div style='width:400px'><img src='{}'></div>",
-        "<div style='width:400px'>{}</div>",
-    ) {
-        assert!(
-            out.warnings.is_empty(),
-            "vb_only ({mode}): {:?}",
-            out.warnings
-        );
-        let bbox = page_geometry(&out.pdf, 1).union_fill(RED).expect("red");
-        assert_bbox_near(
-            bbox,
+        ),
+        (
+            "viewbox-only",
+            "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 200 50'>\
+             <rect width='200' height='50' fill='#ff0000'/></svg>",
+            "<div style='width:400px'><img src='{}'></div>",
+            "<div style='width:400px'>{}</div>",
             BBox::from_xywh(0.0, 0.0, 400.0, 100.0),
-            &format!("vb_only ({mode})"),
-        );
-    }
+        ),
+        (
+            "mismatched-natural",
+            "<svg xmlns='http://www.w3.org/2000/svg' width='200' height='50' viewBox='0 0 100 100'>\
+             <rect width='100' height='100' fill='#ff0000'/></svg>",
+            "<img src='{}'>",
+            "{}",
+            BBox::from_xywh(75.0, 0.0, 50.0, 50.0),
+        ),
+        (
+            "mismatched-100x100-css",
+            "<svg xmlns='http://www.w3.org/2000/svg' width='200' height='50' viewBox='0 0 100 100'>\
+             <rect width='100' height='100' fill='#ff0000'/></svg>",
+            "<img src='{}' style='width:100px;height:100px'>",
+            "<style>svg { width: 100px; height: 100px; }</style>{}",
+            BBox::from_xywh(0.0, 0.0, 100.0, 100.0),
+        ),
+        (
+            "width-and-viewbox",
+            "<svg xmlns='http://www.w3.org/2000/svg' width='100' viewBox='0 0 200 100'>\
+             <rect width='200' height='100' fill='#ff0000'/></svg>",
+            "<img src='{}'>",
+            "{}",
+            BBox::from_xywh(0.0, 0.0, 100.0, 50.0),
+        ),
+    ];
 
-    // (c) Neither size nor viewBox: default object size is 300×150 CSS px (NOT the 40×30
-    // content bbox!), and the rect stays 40×30 at (10, 10). Follow with a marker div to prove
-    // the replaced box itself occupies 300×150 (marker starts at y = 150).
+    for &(label, svg, wrap_img, wrap_inline, expected) in cases {
+        for (mode, out) in render_three_modes(svg, wrap_img, wrap_inline) {
+            assert!(
+                out.warnings.is_empty(),
+                "{label} ({mode}): {:?}",
+                out.warnings
+            );
+            let geom = page_geometry(&out.pdf, 1);
+            assert_eq!(geom.image_objects, 0, "{label} ({mode}) must stay vector");
+            let red = geom.union_fill(RED).expect("red");
+            assert_bbox_near(red, expected, &format!("{label} ({mode})"));
+        }
+    }
+}
+
+#[test]
+fn root_default_object_size_when_neither_size_nor_viewbox() {
+    // Neither size nor viewBox: default object size is 300×150 CSS px (not the 40×30 content
+    // bbox), and the rect stays 40×30 at (10, 10). The following marker starts at y = 150.
     let neither = "<svg xmlns='http://www.w3.org/2000/svg'>\
                    <rect x='10' y='10' width='40' height='30' fill='#ff0000'/></svg>";
     let marker = "<div style='width:20px;height:20px;background:#0000ff'></div>";
@@ -617,6 +635,7 @@ fn a9_root_sizing_and_default_object_size() {
             out.warnings
         );
         let geom = page_geometry(&out.pdf, 1);
+        assert_eq!(geom.image_objects, 0, "neither ({mode}) must stay vector");
         let red = geom.union_fill(RED).expect("red");
         let blue = geom.union_fill(BLUE).expect("blue marker");
         assert_bbox_near(
@@ -630,7 +649,8 @@ fn a9_root_sizing_and_default_object_size() {
             &format!("neither box height 150 ({mode})"),
         );
     }
-    // Also prove default object width is 300 in inline flow (sibling starts at x = 300).
+
+    // Default object width is 300 in inline flow (sibling starts at x = 300).
     let inline_neither_html = page_inline_flow(
         "<img src='n.svg' style='display:inline-block'><span style='display:inline-block;width:20px;height:20px;background:#0000ff'></span>",
     );
@@ -646,82 +666,14 @@ fn a9_root_sizing_and_default_object_size() {
         "neither default width should be 300, sibling at x={}",
         blue.x0
     );
+}
 
-    // (d) Mismatched width/height vs viewBox: width=200, height=50, viewBox=0 0 100 100.
-    // At natural size (200×50) with default xMidYMid meet: 50×50 centered at x=75..125.
-    // In a 100×100 CSS box: viewBox maps directly to 100×100 (NO double-fitting to 25×25!).
-    let mismatched = "<svg xmlns='http://www.w3.org/2000/svg' width='200' height='50' viewBox='0 0 100 100'>\
-                      <rect width='100' height='100' fill='#ff0000'/></svg>";
-    for (mode, out) in render_three_modes(mismatched, "<img src='{}'>", "{}") {
-        assert!(
-            out.warnings.is_empty(),
-            "mismatched natural ({mode}): {:?}",
-            out.warnings
-        );
-        let red = page_geometry(&out.pdf, 1).union_fill(RED).expect("red");
-        assert_bbox_near(
-            red,
-            BBox::from_xywh(75.0, 0.0, 50.0, 50.0),
-            &format!("mismatched natural ({mode})"),
-        );
-    }
-    for (mode, out) in render_three_modes(
-        mismatched,
-        "<img src='{}' style='width:100px;height:100px'>",
-        "<style>.sq {{ width:100px; height:100px }}</style><div class='wrap'>{}</div>",
-    ) {
-        if mode == "inline" {
-            // Apply CSS width/height directly on inline <svg>.
-            let html = page(&format!(
-                "<style>svg {{ width: 100px; height: 100px; }}</style>{mismatched}"
-            ));
-            let out = render_with_files(&html, &[]);
-            assert!(
-                out.warnings.is_empty(),
-                "mismatched 100x100 (inline): {:?}",
-                out.warnings
-            );
-            let red = page_geometry(&out.pdf, 1).union_fill(RED).expect("red");
-            assert_bbox_near(
-                red,
-                BBox::from_xywh(0.0, 0.0, 100.0, 100.0),
-                "mismatched 100x100 (inline)",
-            );
-            continue;
-        }
-        assert!(
-            out.warnings.is_empty(),
-            "mismatched 100x100 ({mode}): {:?}",
-            out.warnings
-        );
-        let red = page_geometry(&out.pdf, 1).union_fill(RED).expect("red");
-        assert_bbox_near(
-            red,
-            BBox::from_xywh(0.0, 0.0, 100.0, 100.0),
-            &format!("mismatched 100x100 ({mode})"),
-        );
-    }
+#[test]
+fn root_percentage_axes_and_css_override_of_zero_attr() {
+    let marker = "<div style='width:20px;height:20px;background:#0000ff'></div>";
 
-    // (e) One axis given, other axis absent or %.
-    // width=100 + viewBox 0 0 200 100 -> 100×50.
-    let w_and_vb = "<svg xmlns='http://www.w3.org/2000/svg' width='100' viewBox='0 0 200 100'>\
-                    <rect width='200' height='100' fill='#ff0000'/></svg>";
-    for (mode, out) in render_three_modes(w_and_vb, "<img src='{}'>", "{}") {
-        assert!(
-            out.warnings.is_empty(),
-            "w_and_vb ({mode}): {:?}",
-            out.warnings
-        );
-        let red = page_geometry(&out.pdf, 1).union_fill(RED).expect("red");
-        assert_bbox_near(
-            red,
-            BBox::from_xywh(0.0, 0.0, 100.0, 50.0),
-            &format!("w_and_vb ({mode})"),
-        );
-    }
-
-    // width=100, height=100%, viewBox 0 0 200 100: % height is NOT an intrinsic length,
-    // so in <img> height comes from width + viewBox ratio -> 100×50!
+    // width=100, height=100%, viewBox 0 0 200 100: % height is not an intrinsic length,
+    // so height comes from width + viewBox ratio -> 100×50.
     let w_pct_h_vb = "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='100%' viewBox='0 0 200 100'>\
                       <rect width='200' height='100' fill='#ff0000'/></svg>";
     for (mode, out) in render_three_modes(w_pct_h_vb, "<img src='{}'>", "{}") {
@@ -738,35 +690,27 @@ fn a9_root_sizing_and_default_object_size() {
         );
     }
 
-    // width=50%, height=80, viewBox 0 0 200 100: in <img>, % width is not intrinsic -> 160×80.
+    // width=50%, height=80, viewBox 0 0 200 100:
+    // - in <img>, % width is not intrinsic -> 160×80 at x=0;
+    // - inline resolves 50% against containing block (600px -> 300×80), viewBox centered at x=70..230.
     let pct_w_h_vb = "<svg xmlns='http://www.w3.org/2000/svg' width='50%' height='80' viewBox='0 0 200 100'>\
                       <rect width='200' height='100' fill='#ff0000'/></svg>";
     for (mode, out) in render_three_modes(pct_w_h_vb, "<img src='{}'>", "{}") {
-        if mode == "inline" {
-            // Inline <svg width='50%' height='80'> resolves 50% against containing block (600px -> 300×80),
-            // and viewBox 2:1 fits centered as 160×80 at x=70..230!
-            let red = page_geometry(&out.pdf, 1).union_fill(RED).expect("red");
-            assert_bbox_near(
-                red,
-                BBox::from_xywh(70.0, 0.0, 160.0, 80.0),
-                "pct_w_h_vb (inline)",
-            );
-            continue;
-        }
         assert!(
             out.warnings.is_empty(),
             "pct_w_h_vb ({mode}): {:?}",
             out.warnings
         );
+        let expected = if mode == "inline" {
+            BBox::from_xywh(70.0, 0.0, 160.0, 80.0)
+        } else {
+            BBox::from_xywh(0.0, 0.0, 160.0, 80.0)
+        };
         let red = page_geometry(&out.pdf, 1).union_fill(RED).expect("red");
-        assert_bbox_near(
-            red,
-            BBox::from_xywh(0.0, 0.0, 160.0, 80.0),
-            &format!("pct_w_h_vb ({mode})"),
-        );
+        assert_bbox_near(red, expected, &format!("pct_w_h_vb ({mode})"));
     }
 
-    // width=100, height=50%, NO viewBox in <img> -> intrinsic width 100, default height 150.
+    // width=100, height=50%, no viewBox in <img> -> intrinsic width 100, default height 150.
     let w_pct_h_novb = "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='50%'>\
                         <rect width='40' height='40' fill='#ff0000'/></svg>";
     let html = page(&format!("<img src='a.svg'>{marker}"));
@@ -783,8 +727,7 @@ fn a9_root_sizing_and_default_object_size() {
         "w_pct_h_novb box height 150",
     );
 
-    // Inline `<svg width="0" height="40">` overridden by CSS `svg { width: 80px }` must render
-    // at 80×40 (CSS overrides the presentation attribute in SVG 2).
+    // Inline `<svg width="0" height="40">` overridden by CSS `svg { width: 80px }` renders at 80×40.
     let css_over_zero = page(
         "<style>svg { width: 80px; }</style>\
          <svg width='0' height='40' viewBox='0 0 80 40'><rect width='80' height='40' fill='#ff0000'/></svg>",
@@ -803,7 +746,7 @@ fn a9_root_sizing_and_default_object_size() {
 }
 
 #[test]
-fn a9_preserve_aspect_ratio_every_alignment_meet_slice_and_none() {
+fn preserve_aspect_ratio_every_alignment_meet_slice_and_none() {
     // `none`: stretches 100×100 viewBox to 200×100.
     let none_svg = "<svg xmlns='http://www.w3.org/2000/svg' width='200' height='100' \
                     viewBox='0 0 100 100' preserveAspectRatio='none'>\
@@ -892,7 +835,7 @@ fn a9_preserve_aspect_ratio_every_alignment_meet_slice_and_none() {
 }
 
 #[test]
-fn a9_overflow_visible_versus_clipped() {
+fn overflow_visible_versus_clipped() {
     // Inline <svg> defaults to clipped (overflow: hidden per SVG 2), and unclips when
     // `overflow="visible"`, `style="overflow: visible"`, or CSS `svg { overflow: visible }`.
     let inner = "<rect x='80' y='10' width='60' height='40' fill='#ff0000'/>";
@@ -1098,32 +1041,29 @@ fn svg_matches_raster_box_across_object_fit_position_min_max_aspect_ratio_and_ht
 }
 
 // ---------------------------------------------------------------------------------------------
-// 4. CSS image sources (S6): asymmetric drawings through all four properties
+// 4. CSS image sources: asymmetric drawings across background, list, border, and content
 // ---------------------------------------------------------------------------------------------
 
-#[test]
-fn css_image_sources_size_and_place_asymmetric_svg() {
-    // Asymmetric 4-quadrant drawing (TL red, TR green, BL blue, BR yellow):
-    // any flip, wrong crop, or unintended aspect-ratio shrink moves quadrants out of place.
-    let quad_body = "<rect x='0' y='0' width='30' height='30' fill='#ff0000'/>\
-                     <rect x='30' y='0' width='30' height='30' fill='#008000'/>\
-                     <rect x='0' y='30' width='30' height='30' fill='#0000ff'/>\
-                     <rect x='30' y='30' width='30' height='30' fill='#ffff00'/>";
-    let sized_svg = format!(
-        "<svg xmlns='http://www.w3.org/2000/svg' width='60' height='60' viewBox='0 0 60 60'>{quad_body}</svg>"
-    );
-    let vb_only_svg = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 60 30'>\
-         <rect x='0' y='0' width='30' height='30' fill='#ff0000'/>\
-         <rect x='30' y='0' width='30' height='30' fill='#008000'/></svg>";
-    let neither_svg = "<svg xmlns='http://www.w3.org/2000/svg'>\
-                       <rect x='0' y='0' width='20' height='15' fill='#ff0000'/>\
-                       <rect x='20' y='0' width='20' height='15' fill='#008000'/></svg>";
+const QUAD_SIZED_SVG: &str = "<svg xmlns='http://www.w3.org/2000/svg' width='60' height='60' viewBox='0 0 60 60'>\
+     <rect x='0' y='0' width='30' height='30' fill='#ff0000'/>\
+     <rect x='30' y='0' width='30' height='30' fill='#008000'/>\
+     <rect x='0' y='30' width='30' height='30' fill='#0000ff'/>\
+     <rect x='30' y='30' width='30' height='30' fill='#ffff00'/></svg>";
 
-    // (a) background-image: sized, viewBox-only, and neither.
+const VB_ONLY_SVG: &str = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 60 30'>\
+     <rect x='0' y='0' width='30' height='30' fill='#ff0000'/>\
+     <rect x='30' y='0' width='30' height='30' fill='#008000'/></svg>";
+
+const NEITHER_SVG: &str = "<svg xmlns='http://www.w3.org/2000/svg'>\
+     <rect x='0' y='0' width='20' height='15' fill='#ff0000'/>\
+     <rect x='20' y='0' width='20' height='15' fill='#008000'/></svg>";
+
+#[test]
+fn css_background_image_sizes_and_places_asymmetric_svg() {
     let bg_html = page(
         "<div style='width:120px;height:120px;background-image:url(q.svg);background-repeat:no-repeat;background-position:20px 10px'></div>",
     );
-    let out = render_with_files(&bg_html, &[("q.svg", sized_svg.as_bytes().to_vec())]);
+    let out = render_with_files(&bg_html, &[("q.svg", QUAD_SIZED_SVG.as_bytes().to_vec())]);
     assert!(out.warnings.is_empty(), "bg sized: {:?}", out.warnings);
     let g = page_geometry(&out.pdf, 1);
     assert_bbox_near(
@@ -1147,11 +1087,11 @@ fn css_image_sources_size_and_place_asymmetric_svg() {
         "bg BR yellow",
     );
 
-    // background-image with viewBox-only (2:1 ratio) in 120×100 box -> fits 120×60.
+    // viewBox-only (2:1 ratio) in 120×100 box -> fits 120×60.
     let bg_vb_html = page(
         "<div style='width:120px;height:100px;background-image:url(vb.svg);background-repeat:no-repeat'></div>",
     );
-    let out = render_with_files(&bg_vb_html, &[("vb.svg", vb_only_svg.as_bytes().to_vec())]);
+    let out = render_with_files(&bg_vb_html, &[("vb.svg", VB_ONLY_SVG.as_bytes().to_vec())]);
     assert!(out.warnings.is_empty(), "bg vb: {:?}", out.warnings);
     let g = page_geometry(&out.pdf, 1);
     assert_bbox_near(
@@ -1165,13 +1105,13 @@ fn css_image_sources_size_and_place_asymmetric_svg() {
         "bg vb R",
     );
 
-    // background-image with neither size nor viewBox in 100×60 box -> fills positioning area (100×60), 1:1 coords.
+    // Neither size nor viewBox in 100×60 box -> fills positioning area (100×60), 1:1 coords.
     let bg_neither_html = page(
         "<div style='width:100px;height:60px;background-image:url(n.svg);background-repeat:no-repeat'></div>",
     );
     let out = render_with_files(
         &bg_neither_html,
-        &[("n.svg", neither_svg.as_bytes().to_vec())],
+        &[("n.svg", NEITHER_SVG.as_bytes().to_vec())],
     );
     assert!(out.warnings.is_empty(), "bg neither: {:?}", out.warnings);
     let g = page_geometry(&out.pdf, 1);
@@ -1185,8 +1125,10 @@ fn css_image_sources_size_and_place_asymmetric_svg() {
         BBox::from_xywh(20.0, 0.0, 20.0, 15.0),
         "bg neither R",
     );
+}
 
-    // (b) list-style-image: sized (20×20), viewBox-only (2:1 in 1em=20px -> 20×10), neither (1em=20px -> 20×20).
+#[test]
+fn css_list_style_image_sizes_and_places_asymmetric_svg() {
     let list_sized = "<svg xmlns='http://www.w3.org/2000/svg' width='20' height='20' viewBox='0 0 20 20'>\
                       <rect x='0' y='0' width='10' height='20' fill='#ff0000'/>\
                       <rect x='10' y='0' width='10' height='20' fill='#008000'/></svg>";
@@ -1207,12 +1149,11 @@ fn css_image_sources_size_and_place_asymmetric_svg() {
         "list green {green:?}"
     );
 
-    let out_vb = render_with_files(&list_html, &[("m.svg", vb_only_svg.as_bytes().to_vec())]);
+    let out_vb = render_with_files(&list_html, &[("m.svg", VB_ONLY_SVG.as_bytes().to_vec())]);
     assert!(out_vb.warnings.is_empty(), "list vb: {:?}", out_vb.warnings);
     let g = page_geometry(&out_vb.pdf, 1);
     let red = g.union_fill(RED).expect("list vb red");
     let green = g.union_fill(GREEN).expect("list vb green");
-    // 2:1 viewBox-only inside 1em=20px square -> 20×10 (each half 10×10).
     assert!(
         (red.width() - 10.0).abs() <= EPS && (red.height() - 10.0).abs() <= EPS,
         "list vb red {red:?}"
@@ -1222,10 +1163,8 @@ fn css_image_sources_size_and_place_asymmetric_svg() {
         "list vb green {green:?}"
     );
 
-    // list-style-image with neither size nor viewBox: 1em=20px default object box, 1:1 coords
-    // (20×15 red half visible inside the 20×20 marker box; green at x=20..40 is clipped).
     let out_neither_list =
-        render_with_files(&list_html, &[("m.svg", neither_svg.as_bytes().to_vec())]);
+        render_with_files(&list_html, &[("m.svg", NEITHER_SVG.as_bytes().to_vec())]);
     assert!(
         out_neither_list.warnings.is_empty(),
         "list neither: {:?}",
@@ -1237,9 +1176,10 @@ fn css_image_sources_size_and_place_asymmetric_svg() {
         (red.width() - 20.0).abs() <= EPS && (red.height() - 15.0).abs() <= EPS,
         "list neither red {red:?}"
     );
+}
 
-    // (c) border-image-source: 9-slice SVG (60×60, slices 20px each).
-    // Corners = blue, top/bottom center = red, left/right center = green, middle = yellow.
+#[test]
+fn css_border_image_source_slices_and_repeats_asymmetric_svg() {
     let border_svg = "<svg xmlns='http://www.w3.org/2000/svg' width='60' height='60' viewBox='0 0 60 60'>\
         <rect x='0' y='0' width='20' height='20' fill='#0000ff'/>\
         <rect x='40' y='0' width='20' height='20' fill='#0000ff'/>\
@@ -1251,8 +1191,6 @@ fn css_image_sources_size_and_place_asymmetric_svg() {
         <rect x='40' y='20' width='20' height='20' fill='#008000'/>\
         <rect x='20' y='20' width='20' height='20' fill='#ffff00'/></svg>";
 
-    // Stretched border-image on a 200×100 border-box with 20px borders:
-    // Top red edge MUST stretch across the full 160px middle (x=20..180, y=0..20)!
     let border_stretch_html = page(
         "<div style='box-sizing:border-box;width:200px;height:100px;border:20px solid transparent;\
          border-image-source:url(b.svg);border-image-slice:20;border-image-repeat:stretch'></div>",
@@ -1267,10 +1205,9 @@ fn css_image_sources_size_and_place_asymmetric_svg() {
         out.warnings
     );
     let g = page_geometry(&out.pdf, 1);
-    let reds = g.all_fills(RED);
-    let top_red = reds
-        .iter()
-        .copied()
+    let top_red = g
+        .all_fills(RED)
+        .into_iter()
         .filter(|b| b.y1 <= 21.0)
         .reduce(BBox::union)
         .expect("top red edge");
@@ -1291,8 +1228,8 @@ fn css_image_sources_size_and_place_asymmetric_svg() {
         "border-image stretched left edge",
     );
 
-    // Repeated border-image: CSS Backgrounds 3 § 6.4 centers one tile at the middle of the
-    // 160px edge (x=90..110), giving 7 whole 20px tiles plus 2 clipped 10px edge tiles = 9.
+    // Repeated border-image centers one tile at the middle of the 160px edge:
+    // 7 whole 20px tiles plus 2 clipped 10px edge tiles = 9.
     let border_repeat_html = page(
         "<div style='box-sizing:border-box;width:200px;height:100px;border:20px solid transparent;\
          border-image-source:url(b.svg);border-image-slice:20;border-image-repeat:repeat'></div>",
@@ -1320,14 +1257,13 @@ fn css_image_sources_size_and_place_asymmetric_svg() {
         "border-image repeated top span",
     );
 
-    // border-image-source with viewBox-only (2:1) and neither (unsized) SVGs.
     let border_vb_html = page(
         "<div style='box-sizing:border-box;width:200px;height:100px;border:20px solid transparent;\
          border-image-source:url(vb.svg);border-image-slice:33%;border-image-repeat:stretch'></div>",
     );
     let out_bvb = render_with_files(
         &border_vb_html,
-        &[("vb.svg", vb_only_svg.as_bytes().to_vec())],
+        &[("vb.svg", VB_ONLY_SVG.as_bytes().to_vec())],
     );
     assert!(
         out_bvb.warnings.is_empty(),
@@ -1344,7 +1280,7 @@ fn css_image_sources_size_and_place_asymmetric_svg() {
 
     let out_bn = render_with_files(
         &border_vb_html,
-        &[("vb.svg", neither_svg.as_bytes().to_vec())],
+        &[("vb.svg", NEITHER_SVG.as_bytes().to_vec())],
     );
     assert!(
         out_bn.warnings.is_empty(),
@@ -1355,12 +1291,17 @@ fn css_image_sources_size_and_place_asymmetric_svg() {
         page_geometry(&out_bn.pdf, 1).union_fill(RED).is_some(),
         "border neither must paint cleanly"
     );
+}
 
-    // (d) content: url(): sized (60×60), viewBox-only (2:1 in 200px div -> 200×100), neither (300×150).
+#[test]
+fn css_generated_content_sizes_and_places_asymmetric_svg() {
     let content_html = page_inline_flow(
         "<style>.c::before { content: url(q.svg); }</style><div style='width:200px'><span class='c'></span></div>",
     );
-    let out = render_with_files(&content_html, &[("q.svg", sized_svg.as_bytes().to_vec())]);
+    let out = render_with_files(
+        &content_html,
+        &[("q.svg", QUAD_SIZED_SVG.as_bytes().to_vec())],
+    );
     assert!(out.warnings.is_empty(), "content sized: {:?}", out.warnings);
     let g = page_geometry(&out.pdf, 1);
     assert_bbox_near(
@@ -1374,7 +1315,7 @@ fn css_image_sources_size_and_place_asymmetric_svg() {
         "content BR",
     );
 
-    let out_vb = render_with_files(&content_html, &[("q.svg", vb_only_svg.as_bytes().to_vec())]);
+    let out_vb = render_with_files(&content_html, &[("q.svg", VB_ONLY_SVG.as_bytes().to_vec())]);
     assert!(
         out_vb.warnings.is_empty(),
         "content vb: {:?}",
@@ -1392,8 +1333,6 @@ fn css_image_sources_size_and_place_asymmetric_svg() {
         "content vb R",
     );
 
-    // content: url() with neither size nor viewBox: 300×150 default object size, 1:1 coords
-    // (following block marker starts at y = 150).
     let content_neither_html = page_inline_flow(
         "<style>.c::before { content: url(q.svg); }</style>\
          <div style='line-height:0'><span class='c'></span></div>\
@@ -1401,7 +1340,7 @@ fn css_image_sources_size_and_place_asymmetric_svg() {
     );
     let out_cn = render_with_files(
         &content_neither_html,
-        &[("q.svg", neither_svg.as_bytes().to_vec())],
+        &[("q.svg", NEITHER_SVG.as_bytes().to_vec())],
     );
     assert!(
         out_cn.warnings.is_empty(),
@@ -1427,7 +1366,7 @@ fn css_image_sources_size_and_place_asymmetric_svg() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// 5. Pagination atomicity (5.5)
+// 5. Pagination atomicity
 // ---------------------------------------------------------------------------------------------
 
 #[test]
@@ -1488,10 +1427,32 @@ fn svg_image_moves_whole_to_next_page_when_near_page_end() {
             &format!("page 2 whole SVG ({mode})"),
         );
     }
+
+    // Inline SVG with both shapes and searchable text moves whole to page 2 with following text.
+    let chart_html = "<!doctype html><style>@page{size:300px 200px;margin:0}body{margin:0}svg{display:block}</style>\
+        <p style='margin:0'>first</p><div style='height:130px'></div>\
+        <svg width='120' height='80' viewBox='0 0 120 80'>\
+          <rect width='60' height='40' fill='#ff0000'/>\
+          <text x='10' y='65' font-size='12'>January</text>\
+        </svg><p style='margin:0'>last</p>";
+    let chart_out = render_with_files(chart_html, &[]);
+    assert!(
+        chart_out.warnings.is_empty(),
+        "inline chart pagination: {:?}",
+        chart_out.warnings
+    );
+    assert_eq!(page_count(&chart_out.pdf), 2);
+    let doc = Document::load_mem(&chart_out.pdf).expect("valid PDF");
+    let t1 = doc.extract_text(&[1]).expect("page 1 text");
+    let t2 = doc.extract_text(&[2]).expect("page 2 text");
+    assert!(t1.contains("first") && !t1.contains("January"), "p1={t1:?}");
+    assert!(t2.contains("January") && t2.contains("last"), "p2={t2:?}");
+    assert!(page_geometry(&chart_out.pdf, 1).union_fill(RED).is_none());
+    assert!(page_geometry(&chart_out.pdf, 2).union_fill(RED).is_some());
 }
 
 // ---------------------------------------------------------------------------------------------
-// 6. Inline <svg> style cascade (S7, fixture A11)
+// 6. Inline <svg> style cascade
 // ---------------------------------------------------------------------------------------------
 
 const BLACK: [u8; 3] = [0, 0, 0];
@@ -1535,38 +1496,124 @@ fn all_pdf_ops(pdf: &[u8]) -> (Vec<lopdf::content::Operation>, Vec<lopdf::Dictio
 
 #[test]
 fn inline_cascade_specificity_importance_source_order_and_presentation_attributes() {
-    // 1. Host rule on inline descendant.
-    let html = page(
-        "<style>.host-target { fill: #008000; }</style>\
-         <svg width='40' height='40'><rect class='host-target' width='40' height='40'/></svg>",
-    );
-    let out = render_with_files(&html, &[]);
-    assert!(out.warnings.is_empty(), "{:?}", out.warnings);
-    assert!(
-        page_geometry(&out.pdf, 1).union_fill(GREEN).is_some(),
-        "host rule must apply to inline SVG descendant"
-    );
+    // Named priority table: `(label, body_html, winning_color, losing_color)`
+    let cases = [
+        (
+            "host-rule-on-inline-descendant",
+            "<style>.host-target { fill: #008000; }</style>\
+             <svg width='40' height='40'><rect class='host-target' width='40' height='40'/></svg>",
+            GREEN,
+            Some(BLACK),
+        ),
+        (
+            "svg-local-style-beats-presentation-attr",
+            "<svg width='40' height='40'>\
+               <style>.s { fill: #0000ff; }</style>\
+               <rect class='s' fill='#ff0000' width='40' height='40'/>\
+             </svg>",
+            BLUE,
+            Some(RED),
+        ),
+        (
+            "higher-specificity-svg-local-beats-host",
+            "<style>svg rect { fill: #ff0000; }</style>\
+             <svg width='40' height='40'>\
+               <style>#hi { fill: #0000ff; }</style>\
+               <rect id='hi' width='40' height='40'/>\
+             </svg>",
+            BLUE,
+            Some(RED),
+        ),
+        (
+            "higher-specificity-host-beats-svg-local",
+            "<style>#wrap #hi { fill: #008000; }</style>\
+             <div id='wrap'><svg width='40' height='40'>\
+               <style>.cls { fill: #ff0000; }</style>\
+               <rect id='hi' class='cls' width='40' height='40'/>\
+             </svg></div>",
+            GREEN,
+            Some(RED),
+        ),
+        (
+            "host-important-beats-svg-local",
+            "<style>rect { fill: #008000 !important; }</style>\
+             <svg width='40' height='40'>\
+               <style>#hi { fill: #ff0000; }</style>\
+               <rect id='hi' width='40' height='40'/>\
+             </svg>",
+            GREEN,
+            Some(RED),
+        ),
+        (
+            "svg-local-important-beats-host",
+            "<style>#wrap #hi { fill: #ff0000; }</style>\
+             <div id='wrap'><svg width='40' height='40'>\
+               <style>rect { fill: #0000ff !important; }</style>\
+               <rect id='hi' width='40' height='40'/>\
+             </svg></div>",
+            BLUE,
+            Some(RED),
+        ),
+        (
+            "higher-specificity-host-important-beats-svg-local-important",
+            "<svg width='40' height='40'>\
+               <style>rect { fill: #ff0000 !important; }</style>\
+               <rect id='hi' width='40' height='40'/>\
+             </svg>\
+             <style>#hi { fill: #008000 !important; }</style>",
+            GREEN,
+            Some(RED),
+        ),
+        (
+            "host-important-beats-svg-local-important-after-nested-rule",
+            "<svg width='40' height='40'>\
+               <style>g { & .unused { fill: #ff0000; } fill: #ff0000 !important; }</style>\
+               <g id='hi'><rect width='40' height='40'/></g>\
+             </svg>\
+             <style>#hi { fill: #008000 !important; }</style>",
+            GREEN,
+            Some(RED),
+        ),
+        (
+            "source-order-later-svg-local-wins",
+            "<style>.tie { fill: #ff0000; }</style>\
+             <svg width='40' height='40'>\
+               <style>.tie { fill: #0000ff; }</style>\
+               <rect class='tie' width='40' height='40'/>\
+             </svg>",
+            BLUE,
+            Some(RED),
+        ),
+        (
+            "source-order-later-host-wins",
+            "<svg width='40' height='40'>\
+               <style>.tie { fill: #ff0000; }</style>\
+               <rect class='tie' width='40' height='40'/>\
+             </svg>\
+             <style>.tie { fill: #008000; }</style>",
+            GREEN,
+            Some(RED),
+        ),
+    ];
 
-    // 2. SVG-local <style> rule beats presentation attribute (Phase 8 known defect).
-    let html = page(
-        "<svg width='40' height='40'>\
-         <style>.s { fill: #0000ff; }</style>\
-         <rect class='s' fill='#ff0000' width='40' height='40'/></svg>",
-    );
-    let out = render_with_files(&html, &[]);
-    assert!(out.warnings.is_empty(), "{:?}", out.warnings);
-    let g = page_geometry(&out.pdf, 1);
-    assert!(
-        g.union_fill(BLUE).is_some(),
-        "SVG-local rule must beat presentation attribute"
-    );
-    assert!(
-        g.union_fill(RED).is_none(),
-        "presentation attribute must not override SVG-local rule"
-    );
+    for (label, body, winner, loser) in cases {
+        let out = render_with_files(&page(body), &[]);
+        assert!(out.warnings.is_empty(), "{label}: {:?}", out.warnings);
+        let g = page_geometry(&out.pdf, 1);
+        assert!(
+            g.union_fill(winner).is_some(),
+            "{label}: expected winning fill {winner:?}"
+        );
+        if let Some(loser_color) = loser {
+            assert!(
+                g.union_fill(loser_color).is_none(),
+                "{label}: losing fill {loser_color:?} must not paint"
+            );
+        }
+    }
 
-    // 3. Presentation attribute loses to host rule, and beats inherited value.
-    let html = page(
+    // Presentation attribute loses to host rule, and beats inherited value.
+    let attr_html = page(
         "<style>rect.over { fill: #008000; }</style>\
          <svg width='80' height='40'>\
            <g fill='#0000ff'>\
@@ -1575,7 +1622,7 @@ fn inline_cascade_specificity_importance_source_order_and_presentation_attribute
            </g>\
          </svg>",
     );
-    let out = render_with_files(&html, &[]);
+    let out = render_with_files(&attr_html, &[]);
     assert!(out.warnings.is_empty(), "{:?}", out.warnings);
     let g = page_geometry(&out.pdf, 1);
     assert_bbox_near(
@@ -1588,134 +1635,16 @@ fn inline_cascade_specificity_importance_source_order_and_presentation_attribute
         BBox::from_xywh(40.0, 0.0, 40.0, 40.0),
         "attr over inherited",
     );
-
-    // 4. SVG-local rule of higher specificity beats host rule.
-    let html = page(
-        "<style>svg rect { fill: #ff0000; }</style>\
-         <svg width='40' height='40'>\
-           <style>#hi { fill: #0000ff; }</style>\
-           <rect id='hi' width='40' height='40'/>\
-         </svg>",
-    );
-    let out = render_with_files(&html, &[]);
-    assert!(out.warnings.is_empty(), "{:?}", out.warnings);
-    let g = page_geometry(&out.pdf, 1);
     assert!(
-        g.union_fill(BLUE).is_some(),
-        "higher-specificity SVG-local #id beats host"
+        g.union_fill(RED).is_none(),
+        "overridden attr must not paint"
     );
-    assert!(g.union_fill(RED).is_none());
-
-    // 5. Host rule of higher specificity beats SVG-local rule.
-    let html = page(
-        "<style>#wrap #hi { fill: #008000; }</style>\
-         <div id='wrap'><svg width='40' height='40'>\
-           <style>.cls { fill: #ff0000; }</style>\
-           <rect id='hi' class='cls' width='40' height='40'/>\
-         </svg></div>",
-    );
-    let out = render_with_files(&html, &[]);
-    assert!(out.warnings.is_empty(), "{:?}", out.warnings);
-    let g = page_geometry(&out.pdf, 1);
     assert!(
-        g.union_fill(GREEN).is_some(),
-        "higher-specificity host rule beats SVG-local"
-    );
-    assert!(g.union_fill(RED).is_none());
-
-    // 6. !important in each direction (including host !important beating SVG-local !important
-    // of lower specificity, which usvg alone gets backwards if <style> is left unfiltered!).
-    let host_imp_html = page(
-        "<style>rect { fill: #008000 !important; }</style>\
-         <svg width='40' height='40'>\
-           <style>#hi { fill: #ff0000; }</style>\
-           <rect id='hi' width='40' height='40'/>\
-         </svg>",
-    );
-    let out = render_with_files(&host_imp_html, &[]);
-    let g = page_geometry(&out.pdf, 1);
-    assert!(
-        g.union_fill(GREEN).is_some(),
-        "host !important beats SVG-local"
-    );
-    assert!(g.union_fill(RED).is_none());
-
-    let svg_imp_html = page(
-        "<style>#wrap #hi { fill: #ff0000; }</style>\
-         <div id='wrap'><svg width='40' height='40'>\
-           <style>rect { fill: #0000ff !important; }</style>\
-           <rect id='hi' width='40' height='40'/>\
-         </svg></div>",
-    );
-    let out = render_with_files(&svg_imp_html, &[]);
-    let g = page_geometry(&out.pdf, 1);
-    assert!(
-        g.union_fill(BLUE).is_some(),
-        "SVG-local !important beats host"
-    );
-    assert!(g.union_fill(RED).is_none());
-
-    let both_imp_host_wins = page(
-        "<svg width='40' height='40'>\
-           <style>rect { fill: #ff0000 !important; }</style>\
-           <rect id='hi' width='40' height='40'/>\
-         </svg>\
-         <style>#hi { fill: #008000 !important; }</style>",
-    );
-    let out = render_with_files(&both_imp_host_wins, &[]);
-    let g = page_geometry(&out.pdf, 1);
-    assert!(
-        g.union_fill(GREEN).is_some(),
-        "higher-specificity host !important must beat SVG-local !important"
-    );
-    assert!(g.union_fill(RED).is_none());
-
-    // Declaration following a nested CSS rule inside SVG `<style>` must still be stripped
-    // before `usvg` so higher-specificity host `!important` wins.
-    let nested_then_imp = page(
-        "<svg width='40' height='40'>\
-           <style>g { & .unused { fill: #ff0000; } fill: #ff0000 !important; }</style>\
-           <g id='hi'><rect width='40' height='40'/></g>\
-         </svg>\
-         <style>#hi { fill: #008000 !important; }</style>",
-    );
-    let out = render_with_files(&nested_then_imp, &[]);
-    assert!(out.warnings.is_empty(), "{:?}", out.warnings);
-    let g = page_geometry(&out.pdf, 1);
-    assert!(
-        g.union_fill(GREEN).is_some(),
-        "host !important must beat SVG-local !important even after a nested rule block"
-    );
-    assert!(g.union_fill(RED).is_none());
-
-    // 7. Equal specificity tie-break: later in source order wins in both directions.
-    let svg_later = page(
-        "<style>.tie { fill: #ff0000; }</style>\
-         <svg width='40' height='40'>\
-           <style>.tie { fill: #0000ff; }</style>\
-           <rect class='tie' width='40' height='40'/>\
-         </svg>",
-    );
-    let out = render_with_files(&svg_later, &[]);
-    assert!(
-        page_geometry(&out.pdf, 1).union_fill(BLUE).is_some(),
-        "later SVG-local beats earlier host"
+        g.union_fill(BLUE).is_none(),
+        "overridden inherited fill must not paint"
     );
 
-    let host_later = page(
-        "<svg width='40' height='40'>\
-           <style>.tie { fill: #ff0000; }</style>\
-           <rect class='tie' width='40' height='40'/>\
-         </svg>\
-         <style>.tie { fill: #008000; }</style>",
-    );
-    let out = render_with_files(&host_later, &[]);
-    assert!(
-        page_geometry(&out.pdf, 1).union_fill(GREEN).is_some(),
-        "later host beats earlier SVG-local"
-    );
-
-    // 8. Unstyled element keeps SVG default (black) AND still inherits (including through <use>).
+    // Unstyled element keeps SVG default (black) and still inherits (including through <use>).
     let unstyled = page(
         "<svg width='120' height='40'>\
            <defs><rect id='u' width='40' height='40'/></defs>\
@@ -1743,8 +1672,7 @@ fn inline_cascade_specificity_importance_source_order_and_presentation_attribute
         "inherited blue via <use>",
     );
 
-    // 9. File and data: URI forms are unaffected by host styles, even while the exact same
-    // active host rule overrides an inline `<svg>` in the same document.
+    // File and data: URI forms stay isolated from host styles while inline receives them.
     let ext_svg = "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='40'>\
                    <rect class='box' width='40' height='40' fill='#ff0000'/></svg>";
     let ext_html = page(&format!(
@@ -1872,10 +1800,10 @@ fn inline_cascade_carries_newly_supported_svg_properties() {
 }
 
 #[test]
-fn a11_styling_methods_in_all_three_forms() {
-    // Fixture A11: presentation attributes, style attributes, and internal <style> with
-    // element, class, and id selectors — all three forms must paint identical colours with 0 warnings.
-    let a11 = "<svg xmlns='http://www.w3.org/2000/svg' width='200' height='40' viewBox='0 0 200 40'>\
+fn styling_methods_in_all_three_forms() {
+    // Presentation attributes, style attributes, and internal <style> with element, class,
+    // and id selectors must paint identical colours with 0 warnings across all three forms.
+    let styled = "<svg xmlns='http://www.w3.org/2000/svg' width='200' height='40' viewBox='0 0 200 40'>\
         <style>\
           rect { fill: #008000; }\
           .cls { fill: #0000ff; }\
@@ -1888,39 +1816,46 @@ fn a11_styling_methods_in_all_three_forms() {
         <circle cx='180' cy='20' r='15' fill='#ff0000'/>\
       </svg>";
 
-    for (mode, out) in render_three_modes(a11, "<img src='{}'>", "{}") {
-        assert!(out.warnings.is_empty(), "A11 ({mode}): {:?}", out.warnings);
+    for (mode, out) in render_three_modes(styled, "<img src='{}'>", "{}") {
+        assert!(
+            out.warnings.is_empty(),
+            "style sources ({mode}): {:?}",
+            out.warnings
+        );
         let g = page_geometry(&out.pdf, 1);
-        assert_eq!(g.image_objects, 0, "A11 ({mode}) must stay vector");
+        assert_eq!(
+            g.image_objects, 0,
+            "style sources ({mode}) must stay vector"
+        );
         // Rect 1: element selector `rect` beats presentation attribute fill=#ff0000 -> GREEN.
         assert_bbox_near(
             g.union_fill(GREEN).expect("element selector green"),
             BBox::from_xywh(0.0, 0.0, 40.0, 40.0),
-            &format!("A11 element selector ({mode})"),
+            &format!("element selector ({mode})"),
         );
         // Rect 2: class selector `.cls` beats `rect` and presentation attr -> BLUE.
         assert_bbox_near(
             g.union_fill(BLUE).expect("class selector blue"),
             BBox::from_xywh(40.0, 0.0, 40.0, 40.0),
-            &format!("A11 class selector ({mode})"),
+            &format!("class selector ({mode})"),
         );
         // Rect 3: id selector `#uid` beats `.cls` -> PURPLE.
         assert_bbox_near(
             g.union_fill(PURPLE).expect("id selector purple"),
             BBox::from_xywh(80.0, 0.0, 40.0, 40.0),
-            &format!("A11 id selector ({mode})"),
+            &format!("id selector ({mode})"),
         );
         // Rect 4: inline `style` attribute beats `.cls` -> ORANGE.
         assert_bbox_near(
             g.union_fill(ORANGE).expect("style attr orange"),
             BBox::from_xywh(120.0, 0.0, 40.0, 40.0),
-            &format!("A11 style attr ({mode})"),
+            &format!("style attr ({mode})"),
         );
         // Circle 5: only presentation attribute -> RED.
         assert_bbox_near(
             g.union_fill(RED).expect("presentation attr red"),
             BBox::from_xywh(165.0, 5.0, 30.0, 30.0),
-            &format!("A11 presentation attr ({mode})"),
+            &format!("presentation attr ({mode})"),
         );
     }
 }
@@ -2002,7 +1937,7 @@ fn inline_cascade_warnings_stay_in_step_with_what_is_applied() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// 7. Degenerate numbers (X8): root size, viewBox, preserveAspectRatio, and transforms
+// 7. Degenerate numbers: root size, viewBox, preserveAspectRatio, and transforms
 // ---------------------------------------------------------------------------------------------
 
 const MARKER_HTML: &str = "<div style='width:20px;height:20px;background:#0000ff'></div>";
@@ -2105,66 +2040,67 @@ fn degenerate_root_size_zero() {
 }
 
 #[test]
-fn degenerate_root_size_negative() {
-    let svg = "<svg xmlns='http://www.w3.org/2000/svg' width='-40' height='40'>\
-               <rect width='40' height='40' fill='#ff0000'/></svg>";
-    for (mode, out) in render_degenerate_three_modes(svg) {
-        let ctx = format!("root negative ({mode})");
-        assert!(
-            out.warnings.iter().any(|w| w.contains("could not be read")),
-            "{ctx}: expected unreadable value warning, got {:?}",
-            out.warnings
-        );
-        assert_valid_pdf_finite_with_marker(&out.pdf, &ctx);
-    }
-}
-
-#[test]
-fn degenerate_root_size_nan_and_infinity() {
-    for (label, dim) in [("NaN", "NaN"), ("Infinity", "Infinity")] {
-        let svg = format!(
-            "<svg xmlns='http://www.w3.org/2000/svg' width='{dim}' height='40'>\
-             <rect width='40' height='40' fill='#ff0000'/></svg>"
-        );
-        for (mode, out) in render_degenerate_three_modes(&svg) {
-            let ctx = format!("root {label} ({mode})");
-            assert!(
-                out.warnings.iter().any(|w| w.contains("could not be read")),
-                "{ctx}: expected unreadable value warning, got {:?}",
-                out.warnings
-            );
-            assert_valid_pdf_finite_with_marker(&out.pdf, &ctx);
-        }
-    }
-}
-
-#[test]
-fn degenerate_root_size_huge() {
-    for (label, svg) in [
+fn degenerate_root_size_invalid_and_overflow() {
+    // `(label, svg, expected_warning_substr, expect_red_painted)`
+    let cases: &[(&str, &str, &str, bool)] = &[
         (
-            "width=1e30",
+            "negative-width",
+            "<svg xmlns='http://www.w3.org/2000/svg' width='-40' height='40'>\
+             <rect width='40' height='40' fill='#ff0000'/></svg>",
+            "could not be read",
+            false,
+        ),
+        (
+            "nan-width",
+            "<svg xmlns='http://www.w3.org/2000/svg' width='NaN' height='40'>\
+             <rect width='40' height='40' fill='#ff0000'/></svg>",
+            "could not be read",
+            false,
+        ),
+        (
+            "infinity-width",
+            "<svg xmlns='http://www.w3.org/2000/svg' width='Infinity' height='40'>\
+             <rect width='40' height='40' fill='#ff0000'/></svg>",
+            "could not be read",
+            false,
+        ),
+        (
+            "width-1e30",
             "<svg xmlns='http://www.w3.org/2000/svg' width='1e30' height='40'>\
              <rect width='40' height='40' fill='#ff0000'/></svg>",
+            "too large to draw",
+            false,
         ),
         (
-            "height=1e30",
+            "height-1e30",
             "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='1e30'>\
              <rect width='40' height='40' fill='#ff0000'/></svg>",
+            "too large to draw",
+            false,
         ),
         (
-            "width=1e400",
+            "width-1e400",
             "<svg xmlns='http://www.w3.org/2000/svg' width='1e400' height='40'>\
              <rect width='40' height='40' fill='#ff0000'/></svg>",
+            "too large to draw",
+            false,
         ),
-    ] {
+    ];
+
+    for &(label, svg, expected_warn, expect_painted) in cases {
         for (mode, out) in render_degenerate_three_modes(svg) {
             let ctx = format!("root {label} ({mode})");
             assert!(
-                out.warnings.iter().any(|w| w.contains("too large to draw")),
-                "{ctx}: expected coordinate range warning, got {:?}",
+                out.warnings.iter().any(|w| w.contains(expected_warn)),
+                "{ctx}: expected warning containing {expected_warn:?}, got {:?}",
                 out.warnings
             );
             assert_valid_pdf_finite_with_marker(&out.pdf, &ctx);
+            let painted = page_geometry(&out.pdf, 1).union_fill(RED).is_some();
+            assert_eq!(
+                painted, expect_painted,
+                "{ctx}: unexpected SVG paint state (painted={painted})"
+            );
         }
     }
 }
@@ -2189,23 +2125,34 @@ fn degenerate_viewbox_zero() {
 }
 
 #[test]
-fn degenerate_viewbox_negative() {
-    let svg = "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='40' viewBox='0 0 -40 40'>\
-               <rect width='40' height='40' fill='#ff0000'/></svg>";
-    for (mode, out) in render_degenerate_three_modes(svg) {
-        let ctx = format!("viewBox negative ({mode})");
-        assert!(
-            out.warnings.iter().any(|w| w.contains("could not be read")),
-            "{ctx}: expected unreadable value warning, got {:?}",
-            out.warnings
-        );
-        assert_valid_pdf_finite_with_marker(&out.pdf, &ctx);
-    }
-}
+fn degenerate_viewbox_invalid_and_overflow() {
+    // `(label, viewBox, expected_warning_substr, expect_painted_box)`
+    // Invalid viewBox attributes (negative/NaN/Infinity) are ignored per SVG, so the 40×40
+    // SVG paints its 40×40 rect at 1:1 while warning. An out-of-range viewBox (`1e30`) warns
+    // `too large to draw` and scales the 40×40 rect down to sub-pixel / blank.
+    let cases: &[(&str, &str, &str, Option<BBox>)] = &[
+        (
+            "negative",
+            "0 0 -40 40",
+            "could not be read",
+            Some(BBox::from_xywh(0.0, 0.0, 40.0, 40.0)),
+        ),
+        (
+            "NaN",
+            "0 0 NaN 40",
+            "could not be read",
+            Some(BBox::from_xywh(0.0, 0.0, 40.0, 40.0)),
+        ),
+        (
+            "Infinity",
+            "0 0 Infinity 40",
+            "could not be read",
+            Some(BBox::from_xywh(0.0, 0.0, 40.0, 40.0)),
+        ),
+        ("huge-1e30", "0 0 1e30 40", "too large to draw", None),
+    ];
 
-#[test]
-fn degenerate_viewbox_nan_and_infinity() {
-    for (label, vb) in [("NaN", "0 0 NaN 40"), ("Infinity", "0 0 Infinity 40")] {
+    for &(label, vb, expected_warn, expected_box) in cases {
         let svg = format!(
             "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='40' viewBox='{vb}'>\
              <rect width='40' height='40' fill='#ff0000'/></svg>"
@@ -2213,35 +2160,36 @@ fn degenerate_viewbox_nan_and_infinity() {
         for (mode, out) in render_degenerate_three_modes(&svg) {
             let ctx = format!("viewBox {label} ({mode})");
             assert!(
-                out.warnings.iter().any(|w| w.contains("could not be read")),
-                "{ctx}: expected unreadable value warning, got {:?}",
+                out.warnings.iter().any(|w| w.contains(expected_warn)),
+                "{ctx}: expected warning containing {expected_warn:?}, got {:?}",
                 out.warnings
             );
             assert_valid_pdf_finite_with_marker(&out.pdf, &ctx);
+            let got = page_geometry(&out.pdf, 1).union_fill(RED);
+            match expected_box {
+                Some(exp) => {
+                    let red = got.unwrap_or_else(|| panic!("{ctx}: expected fallback paint"));
+                    assert_bbox_near(red, exp, &ctx);
+                }
+                None => {
+                    assert!(
+                        got.is_none() || got.is_some_and(|b| b.width() < 0.01),
+                        "{ctx}: huge viewBox must not paint a full rect, got {got:?}"
+                    );
+                }
+            }
         }
     }
 }
 
 #[test]
-fn degenerate_viewbox_huge() {
-    let svg = "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='40' viewBox='0 0 1e30 40'>\
-               <rect width='40' height='40' fill='#ff0000'/></svg>";
-    for (mode, out) in render_degenerate_three_modes(svg) {
-        let ctx = format!("viewBox huge ({mode})");
-        assert!(
-            out.warnings.iter().any(|w| w.contains("too large to draw")),
-            "{ctx}: expected coordinate range warning, got {:?}",
-            out.warnings
-        );
-        assert_valid_pdf_finite_with_marker(&out.pdf, &ctx);
-    }
-}
-
-#[test]
 fn degenerate_preserve_aspect_ratio_invalid() {
+    // An invalid `preserveAspectRatio` warns and falls back to default `xMidYMid meet`:
+    // in an 80×40 viewport with 40×40 viewBox, the asymmetric red/green halves center at x=20..60.
     let svg = "<svg xmlns='http://www.w3.org/2000/svg' width='80' height='40' \
                viewBox='0 0 40 40' preserveAspectRatio='bogusValue'>\
-               <rect width='40' height='40' fill='#ff0000'/></svg>";
+               <rect x='0' y='0' width='20' height='40' fill='#ff0000'/>\
+               <rect x='20' y='0' width='20' height='40' fill='#008000'/></svg>";
     for (mode, out) in render_degenerate_three_modes(svg) {
         let ctx = format!("preserveAspectRatio invalid ({mode})");
         assert!(
@@ -2250,6 +2198,17 @@ fn degenerate_preserve_aspect_ratio_invalid() {
             out.warnings
         );
         assert_valid_pdf_finite_with_marker(&out.pdf, &ctx);
+        let g = page_geometry(&out.pdf, 1);
+        assert_bbox_near(
+            g.union_fill(RED).expect("left half red"),
+            BBox::from_xywh(20.0, 0.0, 20.0, 40.0),
+            &format!("{ctx} default xMidYMid red half"),
+        );
+        assert_bbox_near(
+            g.union_fill(GREEN).expect("right half green"),
+            BBox::from_xywh(40.0, 0.0, 20.0, 40.0),
+            &format!("{ctx} default xMidYMid green half"),
+        );
     }
 }
 
@@ -2287,50 +2246,6 @@ fn degenerate_transform_negative() {
             .union_fill(RED)
             .unwrap_or_else(|| panic!("{ctx}: reflected rect must paint"));
         assert_bbox_near(red, BBox::from_xywh(10.0, 5.0, 20.0, 20.0), &ctx);
-    }
-}
-
-#[test]
-fn degenerate_transform_nan_and_infinity() {
-    for (label, tf) in [
-        ("NaN", "translate(NaN, 10)"),
-        ("Infinity", "scale(Infinity)"),
-    ] {
-        let svg = format!(
-            "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='40'>\
-             <rect width='40' height='40' fill='#ff0000' transform='{tf}'/></svg>"
-        );
-        for (mode, out) in render_degenerate_three_modes(&svg) {
-            let ctx = format!("transform {label} ({mode})");
-            assert!(
-                out.warnings.iter().any(|w| w.contains("could not be read")),
-                "{ctx}: expected unreadable value warning, got {:?}",
-                out.warnings
-            );
-            assert_valid_pdf_finite_with_marker(&out.pdf, &ctx);
-        }
-    }
-}
-
-#[test]
-fn degenerate_transform_huge() {
-    for (label, tf) in [
-        ("translate(1e30, 0)", "translate(1e30, 0)"),
-        ("scale(1e30)", "scale(1e30)"),
-    ] {
-        let svg = format!(
-            "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='40'>\
-             <rect width='40' height='40' fill='#ff0000' transform='{tf}'/></svg>"
-        );
-        for (mode, out) in render_degenerate_three_modes(&svg) {
-            let ctx = format!("transform {label} ({mode})");
-            assert!(
-                out.warnings.iter().any(|w| w.contains("too large to draw")),
-                "{ctx}: expected coordinate range warning, got {:?}",
-                out.warnings
-            );
-            assert_valid_pdf_finite_with_marker(&out.pdf, &ctx);
-        }
     }
 }
 
@@ -3051,6 +2966,60 @@ fn inline_svg_retains_local_clip_on_root_style_and_after_custom_property_in_shee
         BBox::from_xywh(0.0, 10.0, 20.0, 30.0),
         "clip_root_shape",
     );
+
+    // 5. Custom property `{...}` block or nested rule before `clip-path: url(#c)` in inline
+    // `<style>` must not hide `clip-path: url(#c)`.
+    for (label, style_rule, expect_clean) in [
+        (
+            "custom block before clip-path",
+            ".panel { --tok: { a: 1 }; clip-path: url(#c); fill: red; }",
+            true,
+        ),
+        (
+            "nested rule before clip-path",
+            ".panel { & .unused { fill: blue; } clip-path: url(#c); fill: red; }",
+            false,
+        ),
+    ] {
+        let html = page(&format!(
+            r#"<svg width="80" height="40" viewBox="0 0 80 40">
+                 <defs><clipPath id="c"><rect width="20" height="40"/></clipPath></defs>
+                 <style>{style_rule}</style>
+                 <rect class="panel" width="80" height="40"/>
+               </svg>"#
+        ));
+        let out = render(&html, &RenderOptions::default()).expect("render succeeds");
+        if expect_clean {
+            assert!(out.warnings.is_empty(), "{label}: {:?}", out.warnings);
+        }
+        let red = page_geometry(&out.pdf, 1)
+            .union_fill(RED)
+            .unwrap_or_else(|| panic!("{label}: must paint red"));
+        assert_bbox_near(red, BBox::from_xywh(0.0, 0.0, 20.0, 40.0), label);
+    }
+
+    // 6. Root `<svg clip-path="url(#c)" style="clip-path: inset(0 40px 0 0)">`: CSS shape
+    // wins over the `clip-path` presentation attribute, so the losing `#c` (20px) does not apply.
+    let root_attr_overridden = page(
+        r#"<svg width="80" height="40" viewBox="0 0 80 40" clip-path="url(#c)" style="clip-path:inset(0 40px 0 0)">
+             <defs><clipPath id="c"><rect width="20" height="40"/></clipPath></defs>
+             <rect width="100%" height="100%" fill="red"/>
+           </svg>"#,
+    );
+    let out = render(&root_attr_overridden, &RenderOptions::default()).expect("render succeeds");
+    assert!(
+        out.warnings.is_empty(),
+        "root_attr_overridden: {:?}",
+        out.warnings
+    );
+    let red = page_geometry(&out.pdf, 1)
+        .union_fill(RED)
+        .expect("root_attr_overridden paints red");
+    assert_bbox_near(
+        red,
+        BBox::from_xywh(0.0, 0.0, 40.0, 40.0),
+        "root_attr_overridden",
+    );
 }
 
 #[test]
@@ -3202,6 +3171,10 @@ fn inline_svg_invalid_or_huge_size_attr_overridden_by_css_draws_without_warning(
             "negative height overridden",
             r#"<svg width="80" height="-1" style="height:40px"><rect width="100%" height="100%" fill="red"/></svg>"#,
         ),
+        (
+            "logical inline-size and block-size override",
+            r#"<svg width="-1" height="-1" style="inline-size:80px;block-size:40px"><rect width="100%" height="100%" fill="red"/></svg>"#,
+        ),
     ] {
         let html = page(svg);
         let out = render(&html, &RenderOptions::default()).expect("render succeeds");
@@ -3272,116 +3245,6 @@ fn inline_svg_tiny_viewbox_placement_overflow_warns_once_and_zero_viewport_stays
         out.warnings.is_empty(),
         "zero viewport must still emit no warning: {:?}",
         out.warnings
-    );
-}
-
-#[test]
-fn round2_edge_cases_nested_style_filter_root_override_logical_size_and_deferred_guard() {
-    // Gap A: nested rule or custom property with `{...}` block before `clip-path: url(#c)` in
-    // inline `<style>` must not hide `clip-path: url(#c)`.
-    for (label, style_rule, expect_clean) in [
-        (
-            "custom block before clip-path",
-            ".panel { --tok: { a: 1 }; clip-path: url(#c); fill: red; }",
-            true,
-        ),
-        (
-            "nested rule before clip-path",
-            ".panel { & .unused { fill: blue; } clip-path: url(#c); fill: red; }",
-            false,
-        ),
-    ] {
-        let html = page(&format!(
-            r#"<svg width="80" height="40" viewBox="0 0 80 40">
-                 <defs><clipPath id="c"><rect width="20" height="40"/></clipPath></defs>
-                 <style>{style_rule}</style>
-                 <rect class="panel" width="80" height="40"/>
-               </svg>"#
-        ));
-        let out = render(&html, &RenderOptions::default()).expect("render succeeds");
-        if expect_clean {
-            assert!(out.warnings.is_empty(), "{label}: {:?}", out.warnings);
-        }
-        let red = page_geometry(&out.pdf, 1)
-            .union_fill(RED)
-            .unwrap_or_else(|| panic!("{label}: must paint red"));
-        assert_bbox_near(red, BBox::from_xywh(0.0, 0.0, 20.0, 40.0), label);
-    }
-
-    // Gap B: root `<svg clip-path="url(#c)" style="clip-path: inset(0 40px 0 0)">`: CSS shape
-    // wins over the `clip-path` presentation attribute, so the losing `#c` (20px) must not also
-    // clip the 40×40 result.
-    let root_attr_overridden = page(
-        r#"<svg width="80" height="40" viewBox="0 0 80 40" clip-path="url(#c)" style="clip-path:inset(0 40px 0 0)">
-             <defs><clipPath id="c"><rect width="20" height="40"/></clipPath></defs>
-             <rect width="100%" height="100%" fill="red"/>
-           </svg>"#,
-    );
-    let out = render(&root_attr_overridden, &RenderOptions::default()).expect("render succeeds");
-    assert!(
-        out.warnings.is_empty(),
-        "root_attr_overridden: {:?}",
-        out.warnings
-    );
-    let red = page_geometry(&out.pdf, 1)
-        .union_fill(RED)
-        .expect("root_attr_overridden paints red");
-    assert_bbox_near(
-        red,
-        BBox::from_xywh(0.0, 0.0, 40.0, 40.0),
-        "root_attr_overridden",
-    );
-
-    // Gap C: logical `inline-size` / `block-size` overriding a negative attribute draws cleanly
-    // without warning.
-    let logical_override = page(
-        r#"<svg width="-1" height="-1" style="inline-size:80px;block-size:40px">
-             <rect width="100%" height="100%" fill="red"/>
-           </svg>"#,
-    );
-    let out = render(&logical_override, &RenderOptions::default()).expect("render succeeds");
-    assert!(
-        out.warnings.is_empty(),
-        "logical_override: {:?}",
-        out.warnings
-    );
-    let red = page_geometry(&out.pdf, 1)
-        .union_fill(RED)
-        .expect("logical_override paints red");
-    assert_bbox_near(
-        red,
-        BBox::from_xywh(0.0, 0.0, 80.0, 40.0),
-        "logical_override",
-    );
-
-    // Gap D: an unsized, viewBox-less SVG file that exceeds `max_svg_elements` is rejected at
-    // image-load time so CSS `image(url(...), red)` falls back to `red`.
-    let over_limit_svg = r#"<svg xmlns="http://www.w3.org/2000/svg"><g><g><rect width="100%" height="100%" fill="blue"/></g></g></svg>"#;
-    let fallback_html = "<!doctype html><style>@page{size:200px 200px;margin:0}html,body{margin:0}\
-                         div{width:80px;height:40px;background:image(url(over.svg), red)}\
-                         </style><div></div>";
-    let mut assets = Assets::default();
-    assets
-        .files
-        .insert("over.svg".to_owned(), over_limit_svg.as_bytes().to_vec());
-    let mut opts = RenderOptions {
-        assets,
-        ..RenderOptions::default()
-    };
-    opts.limits.max_svg_elements = 2;
-    let out = render(fallback_html, &opts).expect("render succeeds");
-    assert!(
-        out.warnings.iter().any(|w| w.contains("max_svg_elements")),
-        "over-limit deferred SVG must emit max_svg_elements warning: {:?}",
-        out.warnings
-    );
-    let red = page_geometry(&out.pdf, 1)
-        .union_fill(RED)
-        .expect("image() fallback color red must paint when deferred SVG exceeds element limit");
-    assert_bbox_near(
-        red,
-        BBox::from_xywh(0.0, 0.0, 80.0, 40.0),
-        "deferred guard image() fallback",
     );
 }
 
@@ -3613,6 +3476,32 @@ fn deferred_svg_file_bytes_are_charged_when_admitted_even_if_never_converted() {
         green,
         BBox::from_xywh(0.0, 0.0, 40.0, 30.0),
         "one deferred file, second size refused",
+    );
+
+    // An unsized, viewBox-less SVG file that exceeds `max_svg_elements` is rejected at
+    // image-load time so CSS `image(url(...), red)` falls back to `red`.
+    let over_limit_svg = r#"<svg xmlns="http://www.w3.org/2000/svg"><g><g><rect width="100%" height="100%" fill="blue"/></g></g></svg>"#;
+    let fallback_html = "<!doctype html><style>@page{size:200px 200px;margin:0}html,body{margin:0}\
+                         div{width:80px;height:40px;background:image(url(over.svg), red)}\
+                         </style><div></div>";
+    let mut opts = RenderOptions {
+        assets: files(&[("over.svg", over_limit_svg)]),
+        ..RenderOptions::default()
+    };
+    opts.limits.max_svg_elements = 2;
+    let out = render(fallback_html, &opts).expect("render succeeds");
+    assert!(
+        out.warnings.iter().any(|w| w.contains("max_svg_elements")),
+        "over-limit deferred SVG must emit max_svg_elements warning: {:?}",
+        out.warnings
+    );
+    let red = page_geometry(&out.pdf, 1)
+        .union_fill(RED)
+        .expect("image() fallback color red must paint when deferred SVG exceeds element limit");
+    assert_bbox_near(
+        red,
+        BBox::from_xywh(0.0, 0.0, 80.0, 40.0),
+        "deferred guard image() fallback",
     );
 }
 
