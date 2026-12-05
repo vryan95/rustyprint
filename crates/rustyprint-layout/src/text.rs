@@ -75,6 +75,61 @@ pub(crate) fn shape_range_checked(
     ok.then_some(glyphs)
 }
 
+/// Counts the glyphs produced by shaping `text[range]` with `font` (including 5-character
+/// pre/post context), returning `None` if the shaper hit its internal output-length or
+/// operation limit (`!buffer.allocation_successful()`).
+///
+/// Avoids allocating cluster-bound tables and [`Glyph`] vectors when only the produced
+/// glyph count is needed for pre-conversion metering.
+pub(crate) fn count_shaped_glyphs(
+    font: &Font,
+    text: &str,
+    range: Range<usize>,
+    options: &ShapeOptions,
+) -> Option<usize> {
+    let shaper = ShaperFont::new(font.shaping());
+    let mut buffer = Buffer::new();
+    buffer.push_str(text.get(range.clone())?);
+    let before = text.get(..range.start)?;
+    let pre = before
+        .char_indices()
+        .rev()
+        .nth(4)
+        .map_or(before, |(i, _)| before.get(i..).unwrap_or(before));
+    let after = text.get(range.end..)?;
+    let post = after
+        .char_indices()
+        .nth(5)
+        .map_or(after, |(i, _)| after.get(..i).unwrap_or(after));
+    buffer.set_pre_context(pre);
+    buffer.set_post_context(post);
+    buffer.set_direction(if options.rtl {
+        Direction::RightToLeft
+    } else {
+        Direction::LeftToRight
+    });
+    if let Some(language) = options.language.and_then(|l| l.parse::<Language>().ok()) {
+        buffer.set_language(Some(language));
+    }
+    buffer.guess_segment_properties();
+    let features: Vec<harfrust::Feature> = options
+        .features
+        .iter()
+        .map(|f| harfrust::Feature::new(Tag::new(&f.tag), f.value, ..))
+        .collect();
+    let plan = font.shape_plan(
+        buffer.direction(),
+        buffer.script(),
+        buffer.language(),
+        &features,
+    );
+    let shape_opts = Options::new().plan(Some(&plan)).features(&features);
+    harfrust::shape(&shaper, &mut buffer, shape_opts).ok()?;
+    buffer
+        .allocation_successful()
+        .then(|| buffer.glyph_infos().len())
+}
+
 fn shape_range_inner(
     font: &Font,
     size: f32,

@@ -17,10 +17,12 @@ use std::sync::Arc;
 
 use resvg::usvg::{self, roxmltree};
 use rustyprint_css::properties::types::{
-    Direction, Display, FontStyle, FontSynthesisStyle, Synthesis, UnicodeBidi,
+    Direction, Display, FamilyName, FontStyle, FontSynthesisStyle, FontWeight, GenericFamily,
+    Synthesis, UnicodeBidi,
 };
 use rustyprint_css::properties::{
-    CssWideKeyword, PropertyDeclaration, SpecifiedValue, parse_declaration,
+    ComputedValues, CssWideKeyword, LonghandId, PropertyDeclaration, SpecifiedValue,
+    parse_declaration,
 };
 use unicode_bidi::{BidiClass, BidiInfo, Level, bidi_class};
 use unicode_segmentation::UnicodeSegmentation;
@@ -28,7 +30,7 @@ use unicode_segmentation::UnicodeSegmentation;
 use crate::Font;
 use crate::display::{ActualTextMark, Color, Point, TextRun};
 use crate::fonts::FontChoice;
-use crate::text::{Feature, ShapeOptions, shape_range_checked};
+use crate::text::{Feature, ShapeOptions, count_shaped_glyphs, shape_range_checked};
 
 use super::error::{SvgError, SvgWarning};
 use super::fonts::{Fonts, SvgTextStyle, font_style, select_guarded};
@@ -238,28 +240,17 @@ fn meta_compatible(entry: &TextMeta, text: &usvg::Text, full_text: &str) -> bool
     true
 }
 
-/// Maximum expanded text characters permitted in an SVG that declares its own local
-/// `@font-face` rules, bounding worst-case HarfRust 256× GSUB expansion during `usvg`
-/// conversion to ~512,000 glyphs (~260–320 MiB peak RSS) without inspecting font tables.
-const MAX_LOCAL_FONT_TEXT_CHARS: u64 = 2_000;
-
 /// Pre-conversion check that expanded `<text>` character count (including `<use>` repeats)
 /// cannot enormously exceed `remaining_glyphs` before `usvg` lays out text.
 ///
 /// Allows 4× headroom plus 256 characters so legitimate ligature compression (e.g. `ffi` -> 1
-/// glyph) is never falsely rejected while enormous text bombs stop before shaping. When
-/// `has_local_faces` is true, also enforces [`MAX_LOCAL_FONT_TEXT_CHARS`] so an untrusted
-/// SVG-declared font cannot multiply text into millions of outlines during `usvg` layout.
+/// glyph) is never falsely rejected while enormous text bombs stop before shaping.
 pub(crate) fn precheck_text_chars(
     xml: &roxmltree::Document,
     remaining_glyphs: u64,
     configured_glyphs: u64,
-    has_local_faces: bool,
 ) -> Result<(), SvgError> {
-    let mut cap = remaining_glyphs.saturating_mul(4).saturating_add(256);
-    if has_local_faces {
-        cap = cap.min(MAX_LOCAL_FONT_TEXT_CHARS);
-    }
+    let cap = remaining_glyphs.saturating_mul(4).saturating_add(256);
     let mut by_id: HashMap<&str, roxmltree::Node<'_, '_>> = HashMap::new();
     for node in xml.descendants() {
         if node.is_element()
@@ -423,6 +414,922 @@ pub(crate) fn precheck_text_chars(
         });
     }
     Ok(())
+}
+
+/// Maximum Unicode scalar values per single shaping call during pre-conversion glyph
+/// metering for SVGs declaring local `@font-face` rules.
+///
+/// HarfRust caps a single shaping call's output at `max(input_len * 256, 65_536)` glyphs.
+/// At 2,000 characters per window, a worst-case 256× expanding font produces at most
+/// 512,000 glyphs (~20–60 MiB) in one call, immediately exceeding the default 500,000-glyph
+/// budget on the first window before `usvg` conversion runs.
+const PRECHECK_WINDOW_CHARS: usize = 2_000;
+
+/// Pre-conversion windowed glyph metering for SVGs declaring local `@font-face` rules.
+///
+/// Walks every drawn `<text>` (including `<use>` expansions, `<tref>` references, and
+/// `<text>` inside referenced `<clipPath>`, `<mask>`, `<pattern>`, and `<marker>` templates),
+/// selects fonts via the exact same [`select_guarded`] and [`crate::fonts::script_fallback`]
+/// chain used by the drawing routes, shapes in bounded windows of at most
+/// [`PRECHECK_WINDOW_CHARS`] characters with 5-character pre/post context via
+/// [`count_shaped_glyphs`], and stops immediately with [`SvgLimit::Glyphs`] as soon as the
+/// produced glyph count exceeds `remaining_glyphs` or HarfRust reports truncation.
+pub(crate) fn precheck_local_font_glyphs(
+    xml: &roxmltree::Document,
+    sheets: &[String],
+    text_style: &SvgTextStyle,
+    fonts: &Fonts,
+    remaining_glyphs: u64,
+    configured_glyphs: u64,
+) -> Result<(), SvgError> {
+    let sheet = refs::resolve_css(sheets);
+    let mut by_id: HashMap<&str, roxmltree::Node<'_, '_>> = HashMap::new();
+    for node in xml.descendants() {
+        if node.is_element()
+            && let Some(id) = node.attribute("id")
+        {
+            by_id.entry(id).or_insert(node);
+        }
+    }
+    let root_state = PrecheckFontState::from_computed(&text_style.style);
+    let mut meter = LocalFontGlyphMeter {
+        sheet: &sheet,
+        by_id,
+        text_style,
+        fonts,
+        root_state: root_state.clone(),
+        remaining_glyphs,
+        configured_glyphs,
+        charged: 0,
+        steps: 0,
+        open: Vec::new(),
+        font_cache: HashMap::new(),
+        family_parse_cache: HashMap::new(),
+        memo: HashMap::new(),
+    };
+    meter.walk_element(xml.root_element(), &root_state, XmlSpace::Default, 0)?;
+    Ok(())
+}
+
+#[derive(Clone)]
+struct PrecheckFontState {
+    families: Arc<[FamilyName]>,
+    weight: f32,
+    width: f32,
+    style: FontStyle,
+    direction: Direction,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct FontCacheKey {
+    families: Arc<[FamilyName]>,
+    weight_bits: u32,
+    width_bits: u32,
+    style_tag: u8,
+    oblique_bits: u32,
+}
+
+impl PrecheckFontState {
+    fn from_computed(style: &ComputedValues) -> Self {
+        Self {
+            families: style.font_family.clone(),
+            weight: style.font_weight,
+            width: style.font_width,
+            style: style.font_style,
+            direction: style.direction,
+        }
+    }
+
+    fn cache_key(&self) -> FontCacheKey {
+        let (style_tag, oblique_bits) = match self.style {
+            FontStyle::Normal => (0, 0),
+            FontStyle::Italic => (1, 0),
+            FontStyle::Oblique(angle) => (2, angle.to_bits()),
+        };
+        FontCacheKey {
+            families: self.families.clone(),
+            weight_bits: self.weight.to_bits(),
+            width_bits: self.width.to_bits(),
+            style_tag,
+            oblique_bits,
+        }
+    }
+
+    fn to_computed(&self, base: &ComputedValues) -> ComputedValues {
+        let mut wanted = base.clone();
+        wanted.font_family = self.families.clone();
+        wanted.font_weight = self.weight;
+        wanted.font_width = self.width;
+        wanted.font_style = self.style;
+        wanted.direction = self.direction;
+        wanted
+    }
+}
+
+#[derive(Default)]
+struct CollectedTextSpans {
+    text: String,
+    spans: Vec<(Range<usize>, PrecheckFontState)>,
+    in_ws: bool,
+}
+
+#[derive(Default)]
+struct PrecheckElemProps {
+    font_family: Option<(Cascaded<Arc<[FamilyName]>>, bool)>,
+    font_weight: Option<(Cascaded<FontWeight>, bool)>,
+    font_width: Option<(Cascaded<f32>, bool)>,
+    font_style: Option<(Cascaded<FontStyle>, bool)>,
+    direction: Option<(Cascaded<Direction>, bool)>,
+    display_none: Option<(Cascaded<bool>, bool)>,
+    font_size_zero: Option<(bool, bool)>,
+    url_refs: Vec<String>,
+}
+
+const URL_REF_PROPS: &[&str] = &[
+    "clip-path",
+    "mask",
+    "fill",
+    "stroke",
+    "marker",
+    "marker-start",
+    "marker-mid",
+    "marker-end",
+];
+
+const REFERENCED_TEMPLATE_TAGS: &[&str] = &["clipPath", "mask", "pattern", "marker"];
+
+struct LocalFontGlyphMeter<'a, 'input> {
+    sheet: &'a simplecss::StyleSheet<'a>,
+    by_id: HashMap<&'a str, roxmltree::Node<'a, 'input>>,
+    text_style: &'a SvgTextStyle,
+    fonts: &'a Fonts,
+    root_state: PrecheckFontState,
+    remaining_glyphs: u64,
+    configured_glyphs: u64,
+    charged: u64,
+    steps: usize,
+    open: Vec<roxmltree::NodeId>,
+    font_cache: HashMap<FontCacheKey, (ComputedValues, FontChoice)>,
+    family_parse_cache: HashMap<String, Option<Cascaded<Arc<[FamilyName]>>>>,
+    memo: HashMap<(roxmltree::NodeId, FontCacheKey, bool, bool), u64>,
+}
+
+impl<'a, 'input> LocalFontGlyphMeter<'a, 'input> {
+    fn limit_err(&self) -> SvgError {
+        SvgError::LimitExceeded {
+            limit: SvgLimit::Glyphs,
+            max: self.configured_glyphs,
+        }
+    }
+
+    fn charge(&mut self, glyphs: u64) -> Result<(), SvgError> {
+        self.charged = self.charged.saturating_add(glyphs);
+        if self.charged > self.remaining_glyphs {
+            return Err(self.limit_err());
+        }
+        Ok(())
+    }
+
+    fn select_for_state(&mut self, state: &PrecheckFontState) -> (ComputedValues, FontChoice) {
+        let key = state.cache_key();
+        if let Some(cached) = self.font_cache.get(&key) {
+            return cached.clone();
+        }
+        let wanted = state.to_computed(&self.text_style.style);
+        let (choice, _) = select_guarded(self.text_style, wanted.clone(), self.fonts);
+        self.font_cache
+            .insert(key, (wanted.clone(), choice.clone()));
+        (wanted, choice)
+    }
+
+    fn parse_family_cached(&mut self, value: &str) -> Option<Cascaded<Arc<[FamilyName]>>> {
+        if let Some(cached) = self.family_parse_cache.get(value) {
+            return cached.clone();
+        }
+        let parsed = parse_declaration("font-family", value)
+            .ok()
+            .and_then(|decls| decls.into_iter().next())
+            .and_then(|decl| match decl {
+                PropertyDeclaration::Value(SpecifiedValue::FontFamily(f)) => {
+                    Some(Cascaded::Value(f))
+                }
+                PropertyDeclaration::CssWide(_, kw) => Some(Cascaded::CssWide(kw)),
+                PropertyDeclaration::Value(_)
+                | PropertyDeclaration::Unparsed { .. }
+                | PropertyDeclaration::Custom { .. } => None,
+            });
+        self.family_parse_cache
+            .insert(value.to_owned(), parsed.clone());
+        parsed
+    }
+
+    fn apply_decl(
+        &mut self,
+        name: &str,
+        value: &str,
+        important: bool,
+        props: &mut PrecheckElemProps,
+    ) {
+        if URL_REF_PROPS.contains(&name) {
+            if let Some(id) = refs::func_iri_id(value)
+                && !props.url_refs.iter().any(|existing| existing == id)
+            {
+                props.url_refs.push(id.to_owned());
+            }
+            return;
+        }
+        if name == "font-size" {
+            if let Some(is_zero) = parse_font_size_is_zero(value) {
+                match props.font_size_zero {
+                    Some((_, true)) if !important => {}
+                    _ => props.font_size_zero = Some((is_zero, important)),
+                }
+            }
+            return;
+        }
+        if name == "font-family" {
+            let parsed = self.parse_family_cached(value);
+            set_typed_prop(&mut props.font_family, parsed, important, true);
+            return;
+        }
+        if !matches!(
+            name,
+            "font"
+                | "font-weight"
+                | "font-stretch"
+                | "font-width"
+                | "font-style"
+                | "direction"
+                | "display"
+        ) {
+            return;
+        }
+        let Ok(decls) = parse_declaration(name, value) else {
+            return;
+        };
+        for decl in decls {
+            match decl {
+                PropertyDeclaration::Value(val) => {
+                    if let SpecifiedValue::FontFamily(f) = val {
+                        set_typed_prop(
+                            &mut props.font_family,
+                            Some(Cascaded::Value(f)),
+                            important,
+                            true,
+                        );
+                    } else if let SpecifiedValue::FontWeight(w) = val {
+                        set_typed_prop(
+                            &mut props.font_weight,
+                            Some(Cascaded::Value(w)),
+                            important,
+                            true,
+                        );
+                    } else if let SpecifiedValue::FontWidth(w) = val {
+                        set_typed_prop(
+                            &mut props.font_width,
+                            Some(Cascaded::Value(w)),
+                            important,
+                            true,
+                        );
+                    } else if let SpecifiedValue::FontStyle(s) = val {
+                        set_typed_prop(
+                            &mut props.font_style,
+                            Some(Cascaded::Value(s)),
+                            important,
+                            true,
+                        );
+                    } else if let SpecifiedValue::Direction(d) = val {
+                        set_typed_prop(
+                            &mut props.direction,
+                            Some(Cascaded::Value(d)),
+                            important,
+                            true,
+                        );
+                    } else if let SpecifiedValue::Display(d) = val {
+                        set_typed_prop(
+                            &mut props.display_none,
+                            Some(Cascaded::Value(d == Display::None)),
+                            important,
+                            true,
+                        );
+                    }
+                }
+                PropertyDeclaration::CssWide(id, kw) => {
+                    if id == LonghandId::FontFamily {
+                        set_typed_prop(
+                            &mut props.font_family,
+                            Some(Cascaded::CssWide(kw)),
+                            important,
+                            true,
+                        );
+                    } else if id == LonghandId::FontWeight {
+                        set_typed_prop(
+                            &mut props.font_weight,
+                            Some(Cascaded::CssWide(kw)),
+                            important,
+                            true,
+                        );
+                    } else if id == LonghandId::FontWidth {
+                        set_typed_prop(
+                            &mut props.font_width,
+                            Some(Cascaded::CssWide(kw)),
+                            important,
+                            true,
+                        );
+                    } else if id == LonghandId::FontStyle {
+                        set_typed_prop(
+                            &mut props.font_style,
+                            Some(Cascaded::CssWide(kw)),
+                            important,
+                            true,
+                        );
+                    } else if id == LonghandId::Direction {
+                        set_typed_prop(
+                            &mut props.direction,
+                            Some(Cascaded::CssWide(kw)),
+                            important,
+                            true,
+                        );
+                    } else if id == LonghandId::Display {
+                        set_typed_prop(
+                            &mut props.display_none,
+                            Some(Cascaded::CssWide(kw)),
+                            important,
+                            true,
+                        );
+                    }
+                }
+                PropertyDeclaration::Unparsed { .. } | PropertyDeclaration::Custom { .. } => {}
+            }
+        }
+    }
+
+    fn element_props(&mut self, node: roxmltree::Node<'a, 'input>) -> PrecheckElemProps {
+        let mut props = PrecheckElemProps::default();
+        for attr in node.attributes() {
+            if !refs::is_usvg_attr_ns(attr.namespace()) {
+                continue;
+            }
+            let name = attr.name();
+            if name != "style" && name != "font" {
+                self.apply_decl(name, attr.value(), false, &mut props);
+            }
+        }
+        for rule in &self.sheet.rules {
+            if refs::selector_matches(node, &rule.selector) == MatchResult::Matched {
+                for decl in &rule.declarations {
+                    self.apply_decl(decl.name, decl.value, decl.important, &mut props);
+                }
+            }
+        }
+        if let Some(style_attr) = refs::usvg_attr(node, "style") {
+            for decl in simplecss::DeclarationTokenizer::from(style_attr.value()) {
+                self.apply_decl(decl.name, decl.value, decl.important, &mut props);
+            }
+        }
+        props
+    }
+
+    fn resolve_state(
+        &self,
+        parent: &PrecheckFontState,
+        props: &PrecheckElemProps,
+    ) -> PrecheckFontState {
+        let families = match props.font_family.as_ref().map(|(v, _)| v) {
+            Some(Cascaded::Value(f)) => f.clone(),
+            Some(Cascaded::CssWide(CssWideKeyword::Initial)) => {
+                Arc::from([FamilyName::Generic(GenericFamily::Serif)])
+            }
+            Some(Cascaded::CssWide(
+                CssWideKeyword::Inherit
+                | CssWideKeyword::Unset
+                | CssWideKeyword::Revert
+                | CssWideKeyword::RevertLayer,
+            ))
+            | None => parent.families.clone(),
+        };
+        let weight = match props.font_weight.as_ref().map(|(v, _)| v) {
+            Some(Cascaded::Value(FontWeight::Absolute(w))) => *w,
+            Some(Cascaded::Value(FontWeight::Bolder)) => {
+                if parent.weight < 350.0 {
+                    400.0
+                } else if parent.weight < 550.0 {
+                    700.0
+                } else {
+                    parent.weight.max(900.0)
+                }
+            }
+            Some(Cascaded::Value(FontWeight::Lighter)) => {
+                if parent.weight < 100.0 {
+                    parent.weight
+                } else if parent.weight < 550.0 {
+                    100.0
+                } else if parent.weight < 750.0 {
+                    400.0
+                } else {
+                    700.0
+                }
+            }
+            Some(Cascaded::CssWide(CssWideKeyword::Initial)) => 400.0,
+            Some(Cascaded::CssWide(
+                CssWideKeyword::Inherit
+                | CssWideKeyword::Unset
+                | CssWideKeyword::Revert
+                | CssWideKeyword::RevertLayer,
+            ))
+            | None => parent.weight,
+        };
+        let width = match props.font_width.as_ref().map(|(v, _)| v) {
+            Some(Cascaded::Value(w)) => *w,
+            Some(Cascaded::CssWide(CssWideKeyword::Initial)) => 100.0,
+            Some(Cascaded::CssWide(
+                CssWideKeyword::Inherit
+                | CssWideKeyword::Unset
+                | CssWideKeyword::Revert
+                | CssWideKeyword::RevertLayer,
+            ))
+            | None => parent.width,
+        };
+        let style = match props.font_style.as_ref().map(|(v, _)| v) {
+            Some(Cascaded::Value(s)) => *s,
+            Some(Cascaded::CssWide(CssWideKeyword::Initial)) => FontStyle::Normal,
+            Some(Cascaded::CssWide(
+                CssWideKeyword::Inherit
+                | CssWideKeyword::Unset
+                | CssWideKeyword::Revert
+                | CssWideKeyword::RevertLayer,
+            ))
+            | None => parent.style,
+        };
+        let direction = resolve_direction(props.direction.map(|(v, _)| v), parent.direction);
+        PrecheckFontState {
+            families,
+            weight,
+            width,
+            style,
+            direction,
+        }
+    }
+
+    fn ancestor_state_and_space(
+        &mut self,
+        node: roxmltree::Node<'a, 'input>,
+    ) -> (PrecheckFontState, XmlSpace) {
+        let mut chain: Vec<roxmltree::Node<'a, 'input>> = node
+            .ancestors()
+            .skip(1)
+            .filter(|n| n.is_element() && in_svg_ns(*n))
+            .collect();
+        chain.reverse();
+        let mut state = self.root_state.clone();
+        let mut space = XmlSpace::Default;
+        for anc in chain {
+            let props = self.element_props(anc);
+            state = self.resolve_state(&state, &props);
+            space = resolve_xml_space(anc, space);
+        }
+        (state, space)
+    }
+
+    fn walk_referenced_template(
+        &mut self,
+        target: roxmltree::Node<'a, 'input>,
+        depth: usize,
+    ) -> Result<(), SvgError> {
+        if depth > MAX_META_DEPTH || self.open.contains(&target.id()) {
+            return Ok(());
+        }
+        let (anc_state, anc_space) = self.ancestor_state_and_space(target);
+        let memo_key = (
+            target.id(),
+            anc_state.cache_key(),
+            anc_state.direction == Direction::Rtl,
+            anc_space == XmlSpace::Preserve,
+        );
+        if let Some(&cached) = self.memo.get(&memo_key) {
+            return self.charge(cached);
+        }
+        let before = self.charged;
+        self.open.push(target.id());
+        let props = self.element_props(target);
+        let display_none = matches!(props.display_none, Some((Cascaded::Value(true), _)));
+        let res = if !display_none && condition_passes(target) && has_valid_transform(target) {
+            let state = self.resolve_state(&anc_state, &props);
+            let space = resolve_xml_space(target, anc_space);
+            let mut inner = Ok(());
+            for child in target.children() {
+                if child.is_element() {
+                    inner = self.walk_element(child, &state, space, depth + 1);
+                    if inner.is_err() {
+                        break;
+                    }
+                }
+            }
+            inner
+        } else {
+            Ok(())
+        };
+        self.open.pop();
+        res?;
+        let produced = self.charged.saturating_sub(before);
+        self.memo.insert(memo_key, produced);
+        Ok(())
+    }
+
+    fn walk_element(
+        &mut self,
+        node: roxmltree::Node<'a, 'input>,
+        parent_state: &PrecheckFontState,
+        parent_space: XmlSpace,
+        depth: usize,
+    ) -> Result<(), SvgError> {
+        self.steps = self.steps.saturating_add(1);
+        if self.steps.is_multiple_of(DEADLINE_STRIDE) {
+            rustyprint_dom::budget::check_deadline();
+        }
+        if depth > MAX_META_DEPTH || !node.is_element() || !in_svg_ns(node) {
+            return Ok(());
+        }
+        let tag = node.tag_name().name();
+        if TEMPLATE_TAGS.contains(&tag) && depth > 0 {
+            return Ok(());
+        }
+        let props = self.element_props(node);
+        let display_none = matches!(props.display_none, Some((Cascaded::Value(true), _)));
+        if display_none || !condition_passes(node) || !has_valid_transform(node) {
+            return Ok(());
+        }
+        let state = self.resolve_state(parent_state, &props);
+        let space = resolve_xml_space(node, parent_space);
+
+        // Follow `url(#id)` references to templates (`clipPath`, `mask`, `pattern`, `marker`)
+        // that may contain `<text>` shaped by `usvg` during conversion.
+        for ref_id in &props.url_refs {
+            if let Some(&target) = self.by_id.get(ref_id.as_str())
+                && REFERENCED_TEMPLATE_TAGS.contains(&target.tag_name().name())
+            {
+                self.walk_referenced_template(target, depth + 1)?;
+            }
+        }
+
+        match tag {
+            "text" => {
+                if matches!(props.font_size_zero, Some((true, _))) {
+                    return Ok(());
+                }
+                self.meter_text_element(node, &state, space)?;
+            }
+            "use" => {
+                if let Some(href_id) =
+                    refs::usvg_attr(node, "href").and_then(|a| refs::href_id(a.value()))
+                    && let Some(&target) = self.by_id.get(href_id)
+                    && !self.open.contains(&target.id())
+                {
+                    let target_tag = target.tag_name().name();
+                    if target_tag == "symbol" || !TEMPLATE_TAGS.contains(&target_tag) {
+                        let memo_key = (
+                            target.id(),
+                            state.cache_key(),
+                            state.direction == Direction::Rtl,
+                            space == XmlSpace::Preserve,
+                        );
+                        if let Some(&cached) = self.memo.get(&memo_key) {
+                            self.charge(cached)?;
+                        } else {
+                            let before = self.charged;
+                            self.open.push(target.id());
+                            let res = if target_tag == "symbol" {
+                                let t_props = self.element_props(target);
+                                let t_none = matches!(
+                                    t_props.display_none,
+                                    Some((Cascaded::Value(true), _))
+                                );
+                                if !t_none
+                                    && condition_passes(target)
+                                    && has_valid_transform(target)
+                                {
+                                    let t_state = self.resolve_state(&state, &t_props);
+                                    let t_space = resolve_xml_space(target, space);
+                                    let mut inner = Ok(());
+                                    for child in target.children() {
+                                        if child.is_element() {
+                                            inner = self.walk_element(
+                                                child,
+                                                &t_state,
+                                                t_space,
+                                                depth + 1,
+                                            );
+                                            if inner.is_err() {
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    inner
+                                } else {
+                                    Ok(())
+                                }
+                            } else {
+                                self.walk_element(target, &state, space, depth + 1)
+                            };
+                            self.open.pop();
+                            res?;
+                            let produced = self.charged.saturating_sub(before);
+                            self.memo.insert(memo_key, produced);
+                        }
+                    }
+                }
+            }
+            "switch" => {
+                for child in node.children() {
+                    if child.is_element() && in_svg_ns(child) && condition_passes(child) {
+                        self.walk_element(child, &state, space, depth + 1)?;
+                        break;
+                    }
+                }
+            }
+            _ => {
+                for child in node.children() {
+                    if child.is_element() {
+                        self.walk_element(child, &state, space, depth + 1)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn collect_text_spans(
+        &mut self,
+        node: roxmltree::Node<'a, 'input>,
+        state: &PrecheckFontState,
+        space: XmlSpace,
+        out: &mut CollectedTextSpans,
+        depth: usize,
+    ) {
+        if depth > MAX_META_DEPTH {
+            return;
+        }
+        for child in node.children() {
+            if child.is_text() {
+                if let Some(raw) = child.text() {
+                    let start = out.text.len();
+                    append_normalized_text(raw, space, &mut out.text, &mut out.in_ws);
+                    let end = out.text.len();
+                    if end > start {
+                        if let Some((last_range, last_state)) = out.spans.last_mut()
+                            && last_range.end == start
+                            && last_state.cache_key() == state.cache_key()
+                            && last_state.direction == state.direction
+                        {
+                            last_range.end = end;
+                        } else {
+                            out.spans.push((start..end, state.clone()));
+                        }
+                    }
+                }
+            } else if child.is_element() && in_svg_ns(child) {
+                let tag = child.tag_name().name();
+                if matches!(tag, "tspan" | "a" | "textPath" | "tref") {
+                    let c_props = self.element_props(child);
+                    let display_none =
+                        matches!(c_props.display_none, Some((Cascaded::Value(true), _)));
+                    if display_none
+                        || matches!(c_props.font_size_zero, Some((true, _)))
+                        || !condition_passes(child)
+                    {
+                        continue;
+                    }
+                    let c_state = self.resolve_state(state, &c_props);
+                    let c_space = resolve_xml_space(child, space);
+                    if tag == "tref" {
+                        if let Some(href_id) =
+                            refs::usvg_attr(child, "href").and_then(|a| refs::href_id(a.value()))
+                            && let Some(&target) = self.by_id.get(href_id)
+                            && !self.open.contains(&target.id())
+                        {
+                            self.open.push(target.id());
+                            self.collect_text_spans(target, &c_state, c_space, out, depth + 1);
+                            self.open.pop();
+                        }
+                    } else {
+                        self.collect_text_spans(child, &c_state, c_space, out, depth + 1);
+                    }
+                }
+            }
+        }
+    }
+
+    fn meter_text_element(
+        &mut self,
+        node: roxmltree::Node<'a, 'input>,
+        state: &PrecheckFontState,
+        space: XmlSpace,
+    ) -> Result<(), SvgError> {
+        let mut collected = CollectedTextSpans::default();
+        self.collect_text_spans(node, state, space, &mut collected, 0);
+        let CollectedTextSpans { text, spans, .. } = collected;
+        if text.is_empty() {
+            return Ok(());
+        }
+
+        // Mirror `usvg`'s outer whitespace trimming for `xml:space="default"`.
+        let trim_start = if space == XmlSpace::Default {
+            text.len() - text.trim_start_matches(' ').len()
+        } else {
+            0
+        };
+        let trim_end = if space == XmlSpace::Default {
+            text.trim_end_matches(' ').len()
+        } else {
+            text.len()
+        };
+        if trim_start >= trim_end {
+            return Ok(());
+        }
+
+        let base_level = if state.direction == Direction::Rtl {
+            Level::rtl()
+        } else {
+            Level::ltr()
+        };
+        let bidi = BidiInfo::new(&text, Some(base_level));
+
+        for (raw_range, span_state) in spans {
+            let start = raw_range.start.max(trim_start);
+            let end = raw_range.end.min(trim_end);
+            if start >= end {
+                continue;
+            }
+            let (wanted, choice) = self.select_for_state(&span_state);
+            let Some(span_slice) = text.get(start..end) else {
+                continue;
+            };
+
+            // Itemize into contiguous (range, font, is_rtl) pieces using the exact same
+            // primary -> fallbacks -> script_fallback -> primary (.notdef) chain.
+            let mut pieces: Vec<(Range<usize>, Font, bool)> = Vec::new();
+            let mut script_cache: Vec<Font> = Vec::new();
+            for (rel_idx, grapheme) in span_slice.grapheme_indices(true) {
+                let abs_start = start + rel_idx;
+                let abs_end = abs_start + grapheme.len();
+                let Some(first) = grapheme.chars().next() else {
+                    continue;
+                };
+                let is_rtl = bidi
+                    .levels
+                    .get(abs_start)
+                    .is_some_and(|lvl| lvl.number() % 2 == 1);
+                let chosen = if first.is_whitespace() || first.is_control() {
+                    if let Some((_, last_font, last_rtl)) = pieces.last()
+                        && *last_rtl == is_rtl
+                        && last_font.covers(first)
+                    {
+                        last_font.clone()
+                    } else if let Some(f) = std::iter::once(&choice.font)
+                        .chain(&choice.fallbacks)
+                        .find(|f| f.covers(first))
+                    {
+                        f.clone()
+                    } else {
+                        choice.font.clone()
+                    }
+                } else if let Some(f) = std::iter::once(&choice.font)
+                    .chain(&choice.fallbacks)
+                    .find(|f| f.covers(first))
+                {
+                    f.clone()
+                } else if let Some(f) = script_cache.iter().find(|f| f.covers(first)) {
+                    f.clone()
+                } else if let Some(f) = crate::fonts::script_fallback(&wanted, first)
+                    .into_iter()
+                    .find(|f| f.covers(first))
+                {
+                    script_cache.push(f.clone());
+                    f
+                } else {
+                    choice.font.clone()
+                };
+
+                if let Some((last_range, last_font, last_rtl)) = pieces.last_mut()
+                    && last_range.end == abs_start
+                    && *last_font == chosen
+                    && *last_rtl == is_rtl
+                {
+                    last_range.end = abs_end;
+                } else {
+                    pieces.push((abs_start..abs_end, chosen, is_rtl));
+                }
+            }
+
+            // Shape each piece in bounded windows of at most `PRECHECK_WINDOW_CHARS` scalar
+            // values, split at whitespace (preferred) or grapheme-cluster boundaries, passing
+            // 5 chars of pre/post context from `text`.
+            for (piece_range, font, is_rtl) in pieces {
+                let features: Vec<Feature> = font
+                    .instance()
+                    .features
+                    .iter()
+                    .map(|&(tag, value)| Feature::new(&tag, value))
+                    .collect();
+                let shape_opts = ShapeOptions {
+                    rtl: is_rtl,
+                    language: None,
+                    features: &features,
+                };
+                let mut cursor = piece_range.start;
+                while cursor < piece_range.end {
+                    rustyprint_dom::budget::check_deadline();
+                    let Some(rem) = text.get(cursor..piece_range.end) else {
+                        break;
+                    };
+                    let win_len = next_precheck_window_len(rem);
+                    let win_end = cursor + win_len;
+                    let Some(glyphs) =
+                        count_shaped_glyphs(&font, &text, cursor..win_end, &shape_opts)
+                    else {
+                        return Err(self.limit_err());
+                    };
+                    self.charge(u64::try_from(glyphs).unwrap_or(u64::MAX))?;
+                    cursor = win_end;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Returns the byte length of the next shaping window in `slice` (non-empty), bounded to at
+/// most [`PRECHECK_WINDOW_CHARS`] Unicode scalar values.
+///
+/// Prefers splitting at a whitespace boundary in the upper half of the window, falling back
+/// to the last grapheme cluster boundary that fits (or the `PRECHECK_WINDOW_CHARS`-th scalar
+/// value if a single pathological grapheme cluster itself exceeds the cap).
+fn next_precheck_window_len(slice: &str) -> usize {
+    let mut chars = 0usize;
+    let mut last_grapheme_end = 0usize;
+    let mut last_ws_end: Option<usize> = None;
+    let half = PRECHECK_WINDOW_CHARS / 2;
+    for (idx, grapheme) in slice.grapheme_indices(true) {
+        let g_chars = grapheme.chars().count();
+        if chars.saturating_add(g_chars) > PRECHECK_WINDOW_CHARS {
+            if let Some(ws_end) = last_ws_end {
+                return ws_end;
+            }
+            if last_grapheme_end > 0 {
+                return last_grapheme_end;
+            }
+            return slice
+                .char_indices()
+                .nth(PRECHECK_WINDOW_CHARS)
+                .map_or(slice.len(), |(i, _)| i);
+        }
+        chars += g_chars;
+        let end = idx + grapheme.len();
+        last_grapheme_end = end;
+        if chars >= half && grapheme.chars().any(char::is_whitespace) {
+            last_ws_end = Some(end);
+        }
+    }
+    slice.len()
+}
+
+fn append_normalized_text(raw: &str, space: XmlSpace, out: &mut String, in_ws: &mut bool) {
+    match space {
+        XmlSpace::Preserve => {
+            for c in raw.chars() {
+                match c {
+                    '\n' | '\r' | '\t' => out.push(' '),
+                    other => out.push(other),
+                }
+            }
+            *in_ws = false;
+        }
+        XmlSpace::Default => {
+            for c in raw.chars() {
+                match c {
+                    '\n' | '\r' => {}
+                    ' ' | '\t' => {
+                        if !*in_ws {
+                            out.push(' ');
+                            *in_ws = true;
+                        }
+                    }
+                    other => {
+                        out.push(other);
+                        *in_ws = false;
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn resolve_xml_space(node: roxmltree::Node, inherited: XmlSpace) -> XmlSpace {
+    match node.attribute((XML_NS, "space")).map(str::trim) {
+        Some("preserve") => XmlSpace::Preserve,
+        Some(_) => XmlSpace::Default,
+        None => inherited,
+    }
 }
 
 /// Extracts expanded `<text>` bidirectional and positioning metadata from `xml` without
@@ -1186,7 +2093,7 @@ fn set_prop(slot: &mut Option<(String, bool)>, value: &str, important: bool, rep
     }
 }
 
-fn set_typed_prop<T: Copy>(
+fn set_typed_prop<T>(
     slot: &mut Option<(Cascaded<T>, bool)>,
     parsed: Option<Cascaded<T>>,
     important: bool,
