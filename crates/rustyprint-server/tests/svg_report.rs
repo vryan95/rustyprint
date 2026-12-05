@@ -56,7 +56,7 @@ fn warnings(response: &Response<Body>) -> Vec<String> {
 #[tokio::test]
 async fn server_reports_svg_fallback_headers_for_no_svg_vector_a12_a13_dedup_and_strict() {
     let grad_svg = "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='10'>\
-        <defs><linearGradient id='g'><stop offset='0' stop-color='#d02020'/>\
+        <defs><linearGradient id='g' spreadMethod='repeat'><stop offset='0' stop-color='#d02020'/>\
         <stop offset='1' stop-color='#2040d0'/></linearGradient></defs>\
         <rect width='40' height='10' fill='url(#g)'/></svg>";
     let embedded_svg = format!(

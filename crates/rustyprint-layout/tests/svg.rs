@@ -104,7 +104,7 @@ const ICON_FILE: &str = "<svg xmlns='http://www.w3.org/2000/svg' width='16' heig
 
 /// An SVG file that shapes cannot express: 40 × 10, filled with a gradient of one color.
 const FADE_FILE: &str = "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='10'>\
-    <linearGradient id='fade'><stop offset='0' stop-color='#00ff00'/>\
+    <linearGradient id='fade' spreadMethod='repeat'><stop offset='0' stop-color='#00ff00'/>\
     <stop offset='1' stop-color='#00ff00'/></linearGradient>\
     <rect width='40' height='10' fill='url(#fade)'/></svg>";
 
@@ -244,7 +244,7 @@ const CLEAR: [u8; 4] = [0, 0, 0, 0];
 
 /// A paint that shapes cannot express, though it is one color: a drawing that uses it is
 /// drawn to pixels.
-const GRADIENT: &str = "<defs><linearGradient id='fade'>\
+const GRADIENT: &str = "<defs><linearGradient id='fade' spreadMethod='repeat'>\
     <stop offset='0' stop-color='#00ff00'/><stop offset='1' stop-color='#00ff00'/>\
     </linearGradient></defs>";
 
@@ -1278,4 +1278,120 @@ fn a_hidden_drawing_that_shapes_cannot_express_takes_no_pixels() {
     let painted = paint_within(&drawing("style='visibility: visible'"), UNLIMITED);
     assert_eq!(painted.svg_pixels, 160 * 40);
     assert_eq!(images(&painted.items).len(), 1);
+}
+
+#[test]
+fn native_svg_gradient_display_items_match_pixel_route_under_engine_rasterizer() {
+    let cases: &[(&str, &str)] = &[
+        (
+            "linear-obb-rotated",
+            "<svg width='120' height='60' viewBox='0 0 120 60'>\
+               <defs><linearGradient id='g' gradientTransform='rotate(35 0.5 0.5)'>\
+                 <stop offset='0%' stop-color='#d62728'/>\
+                 <stop offset='50%' stop-color='#f1c40f'/>\
+                 <stop offset='100%' stop-color='#1f77b4'/>\
+               </linearGradient></defs>\
+               <rect x='5' y='5' width='110' height='50' fill='url(#g)'/>\
+             </svg>",
+        ),
+        (
+            "linear-userspace-skewed",
+            "<svg width='120' height='60' viewBox='0 0 120 60'>\
+               <defs><linearGradient id='g' gradientUnits='userSpaceOnUse' x1='10' y1='5' x2='90' y2='45' gradientTransform='skewX(20)'>\
+                 <stop offset='20%' stop-color='#2ecc71'/>\
+                 <stop offset='80%' stop-color='#9b59b6'/>\
+               </linearGradient></defs>\
+               <rect x='5' y='5' width='110' height='50' fill='url(#g)' fill-opacity='0.7'/>\
+             </svg>",
+        ),
+        (
+            "radial-nonsquare-focal",
+            "<svg width='120' height='60' viewBox='0 0 120 60'>\
+               <defs><radialGradient id='g' cx='0.5' cy='0.5' r='0.5' fx='0.25' fy='0.3' fr='0.08'>\
+                 <stop offset='0%' stop-color='#ffd700'/>\
+                 <stop offset='50%' stop-color='#e67e22'/>\
+                 <stop offset='100%' stop-color='#1a237e'/>\
+               </radialGradient></defs>\
+               <rect x='5' y='5' width='110' height='50' fill='url(#g)'/>\
+             </svg>",
+        ),
+        (
+            "hard-edge-translated",
+            "<svg width='120' height='60' viewBox='0 0 120 60'>\
+               <defs><linearGradient id='g'>\
+                 <stop offset='0%' stop-color='#1e88e5'/>\
+                 <stop offset='50%' stop-color='#1e88e5'/>\
+                 <stop offset='50%' stop-color='#d81b60'/>\
+                 <stop offset='100%' stop-color='#fdd835'/>\
+               </linearGradient></defs>\
+               <g transform='translate(10 5) rotate(6)'>\
+                 <rect width='95' height='42' fill='url(#g)'/>\
+               </g>\
+             </svg>",
+        ),
+    ];
+
+    let px_trigger = "<defs><pattern id='__p' width='1' height='1'>\
+        <rect width='1' height='1' fill='#000'/></pattern></defs>\
+        <rect x='0' y='0' width='1' height='1' fill='url(#__p)' fill-opacity='0'/>";
+
+    for &(name, svg) in cases {
+        let vec_items = paint(svg);
+        assert!(
+            images(&vec_items).is_empty(),
+            "{name}: expected vector items"
+        );
+        let close = svg.rfind("</svg>").expect("closing </svg>");
+        let px_svg = format!("{}{px_trigger}</svg>", &svg[..close]);
+        let px_items = paint(&px_svg);
+        assert_eq!(
+            images(&px_items).len(),
+            1,
+            "{name}: expected pixel fallback"
+        );
+
+        let (vec_img, vec_rect) = picture(svg);
+        let (px_img, _) = picture(&px_svg);
+
+        // Also test DisplayItem::translated on the vector items.
+        let shifted: Vec<DisplayItem> = vec_items
+            .iter()
+            .map(|item| item.translated(37.5, 21.25))
+            .collect();
+        let mut shifted_img =
+            rasterize(&shifted, vec_rect.translated(37.5, 21.25)).expect("shifted raster");
+        shifted_img.natural = Some((vec_rect.width, vec_rect.height));
+
+        let mut outliers = 0u64;
+        let mut sum_diff = 0u64;
+        let mut pixels = 0u64;
+        // Sample interior grid points (away from 1px clip edges).
+        for y in (12..48).step_by(4) {
+            for x in (14..104).step_by(4) {
+                let a = rgba(&vec_img, x as f32 + 0.5, y as f32 + 0.5);
+                let b = rgba(&px_img, x as f32 + 0.5, y as f32 + 0.5);
+                let s = rgba(&shifted_img, x as f32 + 0.5, y as f32 + 0.5);
+                let mut px_max = 0u8;
+                for ch in 0..4 {
+                    let d = a[ch].abs_diff(b[ch]);
+                    px_max = px_max.max(d);
+                    sum_diff += u64::from(d);
+                    assert!(
+                        a[ch].abs_diff(s[ch]) <= 2,
+                        "{name} translated mismatch at ({x},{y}) ch {ch}: {a:?} vs {s:?}"
+                    );
+                }
+                if px_max > 12 {
+                    outliers += 1;
+                }
+                pixels += 1;
+            }
+        }
+        let mean_diff = sum_diff as f64 / (pixels * 4) as f64;
+        let outlier_frac = outliers as f64 / pixels as f64;
+        assert!(
+            mean_diff <= 2.0 && outlier_frac <= 0.02,
+            "{name}: engine raster mismatch vs pixel route: mean={mean_diff:.3}, outlier_frac={outlier_frac:.4}"
+        );
+    }
 }

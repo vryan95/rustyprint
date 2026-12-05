@@ -179,7 +179,7 @@ fn rect_svg(w: u32, h: u32, color: &str) -> Vec<u8> {
 fn gradient_svg(w: u32, h: u32, color: &str, id: &str) -> Vec<u8> {
     format!(
         "<svg xmlns='http://www.w3.org/2000/svg' width='{w}' height='{h}'>\
-         <defs><linearGradient id='{id}'><stop offset='0' stop-color='{color}'/>\
+         <defs><linearGradient id='{id}' spreadMethod='repeat'><stop offset='0' stop-color='{color}'/>\
          <stop offset='1' stop-color='#000000'/></linearGradient></defs>\
          <rect width='{w}' height='{h}' fill='url(#{id})'/></svg>"
     )
@@ -732,7 +732,7 @@ fn inline_svg_overflow_visible_drawn_as_pixels_paints_outside_viewport() {
     // A 40x40 inline SVG with overflow:visible whose gradient rect extends to 80x40.
     let html = format!(
         "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='40' style='overflow:visible'>\
-         <defs><linearGradient id='ov'><stop offset='0' stop-color='#D02020'/>\
+         <defs><linearGradient id='ov' spreadMethod='repeat'><stop offset='0' stop-color='#D02020'/>\
          <stop offset='1' stop-color='#2040D0'/></linearGradient></defs>\
          <rect x='0' y='0' width='80' height='40' fill='url(#ov)'/></svg>{MARK}"
     );
@@ -811,17 +811,17 @@ fn output_svg_fallbacks_covers_no_svg_vector_a12_a13_dedup_feimage_and_strict() 
     // pixels, and refuses cleanly under `svg_vector_only` with count=0, 0 images, and warning.
     let a12_fallbacks: &[(&str, String)] = &[
         (
-            "linear-gradient",
+            "linear-gradient-repeat",
             "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='10'>\
-             <defs><linearGradient id='lg'><stop offset='0' stop-color='#D02020'/>\
+             <defs><linearGradient id='lg' spreadMethod='repeat'><stop offset='0' stop-color='#D02020'/>\
              <stop offset='1' stop-color='#2040D0'/></linearGradient></defs>\
              <rect width='40' height='10' fill='url(#lg)'/></svg>"
                 .to_owned(),
         ),
         (
-            "radial-gradient",
+            "radial-gradient-repeat",
             "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='10'>\
-             <defs><radialGradient id='rg'><stop offset='0' stop-color='#D02020'/>\
+             <defs><radialGradient id='rg' spreadMethod='repeat'><stop offset='0' stop-color='#D02020'/>\
              <stop offset='1' stop-color='#20A030'/></radialGradient></defs>\
              <rect width='40' height='10' fill='url(#rg)'/></svg>"
                 .to_owned(),
@@ -1089,7 +1089,7 @@ fn crop_excludes_offscreen_filter_pattern_warning_names_actual_limit_and_aliases
     // 3. Aliased URLs sharing one RasterSource BOTH emit `max_svg_glyphs` warnings when a 2nd
     //    distinct size exceeds `max_svg_glyphs`.
     let txt_svg = b"<svg xmlns='http://www.w3.org/2000/svg' width='40' height='20'>\
-        <defs><linearGradient id='tg'><stop offset='0' stop-color='#D02020'/>\
+        <defs><linearGradient id='tg' spreadMethod='repeat'><stop offset='0' stop-color='#D02020'/>\
         <stop offset='1' stop-color='#2040D0'/></linearGradient></defs>\
         <rect width='40' height='20' fill='url(#tg)'/>\
         <text x='2' y='15' font-size='12' fill='#FFFFFF'>Hello</text></svg>"
@@ -1155,7 +1155,7 @@ fn crop_excludes_offscreen_filter_pattern_warning_names_actual_limit_and_aliases
     // 5. Overflowing isolated `<g opacity="0.5">` whose `5w x 5h` layer exceeds 256M intermediate
     //    pixels is refused before rendering.
     let huge_layer = "<svg xmlns='http://www.w3.org/2000/svg' width='1000' height='1000'>\
-        <defs><linearGradient id='hl'><stop offset='0' stop-color='#D02020'/>\
+        <defs><linearGradient id='hl' spreadMethod='repeat'><stop offset='0' stop-color='#D02020'/>\
         <stop offset='1' stop-color='#2040D0'/></linearGradient></defs>\
         <g opacity='0.5'><rect x='-4000' y='-4000' width='10000' height='10000' fill='url(#hl)'/></g></svg>";
     let layer_out = render(&format!("{huge_layer}{MARK}"), &RenderOptions::default()).unwrap();
@@ -1318,7 +1318,7 @@ fn over_limit_embedded_raster_refuses_entire_svg_on_vector_and_pixel_routes() {
     );
     let pixel_svg = format!(
         "<svg xmlns='http://www.w3.org/2000/svg' width='20' height='20'>\
-         <defs><linearGradient id='g'><stop stop-color='#10B040'/>\
+         <defs><linearGradient id='g' spreadMethod='repeat'><stop stop-color='#10B040'/>\
          <stop offset='1' stop-color='#2040D0'/></linearGradient></defs>\
          <rect width='20' height='20' fill='url(#g)'/>\
          <image href='data:image/png;base64,{png4}' width='10' height='10'/></svg>"
@@ -1492,7 +1492,7 @@ fn nested_svg_inside_isolated_layer_charges_active_layer_pixels() {
     //    cleanly with zero warnings.
     let ordinary_nested = format!(
         "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='40' viewBox='0 0 40 40'>\
-         <defs><linearGradient id='g'><stop stop-color='red'/>\
+         <defs><linearGradient id='g' spreadMethod='repeat'><stop stop-color='red'/>\
          <stop offset='1' stop-color='blue'/></linearGradient></defs>\
          <g opacity='.6'><rect width='60' height='60' fill='url(#g)'/>\
          <image x='3' y='4' width='12' height='12' href='data:image/svg+xml;base64,{leaf_b64}'/>\
@@ -1519,7 +1519,7 @@ fn nested_svg_inside_isolated_layer_charges_active_layer_pixels() {
         let large_nested = format!(
             "<svg xmlns='http://www.w3.org/2000/svg' width='700' height='700' \
              viewBox='0 0 700 700'>\
-             <defs><linearGradient id='g'><stop stop-color='red'/>\
+             <defs><linearGradient id='g' spreadMethod='repeat'><stop stop-color='red'/>\
              <stop offset='1' stop-color='blue'/></linearGradient></defs>\
              <g opacity='.6'><rect x='-2000' y='-2000' width='5000' height='5000' fill='url(#g)'/>\
              <image x='3' y='4' width='12' height='12' \
@@ -1553,7 +1553,7 @@ fn lowering_pixel_limits_scales_down_intermediate_buffer_ceiling() {
     // 300×300 -> 1200×1200 = 1.44 MP output (fits under 4 MP), but the overflowing isolated
     // group allocates a 5w×5h = 6000×6000 = 36 MP layer (37.44 MP total).
     let svg = b"<svg xmlns='http://www.w3.org/2000/svg' width='300' height='300'>\
-        <defs><linearGradient id='g'><stop stop-color='#D02020'/>\
+        <defs><linearGradient id='g' spreadMethod='repeat'><stop stop-color='#D02020'/>\
         <stop offset='1' stop-color='#2040D0'/></linearGradient></defs>\
         <g opacity='0.5'><rect x='-2000' y='-2000' width='5000' height='5000' fill='url(#g)'/>\
         </g></svg>"
@@ -1870,7 +1870,7 @@ fn pathological_dash_expansion_is_refused_before_rendering() {
 
     // 3. Control: ordinary dotted page border with round caps renders with zero warnings.
     let dotted = b"<svg xmlns='http://www.w3.org/2000/svg' width='700' height='940'>\
-        <defs><linearGradient id='g'><stop offset='0%' stop-color='#224488'/>\
+        <defs><linearGradient id='g' spreadMethod='repeat'><stop offset='0%' stop-color='#224488'/>\
         <stop offset='100%' stop-color='#448822'/></linearGradient></defs>\
         <rect x='20' y='20' width='660' height='900' fill='url(#g)' fill-opacity='0.05' \
         stroke='#222' stroke-width='2' stroke-linecap='round' stroke-dasharray='1 3'/></svg>"

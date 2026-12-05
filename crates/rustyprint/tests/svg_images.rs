@@ -74,7 +74,7 @@ fn embeds_svg_images() {
 #[test]
 fn embeds_svg_images_that_are_not_shapes_as_pictures_of_the_size_shown() {
     let svg = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 40 10'>\
-               <linearGradient id='g'><stop offset='0' stop-color='#1F4E9C'/>\
+               <linearGradient id='g' spreadMethod='repeat'><stop offset='0' stop-color='#1F4E9C'/>\
                <stop offset='1' stop-color='#000000'/></linearGradient>\
                <path fill='url(#g)' d='M0,0h40v10H0z'/></svg>";
     let mut options = RenderOptions::default();

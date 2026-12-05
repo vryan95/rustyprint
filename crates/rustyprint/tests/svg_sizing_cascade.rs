@@ -2719,7 +2719,7 @@ fn inline_svg_style_attr_with_custom_unknown_vendor_or_invalid_decl_keeps_comput
 fn fallback_svg_cache_hits_across_fractional_offsets_without_recharging() {
     let fallback_svg = "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='40' \
                         viewBox='0 0 40 39'>\
-                        <defs><linearGradient id='g'>\
+                        <defs><linearGradient id='g' spreadMethod='repeat'>\
                           <stop stop-color='red'/><stop offset='1' stop-color='red'/>\
                         </linearGradient></defs>\
                         <rect width='40' height='39' fill='url(#g)'/></svg>";
@@ -2750,7 +2750,7 @@ fn fallback_svg_cache_hits_across_fractional_offsets_without_recharging() {
 
     // Stretched draw and fitted draw of the same pixel size must remain distinct cache entries.
     let rect_svg = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 40 20'>\
-                    <defs><linearGradient id='g'>\
+                    <defs><linearGradient id='g' spreadMethod='repeat'>\
                       <stop stop-color='red'/><stop offset='1' stop-color='red'/>\
                     </linearGradient></defs>\
                     <rect width='40' height='20' fill='url(#g)'/></svg>";

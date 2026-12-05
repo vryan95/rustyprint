@@ -88,7 +88,7 @@ async fn per_request_svg_limits_and_server_ceilings_lowest_wins() {
         ),
         (
             "max_svg_pixels",
-            "<svg width='40' height='10'><defs><linearGradient id='g'><stop offset='0' stop-color='#f00'/><stop offset='1' stop-color='#00f'/></linearGradient></defs><rect width='40' height='10' fill='url(#g)'/></svg><p>ok</p>",
+            "<svg width='40' height='10'><defs><linearGradient id='g' spreadMethod='repeat'><stop offset='0' stop-color='#f00'/><stop offset='1' stop-color='#00f'/></linearGradient></defs><rect width='40' height='10' fill='url(#g)'/></svg><p>ok</p>",
             serde_json::json!({ "max_svg_pixels": 100 }),
             serde_json::json!({ "max_svg_pixels": 1_000_000 }),
             "max_svg_pixels",
@@ -130,7 +130,7 @@ async fn per_request_svg_limits_and_server_ceilings_lowest_wins() {
 
 #[tokio::test]
 async fn server_svg_vector_only_per_request_and_env_ceiling() {
-    let grad_html = "<svg width='40' height='10'><defs><linearGradient id='g'>\
+    let grad_html = "<svg width='40' height='10'><defs><linearGradient id='g' spreadMethod='repeat'>\
         <stop offset='0' stop-color='#f00'/><stop offset='1' stop-color='#00f'/>\
         </linearGradient></defs><rect width='40' height='10' fill='url(#g)'/></svg><p>ok</p>";
 

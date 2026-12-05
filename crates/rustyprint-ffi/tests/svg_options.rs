@@ -82,12 +82,12 @@ fn ffi_json_entry_enforces_all_svg_limits_and_svg_vector_only() {
         ),
         (
             r#"{"limits":{"max_svg_pixels":100}}"#,
-            "<svg width='40' height='10'><defs><linearGradient id='g'><stop offset='0' stop-color='#f00'/><stop offset='1' stop-color='#00f'/></linearGradient></defs><rect width='40' height='10' fill='url(#g)'/></svg><p>ok</p>",
+            "<svg width='40' height='10'><defs><linearGradient id='g' spreadMethod='repeat'><stop offset='0' stop-color='#f00'/><stop offset='1' stop-color='#00f'/></linearGradient></defs><rect width='40' height='10' fill='url(#g)'/></svg><p>ok</p>",
             "max_svg_pixels",
         ),
         (
             r#"{"svg_vector_only":true}"#,
-            "<svg width='40' height='10'><defs><linearGradient id='g'><stop offset='0' stop-color='#f00'/><stop offset='1' stop-color='#00f'/></linearGradient></defs><rect width='40' height='10' fill='url(#g)'/></svg><p>ok</p>",
+            "<svg width='40' height='10'><defs><linearGradient id='g' spreadMethod='repeat'><stop offset='0' stop-color='#f00'/><stop offset='1' stop-color='#00f'/></linearGradient></defs><rect width='40' height='10' fill='url(#g)'/></svg><p>ok</p>",
             "svg_vector_only",
         ),
     ];

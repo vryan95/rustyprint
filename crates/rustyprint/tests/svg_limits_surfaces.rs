@@ -155,7 +155,7 @@ fn gradient_svg(hex: &str, id_salt: &str) -> Vec<u8> {
     // 40x10 CSS px -> 160x40 = 6400 raster pixels at SCALE=4.0.
     format!(
         "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='10'><!--{id_salt}-->\
-         <defs><linearGradient id='g'><stop offset='0' stop-color='{hex}'/>\
+         <defs><linearGradient id='g' spreadMethod='repeat'><stop offset='0' stop-color='{hex}'/>\
          <stop offset='1' stop-color='#000000'/></linearGradient></defs>\
          <rect width='40' height='10' fill='url(#g)'/></svg>"
     )
@@ -776,7 +776,7 @@ fn max_svg_glyphs_enforces_outlined_text_and_pixel_fallback_text() {
 
     // Gradient + text takes the pixel-fallback path (`count_tree_glyphs`).
     let grad_text = "<svg xmlns='http://www.w3.org/2000/svg' width='80' height='20'>\
-        <defs><linearGradient id='g'><stop offset='0' stop-color='#f00'/>\
+        <defs><linearGradient id='g' spreadMethod='repeat'><stop offset='0' stop-color='#f00'/>\
         <stop offset='1' stop-color='#00f'/></linearGradient></defs>\
         <rect width='80' height='20' fill='url(#g)'/>\
         <text x='2' y='15' font-size='12' fill='#fff'>Hello</text></svg>";
@@ -873,7 +873,7 @@ fn max_svg_pixels_boundaries_cache_and_cumulative_warning_names_option() {
     // Rollback: an oversized gradient SVG (80x20 -> 320x80 = 25600 px > 6400) is refused without
     // consuming budget, so a later smaller fitting gradient SVG (40x10 -> 6400 px) still draws.
     let g_big = "<svg xmlns='http://www.w3.org/2000/svg' width='80' height='20'>\
-        <defs><linearGradient id='g'><stop offset='0' stop-color='#2040D0'/>\
+        <defs><linearGradient id='g' spreadMethod='repeat'><stop offset='0' stop-color='#2040D0'/>\
         <stop offset='1' stop-color='#000000'/></linearGradient></defs>\
         <rect width='80' height='20' fill='url(#g)'/></svg>";
     opts.assets
@@ -1365,7 +1365,7 @@ fn hidden_pattern_svg(hidden: &str) -> String {
     format!(
         "<svg xmlns='http://www.w3.org/2000/svg' width='80' height='20'><defs>\
          <pattern id='p' patternUnits='userSpaceOnUse' width='80' height='20'>{HELLO}</pattern>\
-         <linearGradient id='g'><stop offset='0' stop-color='#2040D0'/>\
+         <linearGradient id='g' spreadMethod='repeat'><stop offset='0' stop-color='#2040D0'/>\
          <stop offset='1' stop-color='#000000'/></linearGradient></defs>\
          <rect width='80' height='20' fill='url(#g)'/>{hidden}</svg>"
     )
@@ -1509,7 +1509,7 @@ fn svg_vector_only_raster_refusal_does_not_block_the_ordinary_use_of_the_file() 
 fn fallback_svg(extra: &str) -> String {
     format!(
         "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='10'>\
-         <defs><linearGradient id='g'><stop offset='0' stop-color='#D02020'/>\
+         <defs><linearGradient id='g' spreadMethod='repeat'><stop offset='0' stop-color='#D02020'/>\
          <stop offset='1' stop-color='#000000'/></linearGradient></defs>\
          <rect width='40' height='10' fill='url(#g)'/>{extra}</svg>"
     )

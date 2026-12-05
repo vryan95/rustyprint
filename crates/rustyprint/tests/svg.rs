@@ -72,8 +72,19 @@ fn a_chart_is_shapes_and_text_in_the_pdf() {
 
 #[test]
 fn a_drawing_with_a_gradient_or_a_filter_is_a_picture_in_the_pdf() {
+    // An opaque pad linear gradient fill is now a native PDF shading with no image object.
+    let opaque_grad = "<svg width='40' height='10'>\
+         <linearGradient id='paint'><stop offset='0' stop-color='#ff0000'/>\
+         <stop offset='1' stop-color='#0000ff'/></linearGradient>\
+         <rect width='40' height='10' fill='url(#paint)'/></svg>";
+    let output = rendered(opaque_grad, &RenderOptions::default());
+    assert!(output.warnings.is_empty(), "{:?}", output.warnings);
+    assert_eq!(image_count(&output.pdf), 0, "native shading takes no image");
+    assert!(count(&pages(&output.pdf)[0].0, "sh") >= 1);
+
+    // Unsupported gradients (e.g. repeating spread) and filters stay pictures in the PDF.
     for paint in [
-        "<linearGradient id='paint'><stop offset='0' stop-color='#ff0000'/>\
+        "<linearGradient id='paint' spreadMethod='repeat'><stop offset='0' stop-color='#ff0000'/>\
          <stop offset='1' stop-color='#0000ff'/></linearGradient>\
          <rect width='40' height='10' fill='url(#paint)'/>",
         "<filter id='paint'><feGaussianBlur stdDeviation='1'/></filter>\
@@ -117,7 +128,7 @@ fn thousands_of_small_drawings_are_shapes() {
 
 #[test]
 fn drawings_in_pixels_past_the_limit_are_left_blank_with_a_warning() {
-    let shape = "<linearGradient id='paint'><stop offset='0' stop-color='#ff0000'/>\
+    let shape = "<linearGradient id='paint' spreadMethod='repeat'><stop offset='0' stop-color='#ff0000'/>\
                  <stop offset='1' stop-color='#0000ff'/></linearGradient>\
                  <rect width='40' height='10' fill='url(#paint)'/>";
     let html = sparklines(200, shape);

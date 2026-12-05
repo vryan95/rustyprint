@@ -92,7 +92,7 @@ fn cli_options_file_enforces_every_svg_limit() {
         (
             "pixels",
             r#"{"limits":{"max_svg_pixels":100}}"#,
-            "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='10'><defs><linearGradient id='g'><stop offset='0' stop-color='#f00'/><stop offset='1' stop-color='#00f'/></linearGradient></defs><rect width='40' height='10' fill='url(#g)'/></svg>",
+            "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='10'><defs><linearGradient id='g' spreadMethod='repeat'><stop offset='0' stop-color='#f00'/><stop offset='1' stop-color='#00f'/></linearGradient></defs><rect width='40' height='10' fill='url(#g)'/></svg>",
             "max_svg_pixels",
         ),
     ];
@@ -141,7 +141,7 @@ fn cli_options_file_enforces_every_svg_limit() {
 fn cli_svg_vector_only_flag_overrides_options_and_triggers_fail_on_warnings() {
     let d = dir("vector-only");
     let grad = "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='10'>\
-                <defs><linearGradient id='g'><stop offset='0' stop-color='#f00'/>\
+                <defs><linearGradient id='g' spreadMethod='repeat'><stop offset='0' stop-color='#f00'/>\
                 <stop offset='1' stop-color='#00f'/></linearGradient></defs>\
                 <rect width='40' height='10' fill='url(#g)'/></svg>";
     write(&d, "grad.svg", grad);
