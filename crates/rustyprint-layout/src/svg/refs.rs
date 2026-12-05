@@ -21,6 +21,7 @@ pub(crate) struct RefReport {
     pub use_elements: u64,
     pub expanded_segments: u64,
     pub expanded_text_chars: u64,
+    pub max_text_chunk_chars: u64,
     pub effective_depth: usize,
     /// Sanitized XML with `<foreignObject>`, `<script>`, external `<a>`, cycle-closing `<use>`,
     /// `on*` event handlers and the text of style sheets whose `media` print excludes removed,
@@ -407,19 +408,20 @@ pub(crate) fn check(
                         clean_pass1.has_resources,
                         &mut warnings,
                     )?;
-                    let (expanded_segments, expanded_text_chars) = check_expanded_segments(
-                        &clean_xml,
-                        &clean_bounds,
-                        &clean_pass1.id_map,
-                        &clean_pass1.link_id_map,
-                        &clean_pass1.resource_map,
-                        &clean_pass1.duplicates,
-                        &clean_pass1.node_refs,
-                        clean_pass1.has_resources,
-                        clean_pass1.has_preserve_on_use,
-                        &clean_pass1.stripped_nodes,
-                        limits,
-                    )?;
+                    let (expanded_segments, expanded_text_chars, max_text_chunk_chars) =
+                        check_expanded_segments(
+                            &clean_xml,
+                            &clean_bounds,
+                            &clean_pass1.id_map,
+                            &clean_pass1.link_id_map,
+                            &clean_pass1.resource_map,
+                            &clean_pass1.duplicates,
+                            &clean_pass1.node_refs,
+                            clean_pass1.has_resources,
+                            clean_pass1.has_preserve_on_use,
+                            &clean_pass1.stripped_nodes,
+                            limits,
+                        )?;
                     drop(clean_pass1);
                     drop(clean_xml);
                     return Ok(RefReport {
@@ -427,6 +429,7 @@ pub(crate) fn check(
                         use_elements: clean_use.use_created,
                         expanded_segments,
                         expanded_text_chars,
+                        max_text_chunk_chars,
                         effective_depth: clean_use.effective_depth,
                         stripped_xml: Some(clean),
                     });
@@ -454,7 +457,7 @@ pub(crate) fn check(
 
     // Pass 4: expanded path-segment and text-character bounds accounting for `<use>`,
     // `<marker>`, `<pattern>`, `<mask>`, `<clipPath>`, `<filter>`/`<feImage>`, and `<tref>`.
-    let (expanded_segments, expanded_text_chars) = check_expanded_segments(
+    let (expanded_segments, expanded_text_chars, max_text_chunk_chars) = check_expanded_segments(
         xml,
         bounds,
         &pass1.id_map,
@@ -473,6 +476,7 @@ pub(crate) fn check(
         use_elements: use_result.use_created,
         expanded_segments,
         expanded_text_chars,
+        max_text_chunk_chars,
         effective_depth: use_result.effective_depth,
         stripped_xml: None,
     })
@@ -2180,7 +2184,7 @@ fn check_expanded_segments<'a, 'input>(
     has_preserve_on_use: bool,
     stripped_nodes: &HashSet<roxmltree::NodeId>,
     limits: &SvgLimits,
-) -> Result<(u64, u64), SvgError> {
+) -> Result<(u64, u64, u64), SvgError> {
     // The style sheet is read even without resources: `overflow` and `background-color` decide
     // whether usvg adds rectangles of its own (see `own_rectangles`).
     let texts = style_texts(xml);
@@ -2268,8 +2272,11 @@ fn check_expanded_segments<'a, 'input>(
         /// The largest cost among the candidates of a duplicated `id` drawn by `<feImage>`, and
         /// the candidate left out as a self-reference, if any.
         image_memo: HashMap<(&'a str, Option<roxmltree::NodeId>), (u64, u64)>,
-        /// Normalized character count of each `<text>` element (including `<tref>`), memoized.
-        text_chars_memo: HashMap<roxmltree::NodeId, u64>,
+        /// Normalized `(total_chars, max_chunk_chars)` of each `<text>` element (including
+        /// `<tref>`), memoized.
+        text_chars_memo: HashMap<roxmltree::NodeId, (u64, u64)>,
+        /// Longest single text chunk observed across all reached `<text>` elements.
+        max_text_chunk_chars: u64,
         /// For each element whose children's inherited values have been resolved where it is
         /// written: those values, with `cost` 1 for a pattern or marker reference or a
         /// `context-fill` / `context-stroke`, and 0 otherwise.
@@ -3301,9 +3308,11 @@ fn check_expanded_segments<'a, 'input>(
         }
 
         /// Normalized character count of one `<text>` element (including `<tspan>`, `<a>`,
-        /// `<textPath>`, and `<tref>`), memoized per `<text>` node.
+        /// `<textPath>`, and `<tref>`), memoized per `<text>` node. Also updates
+        /// `self.max_text_chunk_chars` with the longest single chunk inside the element.
         fn own_text_chars(&mut self, text_node: roxmltree::Node<'a, 'input>) -> u64 {
-            if let Some(&cached) = self.text_chars_memo.get(&text_node.id()) {
+            if let Some(&(cached, max_chunk)) = self.text_chars_memo.get(&text_node.id()) {
+                self.max_text_chunk_chars = self.max_text_chunk_chars.max(max_chunk);
                 return cached;
             }
             let preserve = self.has_preserve_on_use
@@ -3311,8 +3320,10 @@ fn check_expanded_segments<'a, 'input>(
                     .ancestors()
                     .find_map(|a| a.attribute((XML_NS, "space")))
                     .is_some_and(|v| v.trim() == "preserve");
-            let count = count_text_element_chars(text_node, self.id_map, preserve);
-            self.text_chars_memo.insert(text_node.id(), count);
+            let (count, max_chunk) = count_text_element_chars(text_node, self.id_map, preserve);
+            self.max_text_chunk_chars = self.max_text_chunk_chars.max(max_chunk);
+            self.text_chars_memo
+                .insert(text_node.id(), (count, max_chunk));
             count
         }
 
@@ -3584,6 +3595,7 @@ fn check_expanded_segments<'a, 'input>(
         duplicate_memo: HashMap::new(),
         image_memo: HashMap::new(),
         text_chars_memo: HashMap::new(),
+        max_text_chunk_chars: 0,
         lexical: HashMap::new(),
         symbolic: false,
         keywords_counted: false,
@@ -3680,25 +3692,27 @@ fn check_expanded_segments<'a, 'input>(
     } else {
         Unfollowed::NONE
     };
-    let root = counter(unfollowed).visit(
+    let mut c = counter(unfollowed);
+    let root = c.visit(
         xml.root_element(),
         &InheritedCosts::default(),
         &ParentEffects::default(),
         Reached::InPlace,
     )?;
-    Ok((root.segments, root.text_chars))
+    Ok((root.segments, root.text_chars, c.max_text_chunk_chars))
 }
 
 /// Counts normalized Unicode scalar values in a `<text>` element (including `<tspan>`, `<a>`,
 /// `<textPath>`, and `<tref>` targets), applying SVG whitespace normalization and trimming
-/// outer non-preserved spaces.
+/// outer non-preserved spaces. Returns `(total_chars, max_chunk_chars)`.
 pub(super) fn count_text_element_chars<'a, 'input>(
     text_node: roxmltree::Node<'a, 'input>,
     id_map: &HashMap<&'a str, roxmltree::Node<'a, 'input>>,
     initial_preserve: bool,
-) -> u64 {
+) -> (u64, u64) {
     let mut text = String::new();
     let mut spans: Vec<(std::ops::Range<usize>, bool)> = Vec::new();
+    let mut chunk_breaks: Vec<usize> = Vec::new();
     let mut in_ws = false;
     collect_text_element_data(
         text_node,
@@ -3707,11 +3721,29 @@ pub(super) fn count_text_element_chars<'a, 'input>(
         0,
         &mut text,
         &mut spans,
+        Some(&mut chunk_breaks),
         &mut in_ws,
     );
     let (trim_start, trim_end) = trim_outer_non_preserved(&text, &spans);
-    text.get(trim_start..trim_end)
-        .map_or(0, |s| u64::try_from(s.chars().count()).unwrap_or(u64::MAX))
+    let total = text
+        .get(trim_start..trim_end)
+        .map_or(0, |s| u64::try_from(s.chars().count()).unwrap_or(u64::MAX));
+    if chunk_breaks.is_empty() {
+        return (total, total);
+    }
+    let mut max_chunk = 0u64;
+    let mut prev = trim_start;
+    for pos in chunk_breaks.into_iter().chain(std::iter::once(trim_end)) {
+        let clamped = pos.clamp(trim_start, trim_end);
+        if clamped > prev {
+            let chunk_chars = text
+                .get(prev..clamped)
+                .map_or(0, |s| u64::try_from(s.chars().count()).unwrap_or(u64::MAX));
+            max_chunk = max_chunk.max(chunk_chars);
+            prev = clamped;
+        }
+    }
+    (total, max_chunk)
 }
 
 /// Collects the normalized character data of a `<text>` element (including `<tspan>`, `<a>`,
@@ -3737,12 +3769,24 @@ pub(super) fn collect_text_element_string<'a, 'input>(
         0,
         &mut text,
         &mut spans,
+        None,
         &mut in_ws,
     );
     let (trim_start, trim_end) = trim_outer_non_preserved(&text, &spans);
     text.get(trim_start..trim_end).unwrap_or("").to_owned()
 }
 
+fn has_valid_coord_attr(node: roxmltree::Node<'_, '_>) -> bool {
+    ["x", "y"].into_iter().any(|name| {
+        node.attribute(name).is_some_and(|val| {
+            svgtypes::LengthListParser::from(val)
+                .next()
+                .is_some_and(|res| res.is_ok())
+        })
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
 fn collect_text_element_data<'a, 'input>(
     node: roxmltree::Node<'a, 'input>,
     id_map: &HashMap<&'a str, roxmltree::Node<'a, 'input>>,
@@ -3750,6 +3794,7 @@ fn collect_text_element_data<'a, 'input>(
     depth: usize,
     out: &mut String,
     spans: &mut Vec<(std::ops::Range<usize>, bool)>,
+    mut chunk_breaks: Option<&mut Vec<usize>>,
     in_ws: &mut bool,
 ) {
     if depth > 256 {
@@ -3776,6 +3821,10 @@ fn collect_text_element_data<'a, 'input>(
                 Some(_) => false,
                 None => preserve,
             };
+            let starts_chunk = tag == "textPath" || has_valid_coord_attr(child);
+            if starts_chunk && let Some(breaks) = chunk_breaks.as_deref_mut() {
+                breaks.push(out.len());
+            }
             if tag == "tref" {
                 let link = child
                     .attribute((XLINK_NS, "href"))
@@ -3803,8 +3852,14 @@ fn collect_text_element_data<'a, 'input>(
                     depth + 1,
                     out,
                     spans,
+                    chunk_breaks.as_deref_mut(),
                     in_ws,
                 );
+            }
+            if tag == "textPath"
+                && let Some(breaks) = chunk_breaks.as_deref_mut()
+            {
+                breaks.push(out.len());
             }
         }
     }
@@ -9165,7 +9220,7 @@ mod tests {
             &pass1.stripped_nodes,
             &SvgLimits::default(),
         )
-        .map(|(segs, _)| segs)
+        .map(|(segs, _, _)| segs)
         .map_err(|e| e.to_string());
         let whole = check_svg(svg)
             .map(|r| r.expanded_segments)

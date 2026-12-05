@@ -686,9 +686,16 @@ fn meta_compatible(entry: &TextMeta, text: &usvg::Text, full_text: &str) -> bool
 /// `expanded_chars * expansion_factor > remaining_glyphs`.
 const PRECHECK_WINDOW_CHARS: usize = 2_000;
 
+/// Maximum normalized characters allowed in a single `<text>` chunk before conversion is
+/// refused with `max_svg_glyphs`. `usvg`'s horizontal text layout is quadratic in chunk
+/// length; at 40,000 characters a single chunk converts in under one second with bundled
+/// fonts, while ordinary documents are far below it.
+const MAX_TEXT_CHUNK_CHARS: u64 = 40_000;
+
 /// Pre-conversion check of SVG text glyphs against `remaining_glyphs`, using the expanded
 /// character count computed by [`refs::check`] (which follows every reference kind).
 ///
+/// - Refuses any single text chunk longer than [`MAX_TEXT_CHUNK_CHARS`] before `usvg` runs.
 /// - For SVGs using only bundled fonts (no `FontSource::Data` faces in `text_style`), checks
 ///   `expanded_chars` against `remaining_glyphs * 4 + 256` with zero extra shaping.
 /// - For SVGs that declare local `@font-face` rules (or inline `<svg>` inheriting host
@@ -704,6 +711,7 @@ pub(crate) fn precheck_text_glyphs(
     xml: &roxmltree::Document,
     text_style: &SvgTextStyle,
     expanded_chars: u64,
+    max_text_chunk_chars: u64,
     remaining_glyphs: u64,
     configured_glyphs: u64,
 ) -> Result<(), SvgError> {
@@ -711,6 +719,10 @@ pub(crate) fn precheck_text_glyphs(
         limit: SvgLimit::Glyphs,
         max: configured_glyphs,
     };
+
+    if max_text_chunk_chars > MAX_TEXT_CHUNK_CHARS {
+        return Err(limit_err());
+    }
 
     let declared_faces = collect_declared_font_conditions(xml, text_style);
     if declared_faces.is_empty() {
@@ -3166,6 +3178,7 @@ mod tests {
                 &xml,
                 &SvgTextStyle::plain(Arc::new(rustyprint_css::ComputedValues::initial())),
                 report.expanded_text_chars,
+                report.max_text_chunk_chars,
                 10,
                 10,
             );

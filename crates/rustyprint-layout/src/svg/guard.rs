@@ -575,6 +575,7 @@ impl<'a> Cursor<'a> {
 pub(crate) struct TreeReport {
     pub usage: SvgUsage,
     pub expanded_text_chars: u64,
+    pub max_text_chunk_chars: u64,
     pub warnings: Vec<SvgWarning>,
     /// Sanitized XML with `<foreignObject>`, `<script>`, external `<a>`, cycle-closing `<use>`,
     /// and `on*` event handlers removed, when any were present.
@@ -640,6 +641,7 @@ pub(crate) fn check_tree_full(
     Ok(TreeReport {
         usage,
         expanded_text_chars: ref_report.expanded_text_chars,
+        max_text_chunk_chars: ref_report.max_text_chunk_chars,
         warnings: ref_report.warnings,
         stripped_xml: ref_report.stripped_xml,
     })

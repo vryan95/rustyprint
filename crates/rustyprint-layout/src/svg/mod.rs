@@ -439,6 +439,7 @@ fn held_svg(
         &checked.xml,
         report.stripped_xml.as_deref(),
         report.expanded_text_chars,
+        report.max_text_chunk_chars,
         &limits,
         &configured,
         nest,
@@ -655,6 +656,7 @@ pub(crate) fn parse_document_within(
             effective_xml,
             &effective_style,
             report.expanded_text_chars,
+            report.max_text_chunk_chars,
             remaining.glyphs,
             configured.glyphs,
         )?;
@@ -745,6 +747,7 @@ fn convert_xml(
     xml: &usvg::roxmltree::Document,
     stripped: Option<&str>,
     expanded_text_chars: u64,
+    max_text_chunk_chars: u64,
     limits: &SvgLimits,
     configured: &SvgLimits,
     nest: &Arc<Mutex<Nest>>,
@@ -776,6 +779,7 @@ fn convert_xml(
             doc,
             &nested_style,
             expanded_text_chars,
+            max_text_chunk_chars,
             limits.glyphs,
             configured.glyphs,
         )?;
