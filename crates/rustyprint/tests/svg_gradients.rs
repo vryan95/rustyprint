@@ -343,6 +343,38 @@ fn assert_native_gradient_case(
         "{name}: expected ShadingType {expected_shading_type}"
     );
     if name == "fill-opacity-and-group-blend" {
+        // `gradientTransform='rotate(30 0.5 0.5)'` on the 100×45 box at (10, 10): the axis
+        // (0, 0)–(1, 0) of the box turns about its centre to (0.317, -0.183)–(1.183, 0.317),
+        // that is (41.70, 1.77)–(128.30, 24.27) CSS px, running from red to blue.
+        let (c, s) = (30f64.to_radians().cos(), 30f64.to_radians().sin());
+        let turn = |x: f64, y: f64| {
+            let (dx, dy) = (x - 0.5, y - 0.5);
+            (
+                10.0 + 100.0 * (0.5 + dx * c - dy * s),
+                10.0 + 45.0 * (0.5 + dx * s + dy * c),
+            )
+        };
+        assert_eq!(call.coords.len(), 4, "{name}: axial coordinates");
+        assert_point_close(
+            &format!("{name} start"),
+            call.map_to_css(call.coords[0], call.coords[1]),
+            turn(0.0, 0.0),
+            0.05,
+        );
+        assert_point_close(
+            &format!("{name} end"),
+            call.map_to_css(call.coords[2], call.coords[3]),
+            turn(1.0, 0.0),
+            0.05,
+        );
+        let near = |got: &[f64], want: [f64; 3]| {
+            got.len() == 3 && got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-3)
+        };
+        assert!(
+            near(&call.end_colors.0, [1.0, 0.0, 0.0]) && near(&call.end_colors.1, [0.0, 0.0, 1.0]),
+            "{name}: expected red to blue stops, got {:?}",
+            call.end_colors
+        );
         // Group opacity 0.6 with `multiply` blending, and fill opacity 0.8 inside it.
         let alphas: Vec<f64> = call.states.iter().map(|(a, _)| *a).collect();
         for expected in [0.6, 0.8] {
@@ -1504,6 +1536,9 @@ struct PdfShadingCall {
     /// The `(ca, BM)` of each graphics state set with `gs` on the way to the call, outermost
     /// first, including those set before drawing an enclosing Form XObject.
     states: Vec<(f64, Vec<u8>)>,
+    /// The colour at the start and at the end of the shading's function (`C0` of its first
+    /// segment and `C1` of its last).
+    end_colors: (Vec<f64>, Vec<f64>),
 }
 
 impl PdfShadingCall {
@@ -1643,7 +1678,9 @@ fn walk_shading_stream(
                     .iter()
                     .map(obj_f64)
                     .collect();
+                let end_colors = shading_end_colors(doc, sh_dict);
                 calls.push(PdfShadingCall {
+                    end_colors,
                     shading_type,
                     coords,
                     ctm: *stack.last().expect("non-empty CTM stack"),
@@ -1710,6 +1747,52 @@ fn walk_shading_stream(
             }
             _ => {}
         }
+    }
+}
+
+/// `C0` of the first and `C1` of the last exponential segment of a shading's `/Function`
+/// (type 2, or type 3 stitching type 2 segments).
+fn shading_end_colors(doc: &lopdf::Document, sh_dict: &lopdf::Dictionary) -> (Vec<f64>, Vec<f64>) {
+    let resolve = |obj: &lopdf::Object| -> lopdf::Dictionary {
+        match obj {
+            lopdf::Object::Reference(id) => {
+                let o = doc.get_object(*id).expect("function ref");
+                o.as_dict()
+                    .cloned()
+                    .or_else(|_| o.as_stream().map(|s| s.dict.clone()))
+                    .expect("function dict")
+            }
+            lopdf::Object::Dictionary(d) => d.clone(),
+            other => panic!("unexpected function object: {other:?}"),
+        }
+    };
+    let colors = |d: &lopdf::Dictionary, key: &[u8]| -> Vec<f64> {
+        d.get(key)
+            .expect("function color")
+            .as_array()
+            .expect("color array")
+            .iter()
+            .map(obj_f64)
+            .collect()
+    };
+    let function = resolve(sh_dict.get(b"Function").expect("shading function"));
+    match function
+        .get(b"FunctionType")
+        .and_then(|t| t.as_i64())
+        .expect("FunctionType")
+    {
+        2 => (colors(&function, b"C0"), colors(&function, b"C1")),
+        3 => {
+            let parts = function
+                .get(b"Functions")
+                .expect("stitched functions")
+                .as_array()
+                .expect("functions array");
+            let first = resolve(parts.first().expect("first segment"));
+            let last = resolve(parts.last().expect("last segment"));
+            (colors(&first, b"C0"), colors(&last, b"C1"))
+        }
+        other => panic!("unexpected FunctionType {other}"),
     }
 }
 
