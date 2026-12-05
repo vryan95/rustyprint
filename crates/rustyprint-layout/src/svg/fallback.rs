@@ -2771,6 +2771,110 @@ mod tests {
         );
     }
 
+    #[test]
+    fn per_contour_dash_counting_refuses_multi_contour_and_long_period_patterns() {
+        let grad = "<defs><linearGradient id='g'><stop offset='0%' stop-color='red'/>\
+            <stop offset='100%' stop-color='blue'/></linearGradient></defs>";
+
+        // 1. Many short dashed contours under lowered limits (100,000 contours × 2 entries =
+        //    200,000 dashes -> 51.2 MP > 4 MP intermediate ceiling).
+        let mut short_100k = String::with_capacity(100_000 * 18);
+        for _ in 0..100_000 {
+            short_100k.push_str("M10 10 L10.01 10.01 ");
+        }
+        let svg_short_low = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='100'>{grad}\
+             <path d='{short_100k}' fill='none' stroke='url(#g)' stroke-width='4' \
+             stroke-dasharray='0.001 1000000'/></svg>"
+        );
+        let tree_short_low =
+            usvg::Tree::from_str(&svg_short_low, &usvg::Options::default()).unwrap();
+        let err_short_low = inspect_tree(
+            &tree_short_low,
+            (400, 400),
+            tiny_skia::Transform::from_scale(4.0, 4.0),
+            200_000,
+            Some(200_000),
+        )
+        .err()
+        .expect("100k short dashed contours under lowered limits must be refused");
+        assert!(
+            err_short_low
+                .to_string()
+                .contains("intermediate rendering buffers"),
+            "unexpected refusal: {err_short_low}"
+        );
+
+        // 2. Many short round-capped dashed contours at default limits (200,000 contours × 2 =
+        //    400,000 dashes × 6,000 = 2.4 B > 1.8 B work ceiling).
+        let mut short_200k = String::with_capacity(200_000 * 18);
+        for _ in 0..200_000 {
+            short_200k.push_str("M10 10 L10.01 10.01 ");
+        }
+        let svg_short_def = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='100'>{grad}\
+             <path d='{short_200k}' fill='none' stroke='url(#g)' stroke-width='4' \
+             stroke-linecap='round' stroke-dasharray='0.001 1000000'/></svg>"
+        );
+        let err_short_def = inspect_svg_at(&svg_short_def, 400, 400, 4.0)
+            .err()
+            .expect("200k short round-capped dashed contours at default limits must be refused");
+        assert!(
+            err_short_def.to_string().contains("work exceeds the limit"),
+            "unexpected refusal: {err_short_def}"
+        );
+
+        // 3. Pattern with many tiny entries inside a long period (60 contours × 10,002 entries =
+        //    600,120 dashes × 6,000 = 3.6 B > 1.8 B work ceiling).
+        let mut tiny_da = String::with_capacity(10_000 * 7 + 20);
+        for _ in 0..10_000 {
+            tiny_da.push_str("0.0001 ");
+        }
+        tiny_da.push_str("10000000 10000000");
+        let mut c60 = String::with_capacity(60 * 14);
+        for _ in 0..60 {
+            c60.push_str("M10 10 L12 12 ");
+        }
+        let svg_tiny_da = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='100'>{grad}\
+             <path d='{c60}' fill='none' stroke='url(#g)' stroke-width='4' \
+             stroke-linecap='round' stroke-dasharray='{tiny_da}'/></svg>"
+        );
+        let err_tiny_da = inspect_svg_at(&svg_tiny_da, 400, 400, 4.0)
+            .err()
+            .expect("tiny dash entries inside a long period must be refused");
+        assert!(
+            err_tiny_da.to_string().contains("work exceeds the limit"),
+            "unexpected refusal: {err_tiny_da}"
+        );
+
+        // 4. Pattern with many zero entries inside a long period (300 contours × 8,002 entries =
+        //    2.4 M dashes -> 614.5 MP > 256 MP intermediate ceiling).
+        let mut zero_da = String::with_capacity(8_000 * 2 + 20);
+        for _ in 0..8_000 {
+            zero_da.push_str("0 ");
+        }
+        zero_da.push_str("10000000 10000000");
+        let mut c300 = String::with_capacity(300 * 14);
+        for _ in 0..300 {
+            c300.push_str("M10 10 L11 11 ");
+        }
+        let svg_zero_da = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='100'>{grad}\
+             <path d='{c300}' fill='none' stroke='url(#g)' stroke-width='4' \
+             stroke-linecap='round' stroke-dasharray='{zero_da}'/></svg>"
+        );
+        let err_zero_da = inspect_svg_at(&svg_zero_da, 400, 400, 4.0)
+            .err()
+            .expect("zero dash entries inside a long period must be refused");
+        assert!(
+            err_zero_da
+                .to_string()
+                .contains("intermediate rendering buffers"),
+            "unexpected refusal: {err_zero_da}"
+        );
+    }
+
     fn base64_encode_test(input: &[u8]) -> String {
         const TABLE: &[u8; 64] =
             b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";

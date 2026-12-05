@@ -2034,3 +2034,88 @@ fn oversized_stroked_curves_are_refused_and_ordinary_curves_render() {
         assert!(out.warnings.is_empty(), "{name}: {:?}", out.warnings);
     }
 }
+
+#[test]
+fn per_contour_dash_patterns_are_refused_before_rendering() {
+    let grad = "<defs><linearGradient id='g'><stop offset='0%' stop-color='red'/>\
+        <stop offset='100%' stop-color='blue'/></linearGradient></defs>";
+
+    // 1. Many short contours with a long dash period under lowered limits.
+    let mut short_100k = String::with_capacity(100_000 * 18);
+    for _ in 0..100_000 {
+        short_100k.push_str("M10 10 L10.01 10.01 ");
+    }
+    let short_svg = format!(
+        "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='100'>{grad}\
+         <path d='{short_100k}' fill='none' stroke='url(#g)' stroke-width='4' \
+         stroke-dasharray='0.001 1000000'/></svg>"
+    );
+    let mut opts_low = RenderOptions::default();
+    opts_low.limits.max_image_pixels = 200_000;
+    opts_low.limits.max_svg_pixels = 200_000;
+    opts_low.limits.timeout = Some(std::time::Duration::from_secs(1));
+    opts_low
+        .assets
+        .files
+        .insert("short-contours.svg".into(), short_svg.into_bytes());
+    let out_low = render(
+        &format!(
+            "<style>@page{{size:160px 160px;margin:0}}body{{margin:0}}</style>\
+             <img src='short-contours.svg'>{MARK}"
+        ),
+        &opts_low,
+    )
+    .expect("short-contour dash pattern must be refused before rendering");
+    assert_eq!(out_low.svg_fallbacks.count, 0, "{:?}", out_low.warnings);
+    assert_eq!(image_count(&out_low.pdf), 0);
+    assert!(
+        out_low
+            .warnings
+            .iter()
+            .any(|w| w.contains("intermediate rendering buffers")),
+        "expected intermediate buffer warning: {:?}",
+        out_low.warnings
+    );
+    assert_eq!(count_color(&out_low.pdf, MARK_COLOR), 1);
+
+    // 2. Tiny dash entries inside a long period across 60 contours at default limits.
+    let mut tiny_da = String::with_capacity(10_000 * 7 + 20);
+    for _ in 0..10_000 {
+        tiny_da.push_str("0.0001 ");
+    }
+    tiny_da.push_str("10000000 10000000");
+    let mut c60 = String::with_capacity(60 * 14);
+    for _ in 0..60 {
+        c60.push_str("M10 10 L12 12 ");
+    }
+    let tiny_svg = format!(
+        "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='100'>{grad}\
+         <path d='{c60}' fill='none' stroke='url(#g)' stroke-width='4' \
+         stroke-linecap='round' stroke-dasharray='{tiny_da}'/></svg>"
+    );
+    let mut opts_def = RenderOptions::default();
+    opts_def.limits.timeout = Some(std::time::Duration::from_secs(1));
+    opts_def
+        .assets
+        .files
+        .insert("tiny-dash-long-period.svg".into(), tiny_svg.into_bytes());
+    let out_def = render(
+        &format!(
+            "<style>@page{{size:160px 160px;margin:0}}body{{margin:0}}</style>\
+             <img src='tiny-dash-long-period.svg'>{MARK}"
+        ),
+        &opts_def,
+    )
+    .expect("tiny dash entries inside a long period must be refused before rendering");
+    assert_eq!(out_def.svg_fallbacks.count, 0, "{:?}", out_def.warnings);
+    assert_eq!(image_count(&out_def.pdf), 0);
+    assert!(
+        out_def
+            .warnings
+            .iter()
+            .any(|w| w.contains("work exceeds the limit")),
+        "expected work-limit warning: {:?}",
+        out_def.warnings
+    );
+    assert_eq!(count_color(&out_def.pdf, MARK_COLOR), 1);
+}
