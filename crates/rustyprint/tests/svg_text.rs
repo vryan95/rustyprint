@@ -3709,3 +3709,59 @@ fn known_limitation_opsz_variable_font_still_refused_by_max_svg_glyphs_after_con
         );
     }
 }
+
+#[test]
+fn empty_or_hidden_tspan_x_cannot_bypass_single_chunk_cap() {
+    let half = "a".repeat(25_000);
+    let cases = [
+        (
+            "empty-tspan-x",
+            format!(
+                "<svg xmlns='http://www.w3.org/2000/svg' width='400' height='80'>\
+                 <text x='10' y='40'>{half}<tspan x='10'/>{half}</text></svg>"
+            ),
+        ),
+        (
+            "display-none-tspan-x",
+            format!(
+                "<svg xmlns='http://www.w3.org/2000/svg' width='400' height='80'>\
+                 <text x='10' y='40'>{half}<tspan x='10' display='none'>x</tspan>{half}</text></svg>"
+            ),
+        ),
+        (
+            "font-size-zero-tspan-x",
+            format!(
+                "<svg xmlns='http://www.w3.org/2000/svg' width='400' height='80'>\
+                 <text x='10' y='40'>{half}<tspan x='10' font-size='0'>x</tspan>{half}</text></svg>"
+            ),
+        ),
+    ];
+    for (label, svg) in cases {
+        let out = render_file(&svg, &RenderOptions::default());
+        assert!(
+            out.warnings.iter().any(|w| w.contains("max_svg_glyphs")),
+            "{label}: 50k chars in one real chunk must be refused with max_svg_glyphs, got {:?}",
+            out.warnings
+        );
+    }
+
+    // Control: two real visible 25,000-char chunks split by a non-empty visible <tspan x/y>
+    // still draw cleanly with 0 warnings.
+    let half_b = "b".repeat(25_000);
+    let control = format!(
+        "<svg xmlns='http://www.w3.org/2000/svg' width='400' height='80'>\
+         <text x='10' y='30'>{half}<tspan x='10' y='60'>{half_b}</tspan></text></svg>"
+    );
+    let out_ctrl = render_file(&control, &RenderOptions::default());
+    assert!(
+        out_ctrl.warnings.is_empty(),
+        "two real 25k chunks must draw without warning, got {:?}",
+        out_ctrl.warnings
+    );
+    let extracted: usize = inspect_pdf_text(&out_ctrl.pdf)
+        .runs
+        .iter()
+        .map(|r| r.0.len())
+        .sum();
+    assert_eq!(extracted, 50_000);
+}
