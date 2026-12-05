@@ -1993,6 +1993,219 @@ mod tests {
         );
     }
 
+    #[test]
+    fn stroked_dash_expansion_charges_intermediate_memory_and_work_budget() {
+        let grad = "<defs><linearGradient id='g'><stop offset='0%' stop-color='red'/>\
+            <stop offset='100%' stop-color='blue'/></linearGradient></defs>";
+
+        // 1. Lowered limits + tiny butt dasharray (reviewer probe 1: 1.98M dashes -> 507 MP > 4 MP).
+        let butt_low = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='100'>{grad}\
+             <path d='M0 0 L140 140' stroke='url(#g)' stroke-width='4' \
+             stroke-dasharray='0.0001 0.0001'/></svg>"
+        );
+        let tree_butt_low = usvg::Tree::from_str(&butt_low, &usvg::Options::default()).unwrap();
+        let err_butt_low = inspect_tree(
+            &tree_butt_low,
+            (400, 400),
+            tiny_skia::Transform::from_scale(4.0, 4.0),
+            200_000,
+            Some(200_000),
+        )
+        .err()
+        .expect("tiny butt dasharray at lowered limits must exceed intermediate memory ceiling");
+        assert!(
+            err_butt_low
+                .to_string()
+                .contains("intermediate rendering buffers"),
+            "unexpected refusal: {err_butt_low}"
+        );
+
+        // 2. Memory-only isolation for dash expansion (70,711 butt dashes = 18.1 MP > 4 MP
+        //    under lowered limits, while work ops = 28.3 M << 1.8 B).
+        let butt_mem_only = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='100'>{grad}\
+             <path d='M0 0 L100 100' stroke='url(#g)' stroke-width='4' stroke-linecap='butt' \
+             stroke-dasharray='0.002 0.002'/></svg>"
+        );
+        let tree_mem_only =
+            usvg::Tree::from_str(&butt_mem_only, &usvg::Options::default()).unwrap();
+        let err_mem_only = inspect_tree(
+            &tree_mem_only,
+            (400, 400),
+            tiny_skia::Transform::from_scale(4.0, 4.0),
+            200_000,
+            Some(200_000),
+        )
+        .err()
+        .expect("70k butt dashes under lowered limits must exceed intermediate memory ceiling");
+        assert!(
+            err_mem_only
+                .to_string()
+                .contains("intermediate rendering buffers"),
+            "unexpected refusal: {err_mem_only}"
+        );
+
+        // 3. Default limits + round caps (reviewer probe 2: 707,107 dashes -> 181 MP <= 256 MP
+        //    memory, but 4.24 B > 1.8 B work ops).
+        let round_default = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='100'>{grad}\
+             <path d='M0 0 L100 100' stroke='url(#g)' stroke-width='4' stroke-linecap='round' \
+             stroke-dasharray='0.0002 0.0002'/></svg>"
+        );
+        let err_round_def = inspect_svg_at(&round_default, 400, 400, 4.0)
+            .err()
+            .expect("707k round-cap dashes at default limits must exceed work budget");
+        assert!(
+            err_round_def.to_string().contains("work exceeds the limit"),
+            "unexpected refusal: {err_round_def}"
+        );
+
+        // 4. Pattern-multiplied butt dash work isolation (70 × 70,711 dashes × 400 = 1.98 B > 1.8 B,
+        //    while peak intermediate memory is 18.1 MP << 256 MP).
+        let mut pat_butt = String::from(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='100'><defs>\
+             <pattern id='p' width='10' height='10' patternUnits='userSpaceOnUse'>\
+             <path d='M0 0 L100 100' fill='none' stroke='red' stroke-width='2' \
+             stroke-linecap='butt' stroke-dasharray='0.002 0.002'/></pattern></defs>",
+        );
+        for _ in 0..70 {
+            pat_butt.push_str("<rect width='10' height='10' fill='url(#p)'/>");
+        }
+        pat_butt.push_str("</svg>");
+        let err_pat_butt = inspect_svg_at(&pat_butt, 400, 400, 4.0)
+            .err()
+            .expect("repeated butt-cap dashed pattern must exceed work budget");
+        assert!(
+            err_pat_butt.to_string().contains("work exceeds the limit"),
+            "unexpected refusal: {err_pat_butt}"
+        );
+
+        // 5. Pattern-multiplied square dash work isolation (10 × 70,711 dashes × 3,000 = 2.12 B,
+        //    while peak intermediate memory is 18.1 MP << 256 MP).
+        let mut pat_square = String::from(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='100'><defs>\
+             <pattern id='p' width='10' height='10' patternUnits='userSpaceOnUse'>\
+             <path d='M0 0 L100 100' fill='none' stroke='red' stroke-width='2' \
+             stroke-linecap='square' stroke-dasharray='0.002 0.002'/></pattern></defs>",
+        );
+        for _ in 0..10 {
+            pat_square.push_str("<rect width='10' height='10' fill='url(#p)'/>");
+        }
+        pat_square.push_str("</svg>");
+        let err_pat_sq = inspect_svg_at(&pat_square, 400, 400, 4.0)
+            .err()
+            .expect("repeated square-cap dashed pattern must exceed work budget");
+        assert!(
+            err_pat_sq.to_string().contains("work exceeds the limit"),
+            "unexpected refusal: {err_pat_sq}"
+        );
+
+        // 6. Reviewer probe 3: round caps near 1M dashes at lowered limits.
+        let round_low = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='100'>{grad}\
+             <path d='M0 0 L140 140' stroke='url(#g)' stroke-width='4' stroke-linecap='round' \
+             stroke-dasharray='0.0001 0.0001'/></svg>"
+        );
+        let tree_round_low = usvg::Tree::from_str(&round_low, &usvg::Options::default()).unwrap();
+        let err_round_low = inspect_tree(
+            &tree_round_low,
+            (400, 400),
+            tiny_skia::Transform::from_scale(4.0, 4.0),
+            200_000,
+            Some(200_000),
+        )
+        .err()
+        .expect("tiny round dasharray at lowered limits must be refused");
+        assert!(
+            err_round_low
+                .to_string()
+                .contains("intermediate rendering buffers"),
+            "unexpected refusal: {err_round_low}"
+        );
+
+        // 7. Closed cubic curve control polygon length bounds dash count; zero/negative periods
+        //    mean no dashing.
+        let curved_closed = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='100'>{grad}\
+             <path d='M0 0 C50 0 50 100 100 100 Z' fill='none' stroke='url(#g)' stroke-width='4' \
+             stroke-linecap='round' stroke-dasharray='0.001 0.001'/></svg>"
+        );
+        let err_curve = inspect_svg_at(&curved_closed, 400, 400, 4.0)
+            .err()
+            .expect("closed cubic with tiny round dashes must exceed work budget");
+        assert!(
+            err_curve.to_string().contains("work exceeds the limit"),
+            "unexpected refusal: {err_curve}"
+        );
+
+        for invalid_da in ["0 0", "-1 1"] {
+            let no_dash = format!(
+                "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='100'>{grad}\
+                 <path d='M0 0 L100 100' stroke='url(#g)' stroke-width='4' \
+                 stroke-dasharray='{invalid_da}'/></svg>"
+            );
+            assert!(
+                inspect_svg_at(&no_dash, 400, 400, 4.0).is_ok(),
+                "invalid dasharray `{invalid_da}` must mean no dashing"
+            );
+        }
+
+        // 8. Controls: ordinary dashed chart, dotted page border, and 2,000-path dashed map pass.
+        let mut chart = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='700' height='940'>{grad}\
+             <rect width='700' height='940' fill='url(#g)' opacity='0.1'/>"
+        );
+        for i in 0..50 {
+            let y = 20 + i * 18;
+            chart.push_str(&format!(
+                "<line x1='40' y1='{y}' x2='660' y2='{y}' stroke='#888' stroke-width='1' \
+                 stroke-dasharray='4 2'/>"
+            ));
+        }
+        chart.push_str("</svg>");
+        assert!(
+            inspect_svg_at(&chart, 2800, 3760, 4.0).is_ok(),
+            "ordinary dashed chart must pass"
+        );
+
+        let border = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='700' height='940'>{grad}\
+             <rect x='20' y='20' width='660' height='900' fill='url(#g)' fill-opacity='0.05' \
+             stroke='#222' stroke-width='2' stroke-linecap='round' stroke-dasharray='1 3'/></svg>"
+        );
+        assert!(
+            inspect_svg_at(&border, 2800, 3760, 4.0).is_ok(),
+            "dotted border with round caps must pass"
+        );
+
+        for cap in ["butt", "round"] {
+            let mut map = format!(
+                "<svg xmlns='http://www.w3.org/2000/svg' width='700' height='940'>{grad}\
+                 <rect width='700' height='940' fill='url(#g)' opacity='0.05'/>"
+            );
+            for p in 0..2000 {
+                let x0 = (p % 40) as f32 * 17.0 + 5.0;
+                let y0 = (p / 40) as f32 * 18.0 + 5.0;
+                map.push_str(&format!("<path d='M{x0:.1} {y0:.1}"));
+                for s in 0..50 {
+                    let dx = (s % 10) as f32 * 1.5;
+                    let dy = (s / 10) as f32 * 3.0 + (s % 2) as f32 * 1.2;
+                    map.push_str(&format!(" L{:.1} {:.1}", x0 + dx, y0 + dy));
+                }
+                map.push_str(&format!(
+                    "' fill='none' stroke='#444' stroke-width='1' stroke-linecap='{cap}' \
+                     stroke-dasharray='4 2'/>"
+                ));
+            }
+            map.push_str("</svg>");
+            assert!(
+                inspect_svg_at(&map, 2800, 3760, 4.0).is_ok(),
+                "2,000-path dashed map ({cap}) must pass"
+            );
+        }
+    }
+
     fn base64_encode_test(input: &[u8]) -> String {
         const TABLE: &[u8; 64] =
             b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";

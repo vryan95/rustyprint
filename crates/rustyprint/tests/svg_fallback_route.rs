@@ -1798,3 +1798,94 @@ fn repeated_and_nested_patterns_are_refused_before_rendering() {
         assert_eq!(count_color(&out.pdf, MARK_COLOR), 1, "{name}");
     }
 }
+
+#[test]
+fn pathological_dash_expansion_is_refused_before_rendering() {
+    // 1. Lowered limits + butt cap tiny dasharray (reviewer probe 1): refused on intermediate mem.
+    let butt_low = b"<svg xmlns='http://www.w3.org/2000/svg' width='100' height='100'>\
+        <defs><linearGradient id='g'><stop offset='0%' stop-color='red'/>\
+        <stop offset='100%' stop-color='blue'/></linearGradient></defs>\
+        <path d='M0 0 L140 140' stroke='url(#g)' stroke-width='4' \
+        stroke-dasharray='0.0001 0.0001'/></svg>"
+        .to_vec();
+    let mut opts_low = RenderOptions::default();
+    opts_low.limits.max_svg_pixels = 200_000;
+    opts_low.limits.max_image_pixels = 200_000;
+    opts_low
+        .assets
+        .files
+        .insert("dash-butt-low.svg".into(), butt_low);
+    let out_low = render(
+        &format!(
+            "<style>@page{{size:200px 200px;margin:0}}body{{margin:0}}</style>\
+             <img src='dash-butt-low.svg'>{MARK}"
+        ),
+        &opts_low,
+    )
+    .unwrap();
+    assert_eq!(out_low.svg_fallbacks.count, 0, "{:?}", out_low.warnings);
+    assert_eq!(image_count(&out_low.pdf), 0);
+    assert!(
+        out_low
+            .warnings
+            .iter()
+            .any(|w| w.contains("intermediate rendering buffers")),
+        "expected intermediate buffer refusal: {:?}",
+        out_low.warnings
+    );
+    assert_eq!(count_color(&out_low.pdf, MARK_COLOR), 1);
+
+    // 2. Default limits + round cap tiny dasharray: refused on work budget before rendering.
+    let round_def = b"<svg xmlns='http://www.w3.org/2000/svg' width='100' height='100'>\
+        <defs><linearGradient id='g'><stop offset='0%' stop-color='red'/>\
+        <stop offset='100%' stop-color='blue'/></linearGradient></defs>\
+        <path d='M0 0 L100 100' stroke='url(#g)' stroke-width='4' stroke-linecap='round' \
+        stroke-dasharray='0.0004 0.0004'/></svg>"
+        .to_vec();
+    let mut opts_def = RenderOptions::default();
+    opts_def.limits.timeout = Some(std::time::Duration::from_secs(2));
+    opts_def
+        .assets
+        .files
+        .insert("dash-round-def.svg".into(), round_def);
+    let out_def = render(
+        &format!(
+            "<style>@page{{size:200px 200px;margin:0}}body{{margin:0}}</style>\
+             <img src='dash-round-def.svg'>{MARK}"
+        ),
+        &opts_def,
+    )
+    .expect("must refuse before rendering rather than timing out");
+    assert_eq!(out_def.svg_fallbacks.count, 0, "{:?}", out_def.warnings);
+    assert_eq!(image_count(&out_def.pdf), 0);
+    assert!(
+        out_def
+            .warnings
+            .iter()
+            .any(|w| w.contains("work exceeds the limit")),
+        "expected work budget refusal: {:?}",
+        out_def.warnings
+    );
+    assert_eq!(count_color(&out_def.pdf, MARK_COLOR), 1);
+
+    // 3. Control: ordinary dotted page border with round caps renders with zero warnings.
+    let dotted = b"<svg xmlns='http://www.w3.org/2000/svg' width='700' height='940'>\
+        <defs><linearGradient id='g'><stop offset='0%' stop-color='#224488'/>\
+        <stop offset='100%' stop-color='#448822'/></linearGradient></defs>\
+        <rect x='20' y='20' width='660' height='900' fill='url(#g)' fill-opacity='0.05' \
+        stroke='#222' stroke-width='2' stroke-linecap='round' stroke-dasharray='1 3'/></svg>"
+        .to_vec();
+    let mut opts_ok = RenderOptions::default();
+    opts_ok
+        .assets
+        .files
+        .insert("dotted-border.svg".into(), dotted);
+    let out_ok = render(
+        "<style>@page{size:720px 960px;margin:0}body{margin:0}</style>\
+         <img src='dotted-border.svg'>",
+        &opts_ok,
+    )
+    .unwrap();
+    assert_eq!(out_ok.svg_fallbacks.count, 1);
+    assert!(out_ok.warnings.is_empty(), "{:?}", out_ok.warnings);
+}
