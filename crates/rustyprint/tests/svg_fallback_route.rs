@@ -879,7 +879,8 @@ fn renderer_failures_warn_and_deliberately_transparent_control_does_not() {
 
     // Controls: deliberately transparent, off-canvas, clipped-away and display:none effects give
     // NO warning. `(label, svg, the fallback's dimensions when checked)`
-    let silent_controls: &[(&str, &str, Option<(i64, i64)>)] = &[
+    type SilentControl<'a> = (&'a str, &'a str, Option<(i64, i64)>);
+    let silent_controls: &[SilentControl] = &[
         (
             "zero-opacity-blur",
             "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='40'>\
