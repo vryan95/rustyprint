@@ -1320,7 +1320,8 @@ pub(crate) enum RealTextOutcome {
     /// Emitted as real PDF text runs in logical reading order (already metered against limits).
     Runs(Vec<TextRun>),
     /// Uses a MAY-list feature that stays on the outline route (nothing charged yet).
-    Outline,
+    /// `anchor_shift_x` translates horizontal RTL outlines so `start`/`end` match SVG rules.
+    Outline { anchor_shift_x: f32 },
 }
 
 /// Attempts to lay out `text` as real PDF text runs in logical reading order at visual
@@ -1347,11 +1348,17 @@ pub(crate) fn layout_real_text<E>(
     *meta_cursor = node_index.saturating_add(1);
     let matched_meta = match meta_doc.bound_at(node_index) {
         Some(BoundMeta::Matched(meta)) => Some(meta),
-        Some(BoundMeta::Uncertain) | None => return Ok(RealTextOutcome::Outline),
+        Some(BoundMeta::Uncertain) | None => {
+            return Ok(RealTextOutcome::Outline {
+                anchor_shift_x: 0.0,
+            });
+        }
     };
 
     if !is_eligible_for_real_text(text, matched_meta) {
-        return Ok(RealTextOutcome::Outline);
+        return Ok(RealTextOutcome::Outline {
+            anchor_shift_x: outline_rtl_anchor_shift(text, matched_meta),
+        });
     }
 
     let root_dir = matched_meta.map_or(Direction::Ltr, |m| m.direction);
@@ -1427,7 +1434,9 @@ pub(crate) fn layout_real_text<E>(
                 continue;
             }
             let Some(fill_color) = solid_fill_color(span) else {
-                return Ok(RealTextOutcome::Outline);
+                return Ok(RealTextOutcome::Outline {
+                    anchor_shift_x: outline_rtl_anchor_shift(text, matched_meta),
+                });
             };
             let wanted = font_style(&style.style, span.font());
             if !font_cache.contains_key(span.font()) {
@@ -1706,6 +1715,40 @@ pub(crate) fn layout_real_text<E>(
     }
 
     Ok(RealTextOutcome::Runs(runs))
+}
+
+/// Horizontal translation needed to align `usvg`'s LTR-anchored flattened outlines to the
+/// resolved RTL `text-anchor` (`start` -> right edge, `end` -> left edge, `middle` unchanged).
+fn outline_rtl_anchor_shift(text: &usvg::Text, meta: Option<&TextMeta>) -> f32 {
+    let Some(meta) = meta else {
+        return 0.0;
+    };
+    if text.writing_mode() != usvg::WritingMode::LeftToRight || meta.direction != Direction::Rtl {
+        return 0.0;
+    }
+    if text
+        .chunks()
+        .iter()
+        .any(|c| matches!(c.text_flow(), usvg::TextFlow::Path(_)))
+    {
+        return 0.0;
+    }
+    let Some(first) = text.chunks().first() else {
+        return 0.0;
+    };
+    let anchor = first.anchor();
+    if text.chunks().iter().any(|c| c.anchor() != anchor) {
+        return 0.0;
+    }
+    let width = text.bounding_box().width();
+    if !width.is_finite() || width <= 0.0 {
+        return 0.0;
+    }
+    match anchor {
+        usvg::TextAnchor::Start => -width,
+        usvg::TextAnchor::Middle => 0.0,
+        usvg::TextAnchor::End => width,
+    }
 }
 
 /// Checks whether every chunk and span in `text` stays within the Section 5.4 MUST list.

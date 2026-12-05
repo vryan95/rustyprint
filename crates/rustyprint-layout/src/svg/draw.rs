@@ -606,10 +606,24 @@ impl Painter<'_> {
                 }
                 Ok(())
             }
-            RealTextOutcome::Outline => {
+            RealTextOutcome::Outline { anchor_shift_x } => {
                 let glyphs = count_text_glyphs(text);
                 self.take_glyphs(glyphs)?;
-                self.group(text.flattened())
+                if anchor_shift_x != 0.0 {
+                    self.items.push(DisplayItem::PushTransform([
+                        1.0,
+                        0.0,
+                        0.0,
+                        1.0,
+                        anchor_shift_x,
+                        0.0,
+                    ]));
+                    let result = self.group(text.flattened());
+                    self.items.push(DisplayItem::PopClip);
+                    result
+                } else {
+                    self.group(text.flattened())
+                }
             }
         }
     }
