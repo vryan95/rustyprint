@@ -517,6 +517,117 @@ fn native_linear_and_radial_gradient_geometry_and_text_match_pixel_route() {
 }
 
 #[test]
+fn small_span_gradient_with_large_compensating_transform_preserves_precision() {
+    let cases: &[(&str, &str, u32, u32)] = &[
+        (
+            "small-span-vertical",
+            "<svg xmlns='http://www.w3.org/2000/svg' width='220' height='140' viewBox='0 0 220 140'>\
+               <defs>\
+                 <linearGradient id='g' gradientUnits='userSpaceOnUse' x2='0' y2='.001' \
+                                 gradientTransform='scale(100000)'>\
+                   <stop stop-color='#ff0020'/>\
+                   <stop offset='.42' stop-color='#10eb29'/>\
+                   <stop offset='1' stop-color='#1618ff'/>\
+                 </linearGradient>\
+               </defs>\
+               <rect x='15' y='14' width='181' height='96' fill='url(#g)'/>\
+               <text x='15' y='130' font-size='12' fill='#111111'>SmallSpanV</text>\
+             </svg>",
+            260,
+            1000,
+        ),
+        (
+            "small-span-horizontal",
+            "<svg xmlns='http://www.w3.org/2000/svg' width='220' height='140' viewBox='0 0 220 140'>\
+               <defs>\
+                 <linearGradient id='g' gradientUnits='userSpaceOnUse' x2='.001' y2='0' \
+                                 gradientTransform='scale(100000)'>\
+                   <stop stop-color='#ff0020'/>\
+                   <stop offset='.42' stop-color='#10eb29'/>\
+                   <stop offset='1' stop-color='#1618ff'/>\
+                 </linearGradient>\
+               </defs>\
+               <rect x='15' y='14' width='181' height='96' fill='url(#g)'/>\
+               <text x='15' y='130' font-size='12' fill='#111111'>SmallSpanH</text>\
+             </svg>",
+            1000,
+            260,
+        ),
+    ];
+
+    for &(name, svg, page_w, page_h) in cases {
+        let html = format!(
+            "<!doctype html><html><head><style>\
+             @page {{ size: {page_w}px {page_h}px; margin: 0; }}\
+             body {{ margin: 13px 15px; background: #ffffff; }}\
+             svg {{ display: block; }}\
+             </style></head><body>{svg}</body></html>"
+        );
+        let out = rendered(&html, &RenderOptions::default());
+        assert!(out.warnings.is_empty(), "{name}: {:?}", out.warnings);
+        assert_eq!(image_count(&out.pdf), 0, "{name}: expected 0 images");
+        assert_eq!(out.svg_fallbacks.count, 0, "{name}: expected 0 fallbacks");
+        assert!(
+            shading_object_count(&out.pdf) >= 1,
+            "{name}: expected shading"
+        );
+
+        let px_html = format!(
+            "<!doctype html><html><head><style>\
+             @page {{ size: {page_w}px {page_h}px; margin: 0; }}\
+             body {{ margin: 13px 15px; background: #ffffff; }}\
+             svg {{ display: block; }}\
+             </style></head><body>{}</body></html>",
+            force_pixel_route(svg)
+        );
+        let px_out = rendered(&px_html, &RenderOptions::default());
+        assert_eq!(px_out.svg_fallbacks.count, 1, "{name}: pixel ref");
+
+        if let (Some(vec_img), Some(px_img)) = (
+            rasterize_pdf_page1(&out.pdf, &format!("{name}-vec")),
+            rasterize_pdf_page1(&px_out.pdf, &format!("{name}-px")),
+        ) {
+            // Compare inside the painted rect so large blank page margins do not dilute the mean.
+            let x0 = (15 + 15 + 4) * 4;
+            let y0 = (13 + 14 + 4) * 4;
+            let x1 = (15 + 15 + 181 - 4) * 4;
+            let y1 = (13 + 14 + 96 - 4) * 4;
+            let mut sum_abs = 0u64;
+            let mut count = 0u64;
+            let mut max_diff = 0u8;
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let a = vec_img.get_pixel(x, y);
+                    let b = px_img.get_pixel(x, y);
+                    let d = a[0]
+                        .abs_diff(b[0])
+                        .max(a[1].abs_diff(b[1]))
+                        .max(a[2].abs_diff(b[2]));
+                    max_diff = max_diff.max(d);
+                    sum_abs += u64::from(a[0].abs_diff(b[0]))
+                        + u64::from(a[1].abs_diff(b[1]))
+                        + u64::from(a[2].abs_diff(b[2]));
+                    count += 3;
+                }
+            }
+            let interior_mean = sum_abs as f64 / count as f64;
+            let stats = compare_rgb(&vec_img, &px_img, 14);
+            assert!(
+                interior_mean <= 2.5
+                    && max_diff <= 14
+                    && stats.mean_abs <= 2.5
+                    && stats.outlier_fraction <= 0.035
+                    && stats.interior_outlier_fraction <= 0.005,
+                "{name}: mismatch vs pixel route: interior_mean={interior_mean:.3}, max_diff={max_diff}, page_mean={:.3}, outlier_frac={:.4}, interior_frac={:.4}",
+                stats.mean_abs,
+                stats.outlier_fraction,
+                stats.interior_outlier_fraction
+            );
+        }
+    }
+}
+
+#[test]
 fn native_gradient_works_through_host_translation_transform_and_filter() {
     let svg = "<svg xmlns='http://www.w3.org/2000/svg' width='140' height='80' viewBox='0 0 140 80'>\
         <defs><radialGradient id='g' cx='0.5' cy='0.5' r='0.5' fx='0.3' fy='0.3' gradientTransform='rotate(25 0.5 0.5)'>\
