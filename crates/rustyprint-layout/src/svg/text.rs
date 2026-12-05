@@ -3002,3 +3002,88 @@ pub(crate) fn baseline(span: &usvg::TextSpan, font: &Font, size: f32) -> f32 {
         Alignment::Mathematical => ascent * 0.5,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run_precheck(svg: &str, max_glyphs: u64) -> Result<(), SvgError> {
+        let xml = roxmltree::Document::parse(svg).expect("valid xml");
+        let sheets = refs::style_texts(&xml);
+        let style = SvgTextStyle::plain(Arc::new(ComputedValues::initial()));
+        let fonts = Fonts::default();
+        precheck_local_font_glyphs(&xml, &sheets, &style, &fonts, max_glyphs, max_glyphs)
+    }
+
+    #[test]
+    fn precheck_catches_nonzero_tspan_inside_zero_font_size_text() {
+        let svg = "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='40'>\
+            <text x='5' y='20' font-size='0'><tspan font-size='16'>AAAAAAAAAAAAAAAAAAAA</tspan></text>\
+            </svg>";
+        assert!(
+            matches!(
+                run_precheck(svg, 10),
+                Err(SvgError::LimitExceeded {
+                    limit: SvgLimit::Glyphs,
+                    ..
+                })
+            ),
+            "non-zero <tspan> inside font-size=0 <text> must be metered before usvg"
+        );
+
+        let shorthand_svg = "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='40'>\
+            <text x='5' y='20' font-size='0' style='font: 16px serif'>AAAAAAAAAAAAAAAAAAAA</text>\
+            </svg>";
+        assert!(
+            matches!(
+                run_precheck(shorthand_svg, 10),
+                Err(SvgError::LimitExceeded {
+                    limit: SvgLimit::Glyphs,
+                    ..
+                })
+            ),
+            "font shorthand overriding font-size=0 must be metered before usvg"
+        );
+    }
+
+    #[test]
+    fn precheck_preserves_spaces_inside_xml_space_preserve_tspan() {
+        let spaces = " ".repeat(20);
+        let svg = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='40'>\
+             <text x='5' y='20'><tspan xml:space='preserve'>{spaces}</tspan></text>\
+             </svg>"
+        );
+        assert!(
+            matches!(
+                run_precheck(&svg, 10),
+                Err(SvgError::LimitExceeded {
+                    limit: SvgLimit::Glyphs,
+                    ..
+                })
+            ),
+            "preserved spaces inside <tspan xml:space='preserve'> must not be trimmed away"
+        );
+    }
+
+    #[test]
+    fn precheck_follows_chained_clip_path_template_refs() {
+        let svg = "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='40'>\
+            <defs>\
+              <clipPath id='c2'><text x='5' y='20'>AAAAAAAAAAAAAAAAAAAA</text></clipPath>\
+              <clipPath id='c1' clip-path='url(#c2)'/>\
+            </defs>\
+            <rect width='100' height='40' clip-path='url(#c1)'/>\
+            </svg>";
+        assert!(
+            matches!(
+                run_precheck(svg, 10),
+                Err(SvgError::LimitExceeded {
+                    limit: SvgLimit::Glyphs,
+                    ..
+                })
+            ),
+            "chained clip-path template references must be metered before usvg"
+        );
+    }
+}

@@ -2583,6 +2583,35 @@ fn local_font_glyph_precheck_allows_dense_charts_and_refuses_expanding_fonts() {
             assert_eq!(joined, "AFTER", "n={count} route={route}: only host text");
         }
     }
+
+    // 5. Inline `<svg>` inheriting a host HTML `@font-face` (`has_host_faces == true`) with
+    //    a 256× expanding font must also be refused before conversion on real and outline routes.
+    let txt_10k = "A".repeat(10_000);
+    for (route, extra) in [
+        ("real", ""),
+        ("outline", " stroke='black' stroke-width='0.5'"),
+    ] {
+        let html = format!(
+            "<!DOCTYPE html><meta charset='utf-8'><head><style>\
+             @font-face {{ font-family: 'HostExp256'; src: url('{exp256_uri}') format('truetype'); }}\
+             </style></head><body>\
+             <svg width='200' height='50'>\
+               <text x='5' y='30' font-family='HostExp256' font-size='12'{extra}>{txt_10k}</text>\
+             </svg><p>AFTER</p></body>"
+        );
+        let out = render(&html, &RenderOptions::default()).expect("refuses cleanly");
+        assert!(
+            out.warnings.iter().any(|w| w.contains("max_svg_glyphs")),
+            "host @font-face inline SVG route={route} must warn max_svg_glyphs: {:?}",
+            out.warnings
+        );
+        let info = inspect_pdf_text(&out.pdf);
+        let joined: String = info.runs.iter().map(|(t, ..)| t.as_str()).collect();
+        assert_eq!(
+            joined, "AFTER",
+            "host @font-face route={route}: only host text"
+        );
+    }
 }
 
 #[test]
