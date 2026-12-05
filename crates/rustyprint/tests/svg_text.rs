@@ -2670,3 +2670,172 @@ fn rtl_combining_marks_extraction_observation() {
         }
     }
 }
+
+#[test]
+fn expanding_font_through_all_reference_kinds_is_refused_with_glyph_limit() {
+    let exp256_uri = data_uri("font/ttf", &build_gsub_expanding_ttf(8, 2));
+    let txt_20k = "A".repeat(20_000);
+    let style_tag = format!(
+        "<style>@font-face {{ font-family: 'Exp256'; src: url('{exp256_uri}') format('truetype'); }}</style>"
+    );
+
+    for (route, stroke_attr) in [
+        ("real", ""),
+        ("outline", " stroke='black' stroke-width='0.5'"),
+    ] {
+        let nested_inner = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='40'>{style_tag}\
+             <text x='5' y='25' font-family='Exp256' font-size='12'{stroke_attr}>{txt_20k}</text>\
+             </svg>"
+        );
+        let nested_uri = data_uri("image/svg+xml", nested_inner.as_bytes());
+
+        let cases: &[(&str, String, bool)] = &[
+            (
+                "use",
+                format!(
+                    "<svg xmlns='http://www.w3.org/2000/svg' width='200' height='50'>{style_tag}\
+                     <defs><text id='t' x='5' y='30' font-family='Exp256' font-size='12'{stroke_attr}>{txt_20k}</text></defs>\
+                     <use href='#t'/>\
+                     </svg>"
+                ),
+                false,
+            ),
+            (
+                "pattern",
+                format!(
+                    "<svg xmlns='http://www.w3.org/2000/svg' width='200' height='50'>{style_tag}\
+                     <defs><pattern id='p' width='20' height='20' patternUnits='userSpaceOnUse'>\
+                       <text x='5' y='15' font-family='Exp256' font-size='12'{stroke_attr}>{txt_20k}</text>\
+                     </pattern></defs>\
+                     <rect width='100' height='40' fill='url(#p)'/>\
+                     </svg>"
+                ),
+                false,
+            ),
+            (
+                "pattern-href",
+                format!(
+                    "<svg xmlns='http://www.w3.org/2000/svg' width='200' height='50'>{style_tag}\
+                     <defs>\
+                       <pattern id='p1' width='20' height='20' patternUnits='userSpaceOnUse'>\
+                         <text x='5' y='15' font-family='Exp256' font-size='12'{stroke_attr}>{txt_20k}</text>\
+                       </pattern>\
+                       <pattern id='p2' href='#p1'/>\
+                     </defs>\
+                     <rect width='100' height='40' fill='url(#p2)'/>\
+                     </svg>"
+                ),
+                false,
+            ),
+            (
+                "mask",
+                format!(
+                    "<svg xmlns='http://www.w3.org/2000/svg' width='200' height='50'>{style_tag}\
+                     <defs><mask id='m'>\
+                       <text x='5' y='30' font-family='Exp256' font-size='12' fill='white'{stroke_attr}>{txt_20k}</text>\
+                     </mask></defs>\
+                     <rect width='100' height='40' mask='url(#m)'/>\
+                     </svg>"
+                ),
+                false,
+            ),
+            (
+                "clipPath",
+                format!(
+                    "<svg xmlns='http://www.w3.org/2000/svg' width='200' height='50'>{style_tag}\
+                     <defs><clipPath id='c'>\
+                       <text x='5' y='30' font-family='Exp256' font-size='12'{stroke_attr}>{txt_20k}</text>\
+                     </clipPath></defs>\
+                     <rect width='100' height='40' clip-path='url(#c)'/>\
+                     </svg>"
+                ),
+                false,
+            ),
+            (
+                "marker",
+                format!(
+                    "<svg xmlns='http://www.w3.org/2000/svg' width='200' height='50'>{style_tag}\
+                     <defs><marker id='mk' markerWidth='10' markerHeight='10'>\
+                       <text x='5' y='10' font-family='Exp256' font-size='12'{stroke_attr}>{txt_20k}</text>\
+                     </marker></defs>\
+                     <path d='M0 0 L50 20' marker-start='url(#mk)'/>\
+                     </svg>"
+                ),
+                false,
+            ),
+            (
+                "feImage",
+                format!(
+                    "<svg xmlns='http://www.w3.org/2000/svg' width='200' height='50'>{style_tag}\
+                     <defs>\
+                       <text id='t' x='5' y='30' font-family='Exp256' font-size='12'{stroke_attr}>{txt_20k}</text>\
+                       <filter id='f'><feImage href='#t'/></filter>\
+                     </defs>\
+                     <rect width='100' height='40' filter='url(#f)'/>\
+                     </svg>"
+                ),
+                false,
+            ),
+            (
+                "dup-id-pattern",
+                format!(
+                    "<svg xmlns='http://www.w3.org/2000/svg' width='200' height='50'>{style_tag}\
+                     <defs>\
+                       <pattern id='p' width='20' height='20' patternUnits='userSpaceOnUse'/>\
+                       <pattern id='p' width='20' height='20' patternUnits='userSpaceOnUse'>\
+                         <text x='5' y='15' font-family='Exp256' font-size='12'{stroke_attr}>{txt_20k}</text>\
+                       </pattern>\
+                     </defs>\
+                     <rect width='100' height='40' fill='url(#p)'/>\
+                     </svg>"
+                ),
+                false,
+            ),
+            (
+                "nested-svg-image",
+                format!(
+                    "<svg xmlns='http://www.w3.org/2000/svg' width='200' height='50'>\
+                     <image href='{nested_uri}' width='100' height='40'/>\
+                     </svg>"
+                ),
+                true,
+            ),
+            (
+                "tref",
+                format!(
+                    "<svg xmlns='http://www.w3.org/2000/svg' width='200' height='50'>{style_tag}\
+                     <defs><g id='src'>{txt_20k}</g></defs>\
+                     <text x='5' y='30' font-family='Exp256' font-size='12'{stroke_attr}><tref href='#src'/></text>\
+                     </svg>"
+                ),
+                false,
+            ),
+        ];
+
+        for &(label, ref svg, is_nested) in cases {
+            let html =
+                format!("<!DOCTYPE html><meta charset='utf-8'><body>{svg}<p>AFTER</p></body>");
+            let out = render(&html, &RenderOptions::default()).expect("refuses cleanly");
+            assert_eq!(
+                out.warnings.len(),
+                1,
+                "{label}/{route}: expected one glyph-limit warning, got {:?}",
+                out.warnings
+            );
+            assert!(
+                out.warnings[0].contains("max_svg_glyphs"),
+                "{label}/{route}: expected max_svg_glyphs warning, got {:?}",
+                out.warnings
+            );
+            if !is_nested {
+                let info = inspect_pdf_text(&out.pdf);
+                let joined: String = info.runs.iter().map(|(t, ..)| t.as_str()).collect();
+                assert_eq!(
+                    joined, "AFTER",
+                    "{label}/{route}: refused SVG must leave only host text"
+                );
+            }
+        }
+    }
+}

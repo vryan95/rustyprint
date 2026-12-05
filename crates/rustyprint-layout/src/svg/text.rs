@@ -3215,4 +3215,122 @@ mod tests {
             "chained clip-path template references must be metered before usvg"
         );
     }
+
+    #[test]
+    fn precheck_text_chars_counts_text_through_all_reference_kinds() {
+        let chars_500 = "A".repeat(500);
+        let cases: &[(&str, String)] = &[
+            (
+                "feImage",
+                format!(
+                    "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='40'>\
+                     <defs>\
+                       <text id='t' x='5' y='20'>{chars_500}</text>\
+                       <filter id='f'><feImage href='#t'/></filter>\
+                     </defs>\
+                     <rect width='100' height='40' filter='url(#f)'/>\
+                     </svg>"
+                ),
+            ),
+            (
+                "pattern-href",
+                format!(
+                    "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='40'>\
+                     <defs>\
+                       <pattern id='p1' width='20' height='20' patternUnits='userSpaceOnUse'>\
+                         <text x='5' y='15'>{chars_500}</text>\
+                       </pattern>\
+                       <pattern id='p2' href='#p1'/>\
+                     </defs>\
+                     <rect width='100' height='40' fill='url(#p2)'/>\
+                     </svg>"
+                ),
+            ),
+            (
+                "dup-id-pattern",
+                format!(
+                    "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='40'>\
+                     <defs>\
+                       <pattern id='p' width='20' height='20' patternUnits='userSpaceOnUse'/>\
+                       <pattern id='p' width='20' height='20' patternUnits='userSpaceOnUse'>\
+                         <text x='5' y='15'>{chars_500}</text>\
+                       </pattern>\
+                     </defs>\
+                     <rect width='100' height='40' fill='url(#p)'/>\
+                     </svg>"
+                ),
+            ),
+            (
+                "mask",
+                format!(
+                    "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='40'>\
+                     <defs><mask id='m'><text x='5' y='20'>{chars_500}</text></mask></defs>\
+                     <rect width='100' height='40' mask='url(#m)'/>\
+                     </svg>"
+                ),
+            ),
+            (
+                "clipPath",
+                format!(
+                    "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='40'>\
+                     <defs><clipPath id='c'><text x='5' y='20'>{chars_500}</text></clipPath></defs>\
+                     <rect width='100' height='40' clip-path='url(#c)'/>\
+                     </svg>"
+                ),
+            ),
+            (
+                "marker",
+                format!(
+                    "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='40'>\
+                     <defs><marker id='mk' markerWidth='10' markerHeight='10'><text x='5' y='10'>{chars_500}</text></marker></defs>\
+                     <path d='M0 0 L10 10' marker-start='url(#mk)'/>\
+                     </svg>"
+                ),
+            ),
+            (
+                "use",
+                format!(
+                    "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='40'>\
+                     <defs><text id='t' x='5' y='20'>{chars_500}</text></defs>\
+                     <use href='#t'/>\
+                     </svg>"
+                ),
+            ),
+            (
+                "tref",
+                format!(
+                    "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='40'>\
+                     <defs><g id='src'>{chars_500}</g></defs>\
+                     <text x='5' y='20'><tref href='#src'/></text>\
+                     </svg>"
+                ),
+            ),
+        ];
+
+        for (label, svg) in cases {
+            let xml = roxmltree::Document::parse(svg).expect("valid xml");
+            let res = precheck_text_chars(&xml, 10, 10);
+            assert!(
+                matches!(
+                    res,
+                    Err(SvgError::LimitExceeded {
+                        limit: SvgLimit::Glyphs,
+                        ..
+                    })
+                ),
+                "{label}: 500 drawn chars with max_svg_glyphs=10 must be refused pre-conversion, got {res:?}"
+            );
+            let res_local = run_precheck(svg, 10);
+            assert!(
+                matches!(
+                    res_local,
+                    Err(SvgError::LimitExceeded {
+                        limit: SvgLimit::Glyphs,
+                        ..
+                    })
+                ),
+                "{label}: local-font precheck must refuse 500 drawn chars with max_svg_glyphs=10, got {res_local:?}"
+            );
+        }
+    }
 }
