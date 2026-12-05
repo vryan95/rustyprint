@@ -2548,6 +2548,93 @@ mod tests {
         );
     }
 
+    #[test]
+    fn stroked_curves_over_device_size_limit_are_refused() {
+        let grad = "<defs><linearGradient id='g'><stop offset='0%' stop-color='red'/>\
+            <stop offset='100%' stop-color='blue'/></linearGradient></defs>";
+
+        // 1. Huge local coordinates on a stroked cubic (including inside an isolated group).
+        let huge_local = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='100'>{grad}\
+             <g opacity='0.5'><path d='M0 0 C100000 0 100000 100000 0 100000' \
+             fill='none' stroke='url(#g)' stroke-width='4'/></g></svg>"
+        );
+        let err_local = inspect_svg_at(&huge_local, 400, 400, 4.0)
+            .err()
+            .expect("stroked cubic exceeding 65,536 device px must be refused");
+        assert!(
+            err_local.to_string().contains("work exceeds the limit"),
+            "unexpected refusal: {err_local}"
+        );
+
+        // 2. Small local coordinates scaled past 65,536 device px by a group transform.
+        let huge_scale = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='100'>{grad}\
+             <g transform='scale(100000)'><path d='M0 0 Q10 0 10 10' \
+             fill='none' stroke='url(#g)' stroke-width='1'/></g></svg>"
+        );
+        let err_scale = inspect_svg_at(&huge_scale, 400, 400, 4.0)
+            .err()
+            .expect("scaled stroked quad exceeding 65,536 device px must be refused");
+        assert!(
+            err_scale.to_string().contains("work exceeds the limit"),
+            "unexpected refusal: {err_scale}"
+        );
+
+        // 3. Threshold boundary: at scale 4, size = 4 * (16384 + 2) = 65544 > 65536 is refused;
+        //    size = 4 * (16000 + 2) = 64008 <= 65536 is accepted.
+        let just_over = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='100'>{grad}\
+             <path d='M0 0 C16384 0 16384 100 0 100' fill='none' stroke='url(#g)' \
+             stroke-width='2'/></svg>"
+        );
+        assert!(
+            inspect_svg_at(&just_over, 400, 400, 4.0).is_err(),
+            "stroked cubic just above 65,536 device px must be refused"
+        );
+        let under = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='100'>{grad}\
+             <path d='M0 0 C16000 0 16000 100 0 100' fill='none' stroke='url(#g)' \
+             stroke-width='2'/></svg>"
+        );
+        assert!(
+            inspect_svg_at(&under, 400, 400, 4.0).is_ok(),
+            "stroked cubic below 65,536 device px must be accepted"
+        );
+
+        // 4. Filled-only large curve is not refused by the stroked-curve size check.
+        let filled_large = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='100'>{grad}\
+             <path d='M0 0 C100000 0 100000 100000 0 100000 Z' fill='url(#g)' stroke='none'/></svg>"
+        );
+        assert!(
+            inspect_svg_at(&filled_large, 400, 400, 4.0).is_ok(),
+            "filled-only large curve must not trigger stroked-curve size refusal"
+        );
+
+        // 5. Ordinary stroked curves at page size (700×940 -> 2800×3760) and at max fallback size
+        //    (1024×1024 -> 4096×4096) remain untouched.
+        let page_curves = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='700' height='940'>{grad}\
+             <path d='M10 10 C250 10 450 930 690 930 Q350 470 10 930' fill='none' \
+             stroke='url(#g)' stroke-width='4' stroke-linecap='round'/></svg>"
+        );
+        assert!(
+            inspect_svg_at(&page_curves, 2800, 3760, 4.0).is_ok(),
+            "page-size stroked curves must pass"
+        );
+
+        let max_fallback_curves = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='1024' height='1024'>{grad}\
+             <path d='M10 10 C340 10 680 1014 1014 1014 Q512 512 10 1014' fill='none' \
+             stroke='url(#g)' stroke-width='8' stroke-linecap='round'/></svg>"
+        );
+        assert!(
+            inspect_svg_at(&max_fallback_curves, 4096, 4096, 4.0).is_ok(),
+            "max-fallback-size stroked curves must pass"
+        );
+    }
+
     fn base64_encode_test(input: &[u8]) -> String {
         const TABLE: &[u8; 64] =
             b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";

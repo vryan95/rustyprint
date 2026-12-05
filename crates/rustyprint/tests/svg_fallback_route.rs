@@ -1963,3 +1963,74 @@ fn high_segment_paths_in_patterns_and_clips_are_refused_before_rendering() {
         assert_eq!(count_color(&out.pdf, MARK_COLOR), 1, "{name}");
     }
 }
+
+#[test]
+fn oversized_stroked_curves_are_refused_and_ordinary_curves_render() {
+    // 1. Stroked curves far exceeding 65,536 device pixels are refused quickly with work warning.
+    let huge_curve = b"<svg xmlns='http://www.w3.org/2000/svg' width='100' height='100'>\
+        <defs><linearGradient id='g'><stop offset='0%' stop-color='red'/>\
+        <stop offset='100%' stop-color='blue'/></linearGradient></defs>\
+        <g transform='scale(1000000)'><path d='M0 0 C10 0 10 10 0 10' fill='none' \
+        stroke='url(#g)' stroke-width='2'/></g></svg>"
+        .to_vec();
+    let mut opts_refuse = RenderOptions::default();
+    opts_refuse.limits.timeout = Some(std::time::Duration::from_secs(1));
+    opts_refuse
+        .assets
+        .files
+        .insert("huge-stroked-curve.svg".into(), huge_curve);
+    let out_refuse = render(
+        &format!(
+            "<style>@page{{size:160px 160px;margin:0}}body{{margin:0}}</style>\
+             <img src='huge-stroked-curve.svg'>{MARK}"
+        ),
+        &opts_refuse,
+    )
+    .expect("oversized stroked curve must be refused rather than timing out");
+    assert_eq!(
+        out_refuse.svg_fallbacks.count, 0,
+        "{:?}",
+        out_refuse.warnings
+    );
+    assert_eq!(image_count(&out_refuse.pdf), 0);
+    assert!(
+        out_refuse
+            .warnings
+            .iter()
+            .any(|w| w.contains("work exceeds the limit")),
+        "expected work-limit warning: {:?}",
+        out_refuse.warnings
+    );
+    assert_eq!(count_color(&out_refuse.pdf, MARK_COLOR), 1);
+
+    // 2. Ordinary stroked curves at page size and at the largest fallback size render cleanly.
+    let page_svg = b"<svg xmlns='http://www.w3.org/2000/svg' width='700' height='940'>\
+        <defs><linearGradient id='g'><stop offset='0%' stop-color='#224488'/>\
+        <stop offset='100%' stop-color='#448822'/></linearGradient></defs>\
+        <path d='M20 20 C240 20 460 920 680 920 Q350 470 20 920' fill='none' \
+        stroke='url(#g)' stroke-width='4' stroke-linecap='round'/></svg>"
+        .to_vec();
+    let max_svg = b"<svg xmlns='http://www.w3.org/2000/svg' width='1024' height='1024'>\
+        <defs><linearGradient id='g'><stop offset='0%' stop-color='#224488'/>\
+        <stop offset='100%' stop-color='#448822'/></linearGradient></defs>\
+        <path d='M16 16 C350 16 670 1008 1008 1008 Q512 512 16 1008' fill='none' \
+        stroke='url(#g)' stroke-width='8' stroke-linecap='round'/></svg>"
+        .to_vec();
+    for (name, page_css, bytes) in [
+        ("page-curves.svg", "720px 960px", page_svg),
+        ("max-curves.svg", "1040px 1040px", max_svg),
+    ] {
+        let mut opts = RenderOptions::default();
+        opts.assets.files.insert(name.into(), bytes);
+        let out = render(
+            &format!(
+                "<style>@page{{size:{page_css};margin:0}}body{{margin:0}}</style>\
+                 <img src='{name}'>"
+            ),
+            &opts,
+        )
+        .unwrap();
+        assert_eq!(out.svg_fallbacks.count, 1, "{name}: {:?}", out.warnings);
+        assert!(out.warnings.is_empty(), "{name}: {:?}", out.warnings);
+    }
+}
