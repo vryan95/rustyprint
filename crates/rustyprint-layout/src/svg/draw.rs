@@ -625,6 +625,7 @@ impl Painter<'_> {
                     self.group(text.flattened())
                 }
             }
+            RealTextOutcome::ShapingTruncated => Err(Refused::LimitExceeded(SvgLimit::Glyphs)),
         }
     }
 }

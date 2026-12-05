@@ -58,6 +58,30 @@ pub fn shape_range(
     range: Range<usize>,
     options: &ShapeOptions,
 ) -> Vec<Glyph> {
+    let (glyphs, _) = shape_range_inner(font, size, text, range, options);
+    glyphs
+}
+
+/// Shapes `text[range]` and returns `None` if the shaper hit its internal output-length
+/// or operation limit (`!buffer.allocation_successful()`).
+pub(crate) fn shape_range_checked(
+    font: &Font,
+    size: f32,
+    text: &str,
+    range: Range<usize>,
+    options: &ShapeOptions,
+) -> Option<Vec<Glyph>> {
+    let (glyphs, ok) = shape_range_inner(font, size, text, range, options);
+    ok.then_some(glyphs)
+}
+
+fn shape_range_inner(
+    font: &Font,
+    size: f32,
+    text: &str,
+    range: Range<usize>,
+    options: &ShapeOptions,
+) -> (Vec<Glyph>, bool) {
     let shaper = ShaperFont::new(font.shaping());
     let mut buffer = Buffer::new();
     buffer.push_str(&text[range.clone()]);
@@ -99,6 +123,7 @@ pub fn shape_range(
     harfrust::shape(&shaper, &mut buffer, options)
         .expect("the buffer has a direction and is not shaped yet");
     let output = buffer;
+    let successful = output.allocation_successful();
 
     // A cluster's text runs up to the next larger cluster value.
     let mut bounds: Vec<usize> = output
@@ -111,7 +136,7 @@ pub fn shape_range(
     bounds.push(range.len());
 
     let scale = font.em_scale(size);
-    output
+    let glyphs = output
         .glyph_infos()
         .iter()
         .zip(output.glyph_positions())
@@ -126,7 +151,8 @@ pub fn shape_range(
                 text: range.start + start..range.start + end,
             }
         })
-        .collect()
+        .collect();
+    (glyphs, successful)
 }
 
 #[cfg(test)]

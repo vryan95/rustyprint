@@ -25,7 +25,7 @@ use unicode_segmentation::UnicodeSegmentation;
 use crate::Font;
 use crate::display::{ActualTextMark, Color, Point, TextRun};
 use crate::fonts::FontChoice;
-use crate::text::{Feature, ShapeOptions, shape_range};
+use crate::text::{Feature, ShapeOptions, shape_range_checked};
 
 use super::error::{SvgError, SvgWarning};
 use super::fonts::{Fonts, SvgTextStyle, font_style, select_guarded};
@@ -1322,6 +1322,8 @@ pub(crate) enum RealTextOutcome {
     /// Uses a MAY-list feature that stays on the outline route (nothing charged yet).
     /// `anchor_shift_x` translates horizontal RTL outlines so `start`/`end` match SVG rules.
     Outline { anchor_shift_x: f32 },
+    /// Shaping was cut short by the shaping library's internal buffer or operation limit.
+    ShapingTruncated,
 }
 
 /// Attempts to lay out `text` as real PDF text runs in logical reading order at visual
@@ -1564,7 +1566,11 @@ pub(crate) fn layout_real_text<E>(
                     language: None,
                     features: &features,
                 };
-                let mut glyphs = shape_range(&font, size, chunk_text, range.clone(), &shape_opts);
+                let Some(mut glyphs) =
+                    shape_range_checked(&font, size, chunk_text, range.clone(), &shape_opts)
+                else {
+                    return Ok(RealTextOutcome::ShapingTruncated);
+                };
                 // Charge glyphs as they are shaped (stopping immediately at `max_svg_glyphs`),
                 // matching `count_text_glyphs` so `fill="none"` or transparent text cannot
                 // bypass the shaping budget.
