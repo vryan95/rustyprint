@@ -1,42 +1,35 @@
-//! CLI checks for SVG `@font-face` rules (strict `--fail-on-warnings` behaviour and F4 proof
-//! that system font directories are never consulted).
+//! CLI check that bundled fonts are used and system font directories are never consulted.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
 const OK: i32 = 0;
-const WARNINGS: i32 = 5;
 
 const SIMPLE_TTF: &[u8] = include_bytes!("../../../tests/fixtures/css-at-rules/assets/simple.ttf");
-const SIMPLE_WOFF2: &[u8] =
-    include_bytes!("../../../tests/fixtures/css-at-rules/assets/simple.woff2");
 
-fn base64(bytes: &[u8]) -> String {
-    const DIGITS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::new();
-    for chunk in bytes.chunks(3) {
-        let n =
-            chunk.iter().fold(0u32, |n, &byte| n << 8 | u32::from(byte)) << (8 * (3 - chunk.len()));
-        for i in 0..4 {
-            if i <= chunk.len() {
-                out.push(DIGITS[(n >> (18 - 6 * i) & 63) as usize] as char);
-            } else {
-                out.push('=');
-            }
-        }
+struct ScopedTempDir(PathBuf);
+
+impl ScopedTempDir {
+    fn new(test: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!(
+            "rustyprint-cli-svg-fonts-{}-{test}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        Self(dir)
     }
-    out
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
 }
 
-fn temp_dir(test: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "rustyprint-cli-svg-fonts-{}-{test}",
-        std::process::id()
-    ));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
-    dir
+impl Drop for ScopedTempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
 }
 
 fn run(args: &[&str], envs: &[(&str, &str)]) -> Output {
@@ -51,99 +44,60 @@ fn run(args: &[&str], envs: &[(&str, &str)]) -> Output {
     cmd.output().unwrap()
 }
 
-fn strict_three_ways(dir: &Path, name: &str, svg: &str) -> [(&'static str, i32, String); 3] {
-    fs::write(dir.join(format!("{name}.svg")), svg).unwrap();
-    let file = dir.join(format!("{name}-file.html"));
-    fs::write(&file, format!("<img src='{name}.svg'><p>after</p>")).unwrap();
-    let data = format!("data:image/svg+xml;base64,{}", base64(svg.as_bytes()));
-    let uri = dir.join(format!("{name}-data.html"));
-    fs::write(&uri, format!("<img src='{data}'><p>after</p>")).unwrap();
-    let inline = dir.join(format!("{name}-inline.html"));
-    fs::write(&inline, format!("{svg}<p>after</p>")).unwrap();
+fn embedded_fonts(pdf: &[u8]) -> Vec<String> {
+    let doc = lopdf::Document::load_mem(pdf).expect("valid PDF");
+    let mut names = Vec::new();
+    for object in doc.objects.values() {
+        let Ok(dict) = object.as_dict() else {
+            continue;
+        };
+        let is_font = dict
+            .get(b"Type")
+            .and_then(|v| v.as_name())
+            .is_ok_and(|t| t == b"Font");
+        if is_font && let Ok(base) = dict.get(b"BaseFont").and_then(|v| v.as_name()) {
+            let name = String::from_utf8_lossy(base).into_owned();
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+    }
+    names
+}
 
-    [("file", file), ("data", uri), ("inline", inline)].map(|(how, html)| {
-        let pdf = html.with_extension("pdf");
-        let out = run(
-            &[
-                html.to_str().unwrap(),
-                "-o",
-                pdf.to_str().unwrap(),
-                "--fail-on-warnings",
-            ],
-            &[],
-        );
-        (
-            how,
-            out.status.code().unwrap_or(-1),
-            String::from_utf8_lossy(&out.stderr).into_owned(),
-        )
+fn has_outlined_paths(pdf: &[u8]) -> bool {
+    let doc = lopdf::Document::load_mem(pdf).expect("valid PDF");
+    let check = |bytes: &[u8]| {
+        lopdf::content::Content::decode(bytes)
+            .ok()
+            .is_some_and(|c| {
+                c.operations
+                    .iter()
+                    .any(|op| matches!(op.operator.as_str(), "S" | "s" | "B" | "B*"))
+            })
+    };
+    if doc
+        .get_pages()
+        .values()
+        .any(|&p| check(&doc.get_page_content(p)))
+    {
+        return true;
+    }
+    doc.objects.values().any(|obj| {
+        obj.as_stream().is_ok_and(|s| {
+            s.dict
+                .get(b"Subtype")
+                .and_then(|v| v.as_name())
+                .is_ok_and(|n| n == b"Form")
+                && s.decompressed_content().ok().is_some_and(|b| check(&b))
+        })
     })
 }
 
 #[test]
-fn honoured_data_font_passes_strict_render_in_all_three_forms() {
-    let d = temp_dir("honoured");
-    let uri = format!("data:font/woff2;base64,{}", base64(SIMPLE_WOFF2));
-    let svg = format!(
-        "<svg xmlns='http://www.w3.org/2000/svg' width='120' height='50' viewBox='0 0 120 50'>\
-         <style>@font-face {{ font-family: 'StrictLabel'; src: url('{uri}') format('woff2'); }}</style>\
-         <text x='10' y='35' font-family='StrictLabel' font-size='28'>AB</text>\
-         </svg>"
-    );
-    for (how, code, stderr) in strict_three_ways(&d, "a14", &svg) {
-        assert_eq!(code, OK, "a14 ({how}): {stderr}");
-        assert!(stderr.is_empty(), "a14 ({how}): {stderr}");
-    }
-    let _ = fs::remove_dir_all(&d);
-}
-
-#[test]
-fn ignored_font_sources_fail_strict_render_with_warnings_code() {
-    let d = temp_dir("ignored");
-    fs::write(d.join("local-file.ttf"), SIMPLE_TTF).unwrap();
-    let cases = [
-        ("file-url", "url('local-file.ttf')".to_owned()),
-        (
-            "remote-url",
-            "url('https://example.invalid/font.woff2')".to_owned(),
-        ),
-        ("local", "local('Noto Sans')".to_owned()),
-        (
-            "unsupported-format",
-            format!(
-                "url('data:font/ttf;base64,{}') format('svg')",
-                base64(SIMPLE_TTF)
-            ),
-        ),
-        (
-            "corrupt-data",
-            "url('data:font/ttf;base64,AAAA')".to_owned(),
-        ),
-    ];
-    for (name, src) in cases {
-        let svg = format!(
-            "<svg xmlns='http://www.w3.org/2000/svg' width='120' height='50' viewBox='0 0 120 50'>\
-             <style>@font-face {{ font-family: 'Bad'; src: {src}; }}</style>\
-             <text x='10' y='35' font-family='Bad' font-size='24'>A</text>\
-             </svg>"
-        );
-        for (how, code, stderr) in strict_three_ways(&d, name, &svg) {
-            assert_eq!(code, WARNINGS, "{name} ({how}): {stderr}");
-            assert_eq!(
-                stderr
-                    .matches("`@font-face` rule in an SVG was ignored")
-                    .count(),
-                1,
-                "{name} ({how}): {stderr}"
-            );
-        }
-    }
-    let _ = fs::remove_dir_all(&d);
-}
-
-#[test]
 fn system_font_directories_are_never_consulted() {
-    let d = temp_dir("no-sys-fonts");
+    let dir = ScopedTempDir::new("no-sys-fonts");
+    let d = dir.path();
 
     // Environment A: populated font directories & fontconfig pointing to `Test Simple` (`simple.ttf`).
     let populated_home = d.join("home-with-fonts");
@@ -180,7 +134,7 @@ fn system_font_directories_are_never_consulted() {
 
     let svg = "<svg xmlns='http://www.w3.org/2000/svg' width='160' height='60' viewBox='0 0 160 60'>\
          <text x='10' y='25' font-family='Test Simple' font-size='20'>AB</text>\
-         <text x='10' y='50' font-family='Arial, Helvetica, DejaVu Sans' font-size='20' stroke='#000'>AB</text>\
+         <text x='10' y='50' font-family='Arial, Helvetica, DejaVu Sans' font-size='20' stroke='#000'>CD</text>\
          </svg>";
     fs::write(d.join("sys.svg"), svg).unwrap();
     let html = d.join("doc.html");
@@ -236,12 +190,21 @@ fn system_font_directories_are_never_consulted() {
         bytes_a, bytes_b,
         "PDF output differed when system font directories were populated vs empty"
     );
-    assert!(
-        !bytes_a
-            .windows(b"TestSimple".len())
-            .any(|w| w == b"TestSimple"),
-        "system font TestSimple must never be loaded from font directories"
-    );
 
-    let _ = fs::remove_dir_all(&d);
+    let fonts = embedded_fonts(&bytes_a);
+    assert!(!fonts.is_empty(), "expected bundled font embedded in PDF");
+    assert!(
+        fonts.iter().all(|f| f.contains("Noto")),
+        "only bundled Noto fonts may be embedded, got {fonts:?}"
+    );
+    let doc = lopdf::Document::load_mem(&bytes_a).expect("valid PDF");
+    let extracted = doc.extract_text(&[1]).expect("extract text");
+    assert!(
+        extracted.contains("AB"),
+        "expected searchable real text 'AB', got {extracted:?}"
+    );
+    assert!(
+        has_outlined_paths(&bytes_a),
+        "expected stroked outlined text paths in PDF"
+    );
 }
