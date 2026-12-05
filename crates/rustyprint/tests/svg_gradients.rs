@@ -332,13 +332,43 @@ fn assert_native_gradient_case(
         "{name}: expected at least 1 `sh` operator in PDF content stream"
     );
     let calls = extract_page1_shadings(&out.pdf);
-    if !calls.is_empty() {
+    assert_eq!(
+        calls.len(),
+        1,
+        "{name}: expected exactly one shading drawn on page 1"
+    );
+    let call = &calls[0];
+    assert_eq!(
+        call.shading_type, expected_shading_type,
+        "{name}: expected ShadingType {expected_shading_type}"
+    );
+    if name == "fill-opacity-and-group-blend" {
+        // Group opacity 0.6 with `multiply` blending, and fill opacity 0.8 inside it.
+        let alphas: Vec<f64> = call.states.iter().map(|(a, _)| *a).collect();
+        for expected in [0.6, 0.8] {
+            assert!(
+                alphas.iter().any(|a| (a - expected).abs() < 1e-3),
+                "{name}: expected a fill alpha of {expected} on the way to the shading, got {alphas:?}"
+            );
+        }
         assert!(
-            calls
+            call.states.iter().any(|(_, bm)| bm == b"Multiply"),
+            "{name}: expected the Multiply blend mode on the way to the shading, got {:?}",
+            call.states
                 .iter()
-                .any(|c| c.shading_type == expected_shading_type),
-            "{name}: expected ShadingType {expected_shading_type}, got {:?}",
-            calls.iter().map(|c| c.shading_type).collect::<Vec<_>>()
+                .map(|(_, bm)| String::from_utf8_lossy(bm).into_owned())
+                .collect::<Vec<_>>()
+        );
+    } else {
+        assert!(
+            call.states
+                .iter()
+                .all(|(a, bm)| (a - 1.0).abs() < 1e-6 && bm == b"Normal"),
+            "{name}: the opaque shading is drawn without alpha or blending: {:?}",
+            call.states
+                .iter()
+                .map(|(a, bm)| (a, String::from_utf8_lossy(bm).into_owned()))
+                .collect::<Vec<_>>()
         );
     }
     let text = page1_text(&out.pdf);
@@ -1471,6 +1501,9 @@ struct PdfShadingCall {
     coords: Vec<f64>,
     ctm: [f64; 6],
     page_height_pt: f64,
+    /// The `(ca, BM)` of each graphics state set with `gs` on the way to the call, outermost
+    /// first, including those set before drawing an enclosing Form XObject.
+    states: Vec<(f64, Vec<u8>)>,
 }
 
 impl PdfShadingCall {
@@ -1522,11 +1555,17 @@ fn walk_shading_stream(
     bytes: &[u8],
     res_dict: &lopdf::Dictionary,
     initial_ctm: [f64; 6],
+    initial_states: Vec<(f64, Vec<u8>)>,
     page_height_pt: f64,
     calls: &mut Vec<PdfShadingCall>,
 ) {
     let shadings_dict = res_dict.get(b"Shading").ok().map(|o| resolve_dict(doc, o));
     let xobjects_dict = res_dict.get(b"XObject").ok().map(|o| resolve_dict(doc, o));
+    let states_dict = res_dict
+        .get(b"ExtGState")
+        .ok()
+        .map(|o| resolve_dict(doc, o));
+    let mut state_stack: Vec<Vec<(f64, Vec<u8>)>> = vec![initial_states];
 
     let ops = lopdf::content::Content::decode(bytes)
         .expect("decode content stream")
@@ -1537,10 +1576,33 @@ fn walk_shading_stream(
             "q" => {
                 let top = *stack.last().expect("non-empty CTM stack");
                 stack.push(top);
+                let states = state_stack.last().expect("non-empty state stack").clone();
+                state_stack.push(states);
             }
             "Q" => {
                 assert!(stack.len() > 1, "unbalanced Q in PDF content stream");
                 stack.pop();
+                state_stack.pop();
+            }
+            "gs" => {
+                let name = op.operands[0].as_name().expect("graphics state name");
+                let state = resolve_dict(
+                    doc,
+                    states_dict
+                        .expect("ExtGState resources")
+                        .get(name)
+                        .expect("graphics state entry"),
+                );
+                let alpha = state.get(b"ca").map(obj_f64).unwrap_or(1.0);
+                let blend = state
+                    .get(b"BM")
+                    .and_then(|b| b.as_name())
+                    .map(<[u8]>::to_vec)
+                    .unwrap_or_else(|_| b"Normal".to_vec());
+                state_stack
+                    .last_mut()
+                    .expect("non-empty state stack")
+                    .push((alpha, blend));
             }
             "cm" => {
                 assert_eq!(op.operands.len(), 6, "cm expects 6 operands");
@@ -1586,6 +1648,7 @@ fn walk_shading_stream(
                     coords,
                     ctm: *stack.last().expect("non-empty CTM stack"),
                     page_height_pt,
+                    states: state_stack.last().expect("non-empty state stack").clone(),
                 });
             }
             "Do" => {
@@ -1634,7 +1697,16 @@ fn walk_shading_stream(
                 let form_bytes = stream
                     .decompressed_content()
                     .unwrap_or_else(|_| stream.content.clone());
-                walk_shading_stream(doc, &form_bytes, form_res, form_ctm, page_height_pt, calls);
+                let states = state_stack.last().expect("non-empty state stack").clone();
+                walk_shading_stream(
+                    doc,
+                    &form_bytes,
+                    form_res,
+                    form_ctm,
+                    states,
+                    page_height_pt,
+                    calls,
+                );
             }
             _ => {}
         }
@@ -1663,6 +1735,7 @@ fn extract_page1_shadings(pdf: &[u8]) -> Vec<PdfShadingCall> {
         &content,
         res_dict,
         [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+        Vec::new(),
         page_height_pt,
         &mut calls,
     );
