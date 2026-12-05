@@ -2095,12 +2095,15 @@ mod tests {
             ok.err()
         );
 
-        // 5. Repeated small pattern containing a 100 MP isolated layer (50 × 100 MP = 5,000 MP
-        //    cumulative layer allocations) must be refused by the cumulative work budget.
+        // 5. Repeated small pattern containing a 100 MP isolated layer (two tiny 1×1 corner rects
+        //    keep path fill/segment ops negligible so the layer work charge alone crosses the
+        //    1.8 B ceiling: 50 × 100 MP × LAYER_WORK_WEIGHT).
         let mut pat_layer = String::from(
             "<svg xmlns='http://www.w3.org/2000/svg' width='500' height='500'><defs>\
              <pattern id='p' width='1' height='1' patternUnits='userSpaceOnUse'>\
-             <g opacity='0.5'><rect x='-10000' y='-10000' width='20000' height='20000' fill='red'/>\
+             <g opacity='0.5'>\
+             <rect x='-10000' y='-10000' width='1' height='1' fill='red'/>\
+             <rect x='10000' y='10000' width='1' height='1' fill='red'/>\
              </g></pattern></defs>",
         );
         for _ in 0..50 {
