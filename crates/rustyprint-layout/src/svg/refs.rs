@@ -20,6 +20,7 @@ pub(crate) struct RefReport {
     pub warnings: Vec<SvgWarning>,
     pub use_elements: u64,
     pub expanded_segments: u64,
+    pub expanded_text_chars: u64,
     pub effective_depth: usize,
     /// Sanitized XML with `<foreignObject>`, `<script>`, external `<a>`, cycle-closing `<use>`,
     /// `on*` event handlers and the text of style sheets whose `media` print excludes removed,
@@ -48,6 +49,7 @@ struct Pass1Data<'a, 'input> {
     duplicates: HashMap<&'a str, Vec<roxmltree::Node<'a, 'input>>>,
     node_refs: HashMap<roxmltree::NodeId, ElementRefs>,
     has_resources: bool,
+    has_preserve_on_use: bool,
 }
 
 fn scan_pass1<'a, 'input>(
@@ -63,6 +65,7 @@ fn scan_pass1<'a, 'input>(
     let mut carriers: HashMap<&'a str, Vec<roxmltree::Node<'a, 'input>>> = HashMap::new();
     let mut node_refs: HashMap<roxmltree::NodeId, ElementRefs> = HashMap::new();
     let mut has_resources = false;
+    let mut has_preserve_on_use = false;
 
     // Pass 1: inspect PIs, elements, attributes, inline styles, and `<style>` blocks.
     let mut skip_above_depth: Option<usize> = None;
@@ -259,6 +262,15 @@ fn scan_pass1<'a, 'input>(
         if resource_kind(tag).is_some() {
             has_resources = true;
         }
+        if tag == "use"
+            && !has_preserve_on_use
+            && node
+                .ancestors()
+                .find_map(|a| a.attribute((XML_NS, "space")))
+                .is_some_and(|v| v.trim() == "preserve")
+        {
+            has_preserve_on_use = true;
+        }
 
         if tag == "style" && !sheet_left_out {
             let css: String = node
@@ -318,6 +330,7 @@ fn scan_pass1<'a, 'input>(
         duplicates: carriers,
         node_refs,
         has_resources,
+        has_preserve_on_use,
     }
 }
 
@@ -394,7 +407,7 @@ pub(crate) fn check(
                         clean_pass1.has_resources,
                         &mut warnings,
                     )?;
-                    let expanded_segments = check_expanded_segments(
+                    let (expanded_segments, expanded_text_chars) = check_expanded_segments(
                         &clean_xml,
                         &clean_bounds,
                         &clean_pass1.id_map,
@@ -403,6 +416,7 @@ pub(crate) fn check(
                         &clean_pass1.duplicates,
                         &clean_pass1.node_refs,
                         clean_pass1.has_resources,
+                        clean_pass1.has_preserve_on_use,
                         &clean_pass1.stripped_nodes,
                         limits,
                     )?;
@@ -412,6 +426,7 @@ pub(crate) fn check(
                         warnings: warnings.into_vec(),
                         use_elements: clean_use.use_created,
                         expanded_segments,
+                        expanded_text_chars,
                         effective_depth: clean_use.effective_depth,
                         stripped_xml: Some(clean),
                     });
@@ -437,8 +452,9 @@ pub(crate) fn check(
         &mut warnings,
     )?;
 
-    // Pass 4: expanded path-segment bound accounting for `<use>`, `<marker>`, and `<pattern>`.
-    let expanded_segments = check_expanded_segments(
+    // Pass 4: expanded path-segment and text-character bounds accounting for `<use>`,
+    // `<marker>`, `<pattern>`, `<mask>`, `<clipPath>`, `<filter>`/`<feImage>`, and `<tref>`.
+    let (expanded_segments, expanded_text_chars) = check_expanded_segments(
         xml,
         bounds,
         &pass1.id_map,
@@ -447,6 +463,7 @@ pub(crate) fn check(
         &pass1.duplicates,
         &pass1.node_refs,
         pass1.has_resources,
+        pass1.has_preserve_on_use,
         &pass1.stripped_nodes,
         limits,
     )?;
@@ -455,6 +472,7 @@ pub(crate) fn check(
         warnings: warnings.into_vec(),
         use_elements: use_result.use_created,
         expanded_segments,
+        expanded_text_chars,
         effective_depth: use_result.effective_depth,
         stripped_xml: None,
     })
@@ -1875,6 +1893,7 @@ impl ContextCounts {
 #[derive(Clone, Copy, Default)]
 struct Charge {
     segments: u64,
+    text_chars: u64,
     context: ContextCounts,
 }
 
@@ -1882,6 +1901,7 @@ impl Charge {
     fn max(self, other: Self) -> Self {
         Self {
             segments: self.segments.max(other.segments),
+            text_chars: self.text_chars.max(other.text_chars),
             context: self.context.max(&other.context),
         }
     }
@@ -1902,6 +1922,7 @@ impl Charge {
 #[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
 struct PropSlot {
     cost: u64,
+    text_chars: u64,
     important: bool,
     outer: bool,
     keyword: Option<PaintRef>,
@@ -1921,11 +1942,15 @@ impl PropSlot {
     }
 
     fn is_outer_placeholder(slot: Option<Self>) -> bool {
-        slot.is_none_or(|s| s.outer && s.cost == 0)
+        slot.is_none_or(|s| s.outer && s.cost == 0 && s.text_chars == 0)
     }
 
     fn cost(slot: Option<Self>) -> u64 {
         slot.map_or(0, |s| s.cost)
+    }
+
+    fn text_chars(slot: Option<Self>) -> u64 {
+        slot.map_or(0, |s| s.text_chars)
     }
 
     fn is_outer(slot: Option<Self>) -> bool {
@@ -1964,7 +1989,7 @@ impl InheritedCosts {
             self.marker_end,
         ]
         .iter()
-        .all(|&slot| PropSlot::cost(slot) == 0)
+        .all(|&slot| PropSlot::cost(slot) == 0 && PropSlot::text_chars(slot) == 0)
     }
 
     /// Whether every value is absent or an outer placeholder, so that the costs computed under
@@ -1988,16 +2013,17 @@ struct ParentEffects {
 fn merge_slot(
     own: Option<PropSlot>,
     inherited: Option<PropSlot>,
-    uncertain: u64,
+    uncertain: (u64, u64),
 ) -> Option<PropSlot> {
     let base = own.or(inherited);
-    if uncertain == 0 {
+    if uncertain == (0, 0) {
         base
     } else {
         // An uncertain rule may or may not apply: keep the base (including an outer value, still
         // counted) and charge the uncertain cost on top as a floor.
         let mut slot = base.unwrap_or_default();
-        slot.cost = slot.cost.max(uncertain);
+        slot.cost = slot.cost.max(uncertain.0);
+        slot.text_chars = slot.text_chars.max(uncertain.1);
         Some(slot)
     }
 }
@@ -2029,8 +2055,19 @@ impl OuterCounts {
 
     /// Charges `n` uses of the paint `slot` (property `paint`), and passes them further out
     /// when that paint is itself a placeholder.
-    fn take_paint(&mut self, charged: &mut u64, n: u64, slot: Option<PropSlot>, paint: PaintRef) {
-        *charged = charged.saturating_add(n.saturating_mul(PropSlot::cost(slot)));
+    fn take_paint(
+        &mut self,
+        charged: &mut (u64, u64),
+        n: u64,
+        slot: Option<PropSlot>,
+        paint: PaintRef,
+    ) {
+        charged.0 = charged
+            .0
+            .saturating_add(n.saturating_mul(PropSlot::cost(slot)));
+        charged.1 = charged
+            .1
+            .saturating_add(n.saturating_mul(PropSlot::text_chars(slot)));
         if PropSlot::is_outer(slot) {
             match paint {
                 PaintRef::Fill => self.fill = self.fill.saturating_add(n),
@@ -2041,16 +2078,26 @@ impl OuterCounts {
 
     /// Charges `n` markers drawn with the marker value `slot`, and returns how many pass
     /// further out because that value is itself a placeholder.
-    fn take_marker(charged: &mut u64, n: u64, slot: Option<PropSlot>) -> u64 {
-        *charged = charged.saturating_add(n.saturating_mul(PropSlot::cost(slot)));
+    fn take_marker(charged: &mut (u64, u64), n: u64, slot: Option<PropSlot>) -> u64 {
+        charged.0 = charged
+            .0
+            .saturating_add(n.saturating_mul(PropSlot::cost(slot)));
+        charged.1 = charged
+            .1
+            .saturating_add(n.saturating_mul(PropSlot::text_chars(slot)));
         if PropSlot::is_outer(slot) { n } else { 0 }
     }
 
     /// The cost of `fill` and `stroke` uses and of `markers` (start, mid, end) under the values
     /// `costs`, and the counts that pass further out because those values are themselves
     /// placeholders.
-    fn charge(fill: u64, stroke: u64, markers: [u64; 3], costs: &InheritedCosts) -> (u64, Self) {
-        let mut charged = 0u64;
+    fn charge(
+        fill: u64,
+        stroke: u64,
+        markers: [u64; 3],
+        costs: &InheritedCosts,
+    ) -> ((u64, u64), Self) {
+        let mut charged = (0u64, 0u64);
         let mut passed = Self::default();
         passed.take_paint(&mut charged, fill, costs.fill, PaintRef::Fill);
         passed.take_paint(&mut charged, stroke, costs.stroke, PaintRef::Stroke);
@@ -2063,7 +2110,7 @@ impl OuterCounts {
 
     /// The cost of these counts under the values `costs`, and the counts that pass further out
     /// because those values are themselves placeholders.
-    fn apply(&self, costs: &InheritedCosts) -> (u64, Self) {
+    fn apply(&self, costs: &InheritedCosts) -> ((u64, u64), Self) {
         Self::charge(
             self.fill,
             self.stroke,
@@ -2076,6 +2123,7 @@ impl OuterCounts {
 #[derive(Clone, Copy, Default)]
 struct SegMetrics {
     segments: u64,
+    text_chars: u64,
     outer: OuterCounts,
 }
 
@@ -2098,8 +2146,10 @@ enum Reached {
 struct Unfollowed {
     /// The charge for each such fill or stroke: a bound on a pattern application.
     paint: u64,
+    paint_chars: u64,
     /// The charge for each marker drawn with such a value: a bound on a marker drawing.
     marker: u64,
+    marker_chars: u64,
     /// Whether the shapes' own segments are counted, or only these charges.
     count_own: bool,
     /// Whether `paint` and `marker` also cap what a pattern or marker reference is charged.
@@ -2109,7 +2159,9 @@ struct Unfollowed {
 impl Unfollowed {
     const NONE: Self = Self {
         paint: 0,
+        paint_chars: 0,
         marker: 0,
+        marker_chars: 0,
         count_own: true,
         capped: false,
     };
@@ -2125,9 +2177,10 @@ fn check_expanded_segments<'a, 'input>(
     duplicates: &HashMap<&'a str, Vec<roxmltree::Node<'a, 'input>>>,
     node_refs: &'a HashMap<roxmltree::NodeId, ElementRefs>,
     has_resources: bool,
+    has_preserve_on_use: bool,
     stripped_nodes: &HashSet<roxmltree::NodeId>,
     limits: &SvgLimits,
-) -> Result<u64, SvgError> {
+) -> Result<(u64, u64), SvgError> {
     // The style sheet is read even without resources: `overflow` and `background-color` decide
     // whether usvg adds rectangles of its own (see `own_rectangles`).
     let texts = style_texts(xml);
@@ -2165,6 +2218,7 @@ fn check_expanded_segments<'a, 'input>(
             bool,
         )>,
         total: u64,
+        total_chars: u64,
         outer: OuterCounts,
         child_costs: InheritedCosts,
         child_effects: ParentEffects,
@@ -2188,6 +2242,7 @@ fn check_expanded_segments<'a, 'input>(
         duplicates: &'m HashMap<&'a str, Vec<roxmltree::Node<'a, 'input>>>,
         node_refs: &'a HashMap<roxmltree::NodeId, ElementRefs>,
         has_resources: bool,
+        has_preserve_on_use: bool,
         relevant_rules: &'m [&'css simplecss::Rule<'css>],
         /// The style-sheet rules that set `overflow` or `background-color`.
         viewport_rules: &'m [&'css simplecss::Rule<'css>],
@@ -2212,7 +2267,9 @@ fn check_expanded_segments<'a, 'input>(
         duplicate_memo: HashMap<(&'a str, CyclicRefKind, Option<roxmltree::NodeId>), Charge>,
         /// The largest cost among the candidates of a duplicated `id` drawn by `<feImage>`, and
         /// the candidate left out as a self-reference, if any.
-        image_memo: HashMap<(&'a str, Option<roxmltree::NodeId>), u64>,
+        image_memo: HashMap<(&'a str, Option<roxmltree::NodeId>), (u64, u64)>,
+        /// Normalized character count of each `<text>` element (including `<tref>`), memoized.
+        text_chars_memo: HashMap<roxmltree::NodeId, u64>,
         /// For each element whose children's inherited values have been resolved where it is
         /// written: those values, with `cost` 1 for a pattern or marker reference or a
         /// `context-fill` / `context-stroke`, and 0 otherwise.
@@ -2385,23 +2442,35 @@ fn check_expanded_segments<'a, 'input>(
             self.keywords_counted = outer_counted;
             self.effect_scope = outer_scope;
             let metrics = metrics?;
-            let bounded = |slot: Option<PropSlot>, charge: u64| {
+            let bounded = |slot: Option<PropSlot>, charge: u64, chars_charge: u64| {
                 Some(PropSlot {
                     cost: if PropSlot::cost(slot) > 0 { charge } else { 0 },
+                    text_chars: if PropSlot::text_chars(slot) > 0 || PropSlot::cost(slot) > 0 {
+                        chars_charge
+                    } else {
+                        0
+                    },
                     ..PropSlot::default()
                 })
             };
-            let Unfollowed { paint, marker, .. } = self.unfollowed;
+            let Unfollowed {
+                paint,
+                paint_chars,
+                marker,
+                marker_chars,
+                ..
+            } = self.unfollowed;
             let charges = InheritedCosts {
-                fill: bounded(lexical.fill, paint),
-                stroke: bounded(lexical.stroke, paint),
-                marker_start: bounded(lexical.marker_start, marker),
-                marker_mid: bounded(lexical.marker_mid, marker),
-                marker_end: bounded(lexical.marker_end, marker),
+                fill: bounded(lexical.fill, paint, paint_chars),
+                stroke: bounded(lexical.stroke, paint, paint_chars),
+                marker_start: bounded(lexical.marker_start, marker, marker_chars),
+                marker_mid: bounded(lexical.marker_mid, marker, marker_chars),
+                marker_end: bounded(lexical.marker_end, marker, marker_chars),
             };
-            let (charged, _) = metrics.outer.apply(&charges);
+            let ((charged, charged_chars), _) = metrics.outer.apply(&charges);
             Ok(Charge {
                 segments: metrics.segments.saturating_add(charged),
+                text_chars: metrics.text_chars.saturating_add(charged_chars),
                 context: metrics.outer.context,
             })
         }
@@ -2487,7 +2556,16 @@ fn check_expanded_segments<'a, 'input>(
                 (true, "marker") => cost.segments.min(self.unfollowed.marker),
                 (true | false, _) => cost.segments,
             };
-            let cost = Charge { segments, ..cost };
+            let text_chars = match (self.unfollowed.capped, expected_tag) {
+                (true, "pattern") => cost.text_chars.min(self.unfollowed.paint_chars),
+                (true, "marker") => cost.text_chars.min(self.unfollowed.marker_chars),
+                (true | false, _) => cost.text_chars,
+            };
+            let cost = Charge {
+                segments,
+                text_chars,
+                ..cost
+            };
             if let Some(memo_key) = memo_key {
                 self.duplicate_memo.insert(memo_key, cost);
             }
@@ -2497,48 +2575,59 @@ fn check_expanded_segments<'a, 'input>(
         /// The cost of the element an `<feImage>` draws. When more than one element carries
         /// `id`, the costliest of them is charged.
         #[inline(never)]
-        fn image_segs(&mut self, id: &str) -> Result<u64, SvgError> {
+        fn image_segs(&mut self, id: &str) -> Result<(u64, u64), SvgError> {
             if let Some((&key, candidates)) = self.duplicates.get_key_value(id) {
                 let memo_key = (key, self.self_candidate(candidates));
                 if let Some(&cached) = self.image_memo.get(&memo_key) {
                     return Ok(cached);
                 }
-                let mut best = 0u64;
+                let mut best = (0u64, 0u64);
                 for &candidate in candidates {
                     self.step();
-                    best = best.max(self.candidate_cost(candidate, false)?.segments);
+                    let c = self.candidate_cost(candidate, false)?;
+                    best = (best.0.max(c.segments), best.1.max(c.text_chars));
                 }
                 self.image_memo.insert(memo_key, best);
                 return Ok(best);
             }
             let Some(&target) = self.link_id_map.get(id).or_else(|| self.id_map.get(id)) else {
-                return Ok(0);
+                return Ok((0, 0));
             };
-            Ok(self.candidate_cost(target, false)?.segments)
+            let c = self.candidate_cost(target, false)?;
+            Ok((c.segments, c.text_chars))
         }
 
         /// The cost of a reference to the resource `id` of kind `expected_tag`, or, while
         /// [`Self::symbolic`], 1 when a pattern or marker carries `id` and 0 otherwise.
-        fn reference_cost(&mut self, id: &str, expected_tag: &str) -> Result<u64, SvgError> {
+        fn reference_cost(&mut self, id: &str, expected_tag: &str) -> Result<(u64, u64), SvgError> {
             if self.symbolic {
                 let followed = matches!(expected_tag, "pattern" | "marker")
                     && self.names_resource(id, expected_tag);
-                return Ok(u64::from(followed));
+                let flag = u64::from(followed);
+                return Ok((flag, flag));
             }
             let charge = self.resource_segs(id, expected_tag)?;
             // Not knowing the marked shape, each keyword use is charged the bound.
-            Ok(charge
-                .segments
-                .saturating_add(charge.context.total().saturating_mul(self.unfollowed.paint)))
+            Ok((
+                charge
+                    .segments
+                    .saturating_add(charge.context.total().saturating_mul(self.unfollowed.paint)),
+                charge.text_chars.saturating_add(
+                    charge
+                        .context
+                        .total()
+                        .saturating_mul(self.unfollowed.paint_chars),
+                ),
+            ))
         }
 
         /// What `context-fill` / `context-stroke` is charged: the bound on a pattern
         /// application, or, while [`Self::symbolic`], 1.
-        fn keyword_cost(&self) -> u64 {
+        fn keyword_cost(&self) -> (u64, u64) {
             if self.symbolic {
-                1
+                (1, 1)
             } else {
-                self.unfollowed.paint
+                (self.unfollowed.paint, self.unfollowed.paint_chars)
             }
         }
 
@@ -2546,12 +2635,17 @@ fn check_expanded_segments<'a, 'input>(
         /// for a colour, `none` or no value, the pattern's cost for a pattern, and the bound on
         /// a pattern application where the paint is itself a keyword or a value from outside
         /// what is being costed.
-        fn context_charge(&self, slot: Option<PropSlot>) -> u64 {
+        fn context_charge(&self, slot: Option<PropSlot>) -> (u64, u64) {
             match slot {
-                None => 0,
-                Some(s) if s.keyword.is_some() => self.unfollowed.paint,
-                Some(s) if s.outer => s.cost.saturating_add(self.unfollowed.paint),
-                Some(s) => s.cost,
+                None => (0, 0),
+                Some(s) if s.keyword.is_some() => {
+                    (self.unfollowed.paint, self.unfollowed.paint_chars)
+                }
+                Some(s) if s.outer => (
+                    s.cost.saturating_add(self.unfollowed.paint),
+                    s.text_chars.saturating_add(self.unfollowed.paint_chars),
+                ),
+                Some(s) => (s.cost, s.text_chars),
             }
         }
 
@@ -2563,28 +2657,27 @@ fn check_expanded_segments<'a, 'input>(
             slot: Option<PropSlot>,
             fill: Option<PropSlot>,
             stroke: Option<PropSlot>,
-        ) -> u64 {
+        ) -> (u64, u64) {
             let Some(marker) = slot else {
-                return 0;
+                return (0, 0);
             };
-            let total = marker
+            let fill_c = self.context_charge(fill);
+            let stroke_c = self.context_charge(stroke);
+            let total_segs = marker
                 .cost
-                .saturating_add(
-                    marker
-                        .context
-                        .fill
-                        .saturating_mul(self.context_charge(fill)),
-                )
-                .saturating_add(
-                    marker
-                        .context
-                        .stroke
-                        .saturating_mul(self.context_charge(stroke)),
-                );
+                .saturating_add(marker.context.fill.saturating_mul(fill_c.0))
+                .saturating_add(marker.context.stroke.saturating_mul(stroke_c.0));
+            let total_chars = marker
+                .text_chars
+                .saturating_add(marker.context.fill.saturating_mul(fill_c.1))
+                .saturating_add(marker.context.stroke.saturating_mul(stroke_c.1));
             if self.unfollowed.capped {
-                total.min(self.unfollowed.marker)
+                (
+                    total_segs.min(self.unfollowed.marker),
+                    total_chars.min(self.unfollowed.marker_chars),
+                )
             } else {
-                total
+                (total_segs, total_chars)
             }
         }
 
@@ -2626,9 +2719,9 @@ fn check_expanded_segments<'a, 'input>(
                 None
             };
             let mut context = ContextCounts::default();
-            let cost = if keyword.is_some() {
+            let (cost, text_chars) = if keyword.is_some() {
                 if self.keywords_counted && !self.symbolic {
-                    0
+                    (0, 0)
                 } else {
                     self.keyword_cost()
                 }
@@ -2642,14 +2735,15 @@ fn check_expanded_segments<'a, 'input>(
                     Some(target_id) if expected_tag == "marker" && !self.symbolic => {
                         let charge = self.resource_segs(target_id, expected_tag)?;
                         context = charge.context;
-                        charge.segments
+                        (charge.segments, charge.text_chars)
                     }
                     Some(target_id) => self.reference_cost(target_id, expected_tag)?,
-                    None => 0,
+                    None => (0, 0),
                 }
             };
             *slot = Some(PropSlot {
                 cost,
+                text_chars,
                 important,
                 keyword,
                 context,
@@ -2792,11 +2886,15 @@ fn check_expanded_segments<'a, 'input>(
                         return Ok(());
                     }
                     let mut cost = 0u64;
+                    let mut text_chars = 0u64;
                     for target_id in filter_ids(value) {
-                        cost = cost.saturating_add(self.reference_cost(target_id, "filter")?);
+                        let c = self.reference_cost(target_id, "filter")?;
+                        cost = cost.saturating_add(c.0);
+                        text_chars = text_chars.saturating_add(c.1);
                     }
                     own_effects.filter = Some(PropSlot {
                         cost,
+                        text_chars,
                         important,
                         ..PropSlot::default()
                     });
@@ -2810,9 +2908,10 @@ fn check_expanded_segments<'a, 'input>(
             &mut self,
             name: &str,
             value: &str,
-            uncertain_paint: &mut [u64; 5],
-            uncertain_effects: &mut [u64; 3],
+            uncertain_paint: &mut [(u64, u64); 5],
+            uncertain_effects: &mut [(u64, u64); 3],
         ) -> Result<(), SvgError> {
+            let max_pair = |a: (u64, u64), b: (u64, u64)| (a.0.max(b.0), a.1.max(b.1));
             if let Some(scope) = self.effect_scope {
                 let wanted = match name {
                     "clip-path" => scope[0],
@@ -2826,63 +2925,64 @@ fn check_expanded_segments<'a, 'input>(
             }
             match name {
                 "fill" | "stroke" => {
-                    let mut c = 0u64;
+                    let mut c = (0u64, 0u64);
                     if context_keyword(value).is_some() {
                         c = self.keyword_cost();
                     }
                     if let Some(target_id) = paint_id(value) {
-                        c = c.max(self.reference_cost(target_id, "pattern")?);
+                        c = max_pair(c, self.reference_cost(target_id, "pattern")?);
                     }
                     if name == "fill" {
-                        uncertain_paint[0] = uncertain_paint[0].max(c);
+                        uncertain_paint[0] = max_pair(uncertain_paint[0], c);
                     } else {
-                        uncertain_paint[1] = uncertain_paint[1].max(c);
+                        uncertain_paint[1] = max_pair(uncertain_paint[1], c);
                     }
                 }
                 "marker" => {
                     if let Some(target_id) = func_iri_id(value) {
                         let c = self.reference_cost(target_id, "marker")?;
-                        uncertain_paint[2] = uncertain_paint[2].max(c);
-                        uncertain_paint[3] = uncertain_paint[3].max(c);
-                        uncertain_paint[4] = uncertain_paint[4].max(c);
+                        uncertain_paint[2] = max_pair(uncertain_paint[2], c);
+                        uncertain_paint[3] = max_pair(uncertain_paint[3], c);
+                        uncertain_paint[4] = max_pair(uncertain_paint[4], c);
                     }
                 }
                 "marker-start" => {
                     if let Some(target_id) = func_iri_id(value) {
                         let c = self.reference_cost(target_id, "marker")?;
-                        uncertain_paint[2] = uncertain_paint[2].max(c);
+                        uncertain_paint[2] = max_pair(uncertain_paint[2], c);
                     }
                 }
                 "marker-mid" => {
                     if let Some(target_id) = func_iri_id(value) {
                         let c = self.reference_cost(target_id, "marker")?;
-                        uncertain_paint[3] = uncertain_paint[3].max(c);
+                        uncertain_paint[3] = max_pair(uncertain_paint[3], c);
                     }
                 }
                 "marker-end" => {
                     if let Some(target_id) = func_iri_id(value) {
                         let c = self.reference_cost(target_id, "marker")?;
-                        uncertain_paint[4] = uncertain_paint[4].max(c);
+                        uncertain_paint[4] = max_pair(uncertain_paint[4], c);
                     }
                 }
                 "clip-path" => {
                     if let Some(target_id) = func_iri_id(value) {
                         let c = self.reference_cost(target_id, "clipPath")?;
-                        uncertain_effects[0] = uncertain_effects[0].max(c);
+                        uncertain_effects[0] = max_pair(uncertain_effects[0], c);
                     }
                 }
                 "mask" => {
                     if let Some(target_id) = func_iri_id(value) {
                         let c = self.reference_cost(target_id, "mask")?;
-                        uncertain_effects[1] = uncertain_effects[1].max(c);
+                        uncertain_effects[1] = max_pair(uncertain_effects[1], c);
                     }
                 }
                 "filter" => {
-                    let mut c = 0u64;
+                    let mut c = (0u64, 0u64);
                     for target_id in filter_ids(value) {
-                        c = c.saturating_add(self.reference_cost(target_id, "filter")?);
+                        let f = self.reference_cost(target_id, "filter")?;
+                        c = (c.0.saturating_add(f.0), c.1.saturating_add(f.1));
                     }
-                    uncertain_effects[2] = uncertain_effects[2].max(c);
+                    uncertain_effects[2] = max_pair(uncertain_effects[2], c);
                 }
                 _ => {}
             }
@@ -2905,8 +3005,8 @@ fn check_expanded_segments<'a, 'input>(
             }
             let mut own_paint = InheritedCosts::default();
             let mut own_effects = ParentEffects::default();
-            let mut uncertain_paint = [0u64; 5];
-            let mut uncertain_effects = [0u64; 3];
+            let mut uncertain_paint = [(0u64, 0u64); 5];
+            let mut uncertain_effects = [(0u64, 0u64); 3];
 
             // 1. Presentation attributes in namespaces `usvg` reads.
             for attr in node.attributes() {
@@ -3083,21 +3183,29 @@ fn check_expanded_segments<'a, 'input>(
         /// inherited from the `<use>`, against the `<use>`'s own fill and stroke. The shapes that
         /// draw markers inherited from the `<use>` are not known here, so each keyword use in
         /// such a marker is charged the bound on a pattern application.
-        fn use_charges(&self, counts: &OuterCounts, costs: &InheritedCosts) -> (u64, OuterCounts) {
+        fn use_charges(
+            &self,
+            counts: &OuterCounts,
+            costs: &InheritedCosts,
+        ) -> ((u64, u64), OuterCounts) {
             let paint_of = |paint: PaintRef| match paint {
                 PaintRef::Fill => costs.fill,
                 PaintRef::Stroke => costs.stroke,
             };
-            let mut charged = counts
-                .context
-                .fill
-                .saturating_mul(self.context_charge(costs.fill))
-                .saturating_add(
-                    counts
-                        .context
-                        .stroke
-                        .saturating_mul(self.context_charge(costs.stroke)),
-                );
+            let fill_c = self.context_charge(costs.fill);
+            let stroke_c = self.context_charge(costs.stroke);
+            let mut charged = (
+                counts
+                    .context
+                    .fill
+                    .saturating_mul(fill_c.0)
+                    .saturating_add(counts.context.stroke.saturating_mul(stroke_c.0)),
+                counts
+                    .context
+                    .fill
+                    .saturating_mul(fill_c.1)
+                    .saturating_add(counts.context.stroke.saturating_mul(stroke_c.1)),
+            );
             let mut passed = OuterCounts::default();
             for (n, slot, paint) in [
                 (counts.fill, costs.fill, PaintRef::Fill),
@@ -3105,9 +3213,9 @@ fn check_expanded_segments<'a, 'input>(
             ] {
                 match slot.and_then(|s| s.keyword) {
                     Some(keyword) => {
-                        charged = charged.saturating_add(
-                            n.saturating_mul(self.context_charge(paint_of(keyword))),
-                        );
+                        let kc = self.context_charge(paint_of(keyword));
+                        charged.0 = charged.0.saturating_add(n.saturating_mul(kc.0));
+                        charged.1 = charged.1.saturating_add(n.saturating_mul(kc.1));
                     }
                     None => passed.take_paint(&mut charged, n, slot, paint),
                 }
@@ -3117,9 +3225,13 @@ fn check_expanded_segments<'a, 'input>(
                 ..PropSlot::default()
             });
             let drawing = |slot: Option<PropSlot>| {
-                slot.map(|marker| PropSlot {
-                    cost: self.marker_drawing(slot, unknown, unknown),
-                    ..marker
+                slot.map(|marker| {
+                    let (cost, text_chars) = self.marker_drawing(slot, unknown, unknown);
+                    PropSlot {
+                        cost,
+                        text_chars,
+                        ..marker
+                    }
                 })
             };
             passed.marker_start = OuterCounts::take_marker(
@@ -3150,7 +3262,7 @@ fn check_expanded_segments<'a, 'input>(
             is_markable: bool,
             costs: &InheritedCosts,
             outer: &mut OuterCounts,
-        ) -> u64 {
+        ) -> (u64, u64) {
             let marked = is_markable && own > 0;
             let (subpaths, vertices) = if marked {
                 (segments::subpaths_of_element(node), own.max(2))
@@ -3159,10 +3271,14 @@ fn check_expanded_segments<'a, 'input>(
             };
             // Each marker drawing is charged by this shape's own fill and stroke.
             let drawing = |slot: Option<PropSlot>| {
-                slot.map(|marker| PropSlot {
-                    cost: self.marker_drawing(slot, costs.fill, costs.stroke),
-                    context: ContextCounts::default(),
-                    ..marker
+                slot.map(|marker| {
+                    let (cost, text_chars) = self.marker_drawing(slot, costs.fill, costs.stroke);
+                    PropSlot {
+                        cost,
+                        text_chars,
+                        context: ContextCounts::default(),
+                        ..marker
+                    }
                 })
             };
             let drawn = InheritedCosts {
@@ -3182,6 +3298,22 @@ fn check_expanded_segments<'a, 'input>(
             }
             outer.add(&passed);
             charged
+        }
+
+        /// Normalized character count of one `<text>` element (including `<tspan>`, `<a>`,
+        /// `<textPath>`, and `<tref>`), memoized per `<text>` node.
+        fn own_text_chars(&mut self, text_node: roxmltree::Node<'a, 'input>) -> u64 {
+            if let Some(&cached) = self.text_chars_memo.get(&text_node.id()) {
+                return cached;
+            }
+            let preserve = self.has_preserve_on_use
+                || text_node
+                    .ancestors()
+                    .find_map(|a| a.attribute((XML_NS, "space")))
+                    .is_some_and(|v| v.trim() == "preserve");
+            let count = count_text_element_chars(text_node, self.id_map, preserve);
+            self.text_chars_memo.insert(text_node.id(), count);
+            count
         }
 
         /// Costs `node` and its subtree under the inherited values `inherited`.
@@ -3218,6 +3350,7 @@ fn check_expanded_segments<'a, 'input>(
             let Entered {
                 cache_key,
                 mut total,
+                mut total_chars,
                 mut outer,
                 child_costs,
                 child_effects,
@@ -3230,10 +3363,15 @@ fn check_expanded_segments<'a, 'input>(
             for child in node.children().filter(roxmltree::Node::is_element) {
                 let cm = self.visit(child, &child_costs, &child_effects, Reached::InPlace)?;
                 total = total.saturating_add(cm.segments);
-                if resource_kind(child.tag_name().name()).is_none()
-                    && !matches!(child.tag_name().name(), "defs" | "symbol")
-                {
+                let child_tag = child.tag_name().name();
+                if resource_kind(child_tag).is_none() && !matches!(child_tag, "defs" | "symbol") {
                     outer.add(&cm.outer);
+                    if !matches!(
+                        child_tag,
+                        "style" | "title" | "desc" | "metadata" | "script" | "foreignObject"
+                    ) {
+                        total_chars = total_chars.saturating_add(cm.text_chars);
+                    }
                 }
                 if total > self.limits.path_segments {
                     self.open.remove(&node.id());
@@ -3247,6 +3385,7 @@ fn check_expanded_segments<'a, 'input>(
             }
             let metrics = SegMetrics {
                 segments: total,
+                text_chars: total_chars,
                 outer,
             };
             if let Some((inherited, effects, within, counted)) = cache_key {
@@ -3318,6 +3457,14 @@ fn check_expanded_segments<'a, 'input>(
             } else {
                 0
             };
+            let mut total_chars = if self.unfollowed.count_own
+                && tag == "text"
+                && matches!(node.tag_name().namespace(), None | Some(SVG_NS))
+            {
+                self.own_text_chars(node)
+            } else {
+                0
+            };
             let mut outer = OuterCounts::default();
             let is_markable = matches!(
                 tag,
@@ -3326,31 +3473,36 @@ fn check_expanded_segments<'a, 'input>(
             let is_shape = is_markable || matches!(tag, "text" | "tspan" | "textPath");
 
             if is_shape {
-                total = total.saturating_add(self.shape_paint(
-                    node,
-                    own,
-                    is_markable,
-                    &costs,
-                    &mut outer,
-                ));
+                let (paint_segs, paint_chars) =
+                    self.shape_paint(node, own, is_markable, &costs, &mut outer);
+                total = total.saturating_add(paint_segs);
+                total_chars = total_chars.saturating_add(paint_chars);
             }
 
             total = total
                 .saturating_add(PropSlot::cost(effects.mask))
                 .saturating_add(PropSlot::cost(effects.clip_path))
                 .saturating_add(PropSlot::cost(effects.filter));
+            total_chars = total_chars
+                .saturating_add(PropSlot::text_chars(effects.mask))
+                .saturating_add(PropSlot::text_chars(effects.clip_path))
+                .saturating_add(PropSlot::text_chars(effects.filter));
 
             if let Some(refs) = refs {
                 if tag == "feImage"
                     && let Some(href_id) = refs.href.as_deref()
                 {
-                    total = total.saturating_add(self.image_segs(href_id)?);
+                    let (img_segs, img_chars) = self.image_segs(href_id)?;
+                    total = total.saturating_add(img_segs);
+                    total_chars = total_chars.saturating_add(img_chars);
                 }
                 if matches!(tag, "pattern" | "filter")
                     && !has_usvg_children(node)
                     && let Some(href_id) = refs.href.as_deref()
                 {
-                    total = total.saturating_add(self.resource_segs(href_id, tag)?.segments);
+                    let res = self.resource_segs(href_id, tag)?;
+                    total = total.saturating_add(res.segments);
+                    total_chars = total_chars.saturating_add(res.text_chars);
                 }
                 // `<use>` lookup is first-wins, exactly as usvg's (`svgtree/parse.rs`
                 // `resolve_href` over the first element with each `id`).
@@ -3367,8 +3519,14 @@ fn check_expanded_segments<'a, 'input>(
                     let tm = tm?;
                     // Each value of this `<use>` reaches only the target shapes inheriting it;
                     // values this `<use>` itself takes from outside pass on further.
-                    let (charged, passed) = self.use_charges(&tm.outer, &costs);
-                    total = total.saturating_add(tm.segments).saturating_add(charged);
+                    let ((charged_segs, charged_chars), passed) =
+                        self.use_charges(&tm.outer, &costs);
+                    total = total
+                        .saturating_add(tm.segments)
+                        .saturating_add(charged_segs);
+                    total_chars = total_chars
+                        .saturating_add(tm.text_chars)
+                        .saturating_add(charged_chars);
                     outer.add(&passed);
                     // usvg clips a `<symbol>` it draws to its viewport (`use_node.rs`).
                     if self.unfollowed.count_own
@@ -3399,6 +3557,7 @@ fn check_expanded_segments<'a, 'input>(
                     self.keywords_counted,
                 )),
                 total,
+                total_chars,
                 outer,
                 child_costs,
                 child_effects,
@@ -3415,6 +3574,7 @@ fn check_expanded_segments<'a, 'input>(
         duplicates,
         node_refs,
         has_resources,
+        has_preserve_on_use,
         relevant_rules: &relevant_rules,
         viewport_rules: &viewport_rules,
         stripped_nodes,
@@ -3423,6 +3583,7 @@ fn check_expanded_segments<'a, 'input>(
         memo: HashMap::new(),
         duplicate_memo: HashMap::new(),
         image_memo: HashMap::new(),
+        text_chars_memo: HashMap::new(),
         lexical: HashMap::new(),
         symbolic: false,
         keywords_counted: false,
@@ -3451,7 +3612,8 @@ fn check_expanded_segments<'a, 'input>(
         // Each one's cost with those charges at 0, then how many paint charges and how many
         // marker charges it holds.
         let mut costs = Vec::with_capacity(drawn.len());
-        for unfollowed in [
+        let mut alone_chars = Vec::with_capacity(drawn.len());
+        for (idx, unfollowed) in [
             Unfollowed::NONE,
             Unfollowed {
                 paint: 1,
@@ -3463,15 +3625,22 @@ fn check_expanded_segments<'a, 'input>(
                 count_own: false,
                 ..Unfollowed::NONE
             },
-        ] {
+        ]
+        .into_iter()
+        .enumerate()
+        {
             let mut walk = counter(unfollowed);
             let mut each = Vec::with_capacity(drawn.len());
             for &node in &drawn {
-                each.push(walk.referenced(node, false)?.segments);
+                let c = walk.referenced(node, false)?;
+                each.push(c.segments);
+                if idx == 0 {
+                    alone_chars.push(c.text_chars);
+                }
             }
             costs.push(each);
         }
-        let held: Vec<Held> = drawn
+        let held_segs: Vec<Held> = drawn
             .iter()
             .enumerate()
             .map(|(i, node)| {
@@ -3484,10 +3653,27 @@ fn check_expanded_segments<'a, 'input>(
                 }
             })
             .collect();
-        let (paint, marker) = unfollowed_bounds(&held, limits.path_segments);
+        let held_chars: Vec<Held> = drawn
+            .iter()
+            .enumerate()
+            .map(|(i, node)| {
+                let of = |walk: usize| costs.get(walk).and_then(|c| c.get(i)).copied();
+                Held {
+                    is_pattern: node.tag_name().name() == "pattern",
+                    alone: alone_chars.get(i).copied().unwrap_or_default(),
+                    paint: of(1).unwrap_or_default(),
+                    marker: of(2).unwrap_or_default(),
+                }
+            })
+            .collect();
+        let (paint, marker) = unfollowed_bounds(&held_segs, limits.path_segments);
+        let char_cap = limits.glyphs.saturating_mul(4).saturating_add(256);
+        let (paint_chars, marker_chars) = unfollowed_bounds(&held_chars, char_cap);
         Unfollowed {
             paint,
+            paint_chars,
             marker,
+            marker_chars,
             count_own: true,
             capped: true,
         }
@@ -3500,7 +3686,164 @@ fn check_expanded_segments<'a, 'input>(
         &ParentEffects::default(),
         Reached::InPlace,
     )?;
-    Ok(root.segments)
+    Ok((root.segments, root.text_chars))
+}
+
+/// Counts normalized Unicode scalar values in a `<text>` element (including `<tspan>`, `<a>`,
+/// `<textPath>`, and `<tref>` targets), applying SVG whitespace normalization and trimming
+/// outer non-preserved spaces.
+pub(super) fn count_text_element_chars<'a, 'input>(
+    text_node: roxmltree::Node<'a, 'input>,
+    id_map: &HashMap<&'a str, roxmltree::Node<'a, 'input>>,
+    initial_preserve: bool,
+) -> u64 {
+    let mut text = String::new();
+    let mut spans: Vec<(std::ops::Range<usize>, bool)> = Vec::new();
+    let mut in_ws = false;
+    collect_text_element_data(
+        text_node,
+        id_map,
+        initial_preserve,
+        0,
+        &mut text,
+        &mut spans,
+        &mut in_ws,
+    );
+    let (trim_start, trim_end) = trim_outer_non_preserved(&text, &spans);
+    text.get(trim_start..trim_end)
+        .map_or(0, |s| u64::try_from(s.chars().count()).unwrap_or(u64::MAX))
+}
+
+fn collect_text_element_data<'a, 'input>(
+    node: roxmltree::Node<'a, 'input>,
+    id_map: &HashMap<&'a str, roxmltree::Node<'a, 'input>>,
+    preserve: bool,
+    depth: usize,
+    out: &mut String,
+    spans: &mut Vec<(std::ops::Range<usize>, bool)>,
+    in_ws: &mut bool,
+) {
+    if depth > 256 {
+        return;
+    }
+    for child in node.children() {
+        if child.is_text() {
+            if let Some(raw) = child.text() {
+                let start = out.len();
+                append_normalized_svg_text(raw, preserve, out, in_ws);
+                let end = out.len();
+                if end > start {
+                    spans.push((start..end, preserve));
+                }
+            }
+        } else if child.is_element() && matches!(child.tag_name().namespace(), None | Some(SVG_NS))
+        {
+            let tag = child.tag_name().name();
+            if !matches!(tag, "tspan" | "a" | "textPath" | "tref") {
+                continue;
+            }
+            let child_preserve = match child.attribute((XML_NS, "space")).map(str::trim) {
+                Some("preserve") => true,
+                Some(_) => false,
+                None => preserve,
+            };
+            if tag == "tref" {
+                let link = child
+                    .attribute((XLINK_NS, "href"))
+                    .or_else(|| child.attribute("href"));
+                if let Some(id) = link.and_then(href_id)
+                    && let Some(&target) = id_map.get(id)
+                    && matches!(target.tag_name().namespace(), None | Some(SVG_NS))
+                {
+                    let start = out.len();
+                    for desc in target.descendants().filter(roxmltree::Node::is_text) {
+                        if let Some(raw) = desc.text() {
+                            append_normalized_svg_text(raw, child_preserve, out, in_ws);
+                        }
+                    }
+                    let end = out.len();
+                    if end > start {
+                        spans.push((start..end, child_preserve));
+                    }
+                }
+            } else {
+                collect_text_element_data(
+                    child,
+                    id_map,
+                    child_preserve,
+                    depth + 1,
+                    out,
+                    spans,
+                    in_ws,
+                );
+            }
+        }
+    }
+}
+
+fn append_normalized_svg_text(raw: &str, preserve: bool, out: &mut String, in_ws: &mut bool) {
+    if preserve {
+        for c in raw.chars() {
+            match c {
+                '\n' | '\r' | '\t' => out.push(' '),
+                other => out.push(other),
+            }
+        }
+        *in_ws = false;
+    } else {
+        for c in raw.chars() {
+            match c {
+                '\n' | '\r' => {}
+                ' ' | '\t' => {
+                    if !*in_ws {
+                        out.push(' ');
+                        *in_ws = true;
+                    }
+                }
+                other => {
+                    out.push(other);
+                    *in_ws = false;
+                }
+            }
+        }
+    }
+}
+
+fn trim_outer_non_preserved(
+    text: &str,
+    spans: &[(std::ops::Range<usize>, bool)],
+) -> (usize, usize) {
+    let mut trim_start = 0usize;
+    for (range, preserve) in spans {
+        if *preserve {
+            break;
+        }
+        if let Some(slice) = text.get(range.clone()) {
+            let trimmed = slice.trim_start_matches(' ');
+            trim_start = range.start + (slice.len() - trimmed.len());
+            if !trimmed.is_empty() {
+                break;
+            }
+        }
+    }
+    let mut trim_end = text.len();
+    for (range, preserve) in spans.iter().rev() {
+        if *preserve {
+            break;
+        }
+        if let Some(slice) = text.get(range.clone()) {
+            let trimmed = slice.trim_end_matches(' ');
+            trim_end = range.start + trimmed.len();
+            if !trimmed.is_empty() {
+                break;
+            }
+        }
+    }
+    if trim_start >= trim_end {
+        (0, 0)
+    } else {
+        (trim_start, trim_end)
+    }
 }
 
 /// A pattern or marker, its cost when the unfollowed paints and markers inside it are charged
@@ -8789,9 +9132,11 @@ mod tests {
             &pass1.duplicates,
             &pass1.node_refs,
             pass1.has_resources,
+            pass1.has_preserve_on_use,
             &pass1.stripped_nodes,
             &SvgLimits::default(),
         )
+        .map(|(segs, _)| segs)
         .map_err(|e| e.to_string());
         let whole = check_svg(svg)
             .map(|r| r.expanded_segments)
@@ -8820,5 +9165,130 @@ mod tests {
             }
         }
         assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn expanded_text_chars_covers_all_reference_paths() {
+        let sample = "A".repeat(120);
+        let cases: &[(&str, String, u64)] = &[
+            (
+                "feImage",
+                format!(
+                    "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='40'>\
+                     <defs>\
+                       <text id='t' x='5' y='20'>{sample}</text>\
+                       <filter id='f'><feImage href='#t'/></filter>\
+                     </defs>\
+                     <rect width='100' height='40' filter='url(#f)'/>\
+                     </svg>"
+                ),
+                120,
+            ),
+            (
+                "pattern-href",
+                format!(
+                    "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='40'>\
+                     <defs>\
+                       <pattern id='p1' width='20' height='20' patternUnits='userSpaceOnUse'>\
+                         <text x='5' y='15'>{sample}</text>\
+                       </pattern>\
+                       <pattern id='p2' href='#p1'/>\
+                     </defs>\
+                     <rect width='100' height='40' fill='url(#p2)'/>\
+                     </svg>"
+                ),
+                120,
+            ),
+            (
+                "dup-id-pattern",
+                format!(
+                    "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='40'>\
+                     <defs>\
+                       <pattern id='p' width='20' height='20' patternUnits='userSpaceOnUse'/>\
+                       <pattern id='p' width='20' height='20' patternUnits='userSpaceOnUse'>\
+                         <text x='5' y='15'>{sample}</text>\
+                       </pattern>\
+                     </defs>\
+                     <rect width='100' height='40' fill='url(#p)'/>\
+                     </svg>"
+                ),
+                120,
+            ),
+            (
+                "mask",
+                format!(
+                    "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='40'>\
+                     <defs><mask id='m'><text x='5' y='20'>{sample}</text></mask></defs>\
+                     <rect width='100' height='40' mask='url(#m)'/>\
+                     </svg>"
+                ),
+                120,
+            ),
+            (
+                "clipPath",
+                format!(
+                    "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='40'>\
+                     <defs><clipPath id='c'><text x='5' y='20'>{sample}</text></clipPath></defs>\
+                     <rect width='100' height='40' clip-path='url(#c)'/>\
+                     </svg>"
+                ),
+                120,
+            ),
+            (
+                "marker-repeated",
+                format!(
+                    "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='40'>\
+                     <defs><marker id='mk' markerWidth='10' markerHeight='10'><text x='5' y='10'>{sample}</text></marker></defs>\
+                     <path d='M0 0 L10 0 L20 0' marker-mid='url(#mk)'/>\
+                     </svg>"
+                ),
+                360,
+            ),
+            (
+                "use-repeated",
+                format!(
+                    "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='40'>\
+                     <defs><text id='t' x='5' y='20'>{sample}</text></defs>\
+                     <use href='#t'/><use href='#t'/><use href='#t'/>\
+                     </svg>"
+                ),
+                360,
+            ),
+            (
+                "tref",
+                format!(
+                    "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='40'>\
+                     <defs><g id='src'>{sample}</g></defs>\
+                     <text x='5' y='20'><tref href='#src'/></text>\
+                     </svg>"
+                ),
+                120,
+            ),
+            (
+                "unused-defs-not-counted",
+                format!(
+                    "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='40'>\
+                     <defs><text id='unused' x='5' y='20'>{sample}</text></defs>\
+                     <text x='5' y='20'>Hello</text>\
+                     </svg>"
+                ),
+                5,
+            ),
+        ];
+
+        for &(label, ref svg, expected_min) in cases {
+            let report = check_svg(svg).expect("check succeeds");
+            assert!(
+                report.expanded_text_chars >= expected_min,
+                "{label}: expanded_text_chars {} < expected {expected_min}",
+                report.expanded_text_chars
+            );
+            if label == "unused-defs-not-counted" {
+                assert_eq!(
+                    report.expanded_text_chars, 5,
+                    "unused <defs><text> must not inflate drawn text count"
+                );
+            }
+        }
     }
 }

@@ -240,174 +240,21 @@ fn meta_compatible(entry: &TextMeta, text: &usvg::Text, full_text: &str) -> bool
     true
 }
 
-/// Pre-conversion check that expanded `<text>` character count (including `<use>` repeats)
-/// cannot enormously exceed `remaining_glyphs` before `usvg` lays out text.
+/// Pre-conversion check that the expanded `<text>` character count from [`refs::check`]
+/// (including `<use>`, `<pattern>`, `<mask>`, `<clipPath>`, `<marker>`, `<filter>`/`<feImage>`,
+/// duplicate `id`s, and `<tref>`) cannot enormously exceed `remaining_glyphs` before `usvg`
+/// lays out text.
 ///
-/// Allows 4× headroom plus 256 characters so legitimate ligature compression (e.g. `ffi` -> 1
-/// glyph) is never falsely rejected while enormous text bombs stop before shaping.
+/// Allows 4× headroom plus 256 characters for bundled-font SVGs so legitimate ligature
+/// compression (e.g. `ffi` -> 1 glyph) or small hidden text is never falsely rejected while
+/// enormous text bombs stop before shaping.
 pub(crate) fn precheck_text_chars(
-    xml: &roxmltree::Document,
+    expanded_chars: u64,
     remaining_glyphs: u64,
     configured_glyphs: u64,
 ) -> Result<(), SvgError> {
     let cap = remaining_glyphs.saturating_mul(4).saturating_add(256);
-    let mut by_id: HashMap<&str, roxmltree::Node<'_, '_>> = HashMap::new();
-    for node in xml.descendants() {
-        if node.is_element()
-            && let Some(id) = node.attribute("id")
-        {
-            by_id.entry(id).or_insert(node);
-        }
-    }
-    let mut memo: HashMap<(roxmltree::NodeId, bool), u64> = HashMap::new();
-    let mut open: Vec<roxmltree::NodeId> = Vec::new();
-    let mut steps = 0usize;
-
-    /// Counts characters in `t`, collapsing consecutive ASCII whitespace when `preserve` is
-    /// false so pretty-printed indentation inside `<text>` does not trigger false rejections.
-    fn count_text_chars(t: &str, preserve: bool) -> u64 {
-        if preserve {
-            return u64::try_from(t.chars().count()).unwrap_or(u64::MAX);
-        }
-        let mut count = 0u64;
-        let mut in_ws = false;
-        for c in t.chars() {
-            match c {
-                '\n' | '\r' => {}
-                ' ' | '\t' => {
-                    if !in_ws {
-                        count = count.saturating_add(1);
-                        in_ws = true;
-                    }
-                }
-                _ => {
-                    count = count.saturating_add(1);
-                    in_ws = false;
-                }
-            }
-        }
-        count
-    }
-
-    fn has_inline_display_none(node: roxmltree::Node) -> bool {
-        let mut display: Option<&str> = refs::usvg_attr(node, "display").map(|a| a.value().trim());
-        if let Some(style_attr) = refs::usvg_attr(node, "style") {
-            for decl in simplecss::DeclarationTokenizer::from(style_attr.value()) {
-                if decl.name == "display" {
-                    display = Some(decl.value.trim());
-                }
-            }
-        }
-        display.is_some_and(|v| v.eq_ignore_ascii_case("none"))
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn count_node<'a, 'input>(
-        node: roxmltree::Node<'a, 'input>,
-        by_id: &HashMap<&'a str, roxmltree::Node<'a, 'input>>,
-        memo: &mut HashMap<(roxmltree::NodeId, bool), u64>,
-        open: &mut Vec<roxmltree::NodeId>,
-        steps: &mut usize,
-        in_text: bool,
-        preserve_space: bool,
-        cap: u64,
-    ) -> Option<u64> {
-        *steps = steps.saturating_add(1);
-        if (*steps).is_multiple_of(DEADLINE_STRIDE) {
-            rustyprint_dom::budget::check_deadline();
-        }
-        if !in_text && let Some(&cached) = memo.get(&(node.id(), preserve_space)) {
-            return (cached <= cap).then_some(cached);
-        }
-        if open.contains(&node.id()) || open.len() > MAX_META_DEPTH {
-            return Some(0);
-        }
-        open.push(node.id());
-        let mut total = 0u64;
-        if node.is_text() {
-            if in_text {
-                let chars = node
-                    .text()
-                    .map_or(0u64, |t| count_text_chars(t, preserve_space));
-                total = total.saturating_add(chars);
-            }
-        } else if node.is_element() {
-            if has_inline_display_none(node) {
-                open.pop();
-                return Some(0);
-            }
-            let tag = node.tag_name().name();
-            let now_preserve = match node.attribute((XML_NS, "space")).map(str::trim) {
-                Some("preserve") => true,
-                Some(_) => false,
-                None => preserve_space,
-            };
-            let now_in_text = in_text || tag == "text";
-            if tag == "use"
-                && let Some(href_id) =
-                    refs::usvg_attr(node, "href").and_then(|a| refs::href_id(a.value()))
-                && let Some(&target) = by_id.get(href_id)
-            {
-                let sub = count_node(target, by_id, memo, open, steps, false, now_preserve, cap)?;
-                total = total.saturating_add(sub);
-            } else if in_text
-                && tag == "tref"
-                && let Some(href_id) =
-                    refs::usvg_attr(node, "href").and_then(|a| refs::href_id(a.value()))
-                && let Some(&target) = by_id.get(href_id)
-            {
-                let sub = count_node(target, by_id, memo, open, steps, true, now_preserve, cap)?;
-                total = total.saturating_add(sub);
-            }
-            if total > cap {
-                open.pop();
-                return None;
-            }
-            if !TEMPLATE_TAGS.contains(&tag) || !open.is_empty() && open.len() == 1 {
-                for child in node.children() {
-                    if !in_text
-                        && child.is_element()
-                        && TEMPLATE_TAGS.contains(&child.tag_name().name())
-                    {
-                        continue;
-                    }
-                    let sub = count_node(
-                        child,
-                        by_id,
-                        memo,
-                        open,
-                        steps,
-                        now_in_text,
-                        now_preserve,
-                        cap,
-                    )?;
-                    total = total.saturating_add(sub);
-                    if total > cap {
-                        open.pop();
-                        return None;
-                    }
-                }
-            }
-        }
-        open.pop();
-        if !in_text {
-            memo.insert((node.id(), preserve_space), total);
-        }
-        Some(total)
-    }
-
-    if count_node(
-        xml.root_element(),
-        &by_id,
-        &mut memo,
-        &mut open,
-        &mut steps,
-        false,
-        false,
-        cap,
-    )
-    .is_none()
-    {
+    if expanded_chars > cap {
         return Err(SvgError::LimitExceeded {
             limit: SvgLimit::Glyphs,
             max: configured_glyphs,
@@ -3309,7 +3156,15 @@ mod tests {
 
         for (label, svg) in cases {
             let xml = roxmltree::Document::parse(svg).expect("valid xml");
-            let res = precheck_text_chars(&xml, 10, 10);
+            let bounds = super::super::segments::Bounds::of(&xml);
+            let report = refs::check(&xml, &bounds, &super::super::limits::SvgLimits::DEFAULT)
+                .expect("refs check");
+            assert!(
+                report.expanded_text_chars >= 500,
+                "{label}: expanded_text_chars = {}, expected >= 500",
+                report.expanded_text_chars
+            );
+            let res = precheck_text_chars(report.expanded_text_chars, 10, 10);
             assert!(
                 matches!(
                     res,

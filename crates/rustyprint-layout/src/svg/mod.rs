@@ -438,6 +438,7 @@ fn held_svg(
     let tree = convert_xml(
         &checked.xml,
         report.stripped_xml.as_deref(),
+        report.expanded_text_chars,
         &limits,
         &configured,
         nest,
@@ -666,7 +667,11 @@ pub(crate) fn parse_document_within(
             text::DocumentTextMeta::default(),
         )
     } else {
-        text::precheck_text_chars(effective_xml, remaining.glyphs, configured.glyphs)?;
+        text::precheck_text_chars(
+            report.expanded_text_chars,
+            remaining.glyphs,
+            configured.glyphs,
+        )?;
         if has_declared_faces {
             text::precheck_local_font_glyphs(
                 effective_xml,
@@ -759,10 +764,11 @@ pub(crate) fn parse_document_within(
 /// Converts a nested `<image>` SVG (`xml` or its sanitized replacement `stripped`) with
 /// isolated fonts and its own `data:` `@font-face` rules, returning the converted tree,
 /// loss warnings, and any local font style entry keyed by `tree.fontdb()`.
-#[allow(clippy::type_complexity)]
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
 fn convert_xml(
     xml: &usvg::roxmltree::Document,
     stripped: Option<&str>,
+    expanded_text_chars: u64,
     limits: &SvgLimits,
     configured: &SvgLimits,
     nest: &Arc<Mutex<Nest>>,
@@ -785,7 +791,7 @@ fn convert_xml(
             base_fonts,
         );
         let has_local_faces = !loaded.faces.is_empty();
-        text::precheck_text_chars(doc, limits.glyphs, configured.glyphs)?;
+        text::precheck_text_chars(expanded_text_chars, limits.glyphs, configured.glyphs)?;
         let mut left_out = loss::scan(doc, false);
         if loaded.ignored && !left_out.contains(&SvgWarning::FontFaceIgnored) {
             left_out.push(SvgWarning::FontFaceIgnored);
