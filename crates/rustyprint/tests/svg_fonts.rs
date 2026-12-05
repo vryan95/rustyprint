@@ -1409,6 +1409,163 @@ fn compressed_font_bombs_truncated_fonts_and_malformed_ttc_are_bounded() {
     }
 }
 
+/// `ttf` rebuilt with zero-filled four-byte tables `zz00`, `zz01`, … appended until its table
+/// directory holds `total` records. The new tags sort after every real one, so the directory
+/// stays in tag order.
+fn ttf_with_table_count(ttf: &[u8], total: usize) -> Vec<u8> {
+    let be16 = |at: usize| usize::from(u16::from_be_bytes([ttf[at], ttf[at + 1]]));
+    let be32 = |at: usize| u32::from_be_bytes(ttf[at..at + 4].try_into().unwrap()) as usize;
+    let real = be16(4);
+    assert!(total >= real);
+    let mut tables: Vec<([u8; 4], Vec<u8>)> = (0..real)
+        .map(|i| {
+            let entry = 12 + i * 16;
+            let tag: [u8; 4] = ttf[entry..entry + 4].try_into().unwrap();
+            let (offset, length) = (be32(entry + 8), be32(entry + 12));
+            (tag, ttf[offset..offset + length].to_vec())
+        })
+        .collect();
+    assert!(tables.iter().all(|(tag, _)| tag < b"zz00"));
+    for i in 0..total - real {
+        let tag = format!("zz{i:02x}");
+        tables.push((tag.as_bytes().try_into().unwrap(), vec![0; 4]));
+    }
+    let num = u16::try_from(total).expect("table count fits u16");
+    let selector = 15 - num.leading_zeros() as u16;
+    let range = 16u16 << selector;
+    let mut out = ttf[..4].to_vec();
+    for field in [num, range, selector, num * 16 - range] {
+        out.extend_from_slice(&field.to_be_bytes());
+    }
+    let mut offset = 12 + total * 16;
+    let mut data = Vec::new();
+    for (tag, bytes) in &tables {
+        let checksum = bytes
+            .chunks(4)
+            .map(|c| {
+                let mut word = [0u8; 4];
+                word[..c.len()].copy_from_slice(c);
+                u32::from_be_bytes(word)
+            })
+            .fold(0u32, u32::wrapping_add);
+        out.extend_from_slice(tag);
+        out.extend_from_slice(&checksum.to_be_bytes());
+        out.extend_from_slice(&(offset as u32).to_be_bytes());
+        out.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+        let padded = bytes.len().next_multiple_of(4);
+        data.extend_from_slice(bytes);
+        data.resize(data.len() + padded - bytes.len(), 0);
+        offset += padded;
+    }
+    out.extend_from_slice(&data);
+    out
+}
+
+/// A `ttcf` collection of `faces` faces that all share the one table directory of `ttf`.
+fn ttc_with_faces(ttf: &[u8], faces: u32) -> Vec<u8> {
+    let header_len = 12 + 4 * faces as usize;
+    let mut out = b"ttcf".to_vec();
+    out.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+    out.extend_from_slice(&faces.to_be_bytes());
+    for _ in 0..faces {
+        out.extend_from_slice(&(header_len as u32).to_be_bytes());
+    }
+    out.extend_from_slice(ttf);
+    let num_tables = usize::from(u16::from_be_bytes([ttf[4], ttf[5]]));
+    for i in 0..num_tables {
+        let at = header_len + 12 + i * 16 + 8;
+        let shifted = u32::from_be_bytes(out[at..at + 4].try_into().unwrap()) + header_len as u32;
+        out[at..at + 4].copy_from_slice(&shifted.to_be_bytes());
+    }
+    out
+}
+
+#[test]
+fn font_admission_bounds_accept_at_and_refuse_past_their_numbers() {
+    let face = |src: &str| {
+        format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='80' height='40' viewBox='0 0 80 40'>\
+             {SAFE}<style>@font-face {{ font-family: 'Declared Face'; src: {src}; }}</style>\
+             <text x='15' y='25' font-family='Declared Face' font-size='18'>A</text></svg>"
+        )
+    };
+    let uri = |bytes: &[u8]| format!("url('data:font/ttf;base64,{}')", base64(bytes));
+    // A `data:` source that is tried and cannot be read, counting towards the 64 sources.
+    let unreadable = "url('data:font/ttf;base64,AAAA')";
+    let sources = |unreadable_before: usize| {
+        let mut list = vec![unreadable; unreadable_before];
+        let good = uri(SIMPLE_TTF);
+        list.push(&good);
+        list.join(", ")
+    };
+    let real_tables = usize::from(u16::from_be_bytes([SIMPLE_TTF[4], SIMPLE_TTF[5]]));
+    assert!(real_tables < 256);
+
+    // `(label, svg, accepted)`
+    let cases = [
+        ("small-ttf", face(&uri(SIMPLE_TTF)), true),
+        ("64th-source", face(&sources(63)), true),
+        ("65th-source", face(&sources(64)), false),
+        (
+            "256-tables",
+            face(&uri(&ttf_with_table_count(SIMPLE_TTF, 256))),
+            true,
+        ),
+        (
+            "257-tables",
+            face(&uri(&ttf_with_table_count(SIMPLE_TTF, 257))),
+            false,
+        ),
+        (
+            "1-face-collection",
+            face(&uri(&ttc_with_faces(SIMPLE_TTF, 1))),
+            true,
+        ),
+        (
+            "32-face-collection",
+            face(&uri(&ttc_with_faces(SIMPLE_TTF, 32))),
+            true,
+        ),
+        (
+            "33-face-collection",
+            face(&uri(&ttc_with_faces(SIMPLE_TTF, 33))),
+            false,
+        ),
+    ];
+    for (label, svg, accepted) in cases {
+        let out = render(&format!("{svg}{MARK}"), &RenderOptions::default()).expect("renders");
+        let fonts = embedded_fonts(&out.pdf);
+        let drawn = colors(&out.pdf);
+        assert!(near(&drawn, SAFE_COLOR), "{label}: safe rect not drawn");
+        assert!(near(&drawn, MARK_COLOR), "{label}: page marker not drawn");
+        if accepted {
+            assert!(out.warnings.is_empty(), "{label}: {:?}", out.warnings);
+            assert!(
+                fonts.iter().any(|f| f.contains("TestSimple-Regular")),
+                "{label}: expected the declared face, got {fonts:?}"
+            );
+        } else {
+            assert_eq!(
+                out.warnings
+                    .iter()
+                    .filter(|w| w.contains("`@font-face` rule in an SVG was ignored"))
+                    .count(),
+                1,
+                "{label}: expected one ignored-rule warning in {:?}",
+                out.warnings
+            );
+            assert!(
+                !fonts.iter().any(|f| f.contains("TestSimple")),
+                "{label}: the font past the bound must not be used: {fonts:?}"
+            );
+            assert!(
+                fonts.iter().any(|f| f.contains("Noto")),
+                "{label}: expected the bundled fallback, got {fonts:?}"
+            );
+        }
+    }
+}
+
 /// Crafts a WOFF1 container declaring `num_tables` zero-length tables (e.g. 4096, which
 /// overflows `u16` in `wuff::write_table_directory_header` if not capped up front).
 fn woff1_many_tables(num_tables: u16) -> Vec<u8> {
