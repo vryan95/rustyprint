@@ -3348,3 +3348,75 @@ fn single_text_chunk_over_cap_is_refused_while_20k_and_multi_chunk_draw() {
         "5x10k multi-chunk text must draw all 50,000 chars"
     );
 }
+
+#[test]
+fn nested_svg_images_and_rollback_reuse_respect_glyph_budget() {
+    let mut opts = RenderOptions::default();
+    opts.limits.max_svg_glyphs = 500;
+
+    // 1) Rollback-then-reuse: nested X embeds A (300 chars with marker "VISIBLE_A") plus 250 own
+    //    chars (550 > 500), so X is refused and rolls back glyph usage to 0. Outer then draws A
+    //    directly (300 <= 500): A must be drawn cleanly, never silently dropped.
+    let a_text = format!("VISIBLE_A{}", "a".repeat(291));
+    let a_svg = format!(
+        "<svg xmlns='http://www.w3.org/2000/svg' width='120' height='30'>\
+         <text x='2' y='18' font-family='sans-serif' font-size='10'>{a_text}</text></svg>"
+    );
+    let a_uri = data_uri("image/svg+xml", a_svg.as_bytes());
+    let x_svg = format!(
+        "<svg xmlns='http://www.w3.org/2000/svg' width='140' height='60'>\
+         <image href='{a_uri}' width='120' height='30'/>\
+         <text x='2' y='48' font-family='sans-serif' font-size='10'>{}</text></svg>",
+        "x".repeat(250)
+    );
+    let x_uri = data_uri("image/svg+xml", x_svg.as_bytes());
+    let outer_rb = format!(
+        "<svg xmlns='http://www.w3.org/2000/svg' width='300' height='80'>\
+         <image href='{x_uri}' width='140' height='60'/>\
+         <image href='{a_uri}' x='150' width='120' height='30'/></svg>"
+    );
+    let out_rb = render_file(&outer_rb, &opts);
+    assert_eq!(
+        out_rb.warnings.len(),
+        1,
+        "rollback-reuse: expected 1 warning for X only, got {:?}",
+        out_rb.warnings
+    );
+    assert!(
+        out_rb.warnings[0].contains("max_svg_glyphs"),
+        "rollback-reuse: expected max_svg_glyphs warning, got {:?}",
+        out_rb.warnings
+    );
+    let info_rb = inspect_pdf_text(&out_rb.pdf);
+    let joined_rb: String = info_rb.runs.iter().map(|r| r.0.as_str()).collect();
+    assert!(
+        joined_rb.contains("VISIBLE_A"),
+        "rollback-reuse: outer A must be drawn after X's rollback, got {joined_rb:?}"
+    );
+
+    // 2) Single nested SVG of 200 chars reused 3x via <use> (limit 500): first 2 draw (400),
+    //    3rd cache hit is refused with max_svg_glyphs.
+    let item_svg = format!(
+        "<svg xmlns='http://www.w3.org/2000/svg' width='80' height='20'>\
+         <text x='2' y='14' font-family='sans-serif' font-size='10'>MARK{}</text></svg>",
+        "m".repeat(196)
+    );
+    let item_uri = data_uri("image/svg+xml", item_svg.as_bytes());
+    let outer_3x = format!(
+        "<svg xmlns='http://www.w3.org/2000/svg' width='260' height='30'>\
+         <defs><image id='it' href='{item_uri}' width='80' height='20'/></defs>\
+         <use href='#it'/><use href='#it' x='85'/><use href='#it' x='170'/></svg>"
+    );
+    let out_3x = render_file(&outer_3x, &opts);
+    assert!(
+        out_3x.warnings.iter().any(|w| w.contains("max_svg_glyphs")),
+        "3x cached reuse must warn max_svg_glyphs, got {:?}",
+        out_3x.warnings
+    );
+    let info_3x = inspect_pdf_text(&out_3x.pdf);
+    let marks = info_3x.runs.iter().filter(|r| r.0.contains("MARK")).count();
+    assert_eq!(
+        marks, 2,
+        "first 2 cached reuses must draw and 3rd must be refused"
+    );
+}

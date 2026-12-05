@@ -2625,4 +2625,175 @@ mod shape_count_tests {
         }
         assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
+
+    #[test]
+    fn nested_svg_images_and_cache_hits_charge_cumulative_glyph_budget() {
+        fn b64(bytes: &[u8]) -> String {
+            const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            let mut out = String::new();
+            for chunk in bytes.chunks(3) {
+                let b0 = usize::from(chunk[0]);
+                let b1 = usize::from(chunk.get(1).copied().unwrap_or(0));
+                let b2 = usize::from(chunk.get(2).copied().unwrap_or(0));
+                out.push(char::from(T[b0 >> 2]));
+                out.push(char::from(T[((b0 & 3) << 4) | (b1 >> 4)]));
+                out.push(if chunk.len() > 1 {
+                    char::from(T[((b1 & 0xf) << 2) | (b2 >> 6)])
+                } else {
+                    '='
+                });
+                out.push(if chunk.len() > 2 {
+                    char::from(T[b2 & 0x3f])
+                } else {
+                    '='
+                });
+            }
+            out
+        }
+        let svg_uri = |svg: &str| format!("data:image/svg+xml;base64,{}", b64(svg.as_bytes()));
+
+        let limits = SvgLimits {
+            glyphs: 100,
+            ..SvgLimits::DEFAULT
+        };
+
+        // 1) Two distinct nested SVGs of 60 glyphs each: second exceeds 100 and is refused.
+        let n1 = svg_uri(&format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='20'>\
+             <text x='1' y='12' font-size='10'>{}</text></svg>",
+            "A".repeat(60)
+        ));
+        let n2 = svg_uri(&format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='20'>\
+             <text x='1' y='12' font-size='10'>{}</text></svg>",
+            "B".repeat(60)
+        ));
+        let outer_distinct = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='40'>\
+             <image href='{n1}' width='40' height='20'/>\
+             <image href='{n2}' x='45' width='40' height='20'/></svg>"
+        );
+        let parsed = parse_within(
+            outer_distinct.as_bytes(),
+            1_000_000,
+            &limits,
+            Resources::default(),
+        )
+        .expect("outer parses");
+        assert!(
+            parsed.warnings.iter().any(|w| matches!(
+                w,
+                SvgWarning::NestedSvgNotDrawn { reason } if reason.contains("max_svg_glyphs")
+            )),
+            "second distinct nested SVG must be refused with max_svg_glyphs, got {:?}",
+            parsed.warnings
+        );
+        let tree = parsed.tree.expect("outer tree");
+        assert_eq!(draw::count_tree_glyphs(tree.root()), 60);
+
+        // 2) Single nested SVG of 60 glyphs reused via <use> (2x -> 120 > 100): cache hit refused.
+        let outer_use_2x = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='40'>\
+             <defs><image id='n' href='{n1}' width='40' height='20'/></defs>\
+             <use href='#n'/><use href='#n' x='45'/></svg>"
+        );
+        let parsed_2x = parse_within(
+            outer_use_2x.as_bytes(),
+            1_000_000,
+            &limits,
+            Resources::default(),
+        )
+        .expect("outer parses");
+        assert!(
+            parsed_2x.warnings.iter().any(|w| matches!(
+                w,
+                SvgWarning::NestedSvgNotDrawn { reason } if reason.contains("max_svg_glyphs")
+            )),
+            "2x cached nested reuse must be refused with max_svg_glyphs, got {:?}",
+            parsed_2x.warnings
+        );
+        assert_eq!(
+            draw::count_tree_glyphs(parsed_2x.tree.expect("tree").root()),
+            60
+        );
+
+        // 3) Single nested SVG of 40 glyphs reused 3x via <use> (40 + 40 <= 100, 3rd = 120 > 100).
+        let n40 = svg_uri(&format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='20'>\
+             <text x='1' y='12' font-size='10'>{}</text></svg>",
+            "C".repeat(40)
+        ));
+        let outer_use_3x = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='140' height='40'>\
+             <defs><image id='n' href='{n40}' width='40' height='20'/></defs>\
+             <use href='#n'/><use href='#n' x='45'/><use href='#n' x='90'/></svg>"
+        );
+        let parsed_3x = parse_within(
+            outer_use_3x.as_bytes(),
+            1_000_000,
+            &limits,
+            Resources::default(),
+        )
+        .expect("outer parses");
+        assert!(
+            parsed_3x.warnings.iter().any(|w| matches!(
+                w,
+                SvgWarning::NestedSvgNotDrawn { reason } if reason.contains("max_svg_glyphs")
+            )),
+            "3x cached nested reuse must be refused with max_svg_glyphs, got {:?}",
+            parsed_3x.warnings
+        );
+        assert_eq!(
+            draw::count_tree_glyphs(parsed_3x.tree.expect("tree").root()),
+            80
+        );
+
+        // 4) Rollback-then-reuse: nested X embeds A (60 glyphs -> cached with kind: None since
+        //    60 + 60 > 100) plus 60 own glyphs (120 > 100), so X fails and rolls back
+        //    `nest.used.glyphs` to 0. Outer then references A directly (60 <= 100): A must be
+        //    re-read and drawn, never silently dropped.
+        let inner_a = svg_uri(&format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='20'>\
+             <text x='1' y='12' font-size='10'>{}</text></svg>",
+            "D".repeat(60)
+        ));
+        let wrapper_x = svg_uri(&format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='60' height='40'>\
+             <image href='{inner_a}' width='40' height='20'/>\
+             <text x='1' y='32' font-size='10'>{}</text></svg>",
+            "E".repeat(60)
+        ));
+        let outer_rollback = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='120' height='60'>\
+             <image href='{wrapper_x}' width='60' height='40'/>\
+             <image href='{inner_a}' x='65' width='40' height='20'/></svg>"
+        );
+        let parsed_rb = parse_within(
+            outer_rollback.as_bytes(),
+            1_000_000,
+            &limits,
+            Resources::default(),
+        )
+        .expect("outer rollback parses");
+        let glyph_warnings = parsed_rb
+            .warnings
+            .iter()
+            .filter(|w| {
+                matches!(
+                    w,
+                    SvgWarning::NestedSvgNotDrawn { reason } if reason.contains("max_svg_glyphs")
+                )
+            })
+            .count();
+        assert_eq!(
+            glyph_warnings, 1,
+            "expected exactly 1 max_svg_glyphs warning (for X only), got {:?}",
+            parsed_rb.warnings
+        );
+        assert_eq!(
+            draw::count_tree_glyphs(parsed_rb.tree.expect("tree").root()),
+            60,
+            "outer reference to A after X's rollback must draw A (60 glyphs), never silently drop it"
+        );
+    }
 }
