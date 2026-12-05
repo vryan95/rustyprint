@@ -121,7 +121,7 @@ fn xobject_subtype(stream: &lopdf::Stream, id: lopdf::ObjectId) -> &[u8] {
 
 /// Whether the image `stream` is in `DeviceRGB`. Its `/ColorSpace` must be a name or an array
 /// starting with a name, unless it is a stencil `/ImageMask`.
-fn is_device_rgb(stream: &lopdf::Stream, id: lopdf::ObjectId) -> bool {
+fn is_device_rgb(doc: &lopdf::Document, stream: &lopdf::Stream, id: lopdf::ObjectId) -> bool {
     if stream
         .dict
         .get(b"ImageMask")
@@ -130,12 +130,15 @@ fn is_device_rgb(stream: &lopdf::Stream, id: lopdf::ObjectId) -> bool {
     {
         return false;
     }
-    match stream.dict.get(b"ColorSpace") {
+    let space = stream.dict.get(b"ColorSpace").and_then(|cs| match cs {
+        lopdf::Object::Reference(r) => doc.get_object(*r),
+        direct => Ok(direct),
+    });
+    match space {
         Ok(lopdf::Object::Name(name)) => name == b"DeviceRGB",
         Ok(lopdf::Object::Array(items)) if items.first().is_some_and(|f| f.as_name().is_ok()) => {
             false
         }
-        Ok(lopdf::Object::Reference(_)) => false,
         other => panic!("image {id:?} has a missing or malformed /ColorSpace: {other:?}"),
     }
 }
@@ -214,11 +217,30 @@ fn operand_f32(obj: &lopdf::Object) -> Option<f32> {
     }
 }
 
-/// The `/XObject` resource dictionary of a page, if the page has one. A `/Resources` or
-/// `/XObject` entry that is present but is not a dictionary fails the test.
+/// The `/XObject` resource dictionary of a page, if the page has one. The `/Resources` used are
+/// the first found walking from the page up its `/Parent` chain. A `/Resources` or `/XObject`
+/// entry that is present but is not a dictionary, a `/Parent` that is not a dictionary
+/// reference, and a cyclic `/Parent` chain fail the test.
 fn page_xobject_map(doc: &lopdf::Document, page_id: lopdf::ObjectId) -> Option<&lopdf::Dictionary> {
-    let page = doc.get_dictionary(page_id).expect("page dictionary");
-    let res = resource_dict(doc, page.get(b"Resources").ok()?);
+    let mut visited = HashSet::new();
+    let mut node_id = page_id;
+    let res = loop {
+        assert!(
+            visited.insert(node_id),
+            "/Parent chain of page {page_id:?} has a cycle"
+        );
+        let node = doc
+            .get_dictionary(node_id)
+            .unwrap_or_else(|e| panic!("page tree node {node_id:?} is not a dictionary: {e}"));
+        if let Ok(res) = node.get(b"Resources") {
+            break resource_dict(doc, res);
+        }
+        node_id = node
+            .get(b"Parent")
+            .ok()?
+            .as_reference()
+            .unwrap_or_else(|_| panic!("/Parent of page tree node {node_id:?} is not a reference"));
+    };
     res.get(b"XObject").ok().map(|x| resource_dict(doc, x))
 }
 
@@ -318,7 +340,7 @@ pub fn page_referenced_rgb_images(pdf: &[u8]) -> Vec<(u32, u32, Vec<u8>)> {
             .get_object(id)
             .and_then(|o| o.as_stream())
             .expect("placed image is a stream");
-        if !is_device_rgb(stream, id) {
+        if !is_device_rgb(&doc, stream, id) {
             continue;
         }
         let dim = |key: &[u8]| -> u32 {
