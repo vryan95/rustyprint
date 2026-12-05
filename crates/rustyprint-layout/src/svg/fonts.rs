@@ -1306,8 +1306,9 @@ pub(super) fn font_resolver(
 ) -> usvg::FontResolver<'static> {
     let (select_style, select_fonts, select_warnings) =
         (style.clone(), fonts.clone(), warnings.clone());
-    #[derive(Clone, Default)]
+    #[derive(Clone)]
     struct SpanFallbacks {
+        wanted: ComputedValues,
         entries: Vec<(Font, Vec<Font>)>,
         claimed: Vec<Font>,
     }
@@ -1325,7 +1326,7 @@ pub(super) fn font_resolver(
         select_font: Box::new(move |font, database| {
             rustyprint_dom::budget::check_deadline();
             let wanted = font_style(&select_style.style, font);
-            let (choice, ignored) = select_guarded(&select_style, wanted, &select_fonts);
+            let (choice, ignored) = select_guarded(&select_style, wanted.clone(), &select_fonts);
             if ignored {
                 record_ignored(&select_warnings);
             }
@@ -1347,7 +1348,14 @@ pub(super) fn font_resolver(
                 entries.push((fb, excludes));
             }
             if let Ok(mut map) = record_fallbacks.lock() {
-                map.insert(id, SpanFallbacks { entries, claimed });
+                map.insert(
+                    id,
+                    SpanFallbacks {
+                        wanted,
+                        entries,
+                        claimed,
+                    },
+                );
             }
             Some(id)
         }),
@@ -1356,28 +1364,31 @@ pub(super) fn font_resolver(
             let recorded = used
                 .first()
                 .and_then(|first| fallbacks_by_id.lock().ok()?.get(first).cloned());
-            let (base, script_excludes): (Vec<(Font, Vec<Font>)>, Vec<Font>) = match recorded {
-                Some(span_fb) if !span_fb.entries.is_empty() || !span_fb.claimed.is_empty() => {
-                    (span_fb.entries, span_fb.claimed)
-                }
-                _ => {
+            let SpanFallbacks {
+                wanted: script_wanted,
+                entries: base,
+                claimed: script_excludes,
+            } = match recorded {
+                Some(span_fb) => span_fb,
+                None => {
                     let (choice, ignored) = select_guarded(&style, (*style.style).clone(), &fonts);
                     if ignored {
                         record_ignored(&warnings);
                     }
-                    (
-                        choice
+                    SpanFallbacks {
+                        wanted: (*style.style).clone(),
+                        entries: choice
                             .fallbacks
                             .into_iter()
                             .map(|f| (f, Vec::new()))
                             .collect(),
-                        Vec::new(),
-                    )
+                        claimed: Vec::new(),
+                    }
                 }
             };
             base.into_iter()
                 .chain(
-                    crate::fonts::script_fallback(&style.style, c)
+                    crate::fonts::script_fallback(&script_wanted, c)
                         .into_iter()
                         .map(|f| (f, script_excludes.clone())),
                 )
