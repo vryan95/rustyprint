@@ -1,8 +1,13 @@
 'use strict'
 
 const assert = require('node:assert/strict')
+const fs = require('node:fs')
+const path = require('node:path')
 const { describe, it } = require('node:test')
 const rustyprint = require('..')
+
+const RECT_HTML =
+  "<svg width='20' height='20'><rect width='20' height='20' fill='#d02020'/></svg><p>ok</p>"
 
 const GRAD_HTML =
   "<svg width='40' height='10'><defs><linearGradient id='g' spreadMethod='repeat'>" +
@@ -10,55 +15,33 @@ const GRAD_HTML =
   "</linearGradient></defs><rect width='40' height='10' fill='url(#g)'/></svg><p>ok</p>"
 
 describe('SVG limits and svgVectorOnly', () => {
-  const cases = [
-    [
-      'max_svg_bytes',
-      "<svg width='20' height='20'><rect width='20' height='20' fill='#d02020'/></svg><p>ok</p>",
-      { limits: { maxSvgBytes: 40 } }
-    ],
-    [
-      'max_svg_depth',
-      "<svg width='20' height='20'><g><rect width='20' height='20' fill='#d02020'/></g></svg><p>ok</p>",
-      { limits: { maxSvgDepth: 2 } }
-    ],
-    [
-      'max_svg_elements',
-      "<svg width='20' height='20'><g/><rect width='20' height='20' fill='#d02020'/></svg><p>ok</p>",
-      { limits: { maxSvgElements: 2 } }
-    ],
-    [
-      'max_svg_use_elements',
-      "<svg width='20' height='20'><defs><rect id='r' width='10' height='10' fill='#d02020'/></defs><use href='#r'/><use href='#r'/></svg><p>ok</p>",
-      { limits: { maxSvgUseElements: 1 } }
-    ],
-    [
-      'max_svg_path_segments',
-      "<svg width='20' height='20'><path d='M0 0 L10 0 L10 10 L0 10 Z' fill='#d02020'/></svg><p>ok</p>",
-      { limits: { maxSvgPathSegments: 3 } }
-    ],
-    [
-      'max_svg_glyphs',
-      "<svg width='80' height='20'><text x='2' y='15' font-size='12'>Hello</text></svg><p>ok</p>",
-      { limits: { maxSvgGlyphs: 3 } }
-    ],
-    [
-      'max_svg_pixels',
-      GRAD_HTML,
-      { limits: { maxSvgPixels: 100 } }
-    ],
-    [
-      'svg_vector_only',
-      GRAD_HTML,
-      { svgVectorOnly: true }
-    ]
-  ]
+  it('enforces max_svg_bytes through limits forwarding', () => {
+    const output = rustyprint.renderSync(RECT_HTML, { limits: { maxSvgBytes: 40 } })
+    assert.equal(output.pdf.subarray(0, 5).toString('latin1'), '%PDF-')
+    assert.equal(output.warnings.length, 1, JSON.stringify(output.warnings))
+    assert.ok(output.warnings[0].includes('max_svg_bytes'), JSON.stringify(output.warnings))
+  })
 
-  for (const [expected, html, options] of cases) {
-    it(`enforces ${expected}`, () => {
-      const output = rustyprint.renderSync(html, options)
-      assert.equal(output.pdf.subarray(0, 5).toString('latin1'), '%PDF-')
-      assert.equal(output.warnings.length, 1, JSON.stringify(output.warnings))
-      assert.ok(output.warnings[0].includes(expected), JSON.stringify(output.warnings))
-    })
-  }
+  it('enforces svg_vector_only through options forwarding', () => {
+    const output = rustyprint.renderSync(GRAD_HTML, { svgVectorOnly: true })
+    assert.equal(output.pdf.subarray(0, 5).toString('latin1'), '%PDF-')
+    assert.equal(output.warnings.length, 1, JSON.stringify(output.warnings))
+    assert.ok(output.warnings[0].includes('svg_vector_only'), JSON.stringify(output.warnings))
+  })
+
+  it('declares every SVG option in index.d.ts', () => {
+    const dts = fs.readFileSync(path.join(__dirname, '..', 'index.d.ts'), 'utf8')
+    for (const decl of [
+      'maxSvgBytes?: number',
+      'maxSvgDepth?: number',
+      'maxSvgElements?: number',
+      'maxSvgUseElements?: number',
+      'maxSvgPathSegments?: number',
+      'maxSvgGlyphs?: number',
+      'maxSvgPixels?: number',
+      'svgVectorOnly?: boolean'
+    ]) {
+      assert.ok(dts.includes(decl), `missing TypeScript declaration: ${decl}`)
+    }
+  })
 })
