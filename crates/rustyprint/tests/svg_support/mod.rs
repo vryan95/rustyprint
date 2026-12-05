@@ -78,9 +78,12 @@ pub fn fill_colors(pdf: &[u8]) -> Vec<[u8; 3]> {
         let content = doc.get_page_content(*page);
         let content = lopdf::content::Content::decode(&content).expect("operations");
         for operation in content.operations {
-            if operation.operator == "rg" && operation.operands.len() == 3 {
+            if operation.operator == "rg" {
+                assert_eq!(operation.operands.len(), 3, "`rg` takes three operands");
                 let ch = |i: usize| {
-                    let v = operation.operands[i].as_float().unwrap_or(-1.0);
+                    let v = operand_f32(&operation.operands[i])
+                        .unwrap_or_else(|| panic!("non-numeric `rg` operand {operation:?}"));
+                    assert!((0.0..=1.0).contains(&v), "`rg` operand out of range: {v}");
                     (v * 255.0).round() as u8
                 };
                 colors.push([ch(0), ch(1), ch(2)]);
@@ -146,65 +149,78 @@ fn operand_f32(obj: &lopdf::Object) -> Option<f32> {
     }
 }
 
+/// The `/XObject` resource dictionary of a page, if the page has one. A `/Resources` or
+/// `/XObject` entry that is present but is not a dictionary fails the test.
 fn page_xobject_map(doc: &lopdf::Document, page_id: lopdf::ObjectId) -> Option<&lopdf::Dictionary> {
-    let page = doc.get_dictionary(page_id).ok()?;
-    let res = match page.get(b"Resources").ok()? {
-        lopdf::Object::Reference(id) => doc.get_dictionary(*id).ok()?,
+    let page = doc.get_dictionary(page_id).expect("page dictionary");
+    let res = resource_dict(doc, page.get(b"Resources").ok()?);
+    res.get(b"XObject").ok().map(|x| resource_dict(doc, x))
+}
+
+fn resource_dict<'a>(doc: &'a lopdf::Document, obj: &'a lopdf::Object) -> &'a lopdf::Dictionary {
+    match obj {
+        lopdf::Object::Reference(id) => doc
+            .get_dictionary(*id)
+            .unwrap_or_else(|e| panic!("resource reference {id:?} does not resolve: {e}")),
         lopdf::Object::Dictionary(d) => d,
-        _ => return None,
-    };
-    match res.get(b"XObject").ok()? {
-        lopdf::Object::Reference(id) => doc.get_dictionary(*id).ok(),
-        lopdf::Object::Dictionary(d) => Some(d),
-        _ => None,
+        other => panic!("resource entry is not a dictionary: {other:?}"),
     }
 }
 
-/// Every page `Do` placement of an Image XObject, returning `(xobject_id, ctm)`.
+/// Every page `Do` placement of an Image XObject, returning `(xobject_id, ctm)`. Undecodable
+/// content, a `Do` naming a missing or unresolvable resource, and non-numeric `cm` operands
+/// fail the test.
 pub fn page_image_placements(pdf: &[u8]) -> Vec<(lopdf::ObjectId, [f32; 6])> {
     let doc = lopdf::Document::load_mem(pdf).expect("valid PDF");
     let mut out = Vec::new();
-    for &page_id in doc.get_pages().values() {
-        let Some(xobjs) = page_xobject_map(&doc, page_id) else {
-            continue;
-        };
+    for (&page_number, &page_id) in &doc.get_pages() {
+        let xobjs = page_xobject_map(&doc, page_id);
         let content = doc.get_page_content(page_id);
-        let Ok(content) = lopdf::content::Content::decode(&content) else {
-            continue;
-        };
+        let content = lopdf::content::Content::decode(&content)
+            .unwrap_or_else(|e| panic!("page {page_number} content does not decode: {e}"));
         let mut stack: Vec<[f32; 6]> = Vec::new();
         let mut ctm = [1.0f32, 0.0, 0.0, 1.0, 0.0, 0.0];
         for op in &content.operations {
             match op.operator.as_str() {
                 "q" => stack.push(ctm),
                 "Q" => {
-                    if let Some(prev) = stack.pop() {
-                        ctm = prev;
-                    }
+                    ctm = stack
+                        .pop()
+                        .unwrap_or_else(|| panic!("unbalanced `Q` on page {page_number}"));
                 }
-                "cm" if op.operands.len() == 6 => {
-                    if let (Some(a), Some(b), Some(c), Some(d), Some(e), Some(f)) = (
-                        operand_f32(&op.operands[0]),
-                        operand_f32(&op.operands[1]),
-                        operand_f32(&op.operands[2]),
-                        operand_f32(&op.operands[3]),
-                        operand_f32(&op.operands[4]),
-                        operand_f32(&op.operands[5]),
-                    ) {
-                        ctm = mat_mul(ctm, [a, b, c, d, e, f]);
-                    }
+                "cm" => {
+                    assert_eq!(op.operands.len(), 6, "`cm` takes six operands");
+                    let m: Vec<f32> = op
+                        .operands
+                        .iter()
+                        .map(|o| {
+                            operand_f32(o).unwrap_or_else(|| panic!("non-numeric `cm` {op:?}"))
+                        })
+                        .collect();
+                    ctm = mat_mul(ctm, [m[0], m[1], m[2], m[3], m[4], m[5]]);
                 }
-                "Do" if op.operands.len() == 1 => {
-                    if let Ok(name) = op.operands[0].as_name()
-                        && let Ok(lopdf::Object::Reference(id)) = xobjs.get(name)
-                        && let Ok(stream) = doc.get_object(*id).and_then(|o| o.as_stream())
-                        && stream
-                            .dict
-                            .get(b"Subtype")
-                            .and_then(|s| s.as_name())
-                            .is_ok_and(|s| s == b"Image")
+                "Do" => {
+                    let name = op
+                        .operands
+                        .first()
+                        .and_then(|o| o.as_name().ok())
+                        .unwrap_or_else(|| panic!("`Do` without a name: {op:?}"));
+                    let entry = xobjs.and_then(|x| x.get(name).ok()).unwrap_or_else(|| {
+                        panic!(
+                            "`Do` names {:?}, which page {page_number} does not hold",
+                            String::from_utf8_lossy(name)
+                        )
+                    });
+                    let id = entry
+                        .as_reference()
+                        .unwrap_or_else(|_| panic!("XObject entry is not a reference: {entry:?}"));
+                    let stream = doc
+                        .get_object(id)
+                        .and_then(|o| o.as_stream())
+                        .unwrap_or_else(|e| panic!("XObject {id:?} is not a stream: {e}"));
+                    if stream.dict.get(b"Subtype").and_then(|s| s.as_name()).ok() == Some(b"Image")
                     {
-                        out.push((*id, ctm));
+                        out.push((id, ctm));
                     }
                 }
                 _ => {}
@@ -236,9 +252,10 @@ pub fn page_referenced_rgb_images(pdf: &[u8]) -> Vec<(u32, u32, Vec<u8>)> {
         if smasks.contains(&id) || !seen.insert(id) {
             continue;
         }
-        let Ok(stream) = doc.get_object(id).and_then(|o| o.as_stream()) else {
-            continue;
-        };
+        let stream = doc
+            .get_object(id)
+            .and_then(|o| o.as_stream())
+            .expect("placed image is a stream");
         let is_rgb = stream
             .dict
             .get(b"ColorSpace")
@@ -247,25 +264,39 @@ pub fn page_referenced_rgb_images(pdf: &[u8]) -> Vec<(u32, u32, Vec<u8>)> {
         if !is_rgb {
             continue;
         }
-        let w = stream
+        let dim = |key: &[u8]| -> u32 {
+            let v = stream
+                .dict
+                .get(key)
+                .and_then(|v| v.as_i64())
+                .unwrap_or_else(|_| panic!("RGB image {id:?} has no integer {key:?}"));
+            u32::try_from(v)
+                .ok()
+                .filter(|&v| v > 0)
+                .unwrap_or_else(|| panic!("RGB image {id:?} has dimension {v}"))
+        };
+        let (w, h) = (dim(b"Width"), dim(b"Height"));
+        let bits = stream
             .dict
-            .get(b"Width")
-            .and_then(|v| v.as_i64())
-            .unwrap_or(0);
-        let h = stream
-            .dict
-            .get(b"Height")
-            .and_then(|v| v.as_i64())
-            .unwrap_or(0);
-        if w <= 0 || h <= 0 {
-            continue;
-        }
+            .get(b"BitsPerComponent")
+            .and_then(|v| v.as_i64());
+        assert_eq!(
+            bits.ok(),
+            Some(8),
+            "RGB image {id:?} is not 8 bits per component"
+        );
         let mut s = stream.clone();
-        let _ = s.decompress();
-        let expected = (w as usize).saturating_mul(h as usize).saturating_mul(3);
-        if s.content.len() == expected {
-            images.push((w as u32, h as u32, s.content));
+        if s.dict.has(b"Filter") {
+            s.decompress()
+                .unwrap_or_else(|e| panic!("RGB image {id:?} does not decompress: {e}"));
         }
+        let expected = (w as usize) * (h as usize) * 3;
+        assert_eq!(
+            s.content.len(),
+            expected,
+            "RGB image {id:?} of {w}x{h} holds the wrong number of bytes"
+        );
+        images.push((w, h, s.content));
     }
     images
 }
