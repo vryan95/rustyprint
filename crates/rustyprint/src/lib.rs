@@ -582,6 +582,62 @@ mod tests {
     }
 
     #[test]
+    fn embeds_svg_images() {
+        // <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 10"><path fill="#1F4E9C" d="M0,0h40v10H0z"/></svg>
+        let svg = "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA0MCAxMCI+PHBhdGggZmlsbD0iIzFGNEU5QyIgZD0iTTAsMGg0MHYxMEgweiIvPjwvc3ZnPg==";
+        let output = render(
+            &format!("<img src='{svg}' width='80' height='20'>"),
+            &RenderOptions::default(),
+        )
+        .unwrap();
+        assert!(output.warnings.is_empty(), "{:?}", output.warnings);
+        let doc = parse(&output.pdf);
+        let sizes: Vec<_> = doc
+            .objects
+            .values()
+            .filter_map(|object| object.as_stream().ok())
+            .filter(|stream| {
+                stream
+                    .dict
+                    .get(b"Subtype")
+                    .and_then(|s| s.as_name())
+                    .is_ok_and(|name| name == b"Image")
+            })
+            .map(|stream| {
+                let side = |key: &[u8]| stream.dict.get(key).and_then(|n| n.as_i64()).unwrap();
+                (side(b"Width"), side(b"Height"))
+            })
+            .collect();
+        // The SVG is drawn as a vector path filled with its color, not a raster image.
+        assert_eq!(sizes, []);
+        let page = *doc.get_pages().values().next().unwrap();
+        let content = lopdf::content::Content::decode(&doc.get_page_content(page)).unwrap();
+        let color = content.operations.iter().find(|o| o.operator == "rg");
+        let color: Vec<f32> = color
+            .expect("a fill color")
+            .operands
+            .iter()
+            .map(|operand| operand.as_float().unwrap())
+            .collect();
+        let expected = [0x1F, 0x4E, 0x9C].map(|channel| f32::from(channel as u8) / 255.0);
+        assert!(
+            color
+                .iter()
+                .zip(expected)
+                .all(|(c, e)| (c - e).abs() < 0.01),
+            "{color:?}"
+        );
+        assert_eq!(
+            content
+                .operations
+                .iter()
+                .filter(|o| o.operator == "f")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
     fn linked_stylesheets_load_from_assets() {
         let mut options = RenderOptions::default();
         options

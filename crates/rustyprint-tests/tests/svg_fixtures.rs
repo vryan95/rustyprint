@@ -14,7 +14,7 @@ use rustyprint_layout::{
 const PAGE: (f32, f32) = (210.0 * 96.0 / 25.4, 297.0 * 96.0 / 25.4);
 const SHAPE_SVG: &[u8] = include_bytes!("../../../tests/fixtures/html-elements/assets/shape.svg");
 const SQUARE_SVG: &[u8] =
-    include_bytes!("../../../tests/fixtures/css-properties/assets/square.svg");
+    include_bytes!("../../../tests/fixtures/css-properties/assets/square-slices.svg");
 
 fn find_by_id(doc: &Document, id: &str) -> NodeId {
     doc.descendants(doc.root())
