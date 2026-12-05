@@ -2334,9 +2334,8 @@ fn declared_morx_insertion_font_accepted_and_shaping_truncation_refused() {
     let joined: String = info_trunc.runs.iter().map(|(t, ..)| t.as_str()).collect();
     assert_eq!(joined, "AFTER", "refused SVG must leave only host text");
 
-    // 3. An SVG declaring a local `@font-face` is capped at 2,000 expanded text characters
-    //    before shaping (refused with `max_svg_glyphs`), while bundled-font SVG text above
-    //    2,000 characters is unaffected.
+    // 3. A 256× expanding local `@font-face` exceeding `max_svg_glyphs` is refused with
+    //    `max_svg_glyphs`, while bundled-font SVG text of the same length is unaffected.
     let exp256_uri = data_uri("font/ttf", &build_gsub_expanding_ttf(8, 2));
     let long_2001 = "A".repeat(2_001);
     let local_long_svg = format!(
@@ -2450,6 +2449,194 @@ fn css_wide_keywords_and_invalid_declarations_in_svg_bidi_cascade() {
                 (info.runs[0].1 - rtl_ctrl_x).abs() < 0.25,
                 "{name}/{mode}: expected RTL x≈{rtl_ctrl_x}, got {}",
                 info.runs[0].1
+            );
+        }
+    }
+}
+
+#[test]
+fn local_font_glyph_precheck_allows_dense_charts_and_refuses_expanding_fonts() {
+    let ordinary_uri = data_uri("font/ttf", SIMPLE_TTF);
+
+    // 1. Dense chart: 250 labels × 40 chars = 10,000 ordinary characters with a declared
+    //    repository font must draw completely with zero warnings (no 2,000-char cap).
+    let mut labels_xml = String::new();
+    for i in 0..250 {
+        let y = 12 + (i % 40) * 14;
+        // 40 ASCII chars covered by SIMPLE_TTF (A, B, space).
+        let label = "ABAB ABAB ABAB ABAB ABAB ABAB ABAB ABAB ";
+        labels_xml.push_str(&format!(
+            "<text x='10' y='{y}' font-family='ChartFace' font-size='10'>{label}</text>"
+        ));
+    }
+    let dense_svg = format!(
+        "<svg xmlns='http://www.w3.org/2000/svg' width='400' height='600'>\
+            <style>@font-face {{ font-family: 'ChartFace'; src: url('{ordinary_uri}') format('truetype'); }}</style>\
+            {labels_xml}\
+         </svg>"
+    );
+    let dense_out = render_file(&dense_svg, &RenderOptions::default());
+    assert!(
+        dense_out.warnings.is_empty(),
+        "dense 10,000-char chart with declared font must draw without warnings: {:?}",
+        dense_out.warnings
+    );
+    let dense_info = inspect_pdf_text(&dense_out.pdf);
+    assert_eq!(dense_info.path_fills, 0);
+    assert_eq!(dense_info.runs.len(), 250, "all 250 labels must be drawn");
+    assert!(
+        dense_info
+            .embedded_fonts
+            .iter()
+            .any(|(n, _)| n.contains("TestSimple")),
+        "declared font must be embedded: {:?}",
+        dense_info.embedded_fonts
+    );
+
+    // 2. Single long `<text>` crossing multiple shaping windows (5,000 chars) with an
+    //    ordinary declared font must also draw cleanly with zero warnings.
+    let long_5000 = "ABAB ".repeat(1_000);
+    let windowed_svg = format!(
+        "<svg xmlns='http://www.w3.org/2000/svg' width='400' height='60'>\
+            <style>@font-face {{ font-family: 'ChartFace'; src: url('{ordinary_uri}') format('truetype'); }}</style>\
+            <text x='10' y='30' font-family='ChartFace' font-size='10'>{long_5000}</text>\
+         </svg>"
+    );
+    let windowed_out = render_file(&windowed_svg, &RenderOptions::default());
+    assert!(
+        windowed_out.warnings.is_empty(),
+        "5,000-char windowed local-font text must draw cleanly: {:?}",
+        windowed_out.warnings
+    );
+    assert_eq!(inspect_pdf_text(&windowed_out.pdf).runs.len(), 1);
+
+    // 3. Exact glyph metering: a 4× expanding font with `max_svg_glyphs = 100` accepts
+    //    25 chars (100 glyphs) and refuses 26 chars (104 glyphs) with `max_svg_glyphs`.
+    let exp4_uri = data_uri("font/ttf", &build_gsub_expanding_ttf(2, 2));
+    for (chars, expect_ok) in [(25usize, true), (26usize, false)] {
+        let txt = "A".repeat(chars);
+        let svg = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='200' height='50'>\
+                <style>@font-face {{ font-family: 'Exp4'; src: url('{exp4_uri}') format('truetype'); }}</style>\
+                <text x='5' y='30' font-family='Exp4' font-size='12'>{txt}</text>\
+             </svg>"
+        );
+        let html = format!("<!DOCTYPE html><meta charset='utf-8'><body>{svg}<p>HOST</p></body>");
+        let mut opts = RenderOptions::default();
+        opts.limits.max_svg_glyphs = 100;
+        let out = render(&html, &opts).expect("renders");
+        if expect_ok {
+            assert!(
+                out.warnings.is_empty(),
+                "4× font with {chars} chars (100 glyphs) should fit: {:?}",
+                out.warnings
+            );
+        } else {
+            assert!(
+                out.warnings.iter().any(|w| w.contains("max_svg_glyphs")),
+                "4× font with {chars} chars (104 glyphs) must warn max_svg_glyphs: {:?}",
+                out.warnings
+            );
+        }
+    }
+
+    // 4. 256× expanding font at 2,000 and 10,000 chars on both real-text and outline routes
+    //    (plus referenced `<clipPath>`) must be refused before conversion with `max_svg_glyphs`.
+    let exp256_uri = data_uri("font/ttf", &build_gsub_expanding_ttf(8, 2));
+    for count in [2_000usize, 10_000usize] {
+        let txt = "A".repeat(count);
+        for (route, body) in [
+            (
+                "real",
+                format!("<text x='5' y='30' font-family='Exp256' font-size='12'>{txt}</text>"),
+            ),
+            (
+                "outline",
+                format!(
+                    "<text x='5' y='30' font-family='Exp256' font-size='12' stroke='black' stroke-width='0.5'>{txt}</text>"
+                ),
+            ),
+            (
+                "clip",
+                format!(
+                    "<defs><clipPath id='c'><text x='5' y='30' font-family='Exp256' font-size='12'>{txt}</text></clipPath></defs>\
+                     <rect width='100' height='40' clip-path='url(#c)'/>"
+                ),
+            ),
+        ] {
+            let svg = format!(
+                "<svg xmlns='http://www.w3.org/2000/svg' width='200' height='50'>\
+                    <style>@font-face {{ font-family: 'Exp256'; src: url('{exp256_uri}') format('truetype'); }}</style>\
+                    {body}\
+                 </svg>"
+            );
+            let html =
+                format!("<!DOCTYPE html><meta charset='utf-8'><body>{svg}<p>AFTER</p></body>");
+            let out = render(&html, &RenderOptions::default()).expect("refuses cleanly");
+            assert!(
+                out.warnings.iter().any(|w| w.contains("max_svg_glyphs")),
+                "256× font n={count} route={route} must warn max_svg_glyphs: {:?}",
+                out.warnings
+            );
+            let info = inspect_pdf_text(&out.pdf);
+            let joined: String = info.runs.iter().map(|(t, ..)| t.as_str()).collect();
+            assert_eq!(joined, "AFTER", "n={count} route={route}: only host text");
+        }
+    }
+}
+
+#[test]
+fn rtl_combining_marks_extraction_observation() {
+    // Arabic word with vowel marks (harakat): م + fatha, ر + sukun, ح + fatha, ب + fathatan, ا
+    let source = "مَرْحَبًا";
+    let svg = format!(
+        "<svg xmlns='http://www.w3.org/2000/svg' width='300' height='80'>\
+            <text x='280' y='50' font-family='sans-serif' font-size='24' direction='rtl' text-anchor='start'>{source}</text>\
+         </svg>"
+    );
+
+    for (mode, output) in [
+        ("file", render_file(&svg, &RenderOptions::default())),
+        ("inline", render_inline(&svg, &RenderOptions::default())),
+    ] {
+        assert!(output.warnings.is_empty(), "{mode}: {:?}", output.warnings);
+        let info = inspect_pdf_text(&output.pdf);
+        assert_eq!(info.path_fills, 0, "{mode}: must be real text");
+        assert_subset_fonts_embedded(&info, mode);
+
+        // Repository PDF reader: combining marks are NOT dropped; each cluster carries its
+        // base followed by its mark (e.g. `مَ`, `رْ`, `حَ`, `بً`), while clusters inside the
+        // RTL run remain in visual order (`ابًحَرْمَ`).
+        let joined: String = info.runs.iter().map(|(t, ..)| t.as_str()).collect();
+        for mark in ['\u{064E}', '\u{0652}', '\u{064B}'] {
+            assert!(
+                joined.contains(mark),
+                "{mode}: inspect_pdf_text dropped combining mark U+{:04X} from {joined:?}",
+                mark as u32
+            );
+        }
+        assert!(
+            joined.contains("مَ")
+                && joined.contains("رْ")
+                && joined.contains("حَ")
+                && joined.contains("بً"),
+            "{mode}: expected base+mark clusters in inspect_pdf_text, got {joined:?}"
+        );
+
+        // Poppler `pdftotext` default & `-raw`: marks are preserved (not dropped), and
+        // default mode keeps the word intact without a spurious mid-word space, but Poppler
+        // reverses codepoints within each RTL run so each mark precedes its base letter
+        // (matching host HTML extraction).
+        if let Some(def) = pdftotext_exact(&output.pdf, false) {
+            assert_eq!(
+                def, "َمْرَحًبا",
+                "{mode}: observed pdftotext default output for Arabic vowel marks"
+            );
+        }
+        if let Some(raw) = pdftotext_exact(&output.pdf, true) {
+            assert_eq!(
+                raw, "اًبَحْرَم",
+                "{mode}: observed pdftotext -raw output for Arabic vowel marks"
             );
         }
     }
