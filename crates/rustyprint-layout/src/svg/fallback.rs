@@ -701,10 +701,9 @@ fn inspect_tree(
     max_image_pixels: u64,
     max_svg_pixels: Option<u64>,
 ) -> Result<Inspection, SvgWarning> {
-    let output_pixels = u64::from(output_size.0).saturating_mul(u64::from(output_size.1));
+    let output_pixels = dims_pixels(output_size);
     let max_intermediate = effective_intermediate_limit(max_image_pixels, max_svg_pixels);
     let mut inspector = TreeInspector {
-        output_size,
         output_pixels,
         max_image_pixels,
         max_intermediate,
@@ -717,11 +716,21 @@ fn inspect_tree(
         warnings: Vec::new(),
     };
     let canvas = tiny_skia::Rect::from_xywh(0.0, 0.0, output_size.0 as f32, output_size.1 as f32);
-    inspector.group(tree.root(), root_transform, canvas, output_pixels)?;
+    inspector.group(
+        tree.root(),
+        root_transform,
+        canvas,
+        output_size,
+        output_size,
+    )?;
     Ok(Inspection {
         warnings: inspector.warnings,
         embedded_raster_pixels: inspector.embedded_raster_pixels,
     })
+}
+
+fn dims_pixels(dims: (u32, u32)) -> u64 {
+    u64::from(dims.0).saturating_mul(u64::from(dims.1))
 }
 
 fn intersect_rect(a: tiny_skia::Rect, b: tiny_skia::Rect) -> Option<tiny_skia::Rect> {
@@ -754,7 +763,7 @@ fn intersects_visible(
 ) -> bool {
     match (rect, visible_area) {
         (Some(r), Some(v)) => intersect_rect(r, v).is_some(),
-        _ => false,
+        (Some(_), None) | (None, Some(_)) | (None, None) => false,
     }
 }
 
@@ -780,9 +789,15 @@ fn visible_content_bbox(
     for child in group.children() {
         match child {
             usvg::Node::Group(inner) => {
-                if let Some(r) =
-                    visible_content_bbox(inner, transform.pre_concat(inner.transform()))
-                {
+                let inner_ts = transform.pre_concat(inner.transform());
+                let inner_bbox =
+                    visible_content_bbox(inner, inner_ts).and_then(|r| match inner.clip_path() {
+                        Some(clip) => {
+                            clip_bounds(clip, inner_ts).and_then(|c| intersect_rect(r, c))
+                        }
+                        None => Some(r),
+                    });
+                if let Some(r) = inner_bbox {
                     acc = union_rect(acc, r);
                 }
             }
@@ -823,7 +838,6 @@ fn visible_content_bbox(
 }
 
 struct TreeInspector {
-    output_size: (u32, u32),
     output_pixels: u64,
     max_image_pixels: u64,
     max_intermediate: u64,
@@ -871,24 +885,27 @@ impl TreeInspector {
         Ok(())
     }
 
-    /// Estimates the pixel area of an isolated group's `sub_pixmap` in `resvg`
-    /// (`resvg/src/render.rs:106-152`, clamped to `max_bbox` = `5w × 5h`).
-    fn layer_pixels(&self, group: &usvg::Group, transform: tiny_skia::Transform) -> u64 {
-        let max_w = f64::from(self.output_size.0) * 5.0;
-        let max_h = f64::from(self.output_size.1) * 5.0;
+    /// Estimates the dimensions of an isolated group's `sub_pixmap` in `resvg`
+    /// (`resvg/src/render.rs:106-152`, clamped to `max_bbox` = `5 * max_bbox_dims`).
+    fn layer_dims(
+        group: &usvg::Group,
+        transform: tiny_skia::Transform,
+        max_bbox_dims: (u32, u32),
+    ) -> (u32, u32) {
+        let max_w = (f64::from(max_bbox_dims.0) * 5.0).min(f64::from(u32::MAX));
+        let max_h = (f64::from(max_bbox_dims.1) * 5.0).min(f64::from(u32::MAX));
         let Some(bbox) = group
             .layer_bounding_box()
             .and_then(|r| r.transform(transform))
         else {
-            return self.output_pixels;
+            return max_bbox_dims;
         };
-        let w = (f64::from(bbox.width()).ceil() + 4.0).clamp(1.0, max_w);
-        let h = (f64::from(bbox.height()).ceil() + 4.0).clamp(1.0, max_h);
-        let area = w * h;
-        if area.is_finite() && area > 0.0 {
-            (area as u64).max(1)
+        let w = f64::from(bbox.width()).ceil() + 4.0;
+        let h = f64::from(bbox.height()).ceil() + 4.0;
+        if w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0 {
+            (w.clamp(1.0, max_w) as u32, h.clamp(1.0, max_h) as u32)
         } else {
-            self.output_pixels.saturating_mul(25)
+            (max_w as u32, max_h as u32)
         }
     }
 
@@ -897,7 +914,8 @@ impl TreeInspector {
         group: &usvg::Group,
         parent_transform: tiny_skia::Transform,
         visible_area: Option<tiny_skia::Rect>,
-        parent_target_px: u64,
+        parent_target_dims: (u32, u32),
+        max_bbox_dims: (u32, u32),
     ) -> Result<(), SvgWarning> {
         rustyprint_dom::budget::check_deadline();
         let transform = parent_transform.pre_concat(group.transform());
@@ -920,21 +938,21 @@ impl TreeInspector {
             visible_area =
                 visible_area.and_then(|v| mask_bounds.and_then(|m| intersect_rect(v, m)));
         }
-        let isolated_layer = if group.should_isolate() {
-            let layer_px = self.layer_pixels(group, transform);
+        let isolated = if group.should_isolate() {
+            let dims = Self::layer_dims(group, transform, max_bbox_dims);
+            let layer_px = dims_pixels(dims);
             self.push_intermediate(layer_px)?;
-            layer_px
+            Some((dims, layer_px))
         } else {
-            0
+            None
         };
-        let target_px = if isolated_layer > 0 {
-            isolated_layer
-        } else {
-            parent_target_px
+        let target_dims = match isolated {
+            Some((dims, _)) => dims,
+            None => parent_target_dims,
         };
-        let result = self.group_inner(group, transform, target_px, visible_area);
-        if isolated_layer > 0 {
-            self.pop_intermediate(isolated_layer);
+        let result = self.group_inner(group, transform, target_dims, max_bbox_dims, visible_area);
+        if let Some((_, layer_px)) = isolated {
+            self.pop_intermediate(layer_px);
         }
         result
     }
@@ -943,7 +961,8 @@ impl TreeInspector {
         &mut self,
         group: &usvg::Group,
         transform: tiny_skia::Transform,
-        target_px: u64,
+        target_dims: (u32, u32),
+        max_bbox_dims: (u32, u32),
         visible_area: Option<tiny_skia::Rect>,
     ) -> Result<(), SvgWarning> {
         if group.filters().len() > MAX_FILTERS_PER_GROUP {
@@ -952,26 +971,30 @@ impl TreeInspector {
             });
         }
         for filter in group.filters() {
-            self.filter(group, filter, transform, visible_area)?;
+            self.filter(group, filter, transform, max_bbox_dims, visible_area)?;
         }
         if let Some(clip) = group.clip_path() {
-            self.clip_path(clip, transform, target_px)?;
+            self.clip_path(clip, transform, target_dims, max_bbox_dims)?;
         }
         if let Some(mask) = group.mask() {
-            self.mask(mask, transform, target_px, visible_area)?;
+            self.mask(mask, transform, target_dims, max_bbox_dims, visible_area)?;
         }
         for child in group.children() {
             match child {
                 usvg::Node::Group(inner) => {
-                    self.group(inner, transform, visible_area, target_px)?
+                    self.group(inner, transform, visible_area, target_dims, max_bbox_dims)?
                 }
                 usvg::Node::Path(path) => self.path(path, transform, visible_area)?,
                 usvg::Node::Image(image) => {
-                    self.image(image, transform, visible_area, target_px)?
+                    self.image(image, transform, visible_area, target_dims)?
                 }
-                usvg::Node::Text(text) => {
-                    self.group(text.flattened(), transform, visible_area, target_px)?
-                }
+                usvg::Node::Text(text) => self.group(
+                    text.flattened(),
+                    transform,
+                    visible_area,
+                    target_dims,
+                    max_bbox_dims,
+                )?,
             }
         }
         Ok(())
@@ -981,9 +1004,11 @@ impl TreeInspector {
         &mut self,
         clip: &usvg::ClipPath,
         transform: tiny_skia::Transform,
-        target_px: u64,
+        target_dims: (u32, u32),
+        max_bbox_dims: (u32, u32),
     ) -> Result<(), SvgWarning> {
         rustyprint_dom::budget::check_deadline();
+        let target_px = dims_pixels(target_dims);
         // `resvg/src/clip.rs:11,25`: clip_pixmap (4 B/px) + alpha mask (1 B/px) ≈ 1.25x target.
         let clip_px = target_px.saturating_add(target_px / 4);
         self.push_intermediate(clip_px)?;
@@ -994,10 +1019,11 @@ impl TreeInspector {
                 clip.root(),
                 transform.pre_concat(clip.transform()),
                 None,
-                target_px,
+                target_dims,
+                max_bbox_dims,
             )?;
             if let Some(nested) = clip.clip_path() {
-                self.clip_path(nested, transform, target_px)?;
+                self.clip_path(nested, transform, target_dims, max_bbox_dims)?;
             }
             Ok(())
         })();
@@ -1009,17 +1035,25 @@ impl TreeInspector {
         &mut self,
         mask: &usvg::Mask,
         transform: tiny_skia::Transform,
-        target_px: u64,
+        target_dims: (u32, u32),
+        max_bbox_dims: (u32, u32),
         visible_area: Option<tiny_skia::Rect>,
     ) -> Result<(), SvgWarning> {
         rustyprint_dom::budget::check_deadline();
+        let target_px = dims_pixels(target_dims);
         // `resvg/src/mask.rs:17,22,44`: mask_pixmap (4 B/px) + 2 masks (2 B/px) ≈ 1.5x target.
         let mask_px = target_px.saturating_add(target_px / 2);
         self.push_intermediate(mask_px)?;
         let res = (|| {
-            self.group(mask.root(), transform, visible_area, target_px)?;
+            self.group(
+                mask.root(),
+                transform,
+                visible_area,
+                target_dims,
+                max_bbox_dims,
+            )?;
             if let Some(nested) = mask.mask() {
-                self.mask(nested, transform, target_px, visible_area)?;
+                self.mask(nested, transform, target_dims, max_bbox_dims, visible_area)?;
             }
             Ok(())
         })();
@@ -1155,7 +1189,7 @@ impl TreeInspector {
             tiny_skia::Transform::from_scale(iw as f32 / rect.width(), ih as f32 / rect.height());
         let tile_visible =
             visible_area.and_then(|_| tiny_skia::Rect::from_xywh(0.0, 0.0, iw as f32, ih as f32));
-        let res = self.group(pattern.root(), tile_ts, tile_visible, tile_pixels);
+        let res = self.group(pattern.root(), tile_ts, tile_visible, (iw, ih), (iw, ih));
         self.pop_intermediate(tile_pixels);
         res
     }
@@ -1165,6 +1199,7 @@ impl TreeInspector {
         group: &usvg::Group,
         filter: &usvg::filter::Filter,
         transform: tiny_skia::Transform,
+        canvas_dims: (u32, u32),
         visible_area: Option<tiny_skia::Rect>,
     ) -> Result<(), SvgWarning> {
         rustyprint_dom::budget::check_deadline();
@@ -1219,11 +1254,15 @@ impl TreeInspector {
             });
         }
         let region_pixels = (region_area as u64).max(1);
+        let region_dims = (
+            fw.ceil().clamp(1.0, f64::from(u32::MAX)) as u32,
+            fh.ceil().clamp(1.0, f64::from(u32::MAX)) as u32,
+        );
         // Only warn for a filter region outside the image when the filtered element's own
         // visible content meets the visible area (so off-canvas artboard leftovers stay silent).
         if content_meets_visible {
-            let canvas_w = self.output_size.0 as f32;
-            let canvas_h = self.output_size.1 as f32;
+            let canvas_w = canvas_dims.0 as f32;
+            let canvas_h = canvas_dims.1 as f32;
             let outside = match mapped_filter {
                 Some(mapped) => {
                     mapped.right() <= 0.0
@@ -1244,7 +1283,14 @@ impl TreeInspector {
         let filter_mem = region_pixels.saturating_mul((primitives.len() as u64).saturating_add(3));
         self.push_intermediate(filter_mem)?;
         let prim_visible = any_visible.then_some(visible_area).flatten();
-        let res = self.filter_primitives(filter, transform, (sx, sy), region_pixels, prim_visible);
+        let res = self.filter_primitives(
+            filter,
+            transform,
+            (sx, sy),
+            region_pixels,
+            region_dims,
+            prim_visible,
+        );
         self.pop_intermediate(filter_mem);
         res
     }
@@ -1255,6 +1301,7 @@ impl TreeInspector {
         transform: tiny_skia::Transform,
         scale: (f32, f32),
         region_pixels: u64,
+        region_dims: (u32, u32),
         visible_area: Option<tiny_skia::Rect>,
     ) -> Result<(), SvgWarning> {
         let visible = visible_area.is_some();
@@ -1383,7 +1430,7 @@ impl TreeInspector {
                     self.charge_ops(region_pixels.saturating_mul(4))?;
                 }
                 usvg::filter::Kind::Image(fe) => {
-                    self.group(fe.root(), transform, visible_area, region_pixels)?;
+                    self.group(fe.root(), transform, visible_area, region_dims, region_dims)?;
                     self.charge_ops(region_pixels.saturating_mul(4))?;
                 }
                 usvg::filter::Kind::Blend(fe) => {
@@ -1442,18 +1489,25 @@ impl TreeInspector {
         image: &usvg::Image,
         transform: tiny_skia::Transform,
         visible_area: Option<tiny_skia::Rect>,
-        target_px: u64,
+        target_dims: (u32, u32),
     ) -> Result<(), SvgWarning> {
         if !image.is_visible() {
             return Ok(());
         }
         match image.kind() {
             usvg::ImageKind::SVG(sub) => {
-                // `resvg/src/image.rs:42` allocates a `sub_pixmap` matching its active destination
-                // pixmap (which may be an isolated layer, pattern tile, or filter buffer).
-                let sub_px = target_px;
+                // `resvg/src/image.rs:42-43` allocates a `sub_pixmap` matching its active
+                // destination pixmap and calls `resvg::render`, which resets `max_bbox` to
+                // `5 * sub_pixmap` dimensions.
+                let sub_px = dims_pixels(target_dims);
                 self.push_intermediate(sub_px)?;
-                let res = self.group(sub.root(), transform, visible_area, target_px);
+                let res = self.group(
+                    sub.root(),
+                    transform,
+                    visible_area,
+                    target_dims,
+                    target_dims,
+                );
                 self.pop_intermediate(sub_px);
                 res
             }

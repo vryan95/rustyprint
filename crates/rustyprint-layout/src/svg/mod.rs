@@ -620,7 +620,7 @@ fn held_raster(
             }
             px
         }
-        _ => 0,
+        (Some(_), None) | (None, Some(_)) | (None, None) => 0,
     };
     match crate::images::check_decodes(&bytes, max_pixels) {
         Ok((format, width, height)) => {
