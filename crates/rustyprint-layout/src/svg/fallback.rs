@@ -2141,6 +2141,34 @@ mod tests {
     }
 
     #[test]
+    fn rotated_filtered_group_on_a_non_square_canvas_exceeds_a_lowered_intermediate_limit() {
+        // 1000×1 -> 4000×4 output under one rotate(45) filtered group: rotating the 20000×20
+        // clamp by 45° gives a ~14156×14156 (~200 MP) bound, past the 16 MP intermediate
+        // ceiling that 4 MP pixel limits give.
+        let skinny = "<svg xmlns='http://www.w3.org/2000/svg' width='1000' height='1' \
+            viewBox='0 0 1000 1'>\
+            <defs><filter id='f' filterUnits='userSpaceOnUse' x='0' y='0' width='10' height='1'>\
+            <feOffset dx='0' dy='0'/></filter></defs>\
+            <g filter='url(#f)' transform='rotate(45)'>\
+            <g opacity='0.5'><rect x='-10000' y='-10000' width='20000' height='20000' fill='blue'/>\
+            </g></g></svg>";
+        let tree = usvg::Tree::from_str(skinny, &usvg::Options::default()).unwrap();
+        let err = inspect_tree(
+            &tree,
+            (4000, 4),
+            tiny_skia::Transform::from_scale(4.0, 4.0),
+            4_000_000,
+            Some(4_000_000),
+        )
+        .err()
+        .expect("rotated skinny SVG filtered group must exceed lowered intermediate limit");
+        assert!(
+            err.to_string().contains("intermediate rendering buffers"),
+            "unexpected refusal: {err}"
+        );
+    }
+
+    #[test]
     fn stroked_dash_expansion_charges_intermediate_memory_and_work_budget() {
         let grad = "<defs><linearGradient id='g'><stop offset='0%' stop-color='red'/>\
             <stop offset='100%' stop-color='blue'/></linearGradient></defs>";
