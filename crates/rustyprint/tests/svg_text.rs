@@ -2253,4 +2253,38 @@ fn declared_morx_insertion_font_accepted_and_shaping_truncation_refused() {
     let info_trunc = inspect_pdf_text(&out_trunc.pdf);
     let joined: String = info_trunc.runs.iter().map(|(t, ..)| t.as_str()).collect();
     assert_eq!(joined, "AFTER", "refused SVG must leave only host text");
+
+    // 3. An SVG declaring a local `@font-face` is capped at 2,000 expanded text characters
+    //    before shaping (refused with `max_svg_glyphs`), while bundled-font SVG text above
+    //    2,000 characters is unaffected.
+    let exp256_uri = data_uri("font/ttf", &build_gsub_expanding_ttf(8, 2));
+    let long_2001 = "A".repeat(2_001);
+    let local_long_svg = format!(
+        "<svg xmlns='http://www.w3.org/2000/svg' width='200' height='50'>\
+            <style>@font-face {{ font-family: 'Exp256'; src: url('{exp256_uri}') format('truetype'); }}</style>\
+            <text x='5' y='35' font-family='Exp256' font-size='20'>{long_2001}</text>\
+         </svg>"
+    );
+    let html_local_long =
+        format!("<!DOCTYPE html><meta charset='utf-8'><body>{local_long_svg}<p>AFTER</p></body>");
+    let out_local_long = render(&html_local_long, &RenderOptions::default()).expect("refuses");
+    assert!(
+        out_local_long
+            .warnings
+            .iter()
+            .any(|w| w.contains("max_svg_glyphs")),
+        "local-font SVG above 2,000 chars must be refused with max_svg_glyphs: {:?}",
+        out_local_long.warnings
+    );
+    let bundled_long_svg = format!(
+        "<svg xmlns='http://www.w3.org/2000/svg' width='200' height='50'>\
+            <text x='5' y='35' font-size='10'>{long_2001}</text>\
+         </svg>"
+    );
+    let out_bundled_long = render_file(&bundled_long_svg, &RenderOptions::default());
+    assert!(
+        out_bundled_long.warnings.is_empty(),
+        "bundled-font SVG with 2,001 chars must not be capped by local-font limit: {:?}",
+        out_bundled_long.warnings
+    );
 }

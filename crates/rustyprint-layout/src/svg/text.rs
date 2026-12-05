@@ -235,17 +235,28 @@ fn meta_compatible(entry: &TextMeta, text: &usvg::Text, full_text: &str) -> bool
     true
 }
 
+/// Maximum expanded text characters permitted in an SVG that declares its own local
+/// `@font-face` rules, bounding worst-case HarfRust 256× GSUB expansion during `usvg`
+/// conversion to ~512,000 glyphs (~260–320 MiB peak RSS) without inspecting font tables.
+const MAX_LOCAL_FONT_TEXT_CHARS: u64 = 2_000;
+
 /// Pre-conversion check that expanded `<text>` character count (including `<use>` repeats)
 /// cannot enormously exceed `remaining_glyphs` before `usvg` lays out text.
 ///
 /// Allows 4× headroom plus 256 characters so legitimate ligature compression (e.g. `ffi` -> 1
-/// glyph) is never falsely rejected while enormous text bombs stop before shaping.
+/// glyph) is never falsely rejected while enormous text bombs stop before shaping. When
+/// `has_local_faces` is true, also enforces [`MAX_LOCAL_FONT_TEXT_CHARS`] so an untrusted
+/// SVG-declared font cannot multiply text into millions of outlines during `usvg` layout.
 pub(crate) fn precheck_text_chars(
     xml: &roxmltree::Document,
     remaining_glyphs: u64,
     configured_glyphs: u64,
+    has_local_faces: bool,
 ) -> Result<(), SvgError> {
-    let cap = remaining_glyphs.saturating_mul(4).saturating_add(256);
+    let mut cap = remaining_glyphs.saturating_mul(4).saturating_add(256);
+    if has_local_faces {
+        cap = cap.min(MAX_LOCAL_FONT_TEXT_CHARS);
+    }
     let mut by_id: HashMap<&str, roxmltree::Node<'_, '_>> = HashMap::new();
     for node in xml.descendants() {
         if node.is_element()

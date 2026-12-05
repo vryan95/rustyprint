@@ -605,7 +605,9 @@ pub(crate) fn parse_document_within(
     let shape_cap = MAX_SHAPES.max(configured.path_segments.saturating_add(configured.glyphs));
     let too_many = expanded_shapes(effective_xml) > shape_cap;
     let sizing = size::analyze_root(effective_xml.root_element(), font_size);
-    let (effective_style, font_ignored, parse_fonts) = if !too_many && !sizing.empty {
+    let (effective_style, font_ignored, has_local_faces, parse_fonts) = if !too_many
+        && !sizing.empty
+    {
         let sheets = refs::style_texts(effective_xml);
         let loaded =
             fonts::load_svg_font_faces(&sheets, fonts::max_decoded_bytes(configured.bytes), &fonts);
@@ -617,9 +619,9 @@ pub(crate) fn parse_document_within(
         } else {
             fonts
         };
-        (merged, loaded.ignored, parse_fonts)
+        (merged, loaded.ignored, has_local_faces, parse_fonts)
     } else {
-        (SvgTextStyle::plain(base_style), false, fonts)
+        (SvgTextStyle::plain(base_style), false, false, fonts)
     };
     let options = make_usvg_options(
         &nest,
@@ -649,7 +651,12 @@ pub(crate) fn parse_document_within(
             text::DocumentTextMeta::default(),
         )
     } else {
-        text::precheck_text_chars(effective_xml, remaining.glyphs, configured.glyphs)?;
+        text::precheck_text_chars(
+            effective_xml,
+            remaining.glyphs,
+            configured.glyphs,
+            has_local_faces,
+        )?;
         // What the SVG library will leave out of it, found on the XML it is handed: only for
         // one that is read, since one refused for its shapes is blank.
         let mut left_out = loss::scan(effective_xml, inline);
@@ -751,18 +758,18 @@ fn convert_xml(
     SvgError,
 > {
     let convert_doc = |doc: &usvg::roxmltree::Document| {
-        text::precheck_text_chars(doc, limits.glyphs, configured.glyphs)?;
-        let mut left_out = loss::scan(doc, false);
         let sheets = refs::style_texts(doc);
         let loaded = fonts::load_svg_font_faces(
             &sheets,
             fonts::max_decoded_bytes(configured.bytes),
             base_fonts,
         );
+        let has_local_faces = !loaded.faces.is_empty();
+        text::precheck_text_chars(doc, limits.glyphs, configured.glyphs, has_local_faces)?;
+        let mut left_out = loss::scan(doc, false);
         if loaded.ignored && !left_out.contains(&SvgWarning::FontFaceIgnored) {
             left_out.push(SvgWarning::FontFaceIgnored);
         }
-        let has_local_faces = !loaded.faces.is_empty();
         let nested_style = fonts::with_svg_faces(
             Arc::new(ComputedValues::initial()),
             loaded.faces,
