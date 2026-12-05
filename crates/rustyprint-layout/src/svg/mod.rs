@@ -201,7 +201,9 @@ enum Held {
 
 /// A held SVG read into shapes.
 struct HeldSvg {
-    kind: usvg::ImageKind,
+    /// Cached converted tree, or `None` when a second reuse could not fit in the remaining
+    /// glyph budget at the time it was cached (avoiding a deep clone that may not be served).
+    kind: Option<usvg::ImageKind>,
     /// How deep it reaches, the SVGs it holds included, from its outermost element.
     reach: usize,
     /// How deep the SVG holding it was when it was read.
@@ -215,6 +217,8 @@ struct HeldSvg {
     use_elements: u64,
     /// Path segment cost of cloning `kind` on reuse.
     path_segments: u64,
+    /// Glyph cost of cloning `kind` on reuse.
+    glyphs: u64,
 }
 
 impl HeldSvg {
@@ -302,7 +306,7 @@ fn held_image(
                 read: Some(read), ..
             }) if read.fits(at, max_depth) => {
                 // Cloning `usvg::ImageKind::SVG` deep-clones the nested `usvg::Tree`; charge
-                // its structural cost against the remaining element/use/segment budgets first.
+                // its structural and glyph costs against the remaining budgets first.
                 let over_limit =
                     if nest.used.elements.saturating_add(read.elements) > nest.limits.elements {
                         Some(SvgLimit::Elements)
@@ -314,6 +318,8 @@ fn held_image(
                         > nest.limits.path_segments
                     {
                         Some(SvgLimit::PathSegments)
+                    } else if nest.used.glyphs.saturating_add(read.glyphs) > nest.limits.glyphs {
+                        Some(SvgLimit::Glyphs)
                     } else {
                         None
                     };
@@ -325,15 +331,22 @@ fn held_image(
                     });
                     return None;
                 }
-                let elements = read.elements;
-                let use_elements = read.use_elements;
-                let path_segments = read.path_segments;
-                let (kind, reached) = (read.kind.clone(), at.saturating_add(read.reach));
-                nest.used.elements = nest.used.elements.saturating_add(elements);
-                nest.used.use_elements = nest.used.use_elements.saturating_add(use_elements);
-                nest.used.path_segments = nest.used.path_segments.saturating_add(path_segments);
-                nest.reached = nest.reached.max(reached);
-                return Some(kind);
+                if let Some(kind) = read.kind.clone() {
+                    let elements = read.elements;
+                    let use_elements = read.use_elements;
+                    let path_segments = read.path_segments;
+                    let glyphs = read.glyphs;
+                    let reached = at.saturating_add(read.reach);
+                    nest.used.elements = nest.used.elements.saturating_add(elements);
+                    nest.used.use_elements = nest.used.use_elements.saturating_add(use_elements);
+                    nest.used.path_segments = nest.used.path_segments.saturating_add(path_segments);
+                    nest.used.glyphs = nest.used.glyphs.saturating_add(glyphs);
+                    nest.reached = nest.reached.max(reached);
+                    return Some(kind);
+                }
+                // `read.kind` was omitted when cached because a second reuse did not fit at
+                // that moment; since the remaining budget now allows it, fall through to
+                // `held_svg` to re-read instead of silently dropping the image.
             }
             // Met where it was not read: read again, below.
             Some(Held::Svg { .. }) | None => {}
@@ -440,7 +453,7 @@ fn held_svg(
         report.stripped_xml.as_deref(),
         report.expanded_text_chars,
         report.max_text_chunk_chars,
-        &limits,
+        &anywhere,
         &configured,
         nest,
         refused,
@@ -474,17 +487,20 @@ fn held_svg(
     let total_elements = nest.used.elements.saturating_sub(used.elements);
     let total_use_elements = nest.used.use_elements.saturating_sub(used.use_elements);
     let total_path_segments = nest.used.path_segments.saturating_sub(used.path_segments);
+    let total_glyphs = nest.used.glyphs.saturating_sub(used.glyphs);
     nest.used.depth = used.depth;
+    let kind = usvg::ImageKind::SVG(tree);
+    let can_reuse = nest.used.glyphs.saturating_add(total_glyphs) <= nest.limits.glyphs;
     let read = HeldSvg {
-        kind: usvg::ImageKind::SVG(tree),
+        kind: can_reuse.then(|| kind.clone()),
         reach,
         at,
         cut,
         elements: total_elements,
         use_elements: total_use_elements,
         path_segments: total_path_segments,
+        glyphs: total_glyphs,
     };
-    let kind = read.kind.clone();
     nest.known.insert(
         bytes.to_vec(),
         Held::Svg {
@@ -797,6 +813,16 @@ fn convert_xml(
         };
         let options = make_usvg_options(nest, refused, limits, nested_style.clone(), nested_fonts);
         let tree = usvg::Tree::from_xmltree(doc, &options)?;
+        let actual_own = draw::count_own_tree_glyphs(tree.root());
+        if let Ok(mut n) = nest.lock() {
+            n.used.glyphs = n.used.glyphs.saturating_add(actual_own);
+            if n.used.glyphs > n.limits.glyphs {
+                return Err(SvgError::LimitExceeded {
+                    limit: SvgLimit::Glyphs,
+                    max: configured.glyphs,
+                });
+            }
+        }
         nested_meta.bind_tree(&tree);
         let style_entry = has_local_faces.then(|| (tree.fontdb().clone(), nested_style));
         let meta_entry = has_text_meta.then(|| (tree.fontdb().clone(), nested_meta));

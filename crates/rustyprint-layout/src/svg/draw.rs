@@ -155,26 +155,42 @@ pub(crate) fn items(tree: &usvg::Tree, context: &Context) -> Result<Drawing, Ref
 /// among them, are painted with, unless the shape is not drawn.
 /// Markers are already among the children, where the SVG library puts them.
 pub(crate) fn count_tree_glyphs(group: &usvg::Group) -> u64 {
-    let mut count = effect_glyphs(group);
+    count_tree_glyphs_inner(group, true)
+}
+
+/// Counts visible glyphs owned directly by `group` without descending into nested
+/// `usvg::ImageKind::SVG` children (which charge their own glyphs when converted or reused).
+pub(crate) fn count_own_tree_glyphs(group: &usvg::Group) -> u64 {
+    count_tree_glyphs_inner(group, false)
+}
+
+fn count_tree_glyphs_inner(group: &usvg::Group, include_nested_svg: bool) -> u64 {
+    let mut count = effect_glyphs(group, include_nested_svg);
     for child in group.children() {
         let glyphs = match child {
-            usvg::Node::Group(inner) => count_tree_glyphs(inner),
+            usvg::Node::Group(inner) => count_tree_glyphs_inner(inner, include_nested_svg),
             // A shape that is not drawn, as one with `visibility: hidden`, is passed over
             // with its paints, which the SVG renderer then never reads.
             usvg::Node::Path(path) if !path.is_visible() => 0,
-            usvg::Node::Path(path) => paint_glyphs(path.fill().map(usvg::Fill::paint))
-                .saturating_add(paint_glyphs(path.stroke().map(usvg::Stroke::paint))),
+            usvg::Node::Path(path) => {
+                paint_glyphs(path.fill().map(usvg::Fill::paint), include_nested_svg).saturating_add(
+                    paint_glyphs(path.stroke().map(usvg::Stroke::paint), include_nested_svg),
+                )
+            }
             usvg::Node::Image(image) => match image.kind() {
-                usvg::ImageKind::SVG(tree) => count_tree_glyphs(tree.root()),
-                usvg::ImageKind::JPEG(_)
+                usvg::ImageKind::SVG(tree) if include_nested_svg => {
+                    count_tree_glyphs_inner(tree.root(), true)
+                }
+                usvg::ImageKind::SVG(_)
+                | usvg::ImageKind::JPEG(_)
                 | usvg::ImageKind::PNG(_)
                 | usvg::ImageKind::GIF(_)
                 | usvg::ImageKind::WEBP(_) => 0,
             },
             // The outlines of the text, which its paints, patterns among them, are drawn on.
-            usvg::Node::Text(text) => {
-                count_text_glyphs(text).saturating_add(count_tree_glyphs(text.flattened()))
-            }
+            usvg::Node::Text(text) => count_text_glyphs(text).saturating_add(
+                count_tree_glyphs_inner(text.flattened(), include_nested_svg),
+            ),
         };
         count = count.saturating_add(glyphs);
     }
@@ -184,22 +200,23 @@ pub(crate) fn count_tree_glyphs(group: &usvg::Group) -> u64 {
 /// The glyphs in the subtrees drawn for the effects on `group`: its clip path and the clip
 /// paths that clip that in turn, its mask and the masks on that, and the images its
 /// filters draw.
-fn effect_glyphs(group: &usvg::Group) -> u64 {
+fn effect_glyphs(group: &usvg::Group, include_nested_svg: bool) -> u64 {
     let mut count = 0u64;
     let mut clip = group.clip_path();
     while let Some(path) = clip {
-        count = count.saturating_add(count_tree_glyphs(path.root()));
+        count = count.saturating_add(count_tree_glyphs_inner(path.root(), include_nested_svg));
         clip = path.clip_path();
     }
     let mut mask = group.mask();
     while let Some(layer) = mask {
-        count = count.saturating_add(count_tree_glyphs(layer.root()));
+        count = count.saturating_add(count_tree_glyphs_inner(layer.root(), include_nested_svg));
         mask = layer.mask();
     }
     for filter in group.filters() {
         for primitive in filter.primitives() {
             if let usvg::filter::Kind::Image(image) = primitive.kind() {
-                count = count.saturating_add(count_tree_glyphs(image.root()));
+                count =
+                    count.saturating_add(count_tree_glyphs_inner(image.root(), include_nested_svg));
             }
         }
     }
@@ -207,9 +224,11 @@ fn effect_glyphs(group: &usvg::Group) -> u64 {
 }
 
 /// The glyphs in the pattern a shape is painted with, if it is.
-fn paint_glyphs(paint: Option<&usvg::Paint>) -> u64 {
+fn paint_glyphs(paint: Option<&usvg::Paint>, include_nested_svg: bool) -> u64 {
     match paint {
-        Some(usvg::Paint::Pattern(pattern)) => count_tree_glyphs(pattern.root()),
+        Some(usvg::Paint::Pattern(pattern)) => {
+            count_tree_glyphs_inner(pattern.root(), include_nested_svg)
+        }
         Some(
             usvg::Paint::Color(_) | usvg::Paint::LinearGradient(_) | usvg::Paint::RadialGradient(_),
         )
