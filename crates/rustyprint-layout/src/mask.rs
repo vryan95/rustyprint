@@ -121,7 +121,7 @@ pub(crate) fn soft_mask(
             // A layer that is `none` or does not load is transparent black (§ 6.3).
             let picture = Picture::resolve(image, images, style);
             if let Some(picture) = &picture {
-                let items = layer_items(style, areas, index, picture);
+                let items = layer_items(style, areas, index, picture, images);
                 raster::draw(&items, &mut raster);
             }
             let luminance = *nth(&style.mask_mode, index) == MaskingMode::Luminance;
@@ -153,6 +153,7 @@ pub(crate) fn soft_mask(
                 &nine,
                 border,
                 areas.border.rect,
+                images,
                 &mut items,
             );
             raster::draw(&items, &mut raster);
@@ -180,6 +181,9 @@ pub(crate) fn soft_mask(
         },
         orientation: 1,
         resolution: None,
+        natural: None,
+        shape_only: false,
+        fit: None,
     };
     Some(SoftMask {
         rect: Rect::new(
@@ -199,13 +203,14 @@ fn layer_items(
     areas: &BoxAreas,
     index: usize,
     picture: &Picture,
+    images: &Images,
 ) -> Vec<DisplayItem> {
     let positioning = coord_box(areas, *nth(&style.mask_origin, index));
     let clip = clip_box(areas, *nth(&style.mask_clip, index));
     let painting = clip.unwrap_or_else(|| positioning.inflate(1.0e4));
     let size = nth(&style.mask_size, index);
     let auto = BackgroundSize::Explicit(None, None);
-    let (natural, size) = match picture.natural_size(style) {
+    let (natural, size) = match picture.size_in(style, (positioning.width, positioning.height)) {
         Some(natural) => (natural, size),
         None => {
             let natural = match size {
@@ -234,7 +239,7 @@ fn layer_items(
         items.push(DisplayItem::PushClip(clip));
     }
     for rect in rects {
-        picture.paint(style, rect, &mut items);
+        picture.paint_in(style, rect, images, &mut items);
     }
     if clip.is_some() {
         items.push(DisplayItem::PopClip);

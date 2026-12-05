@@ -970,6 +970,7 @@ impl LineContext<'_> {
             fill: true,
             stroke_first,
             upright: None,
+            actual_text: None,
         }
     }
 

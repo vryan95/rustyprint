@@ -21,12 +21,12 @@ use std::time::{Duration, Instant};
 use rustyprint_css::StyleOptions;
 use rustyprint_dom::Document;
 use rustyprint_dom::budget::{self, Budget, Exceeded};
-use rustyprint_layout::{Images, PageOptions, layout};
+use rustyprint_layout::{Images, PageOptions, SvgLimits, layout};
 
 pub use assets::Assets;
 pub use options::{page_size, parse_length, parse_margin};
 pub use remote::Remote;
-pub use rustyprint_layout::{Sides, Size};
+pub use rustyprint_layout::{Sides, Size, SvgFallbacks};
 
 /// Options for a single render.
 #[derive(Debug, Clone, PartialEq)]
@@ -41,6 +41,9 @@ pub struct RenderOptions {
     pub margin: Sides,
     /// Files the document can refer to, such as linked stylesheets and images.
     pub assets: Assets,
+    /// When `true`, refuse SVG features that require rasterisation (emitting a warning) rather
+    /// than drawing them to pixels. Default: `false`.
+    pub svg_vector_only: bool,
     /// Bounds on the work a render may do.
     pub limits: Limits,
 }
@@ -53,6 +56,7 @@ impl Default for RenderOptions {
             page_size: Size::A4,
             margin: Sides::all(2.0 * options::CM),
             assets: Assets::default(),
+            svg_vector_only: false,
             limits: Limits::default(),
         }
     }
@@ -70,7 +74,8 @@ impl RenderOptions {
 
 /// Bounds on the work a render may do. Exceeding one fails the render with
 /// [`Error::LimitExceeded`] or [`Error::Timeout`], except that images over `max_image_pixels`
-/// are skipped with a warning.
+/// are skipped with a warning, and so are `<svg>` elements and SVG image files past
+/// `max_svg_pixels`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Limits {
     /// Size of the HTML in bytes.
@@ -83,6 +88,30 @@ pub struct Limits {
     pub max_pages: usize,
     /// Width times height of an image.
     pub max_image_pixels: u64,
+    /// Cumulative SVG bytes across distinct SVGs in a document. Default: 8 MiB (8,388,608).
+    pub max_svg_bytes: usize,
+    /// Maximum nesting depth of elements (including nested `<svg>` and `<use>` chains) within
+    /// a single SVG; capped at 256 internally. Default: 256.
+    pub max_svg_depth: usize,
+    /// Cumulative XML elements across distinct SVGs in a document. Default: 100,000.
+    pub max_svg_elements: usize,
+    /// Cumulative elements instantiated by `<use>` expansion across distinct SVGs in a
+    /// document. Default: 100,000.
+    pub max_svg_use_elements: u64,
+    /// Cumulative path segments across SVGs in a document. Default: 2,000,000.
+    pub max_svg_path_segments: u64,
+    /// Cumulative glyphs across SVGs in a document. Default: 500,000.
+    pub max_svg_glyphs: u64,
+    /// Pixels drawn, in all, for the `<svg>` elements and SVG image files that cannot be
+    /// drawn as shapes, such as ones with gradients or filters, of a document. One that
+    /// needs more than are left is left blank with a warning.
+    ///
+    /// A pixel takes four bytes while it is drawn, and as many again for each filter, mask
+    /// or transparent group it is drawn through; a fifth is added if the drawing is not
+    /// opaque. Drawn, it takes three bytes, or four if not opaque, until its page is
+    /// written, so the default of 64 megapixels is some 256 MB at the most for a
+    /// document.
+    pub max_svg_pixels: u64,
     /// How long a render may take; `None` for no deadline.
     pub timeout: Option<Duration>,
 }
@@ -95,6 +124,13 @@ impl Default for Limits {
             max_depth: 512,
             max_pages: 2_000,
             max_image_pixels: 100_000_000,
+            max_svg_bytes: SvgLimits::DEFAULT.bytes,
+            max_svg_depth: SvgLimits::DEFAULT.depth,
+            max_svg_elements: SvgLimits::DEFAULT.elements,
+            max_svg_use_elements: SvgLimits::DEFAULT.use_elements,
+            max_svg_path_segments: SvgLimits::DEFAULT.path_segments,
+            max_svg_glyphs: SvgLimits::DEFAULT.glyphs,
+            max_svg_pixels: 64_000_000,
             timeout: Some(Duration::from_secs(60)),
         }
     }
@@ -136,6 +172,19 @@ pub struct Output {
     /// Problems found in the document's CSS, as `source:line: message`, and problems loading
     /// images.
     pub warnings: Vec<String>,
+    /// Rendered SVG-derived raster images (pixel fallbacks and embedded rasters) committed into
+    /// the document. The reporting unit is the rendered image: an image rendered once is counted
+    /// once and its pixels once, however many times and with whatever placement settings (such as
+    /// interpolation or `image-rendering`) it appears in the PDF.
+    pub svg_fallbacks: SvgFallbacks,
+}
+
+#[cfg(feature = "serde")]
+impl Output {
+    /// Serialises warnings and SVG pixel fallback totals as JSON for the CLI `--report` flag.
+    pub fn report_json(&self) -> String {
+        json::report_json(self)
+    }
 }
 
 /// Errors returned by [`render`].
@@ -238,7 +287,24 @@ fn render_on_this_thread(html: &str, options: &RenderOptions) -> Result<Output, 
     let load = |url: &str| get(url).and_then(|bytes| String::from_utf8(bytes).ok());
     let load_font = |url: &str| get(url);
     let load_file = |url: &str| get(url);
-    let images = Images::new(&load_file).with_max_pixels(options.limits.max_image_pixels);
+    let load_image = |url: &str, max_svg_bytes: usize| match &base {
+        Some(base) => loader.get_image(&rustyprint_dom::resolve_url(base, url), max_svg_bytes),
+        None => loader.get_image(url, max_svg_bytes),
+    };
+    let images = Images::new(&load_file)
+        .with_image_loader(&load_image)
+        .with_svg_font_validator(rustyprint_pdf::can_subset_font)
+        .with_max_pixels(options.limits.max_image_pixels)
+        .with_max_svg_pixels(options.limits.max_svg_pixels)
+        .with_svg_limits(SvgLimits {
+            bytes: options.limits.max_svg_bytes,
+            depth: options.limits.max_svg_depth,
+            elements: options.limits.max_svg_elements,
+            use_elements: options.limits.max_svg_use_elements,
+            path_segments: options.limits.max_svg_path_segments,
+            glyphs: options.limits.max_svg_glyphs,
+        })
+        .with_svg_vector_only(options.svg_vector_only);
     let styles = rustyprint_layout::style(
         &document,
         &StyleOptions {
@@ -262,8 +328,13 @@ fn render_on_this_thread(html: &str, options: &RenderOptions) -> Result<Output, 
     if options.title.is_some() {
         laid_out.title = options.title.clone();
     }
+    let svg_fallbacks = images.svg_fallbacks();
     let pdf = rustyprint_pdf::write(&laid_out).map_err(|e| Error::Internal(e.to_string()))?;
-    Ok(Output { pdf, warnings })
+    Ok(Output {
+        pdf,
+        warnings,
+        svg_fallbacks,
+    })
 }
 
 #[cfg(test)]

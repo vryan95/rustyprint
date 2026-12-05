@@ -1,0 +1,34 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<style>
+  div { width: 40px; height: 40px; margin: 4px; }
+  .missing-with-fallback {
+    background-image: image-set(
+      url("assets/missing.svg") 2x type("image/svg+xml"),
+      url("assets/blue.png") 1x type("image/png")
+    );
+  }
+  .missing-only {
+    background-image: image-set(
+      url("assets/only-missing.svg") 1x type("image/svg+xml")
+    );
+  }
+  .remote-with-fallback {
+    background-image: image-set(
+      url("https://example.invalid/logo.svg") 2x type("image/svg+xml"),
+      url("assets/blue.png") 1x type("image/png")
+    );
+  }
+  .raster-mislabeled {
+    background-image: image-set(
+      url("assets/red.png") 2x type("image/svg+xml"),
+      url("assets/blue.png") 1x type("image/png")
+    );
+  }
+</style>
+<body>
+  <div class="missing-with-fallback"></div>
+  <div class="missing-only"></div>
+  <div class="remote-with-fallback"></div>
+  <div class="raster-mislabeled"></div>
+</body>

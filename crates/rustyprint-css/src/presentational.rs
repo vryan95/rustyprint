@@ -1,4 +1,5 @@
-//! Presentational hints: HTML attributes that map to CSS (HTML § 10 Rendering).
+//! Presentational hints: HTML attributes that map to CSS (HTML § 10 Rendering), and the
+//! presentation attributes of SVG elements (SVG 2 § 6.6).
 //!
 //! Hints for properties the engine does not support yet are dropped when parsed.
 
@@ -10,6 +11,9 @@ pub fn presentational_hints(document: &Document, node: NodeId) -> Vec<(&'static 
     let Some(element) = document.element(node) else {
         return Vec::new();
     };
+    if element.name.ns == ns!(svg) {
+        return svg_hints(document, node, element);
+    }
     if element.name.ns != ns!(html) {
         return Vec::new();
     }
@@ -337,6 +341,130 @@ pub fn presentational_hints(document: &Document, node: NodeId) -> Vec<(&'static 
         }
     }
     hints
+}
+
+/// The presentation attributes of SVG elements that the engine has properties for. Rules
+/// in the document's stylesheets override them, as they do in a browser.
+const SVG_PRESENTATION: &[&str] = &[
+    "clip-rule",
+    "color",
+    "direction",
+    "display",
+    "dominant-baseline",
+    "fill",
+    "fill-opacity",
+    "fill-rule",
+    "font-family",
+    "font-size",
+    "font-style",
+    "font-weight",
+    "opacity",
+    "overflow",
+    "paint-order",
+    "shape-rendering",
+    "stroke",
+    "stroke-dasharray",
+    "stroke-dashoffset",
+    "stroke-linecap",
+    "stroke-linejoin",
+    "stroke-miterlimit",
+    "stroke-opacity",
+    "stroke-width",
+    "text-anchor",
+    "unicode-bidi",
+    "visibility",
+];
+
+/// The declarations the attributes of an SVG element imply. A number where CSS wants a
+/// length is in user units, which are CSS pixels.
+fn svg_hints(document: &Document, node: NodeId, element: &Element) -> Vec<(&'static str, String)> {
+    let user_units = |value: &str| match value.trim().parse::<f32>() {
+        Ok(number) if number.is_finite() => format!("{number}px"),
+        _ => value.trim().to_owned(),
+    };
+    let mut hints = Vec::new();
+    for &property in SVG_PRESENTATION {
+        if let Some(value) = element.attr(property) {
+            let value = match property {
+                "font-size" => user_units(value),
+                _ => value.trim().to_owned(),
+            };
+            hints.push((property, value));
+        }
+    }
+    // The size of an `<svg>` element in HTML content, which sizes its box. An inner
+    // `<svg>` is placed by the SVG it is in. Omit extreme magnitudes (> 1e15 px) so a
+    // degenerate attribute like `width="1e30"` cannot overflow layout while `svg/element.rs`
+    // still inspects the raw attribute and emits its warning.
+    let outermost = document
+        .parent_element(node)
+        .and_then(|parent| document.element(parent))
+        .is_none_or(|parent| parent.name.ns != ns!(svg));
+    if element.name.local == local_name!("svg") && outermost {
+        for property in ["width", "height"] {
+            if let Some(value) = element.attr(property) {
+                let css_value = user_units(value);
+                if svg_size_hint_within_bounds(&css_value) {
+                    hints.push((property, css_value));
+                }
+            }
+        }
+    }
+    hints
+}
+
+/// Whether a root `<svg>` `width`/`height` CSS hint is within the drawable coordinate range.
+fn svg_size_hint_within_bounds(css_value: &str) -> bool {
+    const MAX_SVG_HINT_PX: f32 = 1.0e15;
+    let mut input = cssparser::Parser::new(css_value);
+    let Ok(token) = input.next() else {
+        return false;
+    };
+    let magnitude = match token {
+        cssparser::Token::Dimension { value, unit, .. } => {
+            if let Some(unit) = crate::values::LengthUnit::from_name(unit) {
+                let len = crate::values::Length {
+                    value: *value,
+                    unit,
+                };
+                len.to_px(&crate::values::LengthContext::initial((794.0, 1123.0)))
+                    .abs()
+            } else {
+                value.abs()
+            }
+        }
+        cssparser::Token::Percentage { unit_value, .. } => (unit_value * 100.0).abs(),
+        cssparser::Token::Number { value, .. } => value.abs(),
+        cssparser::Token::Ident(_)
+        | cssparser::Token::AtKeyword(_)
+        | cssparser::Token::Hash(_)
+        | cssparser::Token::IDHash(_)
+        | cssparser::Token::QuotedString(_)
+        | cssparser::Token::UnquotedUrl(_)
+        | cssparser::Token::Delim(_)
+        | cssparser::Token::WhiteSpace(_)
+        | cssparser::Token::Comment(_)
+        | cssparser::Token::Colon
+        | cssparser::Token::Semicolon
+        | cssparser::Token::Comma
+        | cssparser::Token::IncludeMatch
+        | cssparser::Token::DashMatch
+        | cssparser::Token::PrefixMatch
+        | cssparser::Token::SuffixMatch
+        | cssparser::Token::SubstringMatch
+        | cssparser::Token::CDO
+        | cssparser::Token::CDC
+        | cssparser::Token::Function(_)
+        | cssparser::Token::ParenthesisBlock
+        | cssparser::Token::SquareBracketBlock
+        | cssparser::Token::CurlyBracketBlock
+        | cssparser::Token::BadUrl(_)
+        | cssparser::Token::BadString(_)
+        | cssparser::Token::CloseParenthesis
+        | cssparser::Token::CloseSquareBracket
+        | cssparser::Token::CloseCurlyBracket => return true,
+    };
+    magnitude.is_finite() && magnitude <= MAX_SVG_HINT_PX
 }
 
 /// The table an element belongs to.

@@ -65,6 +65,7 @@ pub(crate) fn paint(gradient: &Gradient, rect: Rect, items: &mut Vec<DisplayItem
                         scale_y,
                     },
                     stops,
+                    svg: None,
                 }),
             });
         }
@@ -128,6 +129,7 @@ fn linear(
                 end: at(end),
             },
             stops,
+            svg: None,
         }),
     });
 }
@@ -429,5 +431,8 @@ fn conic(gradient: &Gradient, from: f32, cx: f32, cy: f32, w: f32, h: f32) -> Op
         },
         orientation: 1,
         resolution: None,
+        natural: None,
+        shape_only: false,
+        fit: None,
     })
 }

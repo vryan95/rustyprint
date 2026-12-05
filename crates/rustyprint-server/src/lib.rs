@@ -193,6 +193,14 @@ async fn handle(state: &AppState, request: Request) -> Result<Response, ApiError
         HeaderValue::from_static("application/pdf"),
     );
     headers.insert("x-rustyprint-warning-count", output.warnings.len().into());
+    headers.insert(
+        "x-rustyprint-svg-fallback-count",
+        output.svg_fallbacks.count.into(),
+    );
+    headers.insert(
+        "x-rustyprint-svg-fallback-pixels",
+        output.svg_fallbacks.pixels.into(),
+    );
     if !output.warnings.is_empty() {
         let shown: Vec<String> = output
             .warnings
@@ -317,6 +325,7 @@ fn options(request: Option<Value>, config: &Config) -> Result<RenderOptions, Api
     }
     let mut options = RenderOptions::from_json(&value.to_string())?;
     options.limits = lowest(&options.limits, &config.limits);
+    options.svg_vector_only = options.svg_vector_only || config.svg_vector_only;
     if let Some(remote) = &mut options.assets.remote {
         allowed(remote, config)?;
     }
@@ -331,6 +340,13 @@ fn limits_json(limits: &Limits) -> serde_json::Map<String, Value> {
         "max_depth": limits.max_depth,
         "max_pages": limits.max_pages,
         "max_image_pixels": limits.max_image_pixels,
+        "max_svg_bytes": limits.max_svg_bytes,
+        "max_svg_depth": limits.max_svg_depth,
+        "max_svg_elements": limits.max_svg_elements,
+        "max_svg_use_elements": limits.max_svg_use_elements,
+        "max_svg_path_segments": limits.max_svg_path_segments,
+        "max_svg_glyphs": limits.max_svg_glyphs,
+        "max_svg_pixels": limits.max_svg_pixels,
         "timeout_ms": limits.timeout.map(|t| t.as_millis() as u64),
     });
     match value {
@@ -351,6 +367,17 @@ fn lowest(request: &Limits, server: &Limits) -> Limits {
         max_depth: request.max_depth.min(server.max_depth),
         max_pages: request.max_pages.min(server.max_pages),
         max_image_pixels: request.max_image_pixels.min(server.max_image_pixels),
+        max_svg_bytes: request.max_svg_bytes.min(server.max_svg_bytes),
+        max_svg_depth: request.max_svg_depth.min(server.max_svg_depth),
+        max_svg_elements: request.max_svg_elements.min(server.max_svg_elements),
+        max_svg_use_elements: request
+            .max_svg_use_elements
+            .min(server.max_svg_use_elements),
+        max_svg_path_segments: request
+            .max_svg_path_segments
+            .min(server.max_svg_path_segments),
+        max_svg_glyphs: request.max_svg_glyphs.min(server.max_svg_glyphs),
+        max_svg_pixels: request.max_svg_pixels.min(server.max_svg_pixels),
         timeout,
     }
 }

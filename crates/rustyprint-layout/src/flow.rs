@@ -1691,24 +1691,60 @@ fn replaced_size_in(
             Some((_, _, vw, vh)) if vw > 0.0 && vh > 0.0 => (vw, vh),
             _ => (w, h),
         });
+    // Content with a shape and no size of its own, such as an SVG image with only a
+    // `viewBox`.
+    let shape = match replaced.size {
+        Some(_) => None,
+        None => replaced.picture.as_ref().and_then(Picture::shape),
+    };
     let natural_ratio = natural
         .filter(|&(w, h)| w > 0.0 && h > 0.0)
-        .map(|(w, h)| w / h);
+        .map(|(w, h)| w / h)
+        .or(shape);
     let given = style.aspect_ratio.value();
     let ratio = if style.aspect_ratio.auto {
         natural_ratio.or(given)
     } else {
         given.or(natural_ratio)
     };
+    // Single-axis intrinsic dimensions when an SVG sets only one axis and no `viewBox`.
+    let (nat_w, nat_h) = match replaced.size {
+        Some(_) => (None, None),
+        None => replaced
+            .picture
+            .as_ref()
+            .map_or((None, None), Picture::intrinsic_axes),
+    };
     let (width, height) = (width_of(&style.width), height_of(&style.height));
     let (mut w, mut h) = match (width, height) {
         (Some(w), Some(h)) => (w, h),
-        (Some(w), None) => (w, ratio.map_or(natural.map_or(150.0, |n| n.1), |r| w / r)),
-        (None, Some(h)) => (ratio.map_or(natural.map_or(300.0, |n| n.0), |r| h * r), h),
+        (Some(w), None) => (
+            w,
+            ratio.map_or(natural.map_or(nat_h.unwrap_or(150.0), |n| n.1), |r| w / r),
+        ),
+        (None, Some(h)) => (
+            ratio.map_or(natural.map_or(nat_w.unwrap_or(300.0), |n| n.0), |r| h * r),
+            h,
+        ),
         (None, None) => match (natural, ratio) {
             (Some(n), _) => n,
-            (None, Some(r)) => (300.0, 300.0 / r),
-            (None, None) => (300.0, 150.0),
+            // Content with a shape and no size is as wide as the room it has, as a block
+            // is (§ 10.3.2), and has no width while that room is not known yet.
+            (None, Some(r)) if shape.is_some() => {
+                let room = if cb.width < crate::inline::UNLIMITED {
+                    let margins = margin(&style.margin_left, cb.width).unwrap_or(0.0)
+                        + margin(&style.margin_right, cb.width).unwrap_or(0.0);
+                    (cb.width - margins - extra_w).max(0.0)
+                } else {
+                    0.0
+                };
+                (room, room / r)
+            }
+            (None, Some(r)) => {
+                let w = nat_w.unwrap_or(300.0);
+                (w, w / r)
+            }
+            (None, None) => (nat_w.unwrap_or(300.0), nat_h.unwrap_or(150.0)),
         },
     };
     let min_w = width_of(&style.min_width).unwrap_or(0.0);

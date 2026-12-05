@@ -371,6 +371,15 @@ fn paint_contents<'f>(
                 &mut out.items,
             );
         }
+    } else if let Some(replaced) = &fragment.replaced
+        && replaced
+            .picture
+            .as_ref()
+            .is_some_and(Picture::is_svg_element)
+    {
+        // The drawing of a hidden `<svg>` element holds only what is made visible inside it.
+        let content = areas(&shape, fragment.border, fragment.padding).content;
+        paint_replaced(style, replaced, content.rect, out.images, &mut out.items);
     }
     if root {
         out.split = Some(out.items.len());
@@ -385,8 +394,13 @@ fn paint_contents<'f>(
         }
     };
     let (overflow_x, overflow_y) = (overflow(style.overflow_x), overflow(style.overflow_y));
-    let clip_x = overflow_x != Overflow::Visible;
-    let clip_y = overflow_y != Overflow::Visible;
+    let svg_replaced = fragment
+        .replaced
+        .as_ref()
+        .and_then(|r| r.picture.as_ref())
+        .is_some_and(Picture::is_svg_element);
+    let clip_x = !svg_replaced && overflow_x != Overflow::Visible;
+    let clip_y = !svg_replaced && overflow_y != Overflow::Visible;
     if clip_x || clip_y {
         // `overflow: clip` clips at `overflow-clip-margin`; other values at the padding box.
         let b = fragment.border;
@@ -502,7 +516,7 @@ fn paint_border_or_image(
             outset: &style.border_image_outset,
             repeat: style.border_image_repeat,
         };
-        crate::border_image::paint(&picture, style, &nine, border, shape.rect, items);
+        crate::border_image::paint(&picture, style, &nine, border, shape.rect, images, items);
         return;
     }
     paint_borders(style, border, shape, items);
@@ -541,6 +555,7 @@ fn border_shape(style: &ComputedValues, areas: &BoxAreas) -> Option<(Path, Vec<D
                 width: style.border_top_width,
                 color: border_color,
                 style: LineStyle::Solid,
+                shape: None,
             });
         }
         outline
@@ -592,9 +607,22 @@ fn paint_replaced(
         }
         return;
     }
-    // Without a natural size, the image fills the content box.
-    let Some((natural_w, natural_h)) = replaced.size else {
-        picture.paint(style, content, items);
+    // An inline `<svg>` element's content box is its SVG viewport; CSS `object-fit` and
+    // `object-position` do not apply to it (`viewBox`/`preserveAspectRatio` or 1:1 user units
+    // place its content directly inside `content`).
+    if picture.is_svg_element() {
+        picture.paint_inline_svg(style, content, images, items);
+        return;
+    }
+    // An image with a shape and no size of its own is fitted as the largest of its shape
+    // that fits the content box (CSS Images 3 § 5.3.1); without either, it fills the box.
+    let natural = replaced.size.or_else(|| {
+        picture
+            .shape()
+            .and_then(|_| picture.size_in(style, (content.width, content.height)))
+    });
+    let Some((natural_w, natural_h)) = natural else {
+        picture.paint_in(style, content, images, items);
         return;
     };
     if natural_w <= 0.0 || natural_h <= 0.0 || content.width <= 0.0 || content.height <= 0.0 {
@@ -629,7 +657,7 @@ fn paint_replaced(
     if overflows {
         items.push(DisplayItem::PushClip(content));
     }
-    picture.paint(style, rect, items);
+    picture.paint_in(style, rect, images, items);
     if overflows {
         items.push(DisplayItem::PopClip);
     }
@@ -1667,6 +1695,7 @@ fn paint_rounded_frame(frame: &Frame, outer: &RoundedRect, items: &mut Vec<Displ
                 width,
                 color,
                 style: line_style(border_style),
+                shape: None,
             }),
             BorderStyle::None | BorderStyle::Hidden => unreachable!("skipped above"),
         }

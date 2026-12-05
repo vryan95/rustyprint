@@ -1,0 +1,20 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<style>
+  p { color: blue; }
+  @supports (fill: red) {
+    p { color: red; }
+  }
+  @supports (stroke-width: 2) {
+    p { font-weight: bold; }
+  }
+  @supports (stroke: red) and (paint-order: stroke fill) {
+    .kept { color: green; }
+  }
+  .cond {
+    color: if(supports(fill: red): red; else: purple);
+  }
+</style>
+<p>ordinary text</p>
+<p class="kept">text stroke and paint-order</p>
+<p class="cond">conditional value</p>
