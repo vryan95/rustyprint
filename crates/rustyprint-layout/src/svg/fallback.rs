@@ -1802,6 +1802,88 @@ mod tests {
         );
     }
 
+    #[test]
+    fn cumulative_pattern_work_and_tightened_work_ceiling() {
+        // 1. Flat sibling pattern repetition: 100 uses of a 500×500 pattern (4 MP tile × 100 =
+        //    400 MP cumulative pattern pixels) must be refused by the shared work budget.
+        let mut flat = String::from(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='500' height='500'>\
+             <defs><pattern id='p' width='500' height='500' patternUnits='userSpaceOnUse'>\
+             <circle cx='250' cy='250' r='200' fill='red'/></pattern></defs>",
+        );
+        for _ in 0..100 {
+            flat.push_str("<rect width='500' height='500' fill='url(#p)'/>");
+        }
+        flat.push_str("</svg>");
+        let err_flat = inspect_svg_at(&flat, 2000, 2000, 4.0)
+            .err()
+            .expect("100 uses of 2000×2000 pattern tile must exceed work budget");
+        assert!(
+            err_flat.to_string().contains("work exceeds the limit"),
+            "unexpected refusal: {err_flat}"
+        );
+
+        // 2. Nested pattern fan-out: 20 × 10 = 200 leaf tiles of 2000×2000 (800 MP cumulative).
+        let mut nested = String::from(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='500' height='500'><defs>\
+             <pattern id='p3' width='500' height='500' patternUnits='userSpaceOnUse'>\
+             <circle cx='250' cy='250' r='200' fill='red'/></pattern>\
+             <pattern id='p2' width='10' height='10' patternUnits='userSpaceOnUse'>",
+        );
+        for _ in 0..10 {
+            nested.push_str("<rect width='10' height='10' fill='url(#p3)'/>");
+        }
+        nested.push_str(
+            "</pattern><pattern id='p1' width='10' height='10' patternUnits='userSpaceOnUse'>",
+        );
+        for _ in 0..20 {
+            nested.push_str("<rect width='10' height='10' fill='url(#p2)'/>");
+        }
+        nested.push_str("</pattern></defs><rect width='500' height='500' fill='url(#p1)'/></svg>");
+        let err_nested = inspect_svg_at(&nested, 2000, 2000, 4.0)
+            .err()
+            .expect("20×10 nested pattern fan-out must exceed work budget");
+        assert!(
+            err_nested.to_string().contains("work exceeds the limit"),
+            "unexpected refusal: {err_nested}"
+        );
+
+        // 3. Near-ceiling filter (1024×1024 morphology radius=2.5, ~2.26 B ops) is refused under
+        //    the tightened 1.8 B work ceiling.
+        let near_ops = "<svg xmlns='http://www.w3.org/2000/svg' width='1024' height='1024' \
+            viewBox='0 0 1024 1024'>\
+            <defs><filter id='f'><feMorphology operator='dilate' radius='2.5'/></filter></defs>\
+            <rect x='42' y='42' width='940' height='940' fill='#c0392b' filter='url(#f)'/></svg>";
+        let err_near = inspect_svg_at(near_ops, 4096, 4096, 4.0)
+            .err()
+            .expect("morphology radius=2.5 at 1024×1024 must exceed tightened work ceiling");
+        assert!(
+            err_near.to_string().contains("work exceeds the limit"),
+            "unexpected refusal: {err_near}"
+        );
+
+        // 4. Control: 400 uses of a small 6×6 pattern tile (24×24 = 576 px each) pass cleanly.
+        let mut small = String::from(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='600' height='480'>\
+             <defs><pattern id='dots' width='6' height='6' patternUnits='userSpaceOnUse'>\
+             <circle cx='3' cy='3' r='1' fill='blue'/></pattern></defs>",
+        );
+        for i in 0..400 {
+            let x = (i % 40) * 12;
+            let y = (i / 40) * 12;
+            small.push_str(&format!(
+                "<rect x='{x}' y='{y}' width='8' height='8' fill='url(#dots)'/>"
+            ));
+        }
+        small.push_str("</svg>");
+        let ok = inspect_svg_at(&small, 2400, 1920, 4.0);
+        assert!(
+            ok.is_ok(),
+            "ordinary small pattern uses must pass: {:?}",
+            ok.err()
+        );
+    }
+
     fn base64_encode_test(input: &[u8]) -> String {
         const TABLE: &[u8; 64] =
             b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";

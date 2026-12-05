@@ -1738,3 +1738,63 @@ fn isolated_layer_inside_pattern_and_rotated_filter_groups_are_refused() {
     );
     assert_eq!(count_color(&out2_low.pdf, MARK_COLOR), 1);
 }
+
+#[test]
+fn repeated_and_nested_patterns_are_refused_before_rendering() {
+    // Finding 3a: 100 flat sibling uses of a 500×500 pattern (400 MP cumulative tiles).
+    let mut flat = String::from(
+        "<svg xmlns='http://www.w3.org/2000/svg' width='500' height='500'>\
+         <defs><pattern id='p' width='500' height='500' patternUnits='userSpaceOnUse'>\
+         <circle cx='250' cy='250' r='200' fill='rgba(255,0,0,0.3)' stroke='blue' stroke-width='4'/>\
+         </pattern></defs>",
+    );
+    for _ in 0..100 {
+        flat.push_str("<rect width='500' height='500' fill='url(#p)'/>");
+    }
+    flat.push_str("</svg>");
+
+    // Finding 3b: 3-level nested pattern fan-out (20 × 10 = 200 leaf 2000×2000 tiles).
+    let mut nested = String::from(
+        "<svg xmlns='http://www.w3.org/2000/svg' width='500' height='500'><defs>\
+         <pattern id='p3' width='500' height='500' patternUnits='userSpaceOnUse'>\
+         <circle cx='250' cy='250' r='200' fill='rgba(255,0,0,0.3)' stroke='blue' stroke-width='5'/>\
+         </pattern><pattern id='p2' width='10' height='10' patternUnits='userSpaceOnUse'>",
+    );
+    for _ in 0..10 {
+        nested.push_str("<rect width='10' height='10' fill='url(#p3)'/>");
+    }
+    nested.push_str(
+        "</pattern><pattern id='p1' width='10' height='10' patternUnits='userSpaceOnUse'>",
+    );
+    for _ in 0..20 {
+        nested.push_str("<rect width='10' height='10' fill='url(#p2)'/>");
+    }
+    nested.push_str("</pattern></defs><rect width='500' height='500' fill='url(#p1)'/></svg>");
+
+    for (name, bytes) in [
+        ("flat-100.svg", flat.into_bytes()),
+        ("fanout-200.svg", nested.into_bytes()),
+    ] {
+        let mut opts = RenderOptions::default();
+        opts.limits.timeout = Some(std::time::Duration::from_secs(1));
+        opts.assets.files.insert(name.into(), bytes);
+        let out = render(
+            &format!(
+                "<style>@page{{size:600px 600px;margin:0}}body{{margin:0}}</style>\
+                 <img src='{name}'>{MARK}"
+            ),
+            &opts,
+        )
+        .expect("must refuse before rendering rather than timing out");
+        assert_eq!(out.svg_fallbacks.count, 0, "{name}: {:?}", out.warnings);
+        assert_eq!(image_count(&out.pdf), 0, "{name}");
+        assert!(
+            out.warnings
+                .iter()
+                .any(|w| w.contains("work exceeds the limit")),
+            "{name}: {:?}",
+            out.warnings
+        );
+        assert_eq!(count_color(&out.pdf, MARK_COLOR), 1, "{name}");
+    }
+}
