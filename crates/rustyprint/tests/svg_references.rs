@@ -16,7 +16,7 @@ mod svg_support;
 use std::io::Write;
 use std::net::TcpListener;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use rustyprint::{Remote, RenderOptions, render};
@@ -43,47 +43,65 @@ fn one_by_one_png() -> Vec<u8> {
 const DATA_PNG: &str = "data:image/png;base64,\
 iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYPgPAAEDAQAIicLsAAAAAElFTkSuQmCC";
 
-/// A local TCP listener that counts every connection attempt and closes it cleanly.
-struct ProbeServer {
+/// A local TCP listener that answers and counts every connection made to it.
+struct CountingServer {
     port: u16,
-    hits: Arc<AtomicUsize>,
     stop: Arc<std::sync::atomic::AtomicBool>,
-    thread: Option<std::thread::JoinHandle<()>>,
+    thread: Option<std::thread::JoinHandle<std::io::Result<usize>>>,
 }
 
-impl ProbeServer {
+impl CountingServer {
     fn start() -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
         let port = listener.local_addr().unwrap().port();
         listener.set_nonblocking(true).unwrap();
-        let hits = Arc::new(AtomicUsize::new(0));
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let hits_bg = hits.clone();
         let stop_bg = stop.clone();
-        let thread = std::thread::spawn(move || {
-            while !stop_bg.load(Ordering::Relaxed) {
-                match listener.accept() {
-                    Ok((mut stream, _)) => {
-                        hits_bg.fetch_add(1, Ordering::SeqCst);
-                        let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+        let thread = std::thread::spawn(move || -> std::io::Result<usize> {
+            let mut count = 0usize;
+            loop {
+                // Read the flag before draining, so a connection queued before `stop` was set
+                // is always accepted by the drain that follows.
+                let stopping = stop_bg.load(Ordering::SeqCst);
+                loop {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            count += 1;
+                            let _ =
+                                stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                        Err(e) => return Err(e),
                     }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(Duration::from_millis(5));
-                    }
-                    Err(_) => break,
                 }
+                if stopping {
+                    return Ok(count);
+                }
+                std::thread::sleep(Duration::from_millis(5));
             }
         });
         Self {
             port,
-            hits,
             stop,
             thread: Some(thread),
         }
     }
 
-    fn hits(&self) -> usize {
-        self.hits.load(Ordering::SeqCst)
+    /// Stops the server after accepting every connection already made to it, and returns how
+    /// many connections it accepted in all.
+    fn connections(mut self) -> usize {
+        self.finish()
+    }
+
+    fn finish(&mut self) -> usize {
+        self.stop.store(true, Ordering::SeqCst);
+        match self.thread.take() {
+            Some(thread) => thread
+                .join()
+                .expect("server thread does not panic")
+                .expect("server accepts without error"),
+            None => 0,
+        }
     }
 
     fn allow_options(&self) -> RenderOptions {
@@ -95,11 +113,10 @@ impl ProbeServer {
     }
 }
 
-impl Drop for ProbeServer {
+impl Drop for CountingServer {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+        if self.thread.is_some() && !std::thread::panicking() {
+            self.finish();
         }
     }
 }
@@ -200,7 +217,7 @@ fn find_pdf_actions(pdf: &[u8]) -> Vec<String> {
 fn pdf_extracted_text(pdf: &[u8]) -> String {
     let doc = lopdf::Document::load_mem(pdf).expect("valid PDF");
     let pages: Vec<u32> = doc.get_pages().keys().copied().collect();
-    doc.extract_text(&pages).unwrap_or_default()
+    doc.extract_text(&pages).expect("PDF text extracts")
 }
 
 /// Checks whether decoded PDF page text, raw PDF bytes, or any decompressed PDF stream contains
@@ -254,6 +271,22 @@ fn pdf_has_outlines(pdf: &[u8]) -> bool {
         .is_some()
 }
 
+/// Renders an SVG as `<img src='test.svg'>` (asset), as a base64 `data:` URI in `<img>`, and
+/// as inline `<svg>`.
+fn render_three(
+    svg_markup: &str,
+    base_options: &RenderOptions,
+) -> Vec<(&'static str, rustyprint::Output)> {
+    let [as_img, as_inline] = render_both(svg_markup, base_options);
+    let uri = format!(
+        "data:image/svg+xml;base64,{}",
+        svg_support::base64_encode(svg_markup.as_bytes())
+    );
+    let as_data =
+        render(&format!("<img src='{uri}'>{MARK}"), base_options).expect("data SVG renders");
+    vec![("image", as_img), ("data", as_data), ("inline", as_inline)]
+}
+
 /// Renders an SVG both as `<img src='test.svg'>` (asset) and inline `<svg>`.
 fn render_both(svg_markup: &str, base_options: &RenderOptions) -> [rustyprint::Output; 2] {
     let mut img_opts = base_options.clone();
@@ -274,7 +307,7 @@ fn render_both(svg_markup: &str, base_options: &RenderOptions) -> [rustyprint::O
 
 #[test]
 fn external_image_href_and_xlink_href_are_refused() {
-    let server = ProbeServer::start();
+    let server = CountingServer::start();
     let opts = server.allow_options();
     let urls = [
         format!("http://127.0.0.1:{}/img.png", server.port),
@@ -315,12 +348,16 @@ fn external_image_href_and_xlink_href_are_refused() {
             }
         }
     }
-    assert_eq!(server.hits(), 0, "no network connection may be attempted");
+    assert_eq!(
+        server.connections(),
+        0,
+        "no network connection may be attempted"
+    );
 }
 
 #[test]
 fn external_use_href_is_refused() {
-    let server = ProbeServer::start();
+    let server = CountingServer::start();
     let opts = server.allow_options();
     let urls = [
         format!("http://127.0.0.1:{}/defs.svg#shape", server.port),
@@ -350,12 +387,16 @@ fn external_use_href_is_refused() {
             }
         }
     }
-    assert_eq!(server.hits(), 0, "no network connection may be attempted");
+    assert_eq!(
+        server.connections(),
+        0,
+        "no network connection may be attempted"
+    );
 }
 
 #[test]
 fn external_feimage_href_is_refused() {
-    let server = ProbeServer::start();
+    let server = CountingServer::start();
     let opts = server.allow_options();
     let urls = [
         format!("http://127.0.0.1:{}/fe.png", server.port),
@@ -382,12 +423,16 @@ fn external_feimage_href_is_refused() {
             assert!(fill_colors(&out.pdf).contains(&MARK_COLOR));
         }
     }
-    assert_eq!(server.hits(), 0, "no network connection may be attempted");
+    assert_eq!(
+        server.connections(),
+        0,
+        "no network connection may be attempted"
+    );
 }
 
 #[test]
 fn external_link_href_is_refused_and_not_drawn() {
-    let server = ProbeServer::start();
+    let server = CountingServer::start();
     let opts = server.allow_options();
     let urls = [
         format!("http://127.0.0.1:{}/page", server.port),
@@ -422,12 +467,12 @@ fn external_link_href_is_refused_and_not_drawn() {
             );
         }
     }
-    assert_eq!(server.hits(), 0);
+    assert_eq!(server.connections(), 0);
 }
 
 #[test]
 fn external_style_url_is_refused() {
-    let server = ProbeServer::start();
+    let server = CountingServer::start();
     let opts = server.allow_options();
     let urls = [
         format!("http://127.0.0.1:{}/paint.svg#p", server.port),
@@ -483,12 +528,12 @@ fn external_style_url_is_refused() {
             }
         }
     }
-    assert_eq!(server.hits(), 0);
+    assert_eq!(server.connections(), 0);
 }
 
 #[test]
 fn external_presentation_url_is_refused() {
-    let server = ProbeServer::start();
+    let server = CountingServer::start();
     let opts = server.allow_options();
     let url = format!("http://127.0.0.1:{}/res.svg#r", server.port);
     for attr in [
@@ -516,12 +561,12 @@ fn external_presentation_url_is_refused() {
             assert!(fill_colors(&out.pdf).contains(&MARK_COLOR));
         }
     }
-    assert_eq!(server.hits(), 0);
+    assert_eq!(server.connections(), 0);
 }
 
 #[test]
 fn external_style_import_is_refused() {
-    let server = ProbeServer::start();
+    let server = CountingServer::start();
     let opts = server.allow_options();
     let imports = [
         format!("@import url('http://127.0.0.1:{}/a.css');", server.port),
@@ -546,12 +591,12 @@ fn external_style_import_is_refused() {
             assert!(fill_colors(&out.pdf).contains(&MARK_COLOR));
         }
     }
-    assert_eq!(server.hits(), 0);
+    assert_eq!(server.connections(), 0);
 }
 
 #[test]
 fn external_font_face_source_is_refused() {
-    let server = ProbeServer::start();
+    let server = CountingServer::start();
     let opts = server.allow_options();
     let urls = [
         format!("http://127.0.0.1:{}/font.woff2", server.port),
@@ -577,12 +622,12 @@ fn external_font_face_source_is_refused() {
             assert!(fill_colors(&out.pdf).contains(&MARK_COLOR));
         }
     }
-    assert_eq!(server.hits(), 0);
+    assert_eq!(server.connections(), 0);
 }
 
 #[test]
 fn external_xml_stylesheet_pi_is_refused() {
-    let server = ProbeServer::start();
+    let server = CountingServer::start();
     let opts = server.allow_options();
     let urls = [
         format!("http://127.0.0.1:{}/s.css", server.port),
@@ -611,7 +656,7 @@ fn external_xml_stylesheet_pi_is_refused() {
         assert!(colors.contains(&MARK_COLOR));
         assert!(colors.contains(&SAFE_COLOR));
     }
-    assert_eq!(server.hits(), 0);
+    assert_eq!(server.connections(), 0);
 }
 
 // ---------------------------------------------------------------------------
@@ -1084,7 +1129,7 @@ fn script_element_is_inert_and_absent_from_pdf() {
                  <text x='24' y='16' font-size='12'>VISIBLE_LABEL</text>\
                </svg>";
     let opts = RenderOptions::default();
-    for (mode, out) in ["image", "inline"].into_iter().zip(render_both(svg, &opts)) {
+    for (mode, out) in render_three(svg, &opts) {
         assert_eq!(
             out.warnings
                 .iter()
@@ -1127,7 +1172,7 @@ fn event_handler_attributes_are_inert_and_absent_from_pdf() {
                  <text x='24' y='16' font-size='12'>HANDLER_CONTROL</text>\
                </svg>";
     let opts = RenderOptions::default();
-    for (mode, out) in ["image", "inline"].into_iter().zip(render_both(svg, &opts)) {
+    for (mode, out) in render_three(svg, &opts) {
         assert!(
             out.warnings
                 .iter()
@@ -1218,7 +1263,7 @@ fn foreign_object_in_svg_image_is_not_drawn_and_cannot_restyle_siblings() {
 
 #[test]
 fn foreign_object_in_inline_svg_has_no_host_page_effects() {
-    let server = ProbeServer::start();
+    let server = CountingServer::start();
     let opts = server.allow_options();
     let leak_css = format!("http://127.0.0.1:{}/leak.css", server.port);
     let leak_img = format!("http://127.0.0.1:{}/leak.png", server.port);
@@ -1259,7 +1304,7 @@ fn foreign_object_in_inline_svg_has_no_host_page_effects() {
         out.warnings
     );
     assert_eq!(
-        server.hits(),
+        server.connections(),
         0,
         "nothing inside <foreignObject> or :has(.foreign-marker) may trigger network requests"
     );
