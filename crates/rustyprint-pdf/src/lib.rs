@@ -4,6 +4,7 @@
 
 mod font;
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use miniz_oxide::deflate::compress_to_vec_zlib;
@@ -16,7 +17,7 @@ use rustyprint_layout::Rect as LayoutRect;
 use rustyprint_layout::display::PrintMarks;
 use rustyprint_layout::display::{ActualTextMark, Group};
 use rustyprint_layout::display::{
-    Bookmark, Destination, Document, LinkTarget, Page, Shading, ShadingKind,
+    Bookmark, Destination, Document, LinkTarget, Page, Shading, ShadingKind, SvgShading,
 };
 use rustyprint_layout::display::{IDENTITY, Matrix, drawable, invert, multiply, transform_rect};
 use rustyprint_layout::display::{LineCap, LineJoin, LineStyle};
@@ -61,6 +62,7 @@ pub fn write(document: &Document) -> Result<Vec<u8>, Error> {
         alphas: Vec::new(),
         images: Vec::new(),
         shadings: 0,
+        svg_shadings: HashMap::new(),
         groups: 0,
         palette: Palette::default(),
     };
@@ -79,6 +81,9 @@ struct Writer {
     images: Vec<ImageResource>,
     /// Shadings written so far, for unique resource names.
     shadings: usize,
+    /// Shared PDF shading objects for opaque SVG gradients, keyed by gradient-space definition
+    /// and page height so repeated shapes share one shading dictionary and function.
+    svg_shadings: HashMap<SvgShadingKey, (String, Ref)>,
     /// Groups written so far, for unique resource names.
     groups: usize,
     /// How native colors are written.
@@ -368,8 +373,27 @@ impl Writer {
             // placed on the page, is never written: the item is left out, and so is what it
             // would clip or move. Non-SVG items are left untouched to preserve v1.2.0 bytes.
             let stack_action = graphics_stack_action(item);
-            let check_drawable =
-                scope.svg_scoped || matches!(item, DisplayItem::StrokePath { shape: Some(_), .. });
+            let is_svg_item = match item {
+                DisplayItem::StrokePath { shape: Some(_), .. } => true,
+                DisplayItem::Gradient { shading, .. } => shading.svg.is_some(),
+                DisplayItem::Text(_)
+                | DisplayItem::Rect { .. }
+                | DisplayItem::Polygon { .. }
+                | DisplayItem::Polyline { .. }
+                | DisplayItem::Line { .. }
+                | DisplayItem::Path { .. }
+                | DisplayItem::StrokePath { shape: None, .. }
+                | DisplayItem::Image { .. }
+                | DisplayItem::PushClip(_)
+                | DisplayItem::PushClipPath { .. }
+                | DisplayItem::PushClipText(_)
+                | DisplayItem::PushTransform(_)
+                | DisplayItem::PopClip
+                | DisplayItem::PushGroup(_)
+                | DisplayItem::PopGroup
+                | DisplayItem::Backdrop(_) => false,
+            };
+            let check_drawable = scope.svg_scoped || is_svg_item;
             if check_drawable && !item.is_drawable() {
                 if let DisplayItem::Text(run) = item
                     && matches!(run.actual_text, Some(ActualTextMark::End))
@@ -605,26 +629,50 @@ impl Writer {
                     content.restore_state();
                 }
                 DisplayItem::Gradient { rect, shading } => {
-                    let resource = self.shading(shading, height);
-                    content.save_state();
-                    content.rect(
-                        rect.x * PX_TO_PT,
-                        height - rect.bottom() * PX_TO_PT,
-                        rect.width * PX_TO_PT,
-                        rect.height * PX_TO_PT,
-                    );
-                    content.clip_nonzero();
-                    content.end_path();
-                    if let Some((name, id)) = resource.mask {
-                        content.set_parameters(Name(name.as_bytes()));
-                        res.states.push((name, id));
+                    if let Some(svg) = shading.svg {
+                        let (name, id) = self.svg_shading(shading, svg, height);
+                        content.save_state();
+                        content.rect(
+                            rect.x * PX_TO_PT,
+                            height - rect.bottom() * PX_TO_PT,
+                            rect.width * PX_TO_PT,
+                            rect.height * PX_TO_PT,
+                        );
+                        content.clip_nonzero();
+                        content.end_path();
+                        if svg.transform != IDENTITY {
+                            let m = pdf_matrix(svg.transform, height);
+                            if m.iter().all(|v| v.is_finite()) {
+                                content.transform(m);
+                            }
+                        }
+                        content.shading(Name(name.as_bytes()));
+                        content.restore_state();
+                        if !res.shadings.iter().any(|(_, existing)| *existing == id) {
+                            res.shadings.push((name, id));
+                        }
+                    } else {
+                        let resource = self.shading(shading, height);
+                        content.save_state();
+                        content.rect(
+                            rect.x * PX_TO_PT,
+                            height - rect.bottom() * PX_TO_PT,
+                            rect.width * PX_TO_PT,
+                            rect.height * PX_TO_PT,
+                        );
+                        content.clip_nonzero();
+                        content.end_path();
+                        if let Some((name, id)) = resource.mask {
+                            content.set_parameters(Name(name.as_bytes()));
+                            res.states.push((name, id));
+                        }
+                        if let Some(matrix) = ellipse_matrix(shading, height) {
+                            content.transform(matrix);
+                        }
+                        content.shading(Name(resource.name.as_bytes()));
+                        content.restore_state();
+                        res.shadings.push((resource.name, resource.id));
                     }
-                    if let Some(matrix) = ellipse_matrix(shading, height) {
-                        content.transform(matrix);
-                    }
-                    content.shading(Name(resource.name.as_bytes()));
-                    content.restore_state();
-                    res.shadings.push((resource.name, resource.id));
                 }
                 DisplayItem::PushClipText(runs) => {
                     for font in self.clip_text(content, height, runs) {
@@ -822,6 +870,31 @@ impl Writer {
         }
     }
 
+    /// Returns the shared PDF shading resource `(name, id)` for an opaque SVG gradient,
+    /// writing the shading dictionary and stop function on first use.
+    fn svg_shading(
+        &mut self,
+        shading: &Shading,
+        svg: SvgShading,
+        page_height: f32,
+    ) -> (String, Ref) {
+        let key = SvgShadingKey::new(shading, svg, page_height);
+        if let Some((name, id)) = self.svg_shadings.get(&key) {
+            return (name.clone(), *id);
+        }
+        let index = self.shadings;
+        self.shadings += 1;
+        let color: Vec<(f32, Vec<f32>)> = shading
+            .stops
+            .iter()
+            .map(|(t, c)| (*t, vec![channel(c.r), channel(c.g), channel(c.b)]))
+            .collect();
+        let id = self.shading_object(shading, &color, page_height);
+        let name = format!("Sh{index}");
+        self.svg_shadings.insert(key, (name.clone(), id));
+        (name, id)
+    }
+
     /// Writes a shading, and for stops that are not all opaque a graphics state whose soft
     /// mask is a gray shading of their alpha.
     fn shading(&mut self, shading: &Shading, page_height: f32) -> ShadingResource {
@@ -890,13 +963,13 @@ impl Writer {
                 ]);
             }
             ShadingKind::Radial { center, r0, r1, .. } => {
-                let (x, y) = (center.x * PX_TO_PT, page_height - center.y * PX_TO_PT);
+                let start = shading.svg.and_then(|svg| svg.focal).unwrap_or(center);
                 dict.shading_type(FunctionShadingType::Radial).coords([
-                    x,
-                    y,
+                    start.x * PX_TO_PT,
+                    page_height - start.y * PX_TO_PT,
                     r0 * PX_TO_PT,
-                    x,
-                    y,
+                    center.x * PX_TO_PT,
+                    page_height - center.y * PX_TO_PT,
                     r1 * PX_TO_PT,
                 ]);
             }
@@ -1401,6 +1474,59 @@ struct ShadingResource {
     mask: Option<(String, Ref)>,
 }
 
+/// Canonical float key treating `-0.0` and `+0.0` identically.
+fn f32_bits(value: f32) -> u32 {
+    (value + 0.0).to_bits()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum SvgShadingKindKey {
+    Axial([u32; 4]),
+    Radial([u32; 6]),
+}
+
+/// Deduplication key for shared opaque SVG PDF shadings.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct SvgShadingKey {
+    kind: SvgShadingKindKey,
+    stops: Vec<(u32, [u8; 3])>,
+    page_height: u32,
+}
+
+impl SvgShadingKey {
+    fn new(shading: &Shading, svg: SvgShading, page_height: f32) -> Self {
+        let kind = match shading.kind {
+            ShadingKind::Axial { start, end } => SvgShadingKindKey::Axial([
+                f32_bits(start.x),
+                f32_bits(start.y),
+                f32_bits(end.x),
+                f32_bits(end.y),
+            ]),
+            ShadingKind::Radial { center, r0, r1, .. } => {
+                let start = svg.focal.unwrap_or(center);
+                SvgShadingKindKey::Radial([
+                    f32_bits(start.x),
+                    f32_bits(start.y),
+                    f32_bits(r0),
+                    f32_bits(center.x),
+                    f32_bits(center.y),
+                    f32_bits(r1),
+                ])
+            }
+        };
+        let stops = shading
+            .stops
+            .iter()
+            .map(|(t, c)| (f32_bits(*t), [c.r, c.g, c.b]))
+            .collect();
+        Self {
+            kind,
+            stops,
+            page_height: f32_bits(page_height),
+        }
+    }
+}
+
 /// The matrix that stretches a radial shading's circles vertically into ellipses, about
 /// their center.
 fn ellipse_matrix(shading: &Shading, page_height: f32) -> Option<[f32; 6]> {
@@ -1637,8 +1763,8 @@ fn item_alpha(item: &DisplayItem) -> u8 {
         | DisplayItem::Path { color, .. }
         | DisplayItem::StrokePath { color, .. } => color.a,
         DisplayItem::Image { alpha, .. } => *alpha,
-        DisplayItem::Gradient { .. }
-        | DisplayItem::PushClip(_)
+        DisplayItem::Gradient { shading, .. } => shading.svg.map_or(255, |svg| svg.alpha),
+        DisplayItem::PushClip(_)
         | DisplayItem::PushClipPath { .. }
         | DisplayItem::PushClipText(_)
         | DisplayItem::PushTransform(_)

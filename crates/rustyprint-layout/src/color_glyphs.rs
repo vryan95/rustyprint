@@ -243,6 +243,7 @@ impl ColorPainter for Painter<'_> {
                         end: Point::new(p1.x, p1.y),
                     },
                     stops: self.stops(color_stops),
+                    svg: None,
                 }),
             },
             // Two circles with different centers are drawn around the second center.
@@ -262,6 +263,7 @@ impl ColorPainter for Painter<'_> {
                         scale_y: 1.0,
                     },
                     stops: self.stops(color_stops),
+                    svg: None,
                 }),
             },
             // Sweep gradients are drawn in their middle color.

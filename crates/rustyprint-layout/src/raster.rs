@@ -680,25 +680,54 @@ impl Painter {
     }
 
     fn gradient(&mut self, rect: Rect, shading: &Shading) {
+        let alpha_scale = shading.svg.map_or(1.0, |svg| f32::from(svg.alpha) / 255.0);
         let stops: Vec<sk::GradientStop> = shading
             .stops
             .iter()
-            .map(|(t, c)| sk::GradientStop::new(*t, color(*c)))
+            .map(|(t, c)| {
+                let mut c = *c;
+                if alpha_scale < 1.0 {
+                    c.a = (f32::from(c.a) * alpha_scale).round() as u8;
+                }
+                sk::GradientStop::new(*t, color(c))
+            })
             .collect();
-        let shader = match shading.kind {
-            ShadingKind::Axial { start, end } => sk::LinearGradient::new(
+        let shader = match (shading.kind, shading.svg) {
+            (ShadingKind::Axial { start, end }, Some(svg)) => sk::LinearGradient::new(
+                sk::Point::from_xy(start.x, start.y),
+                sk::Point::from_xy(end.x, end.y),
+                stops,
+                sk::SpreadMode::Pad,
+                transform(svg.transform),
+            ),
+            (ShadingKind::Radial { center, r0, r1, .. }, Some(svg)) => {
+                let focal = svg.focal.unwrap_or(center);
+                sk::RadialGradient::new(
+                    sk::Point::from_xy(focal.x, focal.y),
+                    r0,
+                    sk::Point::from_xy(center.x, center.y),
+                    r1,
+                    stops,
+                    sk::SpreadMode::Pad,
+                    transform(svg.transform),
+                )
+            }
+            (ShadingKind::Axial { start, end }, None) => sk::LinearGradient::new(
                 sk::Point::from_xy(start.x, start.y),
                 sk::Point::from_xy(end.x, end.y),
                 stops,
                 sk::SpreadMode::Pad,
                 sk::Transform::identity(),
             ),
-            ShadingKind::Radial {
-                center,
-                r0,
-                r1,
-                scale_y,
-            } => {
+            (
+                ShadingKind::Radial {
+                    center,
+                    r0,
+                    r1,
+                    scale_y,
+                },
+                None,
+            ) => {
                 let c = sk::Point::from_xy(center.x, center.y);
                 sk::RadialGradient::new(
                     c,

@@ -62,12 +62,30 @@ pub enum LinkTarget {
     Internal(Destination),
 }
 
+/// Extra geometry and opacity carried by an SVG gradient shading.
+///
+/// Present only for SVG-originated shadings; `None` for CSS gradients and color glyphs.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SvgShading {
+    /// Affine transform mapping gradient space to user space, including `gradientTransform`,
+    /// any `objectBoundingBox` mapping, and subsequent display-list translations.
+    pub transform: Matrix,
+    /// Start circle center `(fx, fy)` for radial shadings; `None` for axial shadings or
+    /// concentric radial shadings.
+    pub focal: Option<Point>,
+    /// Constant non-stroking opacity of the shape's fill, from 0 to 255.
+    pub alpha: u8,
+}
+
 /// A smooth color transition, interpolated linearly in sRGB between its stops.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Shading {
     pub kind: ShadingKind,
     /// Colors at fractions of the way from the start to the end, in order.
     pub stops: Vec<(f32, Color)>,
+    /// Extra SVG gradient transform, radial focal point, and fill opacity; `None` for CSS
+    /// and color-glyph gradients.
+    pub svg: Option<SvgShading>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -85,7 +103,36 @@ pub enum ShadingKind {
 }
 
 impl Shading {
+    /// Whether every number of an SVG shading can be drawn: see [`MAX_COORDINATE`].
+    /// Always returns `true` for non-SVG shadings.
+    pub fn is_drawable(&self) -> bool {
+        let Some(svg) = self.svg else {
+            return true;
+        };
+        let kind_ok = match self.kind {
+            ShadingKind::Axial { start, end } => drawable(&[start.x, start.y, end.x, end.y]),
+            ShadingKind::Radial {
+                center,
+                r0,
+                r1,
+                scale_y,
+            } => drawable(&[center.x, center.y, r0, r1, scale_y]),
+        };
+        let focal_ok = svg.focal.is_none_or(|p| drawable(&[p.x, p.y]));
+        let stops_ok = self.stops.iter().all(|(t, _)| t.is_finite());
+        kind_ok && focal_ok && stops_ok && drawable(&svg.transform)
+    }
+
     pub fn translated(&self, dx: f32, dy: f32) -> Shading {
+        if let Some(mut svg) = self.svg {
+            svg.transform[4] += dx;
+            svg.transform[5] += dy;
+            return Shading {
+                kind: self.kind,
+                stops: self.stops.clone(),
+                svg: Some(svg),
+            };
+        }
         let kind = match self.kind {
             ShadingKind::Axial { start, end } => ShadingKind::Axial {
                 start: Point::new(start.x + dx, start.y + dy),
@@ -106,6 +153,7 @@ impl Shading {
         Shading {
             kind,
             stops: self.stops.clone(),
+            svg: None,
         }
     }
 }
@@ -608,8 +656,8 @@ impl DisplayItem {
             DisplayItem::Text(run) => run.is_drawable(),
             DisplayItem::Rect { rect: r, .. }
             | DisplayItem::Image { rect: r, .. }
-            | DisplayItem::Gradient { rect: r, .. }
             | DisplayItem::PushClip(r) => rect(r),
+            DisplayItem::Gradient { rect: r, shading } => rect(r) && shading.is_drawable(),
             DisplayItem::Polygon { points, .. } => points.iter().all(point),
             DisplayItem::Polyline { points, width, .. } => {
                 drawable(&[*width]) && points.iter().all(point)

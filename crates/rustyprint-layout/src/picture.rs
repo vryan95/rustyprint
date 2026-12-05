@@ -657,8 +657,12 @@ fn fade(item: &mut DisplayItem, opacity: f32) {
     match item {
         DisplayItem::Gradient { shading, .. } => {
             let mut faded = Shading::clone(shading);
-            for (_, color) in &mut faded.stops {
-                color.a = scale(color.a);
+            if let Some(svg) = &mut faded.svg {
+                svg.alpha = scale(svg.alpha);
+            } else {
+                for (_, color) in &mut faded.stops {
+                    color.a = scale(color.a);
+                }
             }
             *shading = Arc::new(faded);
         }

@@ -770,28 +770,40 @@ fn alpha_at(items: &[DisplayItem], p: Point) -> f32 {
                     * (*alpha as f32 / 255.0)
             }
             DisplayItem::Gradient { rect, shading } if inside(rect) => {
-                let t = match shading.kind {
-                    ShadingKind::Axial { start, end } => {
-                        let (dx, dy) = (end.x - start.x, end.y - start.y);
-                        let length = dx * dx + dy * dy;
-                        if length > 0.0 {
-                            ((p.x - start.x) * dx + (p.y - start.y) * dy) / length
-                        } else {
-                            0.0
-                        }
-                    }
-                    ShadingKind::Radial {
-                        center,
-                        r0,
-                        r1,
-                        scale_y,
-                    } => {
-                        let dy = (p.y - center.y) / scale_y.max(1e-6);
-                        let d = ((p.x - center.x).powi(2) + dy * dy).sqrt();
-                        if r1 > r0 { (d - r0) / (r1 - r0) } else { 0.0 }
-                    }
+                let sample = match shading.svg {
+                    Some(svg) => crate::display::invert(svg.transform)
+                        .map(|inv| crate::display::apply(inv, p)),
+                    None => Some(p),
                 };
-                stop_alpha(&shading.stops, t.clamp(0.0, 1.0))
+                match sample {
+                    Some(q) => {
+                        let t = match shading.kind {
+                            ShadingKind::Axial { start, end } => {
+                                let (dx, dy) = (end.x - start.x, end.y - start.y);
+                                let length = dx * dx + dy * dy;
+                                if length > 0.0 {
+                                    ((q.x - start.x) * dx + (q.y - start.y) * dy) / length
+                                } else {
+                                    0.0
+                                }
+                            }
+                            ShadingKind::Radial {
+                                center,
+                                r0,
+                                r1,
+                                scale_y,
+                            } => {
+                                let dy = (q.y - center.y) / scale_y.max(1e-6);
+                                let d = ((q.x - center.x).powi(2) + dy * dy).sqrt();
+                                if r1 > r0 { (d - r0) / (r1 - r0) } else { 0.0 }
+                            }
+                        };
+                        let alpha_scale =
+                            shading.svg.map_or(1.0, |svg| f32::from(svg.alpha) / 255.0);
+                        stop_alpha(&shading.stops, t.clamp(0.0, 1.0)) * alpha_scale
+                    }
+                    None => 0.0,
+                }
             }
             _ => 0.0,
         };

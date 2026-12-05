@@ -13,7 +13,8 @@ use rustyprint_css::ComputedValues;
 
 use crate::display::{
     BlendMode, Color, DisplayItem, FillRule, Group, IDENTITY, LineCap, LineJoin, LineStyle, Matrix,
-    Path, PathSegment, Point, Rect, StrokeShape, drawable, multiply,
+    Path, PathSegment, Point, Rect, Shading, ShadingKind, StrokeShape, SvgShading, drawable,
+    multiply,
 };
 use crate::fonts::FontChoice;
 use crate::images::Image;
@@ -151,6 +152,7 @@ pub(crate) fn items(tree: &usvg::Tree, context: &Context) -> Result<Drawing, Ref
         segments_used: 0,
         glyphs_used: 0,
         fonts: HashMap::new(),
+        in_text_outline: false,
     };
     painter.group(tree.root())?;
     context.shapes.set(painter.shapes);
@@ -306,6 +308,9 @@ struct Painter<'a> {
     glyphs_used: u64,
     /// The engine's choice for each `(usvg::Font, font_size, optical_sizing)` the text asks for.
     fonts: HashMap<SpanFontKey, FontChoice>,
+    /// Whether the painter is currently emitting flattened glyph outlines for a `<text>` node
+    /// (where gradient paints still fall back to pixels).
+    in_text_outline: bool,
 }
 
 impl Painter<'_> {
@@ -467,12 +472,22 @@ impl Painter<'_> {
             // A single straight line, as of a `<line>`, has no inside to fill.
             Some(_) if !encloses(&outline) => None,
             Some(fill) => {
-                let color = color(fill.paint(), fill.opacity().get() * opacity)?;
-                (!color.is_transparent()).then(|| DisplayItem::Path {
-                    path: outline.clone(),
-                    color,
-                    rule: fill_rule(fill.rule()),
-                })
+                match self.resolve_fill_paint(fill.paint(), fill.opacity().get() * opacity)? {
+                    FillPaint::Solid(color) => Some(PaintedFill::Solid(DisplayItem::Path {
+                        path: outline.clone(),
+                        color,
+                        rule: fill_rule(fill.rule()),
+                    })),
+                    FillPaint::Gradient(shading) => {
+                        outline.bounds().map(|bounds| PaintedFill::Gradient {
+                            path: outline.clone(),
+                            rule: fill_rule(fill.rule()),
+                            bounds,
+                            shading,
+                        })
+                    }
+                    FillPaint::Skip => None,
+                }
             }
             None => None,
         };
@@ -505,14 +520,192 @@ impl Painter<'_> {
             }
             None => None,
         };
-        let painted = match path.paint_order() {
-            usvg::PaintOrder::FillAndStroke => [fill, stroke],
-            usvg::PaintOrder::StrokeAndFill => [stroke, fill],
-        };
-        for item in painted.into_iter().flatten() {
-            self.paint(item);
+        match path.paint_order() {
+            usvg::PaintOrder::FillAndStroke => {
+                if let Some(fill) = fill {
+                    self.paint_fill(fill);
+                }
+                if let Some(stroke) = stroke {
+                    self.paint(stroke);
+                }
+            }
+            usvg::PaintOrder::StrokeAndFill => {
+                if let Some(stroke) = stroke {
+                    self.paint(stroke);
+                }
+                if let Some(fill) = fill {
+                    self.paint_fill(fill);
+                }
+            }
         }
         Ok(())
+    }
+
+    fn paint_fill(&mut self, fill: PaintedFill) {
+        match fill {
+            PaintedFill::Solid(item) => self.paint(item),
+            PaintedFill::Gradient {
+                path,
+                rule,
+                bounds,
+                shading,
+            } => {
+                let gradient = DisplayItem::Gradient {
+                    rect: bounds,
+                    shading,
+                };
+                if path.is_drawable() && gradient.is_drawable() {
+                    self.items.push(DisplayItem::PushClipPath { path, rule });
+                    self.items.push(gradient);
+                    self.items.push(DisplayItem::PopClip);
+                } else {
+                    self.left_out = true;
+                }
+            }
+        }
+    }
+
+    /// Resolves a shape's fill paint into a solid color, a native opaque gradient shading,
+    /// or `Skip` (transparent or degenerate-unpainted). Refuses unsupported paints before
+    /// anything is emitted so the whole SVG falls back cleanly.
+    fn resolve_fill_paint(
+        &mut self,
+        paint: &usvg::Paint,
+        opacity: f32,
+    ) -> Result<FillPaint, Unsupported> {
+        match paint {
+            usvg::Paint::Color(c) => {
+                let color = Color::rgba(c.red, c.green, c.blue, alpha(opacity));
+                if color.is_transparent() {
+                    Ok(FillPaint::Skip)
+                } else {
+                    Ok(FillPaint::Solid(color))
+                }
+            }
+            usvg::Paint::LinearGradient(lg) => {
+                if self.in_text_outline {
+                    return Err(Unsupported::Gradient);
+                }
+                check_supported_gradient(lg)?;
+                let fill_alpha = alpha(opacity);
+                if fill_alpha == 0 {
+                    return Ok(FillPaint::Skip);
+                }
+                let stops = lg.stops();
+                let Some(first) = stops.first() else {
+                    self.warn(SvgWarning::UnreadableValue);
+                    return Ok(FillPaint::Skip);
+                };
+                if stops.len() == 1 {
+                    let c = first.color();
+                    return Ok(FillPaint::Solid(Color::rgba(
+                        c.red, c.green, c.blue, fill_alpha,
+                    )));
+                }
+                let len = (lg.x2() - lg.x1()).hypot(lg.y2() - lg.y1());
+                if lg.transform().invert().is_none() || !len.is_finite() {
+                    self.warn(SvgWarning::UnreadableValue);
+                    return Ok(FillPaint::Skip);
+                }
+                if len <= GRADIENT_DEGENERATE_THRESHOLD {
+                    let Some(last) = stops.last() else {
+                        return Ok(FillPaint::Skip);
+                    };
+                    let c = last.color();
+                    return Ok(FillPaint::Solid(Color::rgba(
+                        c.red, c.green, c.blue, fill_alpha,
+                    )));
+                }
+                Ok(FillPaint::Gradient(Arc::new(Shading {
+                    kind: ShadingKind::Axial {
+                        start: Point::new(lg.x1(), lg.y1()),
+                        end: Point::new(lg.x2(), lg.y2()),
+                    },
+                    stops: bracket_stops(stops),
+                    svg: Some(SvgShading {
+                        transform: matrix(lg.transform()),
+                        focal: None,
+                        alpha: fill_alpha,
+                    }),
+                })))
+            }
+            usvg::Paint::RadialGradient(rg) => {
+                if self.in_text_outline {
+                    return Err(Unsupported::Gradient);
+                }
+                check_supported_gradient(rg)?;
+                let fill_alpha = alpha(opacity);
+                if fill_alpha == 0 {
+                    return Ok(FillPaint::Skip);
+                }
+                let stops = rg.stops();
+                let Some(first) = stops.first() else {
+                    self.warn(SvgWarning::UnreadableValue);
+                    return Ok(FillPaint::Skip);
+                };
+                if stops.len() == 1 {
+                    let c = first.color();
+                    return Ok(FillPaint::Solid(Color::rgba(
+                        c.red, c.green, c.blue, fill_alpha,
+                    )));
+                }
+                let center = Point::new(rg.cx(), rg.cy());
+                let focal = Point::new(rg.fx(), rg.fy());
+                let r0 = rg.fr().get();
+                let r1 = rg.r().get();
+                let dist = (center.x - focal.x).hypot(center.y - focal.y);
+                if rg.transform().invert().is_none()
+                    || !dist.is_finite()
+                    || !r0.is_finite()
+                    || !r1.is_finite()
+                {
+                    self.warn(SvgWarning::UnreadableValue);
+                    return Ok(FillPaint::Skip);
+                }
+                if dist <= GRADIENT_DEGENERATE_THRESHOLD
+                    && (r0 - r1).abs() <= GRADIENT_DEGENERATE_THRESHOLD
+                {
+                    if r1 > GRADIENT_DEGENERATE_THRESHOLD
+                        && let Some(last) = stops.last()
+                    {
+                        let first_c =
+                            Color::rgb(first.color().red, first.color().green, first.color().blue);
+                        let last_c =
+                            Color::rgb(last.color().red, last.color().green, last.color().blue);
+                        return Ok(FillPaint::Gradient(Arc::new(Shading {
+                            kind: ShadingKind::Radial {
+                                center,
+                                r0: 0.0,
+                                r1,
+                                scale_y: 1.0,
+                            },
+                            stops: vec![(0.0, first_c), (1.0 - 1.0e-5, first_c), (1.0, last_c)],
+                            svg: Some(SvgShading {
+                                transform: matrix(rg.transform()),
+                                focal: None,
+                                alpha: fill_alpha,
+                            }),
+                        })));
+                    }
+                    return Ok(FillPaint::Skip);
+                }
+                Ok(FillPaint::Gradient(Arc::new(Shading {
+                    kind: ShadingKind::Radial {
+                        center,
+                        r0,
+                        r1,
+                        scale_y: 1.0,
+                    },
+                    stops: bracket_stops(stops),
+                    svg: Some(SvgShading {
+                        transform: matrix(rg.transform()),
+                        focal: Some(focal),
+                        alpha: fill_alpha,
+                    }),
+                })))
+            }
+            usvg::Paint::Pattern(_) => Err(Unsupported::Pattern),
+        }
     }
 
     /// An image the SVG holds, in a box of its own size from its top left corner.
@@ -661,7 +854,8 @@ impl Painter<'_> {
             RealTextOutcome::Outline { anchor_shift_x } => {
                 let glyphs = count_text_glyphs(text);
                 self.take_glyphs(glyphs)?;
-                if anchor_shift_x != 0.0 {
+                let was_text_outline = std::mem::replace(&mut self.in_text_outline, true);
+                let result = if anchor_shift_x != 0.0 {
                     self.items.push(DisplayItem::PushTransform([
                         1.0,
                         0.0,
@@ -675,7 +869,9 @@ impl Painter<'_> {
                     result
                 } else {
                     self.group(text.flattened())
-                }
+                };
+                self.in_text_outline = was_text_outline;
+                result
             }
             RealTextOutcome::ShapingTruncated => Err(Refused::LimitExceeded(SvgLimit::Glyphs)),
         }
@@ -736,6 +932,65 @@ fn clip_shapes(
         }
     }
     Ok(())
+}
+
+/// Distance threshold below which linear gradient endpoints or concentric radial circles
+/// are treated as degenerate, matching `tiny-skia`'s `DEGENERATE_THRESHOLD` (`1 / 2^15`).
+const GRADIENT_DEGENERATE_THRESHOLD: f32 = 1.0 / 32_768.0;
+
+enum FillPaint {
+    Solid(Color),
+    Gradient(Arc<Shading>),
+    Skip,
+}
+
+enum PaintedFill {
+    Solid(DisplayItem),
+    Gradient {
+        path: Path,
+        rule: FillRule,
+        bounds: Rect,
+        shading: Arc<Shading>,
+    },
+}
+
+/// Checks whether a resolved `usvg` gradient can be emitted as a native PDF shading:
+/// `pad` spread and every stop fully opaque.
+fn check_supported_gradient(gradient: &usvg::BaseGradient) -> Result<(), Unsupported> {
+    match gradient.spread_method() {
+        usvg::SpreadMethod::Pad => {}
+        usvg::SpreadMethod::Reflect | usvg::SpreadMethod::Repeat => {
+            return Err(Unsupported::Gradient);
+        }
+    }
+    if !gradient.stops().iter().all(|s| s.opacity().get() == 1.0) {
+        return Err(Unsupported::Gradient);
+    }
+    Ok(())
+}
+
+/// Converts resolved opaque `usvg` gradient stops to `[0.0, 1.0]`-bracketed `(offset, Color)`
+/// pairs so PDF's `[0, 1]` stitching domain holds the outer colors constant when the first
+/// stop is after `0` or the last stop is before `1`.
+fn bracket_stops(stops: &[usvg::Stop]) -> Vec<(f32, Color)> {
+    let mut out = Vec::with_capacity(stops.len() + 2);
+    if let Some(first) = stops.first()
+        && first.offset().get() > 0.0
+    {
+        let c = first.color();
+        out.push((0.0, Color::rgb(c.red, c.green, c.blue)));
+    }
+    for stop in stops {
+        let c = stop.color();
+        out.push((stop.offset().get(), Color::rgb(c.red, c.green, c.blue)));
+    }
+    if let Some(last) = stops.last()
+        && last.offset().get() < 1.0
+    {
+        let c = last.color();
+        out.push((1.0, Color::rgb(c.red, c.green, c.blue)));
+    }
+    out
 }
 
 /// A solid paint with `opacity`. Any other paint is refused.

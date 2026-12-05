@@ -65,6 +65,7 @@ pub(crate) fn paint(gradient: &Gradient, rect: Rect, items: &mut Vec<DisplayItem
                         scale_y,
                     },
                     stops,
+                    svg: None,
                 }),
             });
         }
@@ -128,6 +129,7 @@ fn linear(
                 end: at(end),
             },
             stops,
+            svg: None,
         }),
     });
 }
