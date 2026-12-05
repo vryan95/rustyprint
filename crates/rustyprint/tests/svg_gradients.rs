@@ -95,22 +95,47 @@ fn page1_text(pdf: &[u8]) -> String {
 }
 
 /// Rasterises page 1 of `pdf` via `pdftoppm` at 384 DPI (4 device px per CSS px, matching
-/// the pixel route's 4x scale 1:1 with no image-resampling blur) when `pdftoppm` is installed.
+/// the pixel route's 4x scale 1:1 with no image-resampling blur). Returns `None` (printing
+/// a single skip notice) only when `pdftoppm` is not installed; any failure when `pdftoppm`
+/// is present fails the test.
 fn rasterize_pdf_page1(pdf: &[u8], tag: &str) -> Option<image::RgbImage> {
+    static SKIP_NOTICE: std::sync::Once = std::sync::Once::new();
     let dir =
         std::env::temp_dir().join(format!("rustyprint-svg-grad-{}-{tag}", std::process::id()));
     let _ = std::fs::create_dir_all(&dir);
     let pdf_path = dir.join("doc.pdf");
     let prefix = dir.join("page");
     std::fs::write(&pdf_path, pdf).expect("write temp pdf");
-    let status = Command::new("pdftoppm")
+    let output = Command::new("pdftoppm")
         .args(["-png", "-r", "384", "-f", "1", "-l", "1"])
         .arg(&pdf_path)
         .arg(&prefix)
-        .status();
+        .output();
     let png_path = dir.join("page-1.png");
-    let img = match status {
-        Ok(s) if s.success() && png_path.exists() => {
+    let img = match output {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            SKIP_NOTICE.call_once(|| {
+                eprintln!(
+                    "note: skipping pdftoppm pixel comparison because `pdftoppm` is not on PATH"
+                );
+            });
+            None
+        }
+        Err(err) => {
+            let _ = std::fs::remove_dir_all(&dir);
+            panic!("pdftoppm failed to launch for {tag}: {err}");
+        }
+        Ok(out) if !out.status.success() => {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let _ = std::fs::remove_dir_all(&dir);
+            panic!("pdftoppm exited with {} for {tag}: {stderr}", out.status);
+        }
+        Ok(_) => {
+            assert!(
+                png_path.exists(),
+                "pdftoppm succeeded for {tag} but did not write {}",
+                png_path.display()
+            );
             let bytes = std::fs::read(&png_path).expect("read png");
             let decoded = image::ImageReader::new(Cursor::new(bytes))
                 .with_guessed_format()
@@ -120,7 +145,6 @@ fn rasterize_pdf_page1(pdf: &[u8], tag: &str) -> Option<image::RgbImage> {
                 .to_rgb8();
             Some(decoded)
         }
-        _ => None,
     };
     let _ = std::fs::remove_dir_all(&dir);
     img
@@ -131,19 +155,27 @@ struct DiffStats {
     mean_abs: f64,
     outlier_fraction: f64,
     interior_outlier_fraction: f64,
+    interior_strict_fraction: f64,
 }
 
 /// Computes mean absolute channel difference (0..=255), fraction of pixels where any channel
-/// differs by more than `channel_threshold`, and fraction of interior pixels whose channel
-/// difference still exceeds `channel_threshold` across a 5x5 (2-pixel) neighborhood
-/// (separating 1-2px stroke/text/clip edge anti-aliasing from true gradient color/geometry error).
-fn compare_rgb(a: &image::RgbImage, b: &image::RgbImage, channel_threshold: u8) -> DiffStats {
+/// differs by more than `channel_threshold`, fraction of interior pixels whose channel
+/// difference still exceeds `channel_threshold` across a 5x5 (2-pixel) neighborhood, and
+/// fraction of interior pixels whose minimum channel difference across that 5x5 neighborhood
+/// exceeds `strict_threshold` (catching small uniform gradient shifts across the interior).
+fn compare_rgb(
+    a: &image::RgbImage,
+    b: &image::RgbImage,
+    channel_threshold: u8,
+    strict_threshold: u8,
+) -> DiffStats {
     assert_eq!(a.dimensions(), b.dimensions(), "raster dimensions match");
     let (w, h) = a.dimensions();
     let total_pixels = u64::from(w) * u64::from(h);
     let mut sum_abs = 0u64;
     let mut outliers = 0u64;
     let mut interior_outliers = 0u64;
+    let mut interior_strict = 0u64;
     for y in 0..h {
         for x in 0..w {
             let pa = a.get_pixel(x, y);
@@ -151,9 +183,12 @@ fn compare_rgb(a: &image::RgbImage, b: &image::RgbImage, channel_threshold: u8) 
             let dr = pa[0].abs_diff(pb[0]);
             let dg = pa[1].abs_diff(pb[1]);
             let db = pa[2].abs_diff(pb[2]);
+            let diff = dr.max(dg).max(db);
             sum_abs += u64::from(dr) + u64::from(dg) + u64::from(db);
-            if dr.max(dg).max(db) > channel_threshold {
+            if diff > channel_threshold {
                 outliers += 1;
+            }
+            if diff > strict_threshold {
                 let x0 = x.saturating_sub(2);
                 let x1 = (x + 2).min(w - 1);
                 let y0 = y.saturating_sub(2);
@@ -168,14 +203,17 @@ fn compare_rgb(a: &image::RgbImage, b: &image::RgbImage, channel_threshold: u8) 
                             .max(pa[2].abs_diff(nb[2]));
                         if nd < best {
                             best = nd;
-                            if best <= channel_threshold {
+                            if best <= strict_threshold {
                                 break 'nbr;
                             }
                         }
                     }
                 }
-                if best > channel_threshold {
-                    interior_outliers += 1;
+                if best > strict_threshold {
+                    interior_strict += 1;
+                    if best > channel_threshold {
+                        interior_outliers += 1;
+                    }
                 }
             }
         }
@@ -184,6 +222,34 @@ fn compare_rgb(a: &image::RgbImage, b: &image::RgbImage, channel_threshold: u8) 
         mean_abs: sum_abs as f64 / (total_pixels * 3) as f64,
         outlier_fraction: outliers as f64 / total_pixels as f64,
         interior_outlier_fraction: interior_outliers as f64 / total_pixels as f64,
+        interior_strict_fraction: interior_strict as f64 / total_pixels as f64,
+    }
+}
+
+/// Samples fixed interior CSS-pixel points `(x_css, y_css)` at 384 DPI (4 device px per CSS px)
+/// and requires every sample to agree within `max_channel_diff` on all RGB channels.
+fn assert_interior_samples_match(
+    name: &str,
+    vec_img: &image::RgbImage,
+    px_img: &image::RgbImage,
+    samples_css: &[(f64, f64)],
+    max_channel_diff: u8,
+) {
+    for &(cx, cy) in samples_css {
+        let x = (cx * 4.0).round() as u32;
+        let y = (cy * 4.0).round() as u32;
+        let a = vec_img.get_pixel(x, y);
+        let b = px_img.get_pixel(x, y);
+        let diff = a[0]
+            .abs_diff(b[0])
+            .max(a[1].abs_diff(b[1]))
+            .max(a[2].abs_diff(b[2]));
+        assert!(
+            diff <= max_channel_diff,
+            "{name}: interior sample at CSS ({cx:.1}, {cy:.1}) differed by {diff} > {max_channel_diff}: vec={:?}, px={:?}",
+            a.0,
+            b.0
+        );
     }
 }
 
@@ -278,16 +344,29 @@ fn assert_native_gradient_case(name: &str, svg: &str, label: &str, page_w: u32, 
         rasterize_pdf_page1(&out.pdf, &format!("{name}-vec")),
         rasterize_pdf_page1(&px_out.pdf, &format!("{name}-px")),
     ) {
-        let stats = compare_rgb(&vec_img, &px_img, 14);
+        let stats = compare_rgb(&vec_img, &px_img, 14, 4);
         assert!(
             stats.mean_abs <= 2.5
                 && stats.outlier_fraction <= 0.035
-                && stats.interior_outlier_fraction <= 0.005,
-            "{name}: pixel mismatch vs pixel route: mean_abs={:.3}, outlier_frac={:.4}, interior_frac={:.4}",
+                && stats.interior_outlier_fraction <= 0.005
+                && stats.interior_strict_fraction <= 0.015,
+            "{name}: pixel mismatch vs pixel route: mean_abs={:.3}, outlier_frac={:.4}, interior_frac={:.4}, strict_interior_frac={:.4}",
             stats.mean_abs,
             stats.outlier_fraction,
-            stats.interior_outlier_fraction
+            stats.interior_outlier_fraction,
+            stats.interior_strict_fraction
         );
+        if name == "linear-userspace"
+            || name == "linear-obb"
+            || name == "rotated-gradient-transform"
+        {
+            // Sample 9 fixed points across the painted interior rectangle (25..175, y=45)
+            // with tight per-sample tolerance so small uniform shifts fail immediately.
+            let samples: Vec<(f64, f64)> = (0..9)
+                .map(|i| (25.0 + f64::from(i) * (150.0 / 8.0), 45.0))
+                .collect();
+            assert_interior_samples_match(name, &vec_img, &px_img, &samples, 3);
+        }
     }
 }
 
@@ -611,17 +690,19 @@ fn small_span_gradient_with_large_compensating_transform_preserves_precision() {
                 }
             }
             let interior_mean = sum_abs as f64 / count as f64;
-            let stats = compare_rgb(&vec_img, &px_img, 14);
+            let stats = compare_rgb(&vec_img, &px_img, 14, 4);
             assert!(
-                interior_mean <= 2.5
-                    && max_diff <= 14
-                    && stats.mean_abs <= 2.5
+                interior_mean <= 1.2
+                    && max_diff <= 4
+                    && stats.mean_abs <= 1.2
                     && stats.outlier_fraction <= 0.035
-                    && stats.interior_outlier_fraction <= 0.005,
-                "{name}: mismatch vs pixel route: interior_mean={interior_mean:.3}, max_diff={max_diff}, page_mean={:.3}, outlier_frac={:.4}, interior_frac={:.4}",
+                    && stats.interior_outlier_fraction <= 0.005
+                    && stats.interior_strict_fraction <= 0.005,
+                "{name}: mismatch vs pixel route: interior_mean={interior_mean:.3}, max_diff={max_diff}, page_mean={:.3}, outlier_frac={:.4}, interior_frac={:.4}, strict_interior_frac={:.4}",
                 stats.mean_abs,
                 stats.outlier_fraction,
-                stats.interior_outlier_fraction
+                stats.interior_outlier_fraction,
+                stats.interior_strict_fraction
             );
         }
     }
@@ -657,12 +738,15 @@ fn native_gradient_works_through_host_translation_transform_and_filter() {
         rasterize_pdf_page1(&out.pdf, "host-tx-vec"),
         rasterize_pdf_page1(&px_out.pdf, "host-tx-px"),
     ) {
-        let stats = compare_rgb(&vec_img, &px_img, 14);
+        let stats = compare_rgb(&vec_img, &px_img, 14, 4);
         assert!(
-            stats.mean_abs <= 2.0 && stats.outlier_fraction <= 0.015,
-            "host transform mismatch: mean_abs={:.3}, outlier_frac={:.4}",
+            stats.mean_abs <= 1.2
+                && stats.outlier_fraction <= 0.015
+                && stats.interior_strict_fraction <= 0.005,
+            "host transform mismatch: mean_abs={:.3}, outlier_frac={:.4}, strict_interior_frac={:.4}",
             stats.mean_abs,
-            stats.outlier_fraction
+            stats.outlier_fraction,
+            stats.interior_strict_fraction
         );
     }
 
@@ -685,12 +769,15 @@ fn native_gradient_works_through_host_translation_transform_and_filter() {
         rasterize_pdf_page1(&filt_out.pdf, "host-filter-vec"),
         rasterize_pdf_page1(&filt_px_out.pdf, "host-filter-px"),
     ) {
-        let stats = compare_rgb(&vec_img, &px_img, 16);
+        let stats = compare_rgb(&vec_img, &px_img, 16, 6);
         assert!(
-            stats.mean_abs <= 2.5 && stats.outlier_fraction <= 0.02,
-            "host filter mismatch: mean_abs={:.3}, outlier_frac={:.4}",
+            stats.mean_abs <= 1.5
+                && stats.outlier_fraction <= 0.02
+                && stats.interior_strict_fraction <= 0.005,
+            "host filter mismatch: mean_abs={:.3}, outlier_frac={:.4}, strict_interior_frac={:.4}",
             stats.mean_abs,
-            stats.outlier_fraction
+            stats.outlier_fraction,
+            stats.interior_strict_fraction
         );
     }
 }
@@ -1028,15 +1115,17 @@ fn degenerate_svg_gradients_follow_svg_rules_and_match_pixel_route() {
             rasterize_pdf_page1(&out.pdf, &format!("degen-{name}-vec")),
             rasterize_pdf_page1(&px_out.pdf, &format!("degen-{name}-px")),
         ) {
-            let stats = compare_rgb(&vec_img, &px_img, 14);
+            let stats = compare_rgb(&vec_img, &px_img, 14, 4);
             assert!(
-                stats.mean_abs <= 2.5
+                stats.mean_abs <= 2.0
                     && stats.outlier_fraction <= 0.035
-                    && stats.interior_outlier_fraction <= 0.005,
-                "{name}: degenerate pixel mismatch vs pixel route: mean_abs={:.3}, outlier_frac={:.4}, interior_frac={:.4}",
+                    && stats.interior_outlier_fraction <= 0.005
+                    && stats.interior_strict_fraction <= 0.005,
+                "{name}: degenerate pixel mismatch vs pixel route: mean_abs={:.3}, outlier_frac={:.4}, interior_frac={:.4}, strict_interior_frac={:.4}",
                 stats.mean_abs,
                 stats.outlier_fraction,
-                stats.interior_outlier_fraction
+                stats.interior_outlier_fraction,
+                stats.interior_strict_fraction
             );
         }
     }
@@ -1236,6 +1325,378 @@ fn out_of_range_gradient_transform_falls_back_to_pixels_without_warning() {
                 .any(|w| w.contains("svg_vector_only") && w.contains("gradient")),
             "{name}: expected svg_vector_only gradient warning, got {:?}",
             strict_out.warnings
+        );
+    }
+}
+
+/// A PDF shading invocation extracted directly from page 1's content stream and `/Shading`
+/// dictionary, without invoking any external renderer.
+struct PdfShadingCall {
+    shading_type: i64,
+    coords: Vec<f64>,
+    ctm: [f64; 6],
+    page_height_pt: f64,
+}
+
+impl PdfShadingCall {
+    /// Maps a point `(x, y)` in shading coordinates through the active PDF CTM into CSS page
+    /// pixels `(x_css, y_css)` (origin top-left, 96 dpi).
+    fn map_to_css(&self, x: f64, y: f64) -> (f64, f64) {
+        let [a, b, c, d, e, f] = self.ctm;
+        let x_pt = a * x + c * y + e;
+        let y_pt = b * x + d * y + f;
+        (x_pt / 0.75, (self.page_height_pt - y_pt) / 0.75)
+    }
+}
+
+fn obj_f64(obj: &lopdf::Object) -> f64 {
+    match obj {
+        lopdf::Object::Real(v) => f64::from(*v),
+        lopdf::Object::Integer(v) => *v as f64,
+        other => panic!("expected PDF number, got {other:?}"),
+    }
+}
+
+fn mul_mat64(m: [f64; 6], n: [f64; 6]) -> [f64; 6] {
+    [
+        m[0] * n[0] + m[2] * n[1],
+        m[1] * n[0] + m[3] * n[1],
+        m[0] * n[2] + m[2] * n[3],
+        m[1] * n[2] + m[3] * n[3],
+        m[0] * n[4] + m[2] * n[5] + m[4],
+        m[1] * n[4] + m[3] * n[5] + m[5],
+    ]
+}
+
+fn apply_mat64(m: [f64; 6], (x, y): (f64, f64)) -> (f64, f64) {
+    (m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5])
+}
+
+fn extract_page1_shadings(pdf: &[u8]) -> Vec<PdfShadingCall> {
+    let doc = lopdf::Document::load_mem(pdf).expect("valid PDF");
+    let page_id = *doc.get_pages().get(&1).expect("page 1");
+    let page_dict = doc
+        .get_object(page_id)
+        .expect("page object")
+        .as_dict()
+        .expect("page dict");
+    let media_box = page_dict
+        .get(b"MediaBox")
+        .expect("MediaBox")
+        .as_array()
+        .expect("MediaBox array");
+    let page_height_pt = obj_f64(&media_box[3]) - obj_f64(&media_box[1]);
+
+    let res_obj = page_dict.get(b"Resources").expect("Resources");
+    let res_dict = match res_obj {
+        lopdf::Object::Reference(id) => doc.get_object(*id).expect("res obj").as_dict().expect("d"),
+        lopdf::Object::Dictionary(d) => d,
+        other => panic!("unexpected Resources: {other:?}"),
+    };
+    let shadings_obj = res_dict.get(b"Shading").expect("Shading resources");
+    let shadings_dict = match shadings_obj {
+        lopdf::Object::Reference(id) => doc
+            .get_object(*id)
+            .expect("shading res obj")
+            .as_dict()
+            .expect("d"),
+        lopdf::Object::Dictionary(d) => d,
+        other => panic!("unexpected Shading resources: {other:?}"),
+    };
+
+    let content = doc.get_page_content(page_id);
+    let ops = lopdf::content::Content::decode(&content)
+        .expect("decode page content")
+        .operations;
+
+    let mut stack: Vec<[f64; 6]> = vec![[1.0, 0.0, 0.0, 1.0, 0.0, 0.0]];
+    let mut calls = Vec::new();
+    for op in ops {
+        match op.operator.as_str() {
+            "q" => {
+                let top = *stack.last().expect("non-empty CTM stack");
+                stack.push(top);
+            }
+            "Q" => {
+                assert!(stack.len() > 1, "unbalanced Q in PDF content stream");
+                stack.pop();
+            }
+            "cm" => {
+                assert_eq!(op.operands.len(), 6, "cm expects 6 operands");
+                let m = [
+                    obj_f64(&op.operands[0]),
+                    obj_f64(&op.operands[1]),
+                    obj_f64(&op.operands[2]),
+                    obj_f64(&op.operands[3]),
+                    obj_f64(&op.operands[4]),
+                    obj_f64(&op.operands[5]),
+                ];
+                let top = stack.last_mut().expect("non-empty CTM stack");
+                *top = mul_mat64(*top, m);
+            }
+            "sh" => {
+                let name = op.operands[0].as_name().expect("shading name");
+                let sh_ref = shadings_dict
+                    .get(name)
+                    .expect("shading resource entry")
+                    .as_reference()
+                    .expect("shading ref");
+                let sh_dict = doc
+                    .get_object(sh_ref)
+                    .expect("shading object")
+                    .as_dict()
+                    .expect("shading dict");
+                let shading_type = sh_dict
+                    .get(b"ShadingType")
+                    .expect("ShadingType")
+                    .as_i64()
+                    .expect("ShadingType int");
+                let coords: Vec<f64> = sh_dict
+                    .get(b"Coords")
+                    .expect("Coords")
+                    .as_array()
+                    .expect("Coords array")
+                    .iter()
+                    .map(obj_f64)
+                    .collect();
+                calls.push(PdfShadingCall {
+                    shading_type,
+                    coords,
+                    ctm: *stack.last().expect("non-empty CTM stack"),
+                    page_height_pt,
+                });
+            }
+            _ => {}
+        }
+    }
+    calls
+}
+
+fn assert_point_close(label: &str, got: (f64, f64), expected: (f64, f64), tol: f64) {
+    let dx = (got.0 - expected.0).abs();
+    let dy = (got.1 - expected.1).abs();
+    assert!(
+        dx <= tol && dy <= tol,
+        "{label}: got ({:.4}, {:.4}), expected ({:.4}, {:.4}), tol={tol}",
+        got.0,
+        got.1,
+        expected.0,
+        expected.1
+    );
+}
+
+#[test]
+fn pdf_shading_geometry_matches_svg_math_without_external_renderer() {
+    let tol = 0.02;
+
+    // 1. objectBoundingBox on a non-square shape.
+    {
+        let svg = "<svg xmlns='http://www.w3.org/2000/svg' width='200' height='120' viewBox='0 0 200 120'>\
+            <defs><linearGradient id='g' x1='0' y1='0' x2='1' y2='1'>\
+              <stop offset='0' stop-color='#ff0000'/><stop offset='1' stop-color='#0000ff'/>\
+            </linearGradient></defs>\
+            <rect x='10' y='20' width='180' height='45' fill='url(#g)'/>\
+          </svg>";
+        let out = rendered(&page_html(svg, 200, 120), &RenderOptions::default());
+        let calls = extract_page1_shadings(&out.pdf);
+        assert_eq!(calls.len(), 1);
+        let call = &calls[0];
+        assert_eq!(call.shading_type, 2);
+        assert_point_close(
+            "nonsquare-obb start",
+            call.map_to_css(call.coords[0], call.coords[1]),
+            (10.0, 20.0),
+            tol,
+        );
+        assert_point_close(
+            "nonsquare-obb end",
+            call.map_to_css(call.coords[2], call.coords[3]),
+            (190.0, 65.0),
+            tol,
+        );
+        // Check off-axis basis vector to confirm non-square stretch in the CTM.
+        assert_point_close(
+            "nonsquare-obb basis (1,0)",
+            call.map_to_css(1.0, 0.0),
+            (190.0, 20.0),
+            tol,
+        );
+        assert_point_close(
+            "nonsquare-obb basis (0,1)",
+            call.map_to_css(0.0, 1.0),
+            (10.0, 65.0),
+            tol,
+        );
+    }
+
+    // 2. objectBoundingBox on a rotated shape.
+    {
+        let svg = "<svg xmlns='http://www.w3.org/2000/svg' width='200' height='120' viewBox='0 0 200 120'>\
+            <defs><linearGradient id='g' x1='0' y1='0' x2='1' y2='0'>\
+              <stop offset='0' stop-color='#ff0000'/><stop offset='1' stop-color='#0000ff'/>\
+            </linearGradient></defs>\
+            <rect x='20' y='15' width='120' height='50' transform='translate(80 40) rotate(30)' fill='url(#g)'/>\
+          </svg>";
+        let out = rendered(&page_html(svg, 200, 120), &RenderOptions::default());
+        let calls = extract_page1_shadings(&out.pdf);
+        assert_eq!(calls.len(), 1);
+        let call = &calls[0];
+        assert_eq!(call.shading_type, 2);
+        let (s, c) = 30.0_f64.to_radians().sin_cos();
+        let shape_tx = [c, s, -s, c, 80.0, 40.0];
+        assert_point_close(
+            "rotated-shape-obb start",
+            call.map_to_css(call.coords[0], call.coords[1]),
+            apply_mat64(shape_tx, (20.0, 15.0)),
+            tol,
+        );
+        assert_point_close(
+            "rotated-shape-obb end",
+            call.map_to_css(call.coords[2], call.coords[3]),
+            apply_mat64(shape_tx, (140.0, 15.0)),
+            tol,
+        );
+        assert_point_close(
+            "rotated-shape-obb cross",
+            call.map_to_css(0.0, 1.0),
+            apply_mat64(shape_tx, (20.0, 65.0)),
+            tol,
+        );
+    }
+
+    // 3. userSpaceOnUse under a group transform (translate + rotate + non-uniform scale).
+    {
+        let svg = "<svg xmlns='http://www.w3.org/2000/svg' width='200' height='120' viewBox='0 0 200 120'>\
+            <defs><linearGradient id='g' gradientUnits='userSpaceOnUse' x1='10' y1='5' x2='90' y2='45'>\
+              <stop offset='0' stop-color='#2ca02c'/><stop offset='1' stop-color='#ff7f0e'/>\
+            </linearGradient></defs>\
+            <g transform='translate(50 25) rotate(20) scale(1.2 0.8)'>\
+              <rect x='0' y='0' width='100' height='60' fill='url(#g)'/>\
+            </g>\
+          </svg>";
+        let out = rendered(&page_html(svg, 200, 120), &RenderOptions::default());
+        let calls = extract_page1_shadings(&out.pdf);
+        assert_eq!(calls.len(), 1);
+        let call = &calls[0];
+        assert_eq!(call.shading_type, 2);
+        let (s, c) = 20.0_f64.to_radians().sin_cos();
+        let group_tx = mul_mat64([c, s, -s, c, 50.0, 25.0], [1.2, 0.0, 0.0, 0.8, 0.0, 0.0]);
+        assert_point_close(
+            "userspace-group start",
+            call.map_to_css(call.coords[0], call.coords[1]),
+            apply_mat64(group_tx, (10.0, 5.0)),
+            tol,
+        );
+        assert_point_close(
+            "userspace-group end",
+            call.map_to_css(call.coords[2], call.coords[3]),
+            apply_mat64(group_tx, (90.0, 45.0)),
+            tol,
+        );
+        assert_point_close(
+            "userspace-group off-axis",
+            call.map_to_css(10.0, 45.0),
+            apply_mat64(group_tx, (10.0, 45.0)),
+            tol,
+        );
+    }
+
+    // 4. gradientTransform with rotation around (0.5, 0.5) on a non-square OBB rect.
+    {
+        let svg = "<svg xmlns='http://www.w3.org/2000/svg' width='200' height='120' viewBox='0 0 200 120'>\
+            <defs><linearGradient id='g' x1='0' y1='0' x2='1' y2='0' gradientTransform='rotate(45 0.5 0.5)'>\
+              <stop offset='0' stop-color='#e74c3c'/><stop offset='1' stop-color='#2ecc71'/>\
+            </linearGradient></defs>\
+            <rect x='15' y='10' width='170' height='70' fill='url(#g)'/>\
+          </svg>";
+        let out = rendered(&page_html(svg, 200, 120), &RenderOptions::default());
+        let calls = extract_page1_shadings(&out.pdf);
+        assert_eq!(calls.len(), 1);
+        let call = &calls[0];
+        assert_eq!(call.shading_type, 2);
+        let (s, c) = 45.0_f64.to_radians().sin_cos();
+        let rot = mul_mat64(
+            mul_mat64([1.0, 0.0, 0.0, 1.0, 0.5, 0.5], [c, s, -s, c, 0.0, 0.0]),
+            [1.0, 0.0, 0.0, 1.0, -0.5, -0.5],
+        );
+        let obb = [170.0, 0.0, 0.0, 70.0, 15.0, 10.0];
+        let full = mul_mat64(obb, rot);
+        assert_point_close(
+            "rotated-gt start",
+            call.map_to_css(call.coords[0], call.coords[1]),
+            apply_mat64(full, (0.0, 0.0)),
+            tol,
+        );
+        assert_point_close(
+            "rotated-gt end",
+            call.map_to_css(call.coords[2], call.coords[3]),
+            apply_mat64(full, (1.0, 0.0)),
+            tol,
+        );
+        assert_point_close(
+            "rotated-gt cross",
+            call.map_to_css(0.0, 1.0),
+            apply_mat64(full, (0.0, 1.0)),
+            tol,
+        );
+    }
+
+    // 5. Radial gradient with off-centre focal point (fx, fy) and start radius fr on a non-square rect.
+    {
+        let svg = "<svg xmlns='http://www.w3.org/2000/svg' width='200' height='120' viewBox='0 0 200 120'>\
+            <defs><radialGradient id='g' cx='0.5' cy='0.5' r='0.5' fx='0.25' fy='0.3' fr='0.1'>\
+              <stop offset='0' stop-color='#fff59d'/><stop offset='1' stop-color='#1a237e'/>\
+            </radialGradient></defs>\
+            <rect x='20' y='10' width='160' height='80' fill='url(#g)'/>\
+          </svg>";
+        let out = rendered(&page_html(svg, 200, 120), &RenderOptions::default());
+        let calls = extract_page1_shadings(&out.pdf);
+        assert_eq!(calls.len(), 1);
+        let call = &calls[0];
+        assert_eq!(call.shading_type, 3);
+        let (x0, y0, r0, x1, y1, r1) = (
+            call.coords[0],
+            call.coords[1],
+            call.coords[2],
+            call.coords[3],
+            call.coords[4],
+            call.coords[5],
+        );
+        assert_point_close(
+            "radial-focal start center",
+            call.map_to_css(x0, y0),
+            (60.0, 34.0),
+            tol,
+        );
+        assert_point_close(
+            "radial-focal start +rx",
+            call.map_to_css(x0 + r0, y0),
+            (76.0, 34.0),
+            tol,
+        );
+        assert_point_close(
+            "radial-focal start +ry",
+            call.map_to_css(x0, y0 + r0),
+            (60.0, 42.0),
+            tol,
+        );
+        assert_point_close(
+            "radial-focal end center",
+            call.map_to_css(x1, y1),
+            (100.0, 50.0),
+            tol,
+        );
+        assert_point_close(
+            "radial-focal end +rx",
+            call.map_to_css(x1 + r1, y1),
+            (180.0, 50.0),
+            tol,
+        );
+        assert_point_close(
+            "radial-focal end +ry",
+            call.map_to_css(x1, y1 + r1),
+            (100.0, 90.0),
+            tol,
         );
     }
 }
