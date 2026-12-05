@@ -635,6 +635,82 @@ mod tests {
                 .count(),
             1
         );
+        // The filled path, through the transforms of the content stream, covers the box
+        // the image is laid out in: 80 by 20 CSS pixels at the top left of the body, 8px
+        // inside the 2cm page margins, in points from the bottom left of the page.
+        let (left, top, right, bottom) = filled_bounds(&content).expect("a filled path");
+        let pt = |px: f32| px * 0.75;
+        let x = pt(options::CM * 2.0 + 8.0);
+        let y = pt(Size::A4.height) - pt(options::CM * 2.0 + 8.0);
+        let near = |actual: f32, expected: f32| (actual - expected).abs() < 0.1;
+        assert!(
+            near(left, x)
+                && near(top, y)
+                && near(right, x + pt(80.0))
+                && near(bottom, y - pt(20.0)),
+            "filled path at ({left}, {top})-({right}, {bottom}), expected ({x}, {y})-({}, {})",
+            x + pt(80.0),
+            y - pt(20.0)
+        );
+    }
+
+    /// The bounds of the first filled path in `content`, as `(left, top, right, bottom)` in
+    /// page space, with every point of the path mapped through the transforms in effect.
+    fn filled_bounds(content: &lopdf::content::Content) -> Option<(f32, f32, f32, f32)> {
+        type Matrix = [f32; 6];
+        let multiply = |m: Matrix, n: Matrix| -> Matrix {
+            [
+                m[0] * n[0] + m[1] * n[2],
+                m[0] * n[1] + m[1] * n[3],
+                m[2] * n[0] + m[3] * n[2],
+                m[2] * n[1] + m[3] * n[3],
+                m[4] * n[0] + m[5] * n[2] + n[4],
+                m[4] * n[1] + m[5] * n[3] + n[5],
+            ]
+        };
+        let mut ctm: Matrix = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+        let mut saved = Vec::new();
+        let mut points: Vec<(f32, f32)> = Vec::new();
+        for operation in &content.operations {
+            let numbers: Vec<f32> = operation
+                .operands
+                .iter()
+                .filter_map(|operand| operand.as_float().ok())
+                .collect();
+            let mut add = |pairs: &[f32]| {
+                for &[x, y] in pairs.as_chunks::<2>().0 {
+                    points.push((
+                        ctm[0] * x + ctm[2] * y + ctm[4],
+                        ctm[1] * x + ctm[3] * y + ctm[5],
+                    ));
+                }
+            };
+            match operation.operator.as_str() {
+                "m" | "l" | "c" | "v" | "y" => add(&numbers),
+                "re" => {
+                    let [x, y, w, h] = numbers[..] else {
+                        return None;
+                    };
+                    add(&[x, y, x + w, y, x + w, y + h, x, y + h]);
+                }
+                "q" => saved.push(ctm),
+                "Q" => ctm = saved.pop()?,
+                "cm" => ctm = multiply(numbers.clone().try_into().ok()?, ctm),
+                "n" => points.clear(),
+                "f" | "f*" if !points.is_empty() => {
+                    let xs = points.iter().map(|p| p.0);
+                    let ys = points.iter().map(|p| p.1);
+                    return Some((
+                        xs.clone().fold(f32::INFINITY, f32::min),
+                        ys.clone().fold(f32::NEG_INFINITY, f32::max),
+                        xs.fold(f32::NEG_INFINITY, f32::max),
+                        ys.fold(f32::INFINITY, f32::min),
+                    ));
+                }
+                _ => {}
+            }
+        }
+        None
     }
 
     #[test]
