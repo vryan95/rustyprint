@@ -1147,3 +1147,84 @@ fn shape_outside_svg_gradient_matches_pixel_route_silhouette() {
     assert_eq!(image_count(&both_out.pdf), 0);
     assert!(shading_object_count(&both_out.pdf) >= 1);
 }
+
+#[test]
+fn out_of_range_gradient_transform_falls_back_to_pixels_without_warning() {
+    let cases: &[(&str, &str)] = &[
+        (
+            "obb-shear-exceeds-drawable-range",
+            "<svg xmlns='http://www.w3.org/2000/svg' width='220' height='140' viewBox='0 0 220 140'>\
+               <defs>\
+                 <linearGradient id='g' gradientTransform='matrix(1 0 20000000000000 1 0 0)'>\
+                   <stop stop-color='#ff0020'/>\
+                   <stop offset='1' stop-color='#1618ff'/>\
+                 </linearGradient>\
+               </defs>\
+               <rect x='15' y='14' width='181' height='96' fill='url(#g)'/>\
+             </svg>",
+        ),
+        (
+            "userspace-shear-exceeds-drawable-range",
+            "<svg xmlns='http://www.w3.org/2000/svg' width='220' height='140' viewBox='0 0 220 140'>\
+               <defs>\
+                 <linearGradient id='g' gradientUnits='userSpaceOnUse' x1='0' y1='0' x2='200' y2='0' \
+                                 gradientTransform='matrix(1 0 2000000000000000 1 0 0)'>\
+                   <stop stop-color='#ff0020'/>\
+                   <stop offset='1' stop-color='#1618ff'/>\
+                 </linearGradient>\
+               </defs>\
+               <rect x='15' y='14' width='181' height='96' fill='url(#g)'/>\
+             </svg>",
+        ),
+        (
+            "radial-shear-exceeds-drawable-range",
+            "<svg xmlns='http://www.w3.org/2000/svg' width='220' height='140' viewBox='0 0 220 140'>\
+               <defs>\
+                 <radialGradient id='g' gradientTransform='matrix(1 0 20000000000000 1 0 0)'>\
+                   <stop stop-color='#ff0020'/>\
+                   <stop offset='1' stop-color='#1618ff'/>\
+                 </radialGradient>\
+               </defs>\
+               <rect x='15' y='14' width='181' height='96' fill='url(#g)'/>\
+             </svg>",
+        ),
+    ];
+
+    for &(name, svg) in cases {
+        let html = page_html(svg, 220, 140);
+        let out = rendered(&html, &RenderOptions::default());
+        assert!(
+            out.warnings.is_empty(),
+            "{name}: normal mode should fall back without warning, got {:?}",
+            out.warnings
+        );
+        assert_eq!(
+            out.svg_fallbacks.count, 1,
+            "{name}: non-drawable gradient transform must take the pixel route"
+        );
+        assert!(
+            image_count(&out.pdf) >= 1,
+            "{name}: expected rasterised image in PDF"
+        );
+        assert_eq!(
+            shading_object_count(&out.pdf),
+            0,
+            "{name}: must not emit partial shading"
+        );
+
+        let strict = RenderOptions {
+            svg_vector_only: true,
+            ..Default::default()
+        };
+        let strict_out = rendered(&html, &strict);
+        assert_eq!(strict_out.svg_fallbacks.count, 0, "{name}: strict count");
+        assert!(
+            strict_out
+                .warnings
+                .iter()
+                .any(|w| w.contains("svg_vector_only") && w.contains("gradient")),
+            "{name}: expected svg_vector_only gradient warning, got {:?}",
+            strict_out.warnings
+        );
+    }
+}
