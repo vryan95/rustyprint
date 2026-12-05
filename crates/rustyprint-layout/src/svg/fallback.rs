@@ -123,10 +123,10 @@ pub(crate) const MIN_INTERMEDIATE_ALLOWANCE: u64 = 4_000_000;
 /// and is the smallest round ceiling with clear margin over the full representative set, whose
 /// peak is 234.3 MP for a 5-primitive composite at 4096 × 4096).
 pub(crate) const MAX_INTERMEDIATE_PIXELS: u64 = 256_000_000;
-/// Maximum cumulative estimated filter and pattern-tile operations during a single
-/// `resvg::render` call (1.8 B ops; smallest clean ceiling with a clear 1.21× margin over the
-/// heaviest representative drawing `max-1024x1024/morphology-r2` at 1.486 B ops, and >2.7× over
-/// every other representative drawing).
+/// Maximum cumulative estimated filter, pattern, layer, and path-geometry operations during a
+/// single `resvg::render` call (1.8 B ops; smallest clean ceiling with a clear 1.14× margin over
+/// the heaviest representative drawing `max-1024x1024/morphology-r2` at 1,581.6 M ops, and >2.5×
+/// over every other representative drawing).
 pub(crate) const MAX_WORK_OPS: u64 = 1_800_000_000;
 /// Work-budget weight per pixel of each rendered `<pattern>` tile (`resvg-0.50.0/src/path.rs:179-207`
 /// re-renders tiles from scratch on every use; at weight 12, cumulative pattern tiles are capped
@@ -149,6 +149,21 @@ pub(crate) const DASH_WORK_WEIGHT_BUTT: u64 = 400;
 pub(crate) const DASH_WORK_WEIGHT_SQUARE: u64 = 3_000;
 /// Work-budget weight per dash entry for round caps (measured ~4.53–23.50 µs/dash).
 pub(crate) const DASH_WORK_WEIGHT_ROUND: u64 = 6_000;
+/// Work-budget weight per straight line/close segment for filled or clipped paths (measured
+/// ~0.22–0.78 µs/segment).
+pub(crate) const FILL_LINE_SEGMENT_OPS: u64 = 250;
+/// Work-budget weight per quadratic/cubic curve segment for filled or clipped paths (measured
+/// ~0.84–0.92 µs/segment).
+pub(crate) const FILL_CURVE_SEGMENT_OPS: u64 = 1_200;
+/// Work-budget weight per straight line/close segment for stroked paths (measured ~1.18–1.50
+/// µs/segment with butt/miter caps and joins).
+pub(crate) const STROKE_LINE_SEGMENT_OPS: u64 = 500;
+/// Work-budget weight per quadratic/cubic curve segment for stroked paths (measured ~4.75–8.95
+/// µs/segment with butt/miter caps and joins).
+pub(crate) const STROKE_CURVE_SEGMENT_OPS: u64 = 2_400;
+/// Additional work-budget weight per segment on stroked paths using round caps or round joins,
+/// which expand into semicircular arc segments during stroke-to-fill conversion.
+pub(crate) const STROKE_ROUND_SEGMENT_EXTRA_OPS: u64 = 600;
 
 /// Computes the effective intermediate-buffer pixel ceiling from the configured `max_image_pixels`
 /// and optional document `max_svg_pixels`, scaling down when a caller lowers either limit while
@@ -900,6 +915,51 @@ fn dash_work_weight(cap: usvg::LineCap) -> u64 {
     }
 }
 
+/// Counts `(line_or_close, quad_or_cubic)` segments in `path`.
+fn path_segment_counts(path: &usvg::Path) -> (u64, u64) {
+    let mut lines: u64 = 0;
+    let mut curves: u64 = 0;
+    for seg in path.data().segments() {
+        match seg {
+            tiny_skia::PathSegment::MoveTo(_) => {}
+            tiny_skia::PathSegment::LineTo(_) | tiny_skia::PathSegment::Close => {
+                lines = lines.saturating_add(1);
+            }
+            tiny_skia::PathSegment::QuadTo(_, _) | tiny_skia::PathSegment::CubicTo(_, _, _) => {
+                curves = curves.saturating_add(1);
+            }
+        }
+    }
+    (lines, curves)
+}
+
+fn fill_segment_ops(path: &usvg::Path) -> u64 {
+    let (lines, curves) = path_segment_counts(path);
+    lines
+        .saturating_mul(FILL_LINE_SEGMENT_OPS)
+        .saturating_add(curves.saturating_mul(FILL_CURVE_SEGMENT_OPS))
+}
+
+fn stroke_segment_ops(path: &usvg::Path, stroke: &usvg::Stroke) -> u64 {
+    let (lines, curves) = path_segment_counts(path);
+    let round_cap = match stroke.linecap() {
+        usvg::LineCap::Round => true,
+        usvg::LineCap::Butt | usvg::LineCap::Square => false,
+    };
+    let round_join = match stroke.linejoin() {
+        usvg::LineJoin::Round => true,
+        usvg::LineJoin::Miter | usvg::LineJoin::MiterClip | usvg::LineJoin::Bevel => false,
+    };
+    let round_extra = if round_cap || round_join {
+        STROKE_ROUND_SEGMENT_EXTRA_OPS
+    } else {
+        0
+    };
+    lines
+        .saturating_mul(STROKE_LINE_SEGMENT_OPS.saturating_add(round_extra))
+        .saturating_add(curves.saturating_mul(STROKE_CURVE_SEGMENT_OPS.saturating_add(round_extra)))
+}
+
 fn intersect_rect(a: tiny_skia::Rect, b: tiny_skia::Rect) -> Option<tiny_skia::Rect> {
     let left = a.left().max(b.left());
     let top = a.top().max(b.top());
@@ -1189,7 +1249,13 @@ impl TreeInspector {
                     }
                 }
                 usvg::Node::Text(t) => self.clip_children(t.flattened(), target_px, layer_bound)?,
-                usvg::Node::Path(_) | usvg::Node::Image(_) => {}
+                usvg::Node::Path(path) => {
+                    // `resvg-0.50.0/src/clip.rs:38-48` fills every visible clip path with a fill.
+                    if path.is_visible() && path.fill().is_some() {
+                        self.charge_ops(fill_segment_ops(path))?;
+                    }
+                }
+                usvg::Node::Image(_) => {}
             }
         }
         Ok(())
@@ -1221,7 +1287,9 @@ impl TreeInspector {
             let bbox = path
                 .bounding_box()
                 .and_then(|r| r.transform(walk.transform));
-            self.charge_ops(rect_pixels(bbox, walk.target_px))?;
+            self.charge_ops(
+                rect_pixels(bbox, walk.target_px).saturating_add(fill_segment_ops(path)),
+            )?;
             let vis = (fill.opacity().get() > 0.0 && intersects_visible(bbox, walk.visible))
                 .then_some(walk.visible)
                 .flatten();
@@ -1243,6 +1311,7 @@ impl TreeInspector {
             let dash_ops = dashes.saturating_mul(dash_work_weight(stroke.linecap()));
             let stroke_ops = rect_pixels(bbox, walk.target_px)
                 .saturating_mul(2)
+                .saturating_add(stroke_segment_ops(path, stroke))
                 .saturating_add(dash_ops);
             let vis = (stroke.opacity().get() > 0.0 && intersects_visible(bbox, walk.visible))
                 .then_some(walk.visible)
