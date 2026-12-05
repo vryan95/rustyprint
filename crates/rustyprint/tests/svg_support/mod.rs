@@ -70,14 +70,82 @@ pub fn solid_png(width: u32, height: u32, rgb: [u8; 3]) -> Vec<u8> {
     out
 }
 
+/// The operations of a page, read strictly: every `/Contents` entry must resolve to a stream
+/// whose filters decode, and the joined content must parse.
+pub fn page_operations(
+    doc: &lopdf::Document,
+    page_id: lopdf::ObjectId,
+) -> Vec<lopdf::content::Operation> {
+    let page = doc.get_dictionary(page_id).expect("page dictionary");
+    let resolve = |obj: &lopdf::Object| -> lopdf::Object {
+        match obj {
+            lopdf::Object::Reference(id) => doc
+                .get_object(*id)
+                .unwrap_or_else(|e| panic!("content reference {id:?} does not resolve: {e}"))
+                .clone(),
+            other => other.clone(),
+        }
+    };
+    let entries = match resolve(page.get(b"Contents").expect("page has /Contents")) {
+        lopdf::Object::Array(items) => items.iter().map(resolve).collect(),
+        single => vec![single],
+    };
+    let mut bytes = Vec::new();
+    for entry in entries {
+        let stream = entry
+            .as_stream()
+            .unwrap_or_else(|_| panic!("page content entry is not a stream: {entry:?}"));
+        if stream.dict.has(b"Filter") {
+            let decoded = stream
+                .decompressed_content()
+                .unwrap_or_else(|e| panic!("page content stream does not decompress: {e}"));
+            bytes.extend_from_slice(&decoded);
+        } else {
+            bytes.extend_from_slice(&stream.content);
+        }
+        bytes.push(b'\n');
+    }
+    lopdf::content::Content::decode(&bytes)
+        .unwrap_or_else(|e| panic!("page content does not parse: {e}"))
+        .operations
+}
+
+/// The `/Subtype` of the XObject `stream`, which must be present and a name.
+fn xobject_subtype(stream: &lopdf::Stream, id: lopdf::ObjectId) -> &[u8] {
+    stream
+        .dict
+        .get(b"Subtype")
+        .and_then(|s| s.as_name())
+        .unwrap_or_else(|_| panic!("XObject {id:?} has no name `/Subtype`"))
+}
+
+/// Whether the image `stream` is in `DeviceRGB`. Its `/ColorSpace` must be a name or an array
+/// starting with a name, unless it is a stencil `/ImageMask`.
+fn is_device_rgb(stream: &lopdf::Stream, id: lopdf::ObjectId) -> bool {
+    if stream
+        .dict
+        .get(b"ImageMask")
+        .and_then(|m| m.as_bool())
+        .unwrap_or(false)
+    {
+        return false;
+    }
+    match stream.dict.get(b"ColorSpace") {
+        Ok(lopdf::Object::Name(name)) => name == b"DeviceRGB",
+        Ok(lopdf::Object::Array(items)) if items.first().is_some_and(|f| f.as_name().is_ok()) => {
+            false
+        }
+        Ok(lopdf::Object::Reference(_)) => false,
+        other => panic!("image {id:?} has a missing or malformed /ColorSpace: {other:?}"),
+    }
+}
+
 /// All RGB fill colors set in page content streams, as 8-bit channels.
 pub fn fill_colors(pdf: &[u8]) -> Vec<[u8; 3]> {
     let doc = lopdf::Document::load_mem(pdf).expect("valid PDF");
     let mut colors = Vec::new();
     for page in doc.get_pages().values() {
-        let content = doc.get_page_content(*page);
-        let content = lopdf::content::Content::decode(&content).expect("operations");
-        for operation in content.operations {
+        for operation in page_operations(&doc, *page) {
             if operation.operator == "rg" {
                 assert_eq!(operation.operands.len(), 3, "`rg` takes three operands");
                 let ch = |i: usize| {
@@ -119,10 +187,7 @@ pub fn image_draws(pdf: &[u8]) -> usize {
     doc.get_pages()
         .values()
         .map(|page| {
-            let content = doc.get_page_content(*page);
-            lopdf::content::Content::decode(&content)
-                .expect("operations")
-                .operations
+            page_operations(&doc, *page)
                 .iter()
                 .filter(|op| op.operator == "Do")
                 .count()
@@ -175,12 +240,10 @@ pub fn page_image_placements(pdf: &[u8]) -> Vec<(lopdf::ObjectId, [f32; 6])> {
     let mut out = Vec::new();
     for (&page_number, &page_id) in &doc.get_pages() {
         let xobjs = page_xobject_map(&doc, page_id);
-        let content = doc.get_page_content(page_id);
-        let content = lopdf::content::Content::decode(&content)
-            .unwrap_or_else(|e| panic!("page {page_number} content does not decode: {e}"));
+        let operations = page_operations(&doc, page_id);
         let mut stack: Vec<[f32; 6]> = Vec::new();
         let mut ctm = [1.0f32, 0.0, 0.0, 1.0, 0.0, 0.0];
-        for op in &content.operations {
+        for op in &operations {
             match op.operator.as_str() {
                 "q" => stack.push(ctm),
                 "Q" => {
@@ -218,8 +281,7 @@ pub fn page_image_placements(pdf: &[u8]) -> Vec<(lopdf::ObjectId, [f32; 6])> {
                         .get_object(id)
                         .and_then(|o| o.as_stream())
                         .unwrap_or_else(|e| panic!("XObject {id:?} is not a stream: {e}"));
-                    if stream.dict.get(b"Subtype").and_then(|s| s.as_name()).ok() == Some(b"Image")
-                    {
+                    if xobject_subtype(stream, id) == b"Image" {
                         out.push((id, ctm));
                     }
                 }
@@ -256,12 +318,7 @@ pub fn page_referenced_rgb_images(pdf: &[u8]) -> Vec<(u32, u32, Vec<u8>)> {
             .get_object(id)
             .and_then(|o| o.as_stream())
             .expect("placed image is a stream");
-        let is_rgb = stream
-            .dict
-            .get(b"ColorSpace")
-            .and_then(|c| c.as_name())
-            .is_ok_and(|n| n == b"DeviceRGB");
-        if !is_rgb {
+        if !is_device_rgb(stream, id) {
             continue;
         }
         let dim = |key: &[u8]| -> u32 {
