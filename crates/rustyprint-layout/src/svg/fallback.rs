@@ -686,7 +686,7 @@ fn inspect_tree(
         warnings: Vec::new(),
     };
     let canvas = tiny_skia::Rect::from_xywh(0.0, 0.0, output_size.0 as f32, output_size.1 as f32);
-    inspector.group(tree.root(), root_transform, canvas)?;
+    inspector.group(tree.root(), root_transform, canvas, output_pixels)?;
     Ok(Inspection {
         warnings: inspector.warnings,
         embedded_raster_pixels: inspector.embedded_raster_pixels,
@@ -862,6 +862,7 @@ impl TreeInspector {
         group: &usvg::Group,
         parent_transform: tiny_skia::Transform,
         visible_area: Option<tiny_skia::Rect>,
+        parent_target_px: u64,
     ) -> Result<(), SvgWarning> {
         rustyprint_dom::budget::check_deadline();
         let transform = parent_transform.pre_concat(group.transform());
@@ -894,7 +895,7 @@ impl TreeInspector {
         let target_px = if isolated_layer > 0 {
             isolated_layer
         } else {
-            self.output_pixels
+            parent_target_px
         };
         let result = self.group_inner(group, transform, target_px, visible_area);
         if isolated_layer > 0 {
@@ -926,10 +927,16 @@ impl TreeInspector {
         }
         for child in group.children() {
             match child {
-                usvg::Node::Group(inner) => self.group(inner, transform, visible_area)?,
+                usvg::Node::Group(inner) => {
+                    self.group(inner, transform, visible_area, target_px)?
+                }
                 usvg::Node::Path(path) => self.path(path, transform, visible_area)?,
-                usvg::Node::Image(image) => self.image(image, transform, visible_area)?,
-                usvg::Node::Text(text) => self.group(text.flattened(), transform, visible_area)?,
+                usvg::Node::Image(image) => {
+                    self.image(image, transform, visible_area, target_px)?
+                }
+                usvg::Node::Text(text) => {
+                    self.group(text.flattened(), transform, visible_area, target_px)?
+                }
             }
         }
         Ok(())
@@ -948,7 +955,12 @@ impl TreeInspector {
         let res = (|| {
             // Paints and filters inside `<clipPath>` are ignored by SVG, so pass `None` to
             // suppress paint/filter warnings while still enforcing memory and CPU ceilings.
-            self.group(clip.root(), transform.pre_concat(clip.transform()), None)?;
+            self.group(
+                clip.root(),
+                transform.pre_concat(clip.transform()),
+                None,
+                target_px,
+            )?;
             if let Some(nested) = clip.clip_path() {
                 self.clip_path(nested, transform, target_px)?;
             }
@@ -970,7 +982,7 @@ impl TreeInspector {
         let mask_px = target_px.saturating_add(target_px / 2);
         self.push_intermediate(mask_px)?;
         let res = (|| {
-            self.group(mask.root(), transform, visible_area)?;
+            self.group(mask.root(), transform, visible_area, target_px)?;
             if let Some(nested) = mask.mask() {
                 self.mask(nested, transform, target_px, visible_area)?;
             }
@@ -1108,7 +1120,7 @@ impl TreeInspector {
             tiny_skia::Transform::from_scale(iw as f32 / rect.width(), ih as f32 / rect.height());
         let tile_visible =
             visible_area.and_then(|_| tiny_skia::Rect::from_xywh(0.0, 0.0, iw as f32, ih as f32));
-        let res = self.group(pattern.root(), tile_ts, tile_visible);
+        let res = self.group(pattern.root(), tile_ts, tile_visible, tile_pixels);
         self.pop_intermediate(tile_pixels);
         res
     }
@@ -1332,7 +1344,7 @@ impl TreeInspector {
                     self.charge_ops(region_pixels.saturating_mul(4))?;
                 }
                 usvg::filter::Kind::Image(fe) => {
-                    self.group(fe.root(), transform, visible_area)?;
+                    self.group(fe.root(), transform, visible_area, region_pixels)?;
                     self.charge_ops(region_pixels.saturating_mul(4))?;
                 }
                 usvg::filter::Kind::Blend(fe) => {
@@ -1391,16 +1403,18 @@ impl TreeInspector {
         image: &usvg::Image,
         transform: tiny_skia::Transform,
         visible_area: Option<tiny_skia::Rect>,
+        target_px: u64,
     ) -> Result<(), SvgWarning> {
         if !image.is_visible() {
             return Ok(());
         }
         match image.kind() {
             usvg::ImageKind::SVG(sub) => {
-                // `resvg/src/image.rs:42` allocates a full output-sized sub_pixmap.
-                let sub_px = self.output_pixels;
+                // `resvg/src/image.rs:42` allocates a `sub_pixmap` matching its active destination
+                // pixmap (which may be an isolated layer, pattern tile, or filter buffer).
+                let sub_px = target_px;
                 self.push_intermediate(sub_px)?;
-                let res = self.group(sub.root(), transform, visible_area);
+                let res = self.group(sub.root(), transform, visible_area, target_px);
                 self.pop_intermediate(sub_px);
                 res
             }
