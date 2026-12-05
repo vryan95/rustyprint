@@ -669,9 +669,11 @@ impl Drop for ScopedTempDir {
     }
 }
 
-/// Optional Poppler rasteriser at 96 dpi (1 pixel = 1 CSS pixel). Returns `None` only when
-/// `pdftoppm` is absent from PATH; any invocation or decode error panics.
+/// Optional Poppler rasteriser at 96 dpi (1 pixel = 1 CSS pixel). Returns `None` (printing
+/// a single skip notice) only when `pdftoppm` is absent from PATH; any invocation or decode
+/// error panics.
 fn rasterise_pdf_96dpi(pdf_bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    static SKIP_NOTICE: std::sync::Once = std::sync::Once::new();
     let dir = ScopedTempDir::new("ppm");
     let pdf_path = dir.path().join("page.pdf");
     let prefix = dir.path().join("img");
@@ -683,7 +685,14 @@ fn rasterise_pdf_96dpi(pdf_bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
         .output()
     {
         Ok(out) => out,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            SKIP_NOTICE.call_once(|| {
+                eprintln!(
+                    "note: skipping pdftoppm pixel comparison because `pdftoppm` is not on PATH"
+                );
+            });
+            return None;
+        }
         Err(e) => panic!("failed to run pdftoppm: {e}"),
     };
     assert!(
