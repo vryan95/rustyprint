@@ -1365,6 +1365,208 @@ fn css_generated_content_sizes_and_places_asymmetric_svg() {
     );
 }
 
+#[test]
+fn embed_element_draws_svg_as_vectors_in_place() {
+    for (mode, src, files) in [
+        (
+            "file",
+            "q.svg".to_owned(),
+            vec![("q.svg", QUAD_SIZED_SVG.as_bytes().to_vec())],
+        ),
+        ("data", data_svg_uri(QUAD_SIZED_SVG), vec![]),
+    ] {
+        let html = page(&format!(
+            "<embed src='{src}' type='image/svg+xml' style='display:block'>\
+             <div style='width:20px;height:20px;background:#123456'></div>"
+        ));
+        let out = render_with_files(&html, &files);
+        assert!(
+            out.warnings.is_empty(),
+            "embed ({mode}): {:?}",
+            out.warnings
+        );
+        let g = page_geometry(&out.pdf, 1);
+        assert_eq!(g.image_objects, 0, "embed ({mode}) must stay vector");
+        for (color, expected, label) in [
+            (RED, BBox::from_xywh(0.0, 0.0, 30.0, 30.0), "TL red"),
+            (GREEN, BBox::from_xywh(30.0, 0.0, 30.0, 30.0), "TR green"),
+            (BLUE, BBox::from_xywh(0.0, 30.0, 30.0, 30.0), "BL blue"),
+            (YELLOW, BBox::from_xywh(30.0, 30.0, 30.0, 30.0), "BR yellow"),
+            (
+                [0x12, 0x34, 0x56],
+                BBox::from_xywh(0.0, 60.0, 20.0, 20.0),
+                "box after the 60px embed",
+            ),
+        ] {
+            assert_bbox_near(
+                g.union_fill(color)
+                    .unwrap_or_else(|| panic!("embed ({mode}): missing {label}")),
+                expected,
+                &format!("embed ({mode}) {label}"),
+            );
+        }
+    }
+}
+
+/// The 8-bit gray image of the page's one luminosity soft mask (the mask a CSS `mask-image`
+/// or `mask-border-source` becomes), as `(width, height, samples)`.
+fn page_soft_mask_gray(pdf: &[u8]) -> (usize, usize, Vec<u8>) {
+    let doc = Document::load_mem(pdf).expect("valid PDF");
+    let deref = |obj: &Object| -> Object {
+        doc.dereference(obj)
+            .expect("resolvable reference")
+            .1
+            .clone()
+    };
+    let &page_id = doc.get_pages().get(&1).expect("page 1");
+    let page = doc.get_dictionary(page_id).expect("page dict");
+    let resources = deref(page.get(b"Resources").expect("page resources"));
+    let states = deref(
+        resources
+            .as_dict()
+            .expect("resources dict")
+            .get(b"ExtGState")
+            .expect("page graphics states"),
+    );
+    let masks: Vec<Object> = states
+        .as_dict()
+        .expect("graphics states dict")
+        .iter()
+        .filter_map(|(_, state)| {
+            let state = deref(state);
+            let mask = state.as_dict().ok()?.get(b"SMask").ok()?.clone();
+            Some(deref(&mask))
+        })
+        .collect();
+    assert_eq!(masks.len(), 1, "one soft mask on the page");
+    let mask = masks[0].as_dict().expect("soft mask dict");
+    assert_eq!(
+        mask.get(b"S").and_then(Object::as_name).expect("mask kind"),
+        b"Luminosity"
+    );
+    let group = deref(mask.get(b"G").expect("mask group"));
+    let group = group.as_stream().expect("mask group form");
+    let group_res = deref(group.dict.get(b"Resources").expect("group resources"));
+    let xobjects = deref(
+        group_res
+            .as_dict()
+            .expect("group resources dict")
+            .get(b"XObject")
+            .expect("group images"),
+    );
+    let images: Vec<Object> = xobjects
+        .as_dict()
+        .expect("group images dict")
+        .iter()
+        .map(|(_, image)| deref(image))
+        .collect();
+    assert_eq!(images.len(), 1, "the mask group draws one image");
+    let mut image = images[0].as_stream().expect("mask image").clone();
+    assert_eq!(
+        image
+            .dict
+            .get(b"ColorSpace")
+            .and_then(Object::as_name)
+            .expect("color space"),
+        b"DeviceGray"
+    );
+    let dim = |key: &[u8]| {
+        usize::try_from(
+            image
+                .dict
+                .get(key)
+                .and_then(Object::as_i64)
+                .expect("dimension"),
+        )
+        .expect("positive dimension")
+    };
+    let (width, height) = (dim(b"Width"), dim(b"Height"));
+    image.decompress().expect("mask image decodes");
+    assert_eq!(image.content.len(), width * height, "8-bit gray samples");
+    (width, height, image.content)
+}
+
+/// Whether a Form XObject of the PDF fills with `color`.
+fn some_form_fills(pdf: &[u8], color: [u8; 3]) -> bool {
+    let doc = Document::load_mem(pdf).expect("valid PDF");
+    doc.objects
+        .values()
+        .filter_map(|o| o.as_stream().ok())
+        .any(|stream| {
+            stream.dict.get(b"Subtype").and_then(Object::as_name).ok() == Some(b"Form")
+                && lopdf::content::Content::decode(
+                    &stream
+                        .decompressed_content()
+                        .unwrap_or_else(|_| stream.content.clone()),
+                )
+                .expect("form content decodes")
+                .operations
+                .iter()
+                .any(|op| {
+                    let rgb: Vec<u8> = op
+                        .operands
+                        .iter()
+                        .map(|v| (num(v).expect("numeric color") * 255.0).round() as u8)
+                        .collect();
+                    op.operator == "rg" && color_near([rgb[0], rgb[1], rgb[2]], color)
+                })
+        })
+}
+
+#[test]
+fn css_mask_image_and_mask_border_source_use_svg_alpha() {
+    // Opaque left half, transparent right half: the mask keeps the left of the green box only.
+    let half = "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='20'>\
+                <rect width='20' height='20' fill='#000'/></svg>";
+    let green = [0x20, 0xA0, 0x30];
+    let cases = [
+        (
+            "mask-image",
+            "width:40px;height:20px;mask-image:url(m.svg);mask-repeat:no-repeat",
+            // (x, y) as fractions of the mask, and whether it lets the box through there.
+            &[((0.25, 0.5), true), ((0.75, 0.5), false)][..],
+        ),
+        (
+            "mask-border-source",
+            "width:40px;height:40px;mask-border-source:url(m.svg);mask-border-slice:10 fill;\
+             mask-border-width:10px",
+            &[
+                ((0.1, 0.1), true),
+                ((0.9, 0.1), false),
+                ((0.1, 0.9), true),
+                ((0.9, 0.9), false),
+                ((0.5, 0.5), false),
+            ][..],
+        ),
+    ];
+    for (label, style, samples) in cases {
+        let html = page(&format!("<div style='background:#20a030;{style}'></div>"));
+        let out = render_with_files(&html, &[("m.svg", half.as_bytes().to_vec())]);
+        assert!(out.warnings.is_empty(), "{label}: {:?}", out.warnings);
+        assert!(
+            some_form_fills(&out.pdf, green),
+            "{label}: the masked box is painted green"
+        );
+        let (width, height, gray) = page_soft_mask_gray(&out.pdf);
+        let box_height = if label == "mask-image" { 20 } else { 40 };
+        assert_eq!(
+            width * box_height,
+            height * 40,
+            "{label}: mask covers the box ({width}x{height})"
+        );
+        for &((fx, fy), shown) in samples {
+            let x = ((fx * width as f32) as usize).min(width - 1);
+            let y = ((fy * height as f32) as usize).min(height - 1);
+            let value = gray[y * width + x];
+            assert!(
+                if shown { value >= 250 } else { value <= 5 },
+                "{label}: mask at ({fx}, {fy}) is {value}, expected {}",
+                if shown { "opaque" } else { "transparent" }
+            );
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // 5. Pagination atomicity
 // ---------------------------------------------------------------------------------------------
