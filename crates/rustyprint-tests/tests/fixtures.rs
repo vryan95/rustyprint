@@ -61,6 +61,7 @@ use rustyprint_layout::picture::Picture;
 use rustyprint_layout::{
     Bookmark, Color, DisplayItem, ImageData, Images, LaidPage, Link, LinkTarget, PageOptions, Rect,
     Sides, Size, layout_pages, layout_tree, links_and_bookmarks, paint_fragment,
+    paint_replaced_content,
 };
 use rustyprint_tests::{TRACKERS, progress, tracker_items};
 
@@ -467,71 +468,52 @@ fn check_layout(
                 Err(format!("expected `{wanted}`, got `{actual}`"))
             };
         }
-        // A replaced SVG file drawn as shapes paints no image item: its drawing is clipped
-        // and placed by a transform, which says where the whole drawing is. Only the items
-        // the picture itself paints count, never those of a background or border of the same
-        // box: they are what painting the box adds over painting it without its picture.
+        let image = |skip: &[DisplayItem]| {
+            painted.iter().find_map(|item| match item {
+                DisplayItem::Image {
+                    rect,
+                    smooth,
+                    orientation,
+                    ..
+                } if !skip.contains(item) => Some((*rect, *smooth, *orientation)),
+                _ => None,
+            })
+        };
+        // A replaced SVG file drawn as shapes paints no image item of its own: its drawing
+        // is clipped and placed by a transform, which says where the whole drawing is. The
+        // picture is painted on its own into the content box, as painting the box paints
+        // it, so nothing else on the box is mistaken for it.
         if let Some(Picture::Svg(svg)) = block.replaced.as_ref().and_then(|r| r.picture.as_ref()) {
-            let mut bare = (*block).clone();
-            if let Some(replaced) = bare.replaced.as_mut() {
-                replaced.picture = None;
-            }
-            let without = paint_fragment(&bare, images);
-            let start = painted
-                .iter()
-                .zip(&without)
-                .take_while(|(a, b)| a == b)
-                .count();
-            let own = painted
-                .len()
-                .checked_sub(without.len())
-                .map(|len| &painted[start..start + len])
-                .ok_or("painting the box without its picture paints more")?;
-            // The picture's first image item if it is drawn as pixels, or the clip and
-            // transform that place its shapes.
-            for (i, item) in own.iter().enumerate() {
-                match (item, own.get(i + 1)) {
-                    (
-                        DisplayItem::Image {
-                            rect,
-                            smooth,
-                            orientation,
-                            ..
-                        },
-                        _,
-                    ) => {
-                        let image = Some((*rect, *smooth, *orientation));
-                        return image_metric(metric, image, block.rect, wanted);
-                    }
-                    (
-                        DisplayItem::PushClip(_),
-                        Some(DisplayItem::PushTransform([sx, _, _, sy, x, y])),
-                    ) => {
-                        if metric != "image" {
-                            return Err(format!(
-                                "`layout-{metric}` describes a raster image, but this SVG is \
-                                 drawn as vector shapes"
-                            ));
-                        }
+            let own = paint_replaced_content(block, images);
+            let placed = own.iter().enumerate().find_map(|(i, item)| match item {
+                DisplayItem::Image { .. } => Some(None),
+                DisplayItem::PushClip(_) => match own.get(i + 1) {
+                    Some(DisplayItem::PushTransform([sx, _, _, sy, x, y])) => {
                         let (width, height) = svg.size();
-                        let drawing = Rect::new(*x, *y, sx * width, sy * height);
-                        // Only the rectangle is read for `layout-image`.
-                        return image_metric(metric, Some((drawing, true, 1)), block.rect, wanted);
+                        Some(Some(Rect::new(*x, *y, sx * width, sy * height)))
                     }
-                    _ => {}
+                    _ => None,
+                },
+                _ => None,
+            });
+            if let Some(Some(drawing)) = placed {
+                // An image item the picture does not paint itself, such as the composite
+                // image of a filter that replaces the box's paint, is measured as for any
+                // other box.
+                if let Some(image) = image(&own) {
+                    return image_metric(metric, Some(image), block.rect, wanted);
                 }
+                if metric != "image" {
+                    return Err(format!(
+                        "`layout-{metric}` describes a raster image, but this SVG is drawn as \
+                         vector shapes"
+                    ));
+                }
+                // Only the rectangle is read for `layout-image`.
+                return image_metric(metric, Some((drawing, true, 1)), block.rect, wanted);
             }
-            return image_metric(metric, None, block.rect, wanted);
         }
-        let image = painted.into_iter().find_map(|item| match item {
-            DisplayItem::Image {
-                rect,
-                smooth,
-                orientation,
-                ..
-            } => Some((rect, smooth, orientation)),
-            _ => None,
-        });
+        let image = image(&[]);
         return image_metric(metric, image, block.rect, wanted);
     }
     let measure = |rect: &Rect, fragment: &ElementBox<'_>| -> Result<f32, String> {

@@ -228,6 +228,19 @@ pub fn paint_fragment(fragment: &fragment::BoxFragment, images: &Images) -> Vec<
     effects::resolve_backdrops(paint::paint(fragment, images, fragment.rect).items)
 }
 
+/// The display items the replaced content of a box paints in its content box, as
+/// [`paint_fragment`] paints them, without the box's backgrounds, borders or effects.
+///
+/// For the tests of this workspace, which measure where a replaced picture is placed: it is
+/// not part of the documented API, and nothing else may depend on it.
+#[doc(hidden)]
+pub fn paint_replaced_content(
+    fragment: &fragment::BoxFragment,
+    images: &Images,
+) -> Vec<DisplayItem> {
+    paint::replaced_content(fragment, images)
+}
+
 /// Draws display items to pixels: what they paint inside `rect`, with the engine's own
 /// drawing of filters and masks, at two pixels for each CSS pixel. `None` if `rect` is empty.
 ///

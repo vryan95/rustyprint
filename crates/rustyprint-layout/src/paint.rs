@@ -576,6 +576,24 @@ fn border_shape(style: &ComputedValues, areas: &BoxAreas) -> Option<(Path, Vec<D
     Some((inner, items))
 }
 
+/// What the replaced content of `fragment` paints in its content box, as painting the box
+/// paints it, with the box's border box at `fragment.rect`: no background, border or effect
+/// of the box.
+pub(crate) fn replaced_content(fragment: &BoxFragment, images: &Images) -> Vec<DisplayItem> {
+    let mut items = Vec::new();
+    if let Some(replaced) = &fragment.replaced {
+        let rect = fragment.rect;
+        let decorated = match fragment.legend {
+            Some(gap) => Rect::new(rect.x, rect.y + gap.y, rect.width, rect.height - gap.y),
+            None => rect,
+        };
+        let shape = RoundedRect::border_box(&fragment.style, decorated);
+        let content = areas(&shape, fragment.border, fragment.padding).content;
+        paint_replaced(&fragment.style, replaced, content.rect, images, &mut items);
+    }
+    items
+}
+
 /// Paints the content of a replaced element in its content box: an image fitted by
 /// `object-fit`, placed by `object-position` and cropped by `object-view-box`, or media
 /// controls.
