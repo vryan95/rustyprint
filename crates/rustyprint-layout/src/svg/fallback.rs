@@ -1926,6 +1926,54 @@ mod tests {
             err_pat_layer.to_string().contains("work exceeds the limit"),
             "unexpected refusal: {err_pat_layer}"
         );
+
+        // 6. Skewed filtered group uses column scale (matching `resvg::render_group`'s
+        //    `inv_rest.pre_concat(transform)`), not row scale: `skewX(85)` scales Y by ~11.47×
+        //    so `radius='0.1 7'` at 4× output scale gives ry ≈ 321 px (> 32 px limit), and
+        //    `skewY(85)` scales X by ~11.47× so `radius='7 0.1'` gives rx ≈ 321 px.
+        for (tf, rad) in [("skewX(85)", "0.1 7"), ("skewY(85)", "7 0.1")] {
+            let skew_morph = format!(
+                "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='100' \
+                 viewBox='0 0 100 100'><defs>\
+                 <filter id='f' filterUnits='userSpaceOnUse' x='0' y='0' width='40' height='40'>\
+                 <feMorphology operator='dilate' radius='{rad}'/></filter></defs>\
+                 <g filter='url(#f)' transform='{tf}'>\
+                 <rect x='0' y='0' width='40' height='40' fill='red'/></g></svg>"
+            );
+            let err_skew_m = inspect_svg_at(&skew_morph, 400, 400, 4.0)
+                .err()
+                .expect("skewed morphology radius over 32 device px must be refused");
+            assert!(
+                err_skew_m.to_string().contains("morphology radius"),
+                "{tf} {rad}: unexpected refusal: {err_skew_m}"
+            );
+        }
+
+        // 7. Dense multi-shape pattern tile (100 full-tile circles in a 500×500 pattern used
+        //    35 times: 140 MP of tiles, but 14,000 MP of path fills + strokes) must be refused.
+        let mut dense_pat = String::from(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='500' height='500'><defs>\
+             <pattern id='p' width='500' height='500' patternUnits='userSpaceOnUse'>",
+        );
+        for i in 0..100 {
+            let cx = (i * 17) % 500;
+            dense_pat.push_str(&format!(
+                "<circle cx='{cx}' cy='250' r='240' fill='rgba(255,0,0,0.3)' \
+                 stroke='blue' stroke-width='4'/>"
+            ));
+        }
+        dense_pat.push_str("</pattern></defs>");
+        for _ in 0..35 {
+            dense_pat.push_str("<rect width='500' height='500' fill='url(#p)'/>");
+        }
+        dense_pat.push_str("</svg>");
+        let err_dense = inspect_svg_at(&dense_pat, 2000, 2000, 4.0)
+            .err()
+            .expect("dense multi-shape pattern must exceed work budget");
+        assert!(
+            err_dense.to_string().contains("work exceeds the limit"),
+            "unexpected refusal: {err_dense}"
+        );
     }
 
     fn base64_encode_test(input: &[u8]) -> String {
