@@ -1328,4 +1328,86 @@ mod tests {
             "standalone SVG fontdb leaked non-bundled faces: {families:?}"
         );
     }
+
+    #[test]
+    fn spans_sharing_primary_font_keep_distinct_outline_fallback_chains() {
+        let simple_ttf =
+            include_bytes!("../../../../tests/fixtures/css-at-rules/assets/simple.ttf");
+        let mut b64 = String::new();
+        const B64: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        for chunk in simple_ttf.chunks(3) {
+            let b0 = usize::from(chunk[0]);
+            let b1 = usize::from(chunk.get(1).copied().unwrap_or(0));
+            let b2 = usize::from(chunk.get(2).copied().unwrap_or(0));
+            b64.push(char::from(B64[b0 >> 2]));
+            b64.push(char::from(B64[((b0 & 3) << 4) | (b1 >> 4)]));
+            b64.push(if chunk.len() > 1 {
+                char::from(B64[((b1 & 0xf) << 2) | (b2 >> 6)])
+            } else {
+                '='
+            });
+            b64.push(if chunk.len() > 2 {
+                char::from(B64[b2 & 0x3f])
+            } else {
+                '='
+            });
+        }
+
+        // Helper: return the primary font family name of the first glyph in each layouted span.
+        let layouted_families = |svg: &str| -> Vec<String> {
+            let parsed = parse(svg.as_bytes(), 1_000_000, Resources::default()).expect("parses");
+            let tree = parsed.tree.expect("tree");
+            let db = tree.fontdb();
+            let mut out = Vec::new();
+            for node in tree.root().children() {
+                if let usvg::Node::Text(text) = node {
+                    for span in text.layouted() {
+                        if let Some(g) = span.positioned_glyphs.first() {
+                            let fam = db
+                                .face(g.font)
+                                .and_then(|f| f.families.first())
+                                .map(|(name, _)| name.clone())
+                                .unwrap_or_default();
+                            out.push(fam);
+                        }
+                    }
+                }
+            }
+            out
+        };
+
+        // 1) Declared primary (`simple.ttf`, missing 'i') with two different fallback families
+        //    in one <text>: span 1 must resolve to Noto Sans, span 2 to Noto Sans Mono.
+        let decl_svg = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='300' height='80'>\
+             <style>@font-face {{ font-family: 'OnlyA'; src: url('data:font/ttf;base64,{b64}'); }}</style>\
+             <text x='10' y='40' font-size='24' stroke='#000' stroke-width='0.5'>\
+               <tspan font-family='OnlyA, sans-serif'>iiii</tspan>\
+               <tspan font-family='OnlyA, monospace' x='10' y='70'>iiii</tspan>\
+             </text></svg>"
+        );
+        let decl_fams = layouted_families(&decl_svg);
+        assert_eq!(
+            decl_fams,
+            vec!["Noto Sans".to_string(), "Noto Sans Mono".to_string()],
+            "two spans sharing declared primary must keep their own fallback fonts"
+        );
+
+        // 2) Bundled primary (`Noto Sans`, missing Arabic) with two different bundled fallbacks
+        //    in one <text>: span 1 (`serif`) -> Noto Naskh Arabic, span 2 (`sans-serif`) -> Noto Sans Arabic.
+        let bundled_svg = "<svg xmlns='http://www.w3.org/2000/svg' width='300' height='80'>\
+             <text x='10' y='40' font-size='24' stroke='#000' stroke-width='0.5'>\
+               <tspan font-family='Noto Sans, serif'>العربية</tspan>\
+               <tspan font-family='Noto Sans, sans-serif' x='10' y='70'>العربية</tspan>\
+             </text></svg>";
+        let bundled_fams = layouted_families(bundled_svg);
+        assert_eq!(
+            bundled_fams,
+            vec![
+                "Noto Naskh Arabic".to_string(),
+                "Noto Sans Arabic".to_string()
+            ],
+            "two spans sharing bundled primary must keep their own script fallback fonts"
+        );
+    }
 }
