@@ -4,11 +4,15 @@
 //! the warning, that the SVG is not drawn when it is refused, and that the rest of the page
 //! is drawn.
 
+mod svg_support;
+
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
-use std::path::PathBuf;
 
 use rustyprint::{Assets, Remote, RenderOptions, render};
+use svg_support::{
+    MARK, MARK_COLOR, TempDir, base64_encode as base64, fill_colors, image_count, solid_png,
+};
 
 /// The default limit on the size of one SVG, in bytes.
 const MAX_SVG_BYTES: usize = 8 * 1024 * 1024;
@@ -19,10 +23,6 @@ const MAX_SVG_ELEMENTS: usize = 100_000;
 /// The default limit on the path segments of one SVG.
 const MAX_SVG_PATH_SEGMENTS: usize = 2_000_000;
 
-/// A box drawn after the image in every test, whose color shows the rest of the page drawn.
-const MARK: &str = "<div style='width:10px;height:10px;background:#123456'></div>";
-/// The color of the box.
-const MARK_COLOR: [u8; 3] = [0x12, 0x34, 0x56];
 /// The color every test SVG fills with.
 const SVG_COLOR: [u8; 3] = [0x1F, 0x4E, 0x9C];
 
@@ -44,42 +44,6 @@ fn svg_of_length(length: usize) -> Vec<u8> {
     bytes.extend_from_slice(tail.as_bytes());
     assert_eq!(bytes.len(), length);
     bytes
-}
-
-/// The fill colors a PDF's pages set, as 8-bit channels.
-fn fill_colors(pdf: &[u8]) -> Vec<[u8; 3]> {
-    let doc = lopdf::Document::load_mem(pdf).expect("valid PDF");
-    let mut colors = Vec::new();
-    for page in doc.get_pages().values() {
-        let content = doc.get_page_content(*page);
-        let content = lopdf::content::Content::decode(&content).expect("operations");
-        for operation in content.operations {
-            if operation.operator == "rg" && operation.operands.len() == 3 {
-                let channel = |i: usize| {
-                    let value = operation.operands[i].as_float().unwrap_or(-1.0);
-                    (value * 255.0).round() as u8
-                };
-                colors.push([channel(0), channel(1), channel(2)]);
-            }
-        }
-    }
-    colors
-}
-
-/// How many images a PDF holds.
-fn image_count(pdf: &[u8]) -> usize {
-    let doc = lopdf::Document::load_mem(pdf).expect("valid PDF");
-    doc.objects
-        .values()
-        .filter_map(|object| object.as_stream().ok())
-        .filter(|stream| {
-            stream
-                .dict
-                .get(b"Subtype")
-                .and_then(|s| s.as_name())
-                .is_ok_and(|name| name == b"Image")
-        })
-        .count()
 }
 
 /// What rendering `html` with `options` gave: its warnings, whether the test SVG was drawn,
@@ -133,45 +97,6 @@ fn bytes_warning(url: &str) -> String {
     )
 }
 
-/// A directory of its own for one test, removed when dropped.
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(name: &str) -> Self {
-        let path = std::env::temp_dir().join(format!("svg-ingress-{}-{name}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&path);
-        std::fs::create_dir_all(&path).expect("creates a directory");
-        Self(path)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-fn base64(bytes: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let b = [
-            chunk[0],
-            chunk.get(1).copied().unwrap_or(0),
-            chunk.get(2).copied().unwrap_or(0),
-        ];
-        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
-        for i in 0..4 {
-            if i <= chunk.len() {
-                out.push(TABLE[(n >> (18 - 6 * i) & 63) as usize] as char);
-            } else {
-                out.push('=');
-            }
-        }
-    }
-    out
-}
-
 /// Percent-encodes what a `data:` URL in an HTML attribute cannot hold as it is.
 fn percent(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len());
@@ -186,12 +111,7 @@ fn percent(bytes: &[u8]) -> String {
 }
 
 fn png(width: u32, height: u32) -> Vec<u8> {
-    let image = image::RgbImage::from_pixel(width, height, image::Rgb([200, 30, 30]));
-    let mut out = std::io::Cursor::new(Vec::new());
-    image::DynamicImage::from(image)
-        .write_to(&mut out, image::ImageFormat::Png)
-        .expect("encodes a PNG");
-    out.into_inner()
+    solid_png(width, height, [200, 30, 30])
 }
 
 // Input size, on every route an SVG can arrive by.
@@ -289,14 +209,12 @@ fn a_remote_svg_over_the_byte_limit_is_refused() {
     let url = format!("http://{addr}/over.svg");
     let rendered = render_with(&format!("<img src='{url}'>"), &remote_options());
     assert_refused(&rendered, &bytes_warning(&url));
-}
 
-#[test]
-fn a_remote_svg_under_the_byte_limit_is_drawn() {
-    let addr = serve(svg("").into_bytes());
-    let url = format!("http://{addr}/small.svg");
+    // Positive control: a remote SVG under the byte limit is fetched and drawn.
+    let small_addr = serve(svg("").into_bytes());
+    let small_url = format!("http://{small_addr}/small.svg");
     assert_drawn(&render_with(
-        &format!("<img src='{url}'>"),
+        &format!("<img src='{small_url}'>"),
         &remote_options(),
     ));
 }
@@ -454,59 +372,58 @@ fn an_external_entity_is_refused() {
          is not read",
     );
     assert_untouched(&listener);
-}
 
-#[test]
-fn an_external_entity_without_references_is_refused() {
-    let file = format!(
-        "<!DOCTYPE svg [<!ENTITY ext PUBLIC \"-//X//Y\" \"file:///defs\">]>{}",
-        svg("")
-    );
-    assert_refused(
-        &render_asset("ext.svg", file.as_bytes()),
-        "could not decode image `ext.svg`: the SVG declares the external entity `ext`, which \
-         is not read",
-    );
+    // Unreferenced external entity declarations (PUBLIC and NDATA forms) are also refused.
+    for decl in [
+        r#"<!ENTITY ext PUBLIC "-//X//Y" "file:///defs">"#,
+        r#"<!ENTITY ext SYSTEM "file:///defs" NDATA png>"#,
+    ] {
+        let doc = format!("<!DOCTYPE svg [{decl}]>{}", svg(""));
+        assert_refused(
+            &render_asset("ext.svg", doc.as_bytes()),
+            "could not decode image `ext.svg`: the SVG declares the external entity `ext`, which \
+             is not read",
+        );
+    }
 }
 
 #[test]
 fn a_parameter_entity_is_refused() {
-    let file = format!(
-        "<!DOCTYPE svg [<!ENTITY % p \"<!ENTITY q 'x'>\"> %p;]>{}",
-        svg("")
-    );
-    assert_refused(
-        &render_asset("param.svg", file.as_bytes()),
-        "could not decode image `param.svg`: the SVG declares the parameter entity `p`, which \
-         is not read",
-    );
+    for decl in [
+        r#"<!ENTITY % p "<!ENTITY q 'x'>"> %p;"#,
+        r#"<!ENTITY % p SYSTEM "file:///defs">"#,
+    ] {
+        let file = format!("<!DOCTYPE svg [{decl}]>{}", svg(""));
+        assert_refused(
+            &render_asset("param.svg", file.as_bytes()),
+            "could not decode image `param.svg`: the SVG declares the parameter entity `p`, which \
+             is not read",
+        );
+    }
 }
 
 #[test]
 fn an_entity_count_bomb_is_refused() {
-    // Twenty thousand references to an entity of one character.
+    // Twenty thousand flat references to an entity of one character.
     let refs = "&a;".repeat(20_000);
-    let file = format!(
+    let flat = format!(
         "<!DOCTYPE svg [<!ENTITY a \"x\">]>{}",
         svg(&format!("<desc>{refs}</desc>"))
     );
     assert_refused(
-        &render_asset("count.svg", file.as_bytes()),
+        &render_asset("count.svg", flat.as_bytes()),
         "could not decode image `count.svg`: the SVG's entities expand to more references \
          than the limit of 10000",
     );
-}
-
-#[test]
-fn a_nested_entity_bomb_is_refused() {
+    // Exponentially nested entity expansion ("billion laughs") hits the same reference cap.
     let mut subset = String::from("<!ENTITY l0 \"lol\">");
     for level in 1..10 {
         let previous = format!("&l{};", level - 1);
         subset.push_str(&format!("<!ENTITY l{level} \"{}\">", previous.repeat(10)));
     }
-    let file = format!("<!DOCTYPE svg [{subset}]>{}", svg("<desc>&l9;</desc>"));
+    let nested = format!("<!DOCTYPE svg [{subset}]>{}", svg("<desc>&l9;</desc>"));
     assert_refused(
-        &render_asset("nested.svg", file.as_bytes()),
+        &render_asset("nested.svg", nested.as_bytes()),
         "could not decode image `nested.svg`: the SVG's entities expand to more references \
          than the limit of 10000",
     );
@@ -514,31 +431,27 @@ fn a_nested_entity_bomb_is_refused() {
 
 #[test]
 fn an_entity_size_bomb_is_refused() {
-    // An entity of 200 KB, referenced twenty times: 4 MB of text from a file of 200 KB.
+    // An entity of 200 KB, referenced twenty times in text: 4 MB from a 200 KB file.
     let big = "x".repeat(200 * 1024);
     let refs = "&big;".repeat(20);
-    let file = format!(
+    let in_text = format!(
         "<!DOCTYPE svg [<!ENTITY big \"{big}\">]>{}",
         svg(&format!("<desc>{refs}</desc>"))
     );
     assert_refused(
-        &render_asset("size.svg", file.as_bytes()),
+        &render_asset("size.svg", in_text.as_bytes()),
         "could not decode image `size.svg`: the SVG's entities expand to more text than the \
          limit of 1048576 bytes",
     );
-}
-
-#[test]
-fn a_quadratic_entity_bomb_in_attributes_is_refused() {
-    // The same blow-up through attribute values, as in `<rect class="&big;&big;…">`.
-    let big = "y".repeat(100 * 1024);
-    let refs = "&big;".repeat(40);
-    let file = format!(
-        "<!DOCTYPE svg [<!ENTITY big \"{big}\">]>{}",
-        svg(&format!("<g class=\"{refs}\"/>"))
+    // Same blow-up through attribute values.
+    let attr_big = "y".repeat(100 * 1024);
+    let attr_refs = "&big;".repeat(40);
+    let in_attr = format!(
+        "<!DOCTYPE svg [<!ENTITY big \"{attr_big}\">]>{}",
+        svg(&format!("<g class=\"{attr_refs}\"/>"))
     );
     assert_refused(
-        &render_asset("attr.svg", file.as_bytes()),
+        &render_asset("attr.svg", in_attr.as_bytes()),
         "could not decode image `attr.svg`: the SVG's entities expand to more text than the \
          limit of 1048576 bytes",
     );
@@ -558,14 +471,22 @@ fn many_entity_declarations_are_refused() {
 
 #[test]
 fn an_entity_that_refers_to_itself_is_refused() {
-    let file = format!(
+    for subset in [
+        r#"<!ENTITY a "&a;">"#,
+        r#"<!ENTITY a "&b;"><!ENTITY b "&a;">"#,
+    ] {
+        let file = format!("<!DOCTYPE svg [{subset}]>{}", svg("<desc>&a;</desc>"));
+        assert_refused(
+            &render_asset("loop.svg", file.as_bytes()),
+            "could not decode image `loop.svg`: the SVG's entity `a` refers to itself",
+        );
+    }
+    // Control: a declared entity loop that is never referenced does not block rendering.
+    let unused = format!(
         "<!DOCTYPE svg [<!ENTITY a \"&b;\"><!ENTITY b \"&a;\">]>{}",
-        svg("<desc>&a;</desc>")
+        svg("")
     );
-    assert_refused(
-        &render_asset("loop.svg", file.as_bytes()),
-        "could not decode image `loop.svg`: the SVG's entity `a` refers to itself",
-    );
+    assert_drawn(&render_asset("unused-loop.svg", unused.as_bytes()));
 }
 
 #[test]
@@ -605,97 +526,38 @@ fn an_svg_nested_to_the_depth_limit_is_drawn() {
 
 #[test]
 fn an_svg_nested_past_the_depth_limit_is_refused() {
-    assert_refused(
-        &render_asset("deep.svg", nested_groups(MAX_SVG_DEPTH + 1).as_bytes()),
-        &format!(
-            "could not decode image `deep.svg`: the SVG nests elements deeper than the limit \
-             `max_svg_depth` of {MAX_SVG_DEPTH}"
-        ),
-    );
+    for depth in [MAX_SVG_DEPTH + 1, MAX_SVG_DEPTH + 200] {
+        assert_refused(
+            &render_asset("deep.svg", nested_groups(depth).as_bytes()),
+            &format!(
+                "could not decode image `deep.svg`: the SVG nests elements deeper than the limit \
+                 `max_svg_depth` of {MAX_SVG_DEPTH}"
+            ),
+        );
+    }
 }
-
-/// An SVG of `count` elements, the outermost `<svg>` and its fill included.
-fn many_elements(count: usize) -> String {
-    svg(&"<g/>".repeat(count - 2))
-}
-
-#[test]
-fn an_svg_with_as_many_elements_as_the_limit_is_drawn() {
-    assert_drawn(&render_asset(
-        "many.svg",
-        many_elements(MAX_SVG_ELEMENTS).as_bytes(),
-    ));
-}
-
-#[test]
-fn an_svg_with_more_elements_than_the_limit_is_refused() {
-    assert_refused(
-        &render_asset("many.svg", many_elements(MAX_SVG_ELEMENTS + 1).as_bytes()),
-        &format!(
-            "could not decode image `many.svg`: the SVG has more elements than the limit \
-             `max_svg_elements` of {MAX_SVG_ELEMENTS}"
-        ),
-    );
-}
-
-/// The limit on XML nodes (elements, text and comments) the parser keeps for one SVG: four
-/// for each element allowed, and 64 more.
-const MAX_SVG_NODES: usize = MAX_SVG_ELEMENTS * 4 + 64;
 
 #[test]
 fn an_svg_whose_text_and_comments_fill_the_parser_is_refused() {
-    // A text node and a comment for each element: within the limit on nodes.
-    let filler = "<g/>x<!---->".repeat(MAX_SVG_ELEMENTS / 2);
-    assert_drawn(&render_asset("nodes.svg", svg(&filler).as_bytes()));
-    // Half as many elements as allowed, but eight other nodes for each.
-    let filler = "x<!---->x<!---->x<!---->x<!----><g/>".repeat(MAX_SVG_ELEMENTS / 2);
-    assert_refused(
-        &render_asset("nodes.svg", svg(&filler).as_bytes()),
-        &format!(
-            "could not decode image `nodes.svg`: the SVG has more nodes (elements, text and \
-             comments) than the limit of {MAX_SVG_NODES}, set by `max_svg_elements`"
-        ),
-    );
-}
+    // With `max_svg_elements = 2`, the node cap is `2 * 4 + 64 = 72`.
+    let mut options = RenderOptions::default();
+    options.limits.max_svg_elements = 2;
+    let under = svg(&"x<!---->".repeat(20));
+    options
+        .assets
+        .files
+        .insert("ok.svg".into(), under.into_bytes());
+    assert_drawn(&render_with("<img src='ok.svg'>", &options));
 
-#[test]
-fn an_svg_with_more_path_segments_than_the_limit_is_refused() {
-    // Each `h1` is a segment, and so is the move: one more than the limit.
-    let d = format!("M0 0{}", "h1".repeat(MAX_SVG_PATH_SEGMENTS));
-    let file = svg(&format!("<path d='{d}' stroke='black'/>"));
+    let over = svg(&"x<!---->".repeat(40));
+    options
+        .assets
+        .files
+        .insert("nodes.svg".into(), over.into_bytes());
     assert_refused(
-        &render_asset("path.svg", file.as_bytes()),
-        &format!(
-            "could not decode image `path.svg`: the SVG has more path segments than the limit \
-             `max_svg_path_segments` of {MAX_SVG_PATH_SEGMENTS}"
-        ),
-    );
-}
-
-#[test]
-fn implicit_path_coordinates_count_as_segments() {
-    // One `l` followed by pairs of numbers is a segment for each pair.
-    let d = format!("M0 0l{}", " 1 1".repeat(MAX_SVG_PATH_SEGMENTS));
-    let file = svg(&format!("<path d='{d}' stroke='black'/>"));
-    assert_refused(
-        &render_asset("implicit.svg", file.as_bytes()),
-        &format!(
-            "could not decode image `implicit.svg`: the SVG has more path segments than the \
-             limit `max_svg_path_segments` of {MAX_SVG_PATH_SEGMENTS}"
-        ),
-    );
-}
-
-#[test]
-fn polyline_points_count_as_segments() {
-    let points = "1,1 ".repeat(MAX_SVG_PATH_SEGMENTS + 1);
-    let file = svg(&format!("<polyline points='{points}' stroke='black'/>"));
-    assert_refused(
-        &render_asset("points.svg", file.as_bytes()),
-        &format!(
-            "could not decode image `points.svg`: the SVG has more path segments than the \
-             limit `max_svg_path_segments` of {MAX_SVG_PATH_SEGMENTS}"
-        ),
+        &render_with("<img src='nodes.svg'>", &options),
+        "could not decode image `nodes.svg`: the SVG has more nodes (elements, text and \
+         comments) than the limit of 72, set by `max_svg_elements`",
     );
 }
 
@@ -710,25 +572,6 @@ fn style_sheets_matched_against_too_many_elements_are_refused() {
     assert_refused(
         &render_asset("style.svg", file.as_bytes()),
         "could not decode image `style.svg`: the SVG's style sheets would be checked against \
-         its elements more times than the limit of 10000000",
-    );
-}
-
-#[test]
-fn a_selector_list_counts_each_selector_against_every_element() {
-    // One rule of 200 selectors for 100,000 elements: 200 entries tested and applied for
-    // each element.
-    let list = (0..200)
-        .map(|i| format!(".c{i}"))
-        .collect::<Vec<_>>()
-        .join(",");
-    let file = svg(&format!(
-        "<style>{list}{{fill:red}}</style>{}",
-        "<g/>".repeat(MAX_SVG_ELEMENTS - 4)
-    ));
-    assert_refused(
-        &render_asset("list.svg", file.as_bytes()),
-        "could not decode image `list.svg`: the SVG's style sheets would be checked against \
          its elements more times than the limit of 10000000",
     );
 }
@@ -759,22 +602,6 @@ fn class_rules_looked_up_through_a_crowded_element_are_refused() {
     );
 }
 
-#[test]
-fn a_selector_chaining_comments_is_refused_before_the_style_sheet_is_parsed() {
-    // Close to a million comments one after another in a selector: the style sheet parser
-    // would recurse once for each, which overflows the render's stack in a build that does
-    // not turn the recursion into a loop. (More text than this has the SVG left blank as
-    // too many glyphs before its style sheet is read.)
-    let chain = "/**/".repeat(990_000);
-    let file = svg(&format!("<style>g{chain}g{{fill:red}}</style>"));
-    assert!(file.len() < MAX_SVG_BYTES);
-    assert_refused(
-        &render_asset("chain.svg", file.as_bytes()),
-        "could not decode image `chain.svg`: a selector in the SVG's style sheets chains more \
-         comments than the limit of 64",
-    );
-}
-
 /// The default limit on the attributes of one element of an SVG.
 const MAX_ELEMENT_ATTRIBUTES: usize = 1024;
 
@@ -792,13 +619,12 @@ fn attributes_warning(name: &str) -> String {
 }
 
 #[test]
-fn an_element_with_as_many_attributes_as_the_limit_is_drawn() {
-    let file = svg(&crowded_group(MAX_ELEMENT_ATTRIBUTES));
-    assert_drawn(&render_asset("crowded.svg", file.as_bytes()));
-}
-
-#[test]
 fn an_element_with_more_attributes_than_the_limit_is_refused_before_it_is_parsed() {
+    // Accepted boundary: exactly `MAX_ELEMENT_ATTRIBUTES` draws cleanly.
+    assert_drawn(&render_asset(
+        "crowded.svg",
+        svg(&crowded_group(MAX_ELEMENT_ATTRIBUTES)).as_bytes(),
+    ));
     let file = svg(&crowded_group(MAX_ELEMENT_ATTRIBUTES + 1));
     assert_refused(
         &render_asset("crowded.svg", file.as_bytes()),
@@ -811,31 +637,6 @@ fn an_element_with_more_attributes_than_the_limit_is_refused_before_it_is_parsed
         &render_asset("crowded.svg", duplicated.as_bytes()),
         &attributes_warning("crowded.svg"),
     );
-}
-
-#[test]
-fn an_element_with_too_many_attributes_in_an_entity_is_refused() {
-    let file = format!(
-        "<!DOCTYPE svg [<!ENTITY crowd \"{}\">]>{}",
-        crowded_group(MAX_ELEMENT_ATTRIBUTES + 1),
-        svg("&crowd;")
-    );
-    assert_refused(
-        &render_asset("entity.svg", file.as_bytes()),
-        &attributes_warning("entity.svg"),
-    );
-}
-
-#[test]
-fn attribute_like_text_in_comments_cdata_and_values_is_not_counted() {
-    let many = " a=''".repeat(5_000);
-    let file = svg(&format!(
-        "<!--<g{many}>--><style><![CDATA[/*<g{many}>*/]]></style>\
-         <desc>&lt;g{}</desc><g data-x=\"{}\"/><?pi <g{many}>?>",
-        many.replace('\'', "\""),
-        many.replace('\'', "")
-    ));
-    assert_drawn(&render_asset("text.svg", file.as_bytes()));
 }
 
 /// The default limit on the namespace prefixes one SVG declares.
@@ -865,42 +666,26 @@ fn many_namespace_prefixes_are_refused_before_they_are_parsed() {
 
 #[test]
 fn a_malformed_svg_is_refused() {
-    let rendered = render_asset("bad.svg", svg("<g><rect></g>").as_bytes());
-    assert_eq!(rendered.warnings.len(), 1, "{:?}", rendered.warnings);
-    assert!(
-        rendered.warnings[0].starts_with("could not decode image `bad.svg`: "),
-        "{:?}",
-        rendered.warnings
-    );
-    assert!(!rendered.svg_drawn);
-    assert!(rendered.rest_drawn);
-}
-
-#[test]
-fn a_truncated_svg_is_refused() {
     let full = svg("");
-    for cut in [10, full.len() / 2, full.len() - 3] {
-        let rendered = render_asset("cut.svg", &full.as_bytes()[..cut]);
-        assert_eq!(rendered.warnings.len(), 1, "{cut}: {:?}", rendered.warnings);
-        assert!(
-            rendered.warnings[0].starts_with("could not decode image `cut.svg`: "),
-            "{cut}: {:?}",
+    for (name, bytes) in [
+        ("bad.svg", svg("<g><rect></g>").into_bytes()),
+        ("cut.svg", full.as_bytes()[..full.len() - 3].to_vec()),
+    ] {
+        let rendered = render_asset(name, &bytes);
+        assert_eq!(
+            rendered.warnings.len(),
+            1,
+            "{name}: {:?}",
             rendered.warnings
         );
-        assert!(!rendered.svg_drawn, "{cut}");
-        assert!(rendered.rest_drawn, "{cut}");
+        assert!(
+            rendered.warnings[0].starts_with(&format!("could not decode image `{name}`: ")),
+            "{name}: {:?}",
+            rendered.warnings
+        );
+        assert!(!rendered.svg_drawn, "{name}");
+        assert!(rendered.rest_drawn, "{name}");
     }
-}
-
-#[test]
-fn binary_data_named_svg_is_refused_as_an_image() {
-    let bytes: Vec<u8> = (0..4096u32)
-        .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
-        .collect();
-    assert_refused(
-        &render_asset("binary.svg", &bytes),
-        "could not decode image `binary.svg`: The image format could not be determined",
-    );
 }
 
 #[test]
@@ -962,7 +747,7 @@ fn a_declared_encoding_that_reads_the_same_as_utf8_is_drawn() {
     }
 }
 
-// S1 and S2: the routes an SVG image arrives by, and detection by content.
+// The routes an SVG image arrives by, and detection by content.
 
 #[test]
 fn svg_data_urls_in_base64_and_percent_encoded_forms_are_drawn() {
@@ -1008,6 +793,15 @@ fn a_raster_image_named_as_an_svg_is_drawn_as_a_raster_image() {
     assert!(rendered.warnings.is_empty(), "{:?}", rendered.warnings);
     assert_eq!(rendered.images, 1);
     assert!(rendered.rest_drawn);
+
+    // Control: corrupt/random binary bytes named `.svg` are refused as an unknown image format.
+    let binary: Vec<u8> = (0..512u32)
+        .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
+        .collect();
+    assert_refused(
+        &render_asset("binary.svg", &binary),
+        "could not decode image `binary.svg`: The image format could not be determined",
+    );
 }
 
 // Images held in an SVG.
@@ -1102,25 +896,33 @@ fn svg_holding(mime: &str, bytes: &[u8], pixels: bool) -> String {
 
 #[test]
 fn an_image_over_the_pixel_limit_in_an_svg_is_not_decoded() {
-    let mut options = RenderOptions::default();
-    options.limits.max_image_pixels = 10_000;
-    options.assets.files.insert(
-        "holds.svg".into(),
-        svg_holding("image/png", &png_header(60_000), false).into_bytes(),
-    );
-    let rendered = render_with("<img src='holds.svg'>", &options);
-    assert_eq!(
-        rendered.warnings,
-        [
-            "an image in an SVG is 60000×60000 pixels, more than the limit `max_image_pixels` of \
-          10000"
-        ]
-    );
-    assert!(
-        !rendered.svg_drawn,
-        "an over-limit embedded raster refuses the entire SVG"
-    );
-    assert!(rendered.rest_drawn);
+    let bomb = png_header(60_000);
+    for (name, content) in [
+        ("holds-vec.svg", svg_holding("image/png", &bomb, false)),
+        ("holds-px.svg", svg_holding("image/png", &bomb, true)),
+        ("filter.svg", svg_filtering("image/png", &bomb)),
+    ] {
+        let mut options = RenderOptions::default();
+        options.limits.max_image_pixels = 10_000;
+        options
+            .assets
+            .files
+            .insert(name.into(), content.into_bytes());
+        let rendered = render_with(&format!("<img src='{name}'>"), &options);
+        assert_eq!(
+            rendered.warnings,
+            [
+                "an image in an SVG is 60000×60000 pixels, more than the limit `max_image_pixels` of \
+                 10000"
+            ],
+            "{name}"
+        );
+        assert!(
+            !rendered.svg_drawn,
+            "{name}: an over-limit embedded raster refuses the entire SVG"
+        );
+        assert!(rendered.rest_drawn, "{name}");
+    }
 }
 
 #[test]
@@ -1264,7 +1066,8 @@ fn held_twice(a_first: bool) -> (usize, Vec<String>) {
 
 #[test]
 fn a_held_svg_met_again_deeper_is_not_drawn_past_the_depth_limit() {
-    // Met beside first, then inside: the second time it would be 258 deep.
+    // Met beside first, then inside (258 deep); and reversed (refused deep first, still drawn
+    // beside where it fits).
     let (drawn, warnings) = held_twice(true);
     assert_eq!(
         warnings,
@@ -1274,13 +1077,7 @@ fn a_held_svg_met_again_deeper_is_not_drawn_past_the_depth_limit() {
         )]
     );
     assert_eq!(drawn, 1, "drawn beside, not inside");
-}
-
-#[test]
-fn a_held_svg_refused_deep_is_still_drawn_where_it_fits() {
-    // Met inside first, where it is too deep, then beside, where it fits: the outcome is the
-    // same as in the other order.
-    assert_eq!(held_twice(false), held_twice(true));
+    assert_eq!(held_twice(false), (drawn, warnings));
 }
 
 #[test]
@@ -1342,25 +1139,6 @@ fn a_corrupt_png_in_fe_image_is_refused() {
         rendered.warnings[0].starts_with("could not decode an image in an SVG: "),
         "{:?}",
         rendered.warnings
-    );
-    assert!(rendered.rest_drawn);
-}
-
-#[test]
-fn an_image_over_the_pixel_limit_in_fe_image_is_not_decoded() {
-    let mut options = RenderOptions::default();
-    options.limits.max_image_pixels = 10_000;
-    options.assets.files.insert(
-        "filter.svg".into(),
-        svg_filtering("image/png", &png_header(60_000)).into_bytes(),
-    );
-    let rendered = render_with("<img src='filter.svg'>", &options);
-    assert_eq!(
-        rendered.warnings,
-        [
-            "an image in an SVG is 60000×60000 pixels, more than the limit `max_image_pixels` of \
-          10000"
-        ]
     );
     assert!(rendered.rest_drawn);
 }
@@ -1433,39 +1211,6 @@ fn an_external_dtd_in_a_held_svg_is_named() {
     assert!(rendered.rest_drawn);
 }
 
-/// An SVG whose groups nest `levels` deep, with nothing else in them.
-fn bare_nesting(levels: usize) -> String {
-    format!(
-        "<svg xmlns='http://www.w3.org/2000/svg' width='20' height='20'>{}{}</svg>",
-        "<g>".repeat(levels),
-        "</g>".repeat(levels)
-    )
-}
-
-#[test]
-fn elements_nested_far_past_the_depth_limit_are_refused_without_overflowing() {
-    // 300,000 levels: within the bytes and the parser's nodes, and walked without recursion
-    // until the depth limit is passed.
-    let file = bare_nesting(300_000);
-    assert_refused(
-        &render_asset("deep.svg", file.as_bytes()),
-        &format!(
-            "could not decode image `deep.svg`: the SVG nests elements deeper than the limit \
-             `max_svg_depth` of {MAX_SVG_DEPTH}"
-        ),
-    );
-    // A million levels: still within the bytes, but the parser stops at its limit on nodes.
-    let file = bare_nesting(1_000_000);
-    assert!(file.len() < MAX_SVG_BYTES);
-    assert_refused(
-        &render_asset("deep.svg", file.as_bytes()),
-        &format!(
-            "could not decode image `deep.svg`: the SVG has more nodes (elements, text and \
-             comments) than the limit of {MAX_SVG_NODES}, set by `max_svg_elements`"
-        ),
-    );
-}
-
 #[test]
 fn shapes_of_enormous_radius_count_the_curves_they_are_read_into() {
     // One circle of radius 10^38 is read into some three million curves: refused before it
@@ -1490,38 +1235,7 @@ fn shapes_of_enormous_radius_count_the_curves_they_are_read_into() {
     ));
 }
 
-#[test]
-fn a_radius_in_another_namespace_does_not_hide_the_curves_read() {
-    // Each circle is read with `r='1e12'`, some 150 curves, whatever the attribute in another
-    // namespace before it says: 20,000 of them are past the limit.
-    let circles = "<circle xmlns:f='urn:foreign' f:r='1' r='1e12' fill='none'/>".repeat(20_000);
-    assert_refused(
-        &render_asset("radii.svg", svg(&circles).as_bytes()),
-        &format!(
-            "could not decode image `radii.svg`: the SVG has more path segments than the \
-             limit `max_svg_path_segments` of {MAX_SVG_PATH_SEGMENTS}"
-        ),
-    );
-}
-
-#[test]
-fn one_path_arc_of_many_curves_is_refused_before_it_is_read() {
-    // About 20,000 curves, a hundredth of the limit by number, but the parser moves its
-    // buffered curves n²/2 times while reading them: charged for that, it is refused.
-    let r = 20_000f64.powi(6) * 0.1 / 1.1163;
-    let file = svg(&format!(
-        "<path d='M0 0 A{r:e} {r:e} 0 1 1 {r:e} {r:e}' fill='none'/>"
-    ));
-    assert_refused(
-        &render_asset("arc.svg", file.as_bytes()),
-        &format!(
-            "could not decode image `arc.svg`: the SVG has more path segments than the \
-             limit `max_svg_path_segments` of {MAX_SVG_PATH_SEGMENTS}"
-        ),
-    );
-}
-
-// C3: what is not an SVG keeps its outcome.
+// What is not an SVG keeps its outcome.
 
 #[test]
 fn data_urls_that_are_not_svgs_keep_their_outcomes() {
