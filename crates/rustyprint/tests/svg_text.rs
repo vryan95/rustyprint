@@ -12,6 +12,7 @@ use rustyprint::{Output, RenderOptions, render};
 const SIMPLE_TTF: &[u8] = include_bytes!("../../../tests/fixtures/css-at-rules/assets/simple.ttf");
 const NARROW_TTF: &[u8] = include_bytes!("../../../tests/fixtures/css-at-rules/assets/narrow.ttf");
 const NOTO_SANS_REGULAR_TTF: &[u8] = include_bytes!("../../../fonts/NotoSans-Regular.ttf");
+const NOTO_SANS_BOLD_TTF: &[u8] = include_bytes!("../../../fonts/NotoSans-Bold.ttf");
 
 fn base64(bytes: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -72,6 +73,9 @@ struct PdfTextInfo {
     /// Underlying glyph-level text decoded purely from `ToUnicode` (ignoring `/ActualText`),
     /// each with `(glyph_text, effective_matrix)`.
     glyph_runs: Vec<(String, [f32; 6])>,
+    /// Text shown by each `Tj`/`TJ`, decoded from `ToUnicode`, with the `BaseFont` it is
+    /// shown in, in content stream order.
+    shown_in_font: Vec<(String, String)>,
     /// Number of filled path operators (`f` / `f*` / `F` / `B` / `B*` / `b` / `b*`) outside clip paths.
     path_fills: usize,
     /// Number of stroked path operators (`S` / `s` / `B` / `B*` / `b` / `b*`).
@@ -154,6 +158,7 @@ fn inspect_pdf_text(pdf_bytes: &[u8]) -> PdfTextInfo {
         runs: Vec<(String, f32, f32, i64)>,
         run_styles: Vec<(String, String, f32, f32)>,
         glyph_runs: Vec<(String, [f32; 6])>,
+        shown_in_font: Vec<(String, String)>,
         path_fills: usize,
         path_strokes: usize,
         path_bbox: Option<(f32, f32, f32, f32)>,
@@ -506,6 +511,7 @@ fn inspect_pdf_text(pdf_bytes: &[u8]) -> PdfTextInfo {
                     }
                 }
                 "TJ" | "Tj" => {
+                    let mut shown = String::new();
                     if let Some(arg) = op.operands.first() {
                         let strings: Vec<&Object> = match arg {
                             Object::Array(items) => items.iter().collect(),
@@ -517,6 +523,7 @@ fn inspect_pdf_text(pdf_bytes: &[u8]) -> PdfTextInfo {
                                     if pair.len() == 2 {
                                         let cid = u16::from_be_bytes([pair[0], pair[1]]);
                                         if let Some(t) = cur_map.get(&cid) {
+                                            shown.push_str(t);
                                             raw_glyph_text.push_str(t);
                                             if actual_text_depth == 0 && outer_actual_depth == 0 {
                                                 run_text.push_str(t);
@@ -527,6 +534,7 @@ fn inspect_pdf_text(pdf_bytes: &[u8]) -> PdfTextInfo {
                             }
                         }
                     }
+                    state.shown_in_font.push((cur_font_name.clone(), shown));
                 }
                 _ => {}
             }
@@ -550,6 +558,7 @@ fn inspect_pdf_text(pdf_bytes: &[u8]) -> PdfTextInfo {
         runs: Vec::new(),
         run_styles: Vec::new(),
         glyph_runs: Vec::new(),
+        shown_in_font: Vec::new(),
         path_fills: 0,
         path_strokes: 0,
         path_bbox: None,
@@ -574,6 +583,7 @@ fn inspect_pdf_text(pdf_bytes: &[u8]) -> PdfTextInfo {
         runs,
         run_styles,
         glyph_runs,
+        shown_in_font,
         path_fills,
         path_strokes,
         path_bbox,
@@ -634,6 +644,7 @@ fn inspect_pdf_text(pdf_bytes: &[u8]) -> PdfTextInfo {
         runs,
         run_styles,
         glyph_runs,
+        shown_in_font,
         path_fills,
         path_strokes,
         path_bbox,
@@ -2392,13 +2403,15 @@ fn metadata_binds_by_identity_when_earlier_text_is_skipped() {
     let info_ht = inspect_pdf_text(&out_ht.pdf);
     assert_eq!(info_ht.path_fills, 0);
     let joined_ht: String = info_ht.runs.iter().map(|(t, ..)| t.as_str()).collect();
-    assert!(
-        !joined_ht.contains("SKIP") && joined_ht.contains('م') && joined_ht.contains('ع'),
-        "display:none tspan leaked or dropped sibling Arabic: {joined_ht:?}"
+    assert_eq!(
+        joined_ht, "ابحرم ملاع",
+        "display:none tspan leaked or dropped sibling Arabic in the PDF runs"
     );
+    assert_eq!(info_ht.runs.len(), 3, "{:?}", info_ht.runs);
+    // `start` in right-to-left text anchors at x = 200 CSS px, 206.7 pt with the 2 cm margin.
     assert!(
-        info_ht.runs[0].1 > info_ht.runs.last().unwrap().1,
-        "RTL text-anchor=start with display:none tspan must order visually right-to-left: {:?}",
+        info_ht.runs[0].1 > info_ht.runs[2].1 && info_ht.runs[0].1 < 206.0,
+        "RTL text-anchor=start with display:none tspan must right-align at x=200: {:?}",
         info_ht.runs
     );
 
@@ -2432,6 +2445,51 @@ fn metadata_binds_by_identity_when_earlier_text_is_skipped() {
             .iter()
             .any(|r| r.0.contains("Chart Title")),
         "visible title must be drawn as real text"
+    );
+
+    // One text run whose two tspans select two declared weights of one family: each tspan
+    // uses its own face, and the run stays searchable.
+    let bold_uri = data_uri("font/ttf", NOTO_SANS_BOLD_TTF);
+    let two_weights = format!(
+        "<svg xmlns='http://www.w3.org/2000/svg' width='320' height='80'>\
+         <style>\
+           @font-face {{ font-family: 'BrandSans'; font-weight: 400; src: url('{reg_uri}'); }}\
+           @font-face {{ font-family: 'BrandSans'; font-weight: 700; src: url('{bold_uri}'); }}\
+         </style>\
+         <text x='10' y='45' font-family='BrandSans' font-size='18'>\
+           <tspan font-weight='400'>Regular </tspan>\
+           <tspan font-weight='700'>Bold</tspan>\
+         </text></svg>"
+    );
+    let out_w = render_file(&two_weights, &RenderOptions::default());
+    assert!(
+        out_w.warnings.is_empty(),
+        "two declared weights must draw with 0 warnings, got {:?}",
+        out_w.warnings
+    );
+    let info_w = inspect_pdf_text(&out_w.pdf);
+    assert_subset_fonts_embedded(&info_w, "two-weights");
+    let joined_w: String = info_w.runs.iter().map(|r| r.0.as_str()).collect();
+    assert_eq!(joined_w, "Regular Bold");
+    let font_of = |word: &str| -> String {
+        let fonts: Vec<&String> = info_w
+            .shown_in_font
+            .iter()
+            .filter(|(_, text)| text.contains(word))
+            .map(|(font, _)| font)
+            .collect();
+        assert_eq!(
+            fonts.len(),
+            1,
+            "{word:?} shown once: {:?}",
+            info_w.shown_in_font
+        );
+        fonts[0].clone()
+    };
+    let (regular, bold) = (font_of("Regular"), font_of("Bold"));
+    assert!(
+        regular.ends_with("+NotoSans-Regular") && bold.ends_with("+NotoSans-Bold"),
+        "each tspan must use its own declared weight: regular={regular}, bold={bold}"
     );
 
     // A skipped zero-size text with multi-valued x must not push the following single-coord text to outlines.
