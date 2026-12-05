@@ -633,6 +633,10 @@ mod tests {
             ("M0 0 L1 1 X 2 2", 2),
             ("1 1 M0 0", 0),
             ("M0 0 L1", 1),
+            // A close followed by a line inserts an implicit move; before a move or close it does not.
+            ("M0 0L10 0ZL10 10L0 10Z", 7),
+            ("M0 0L1 1ZM5 5L6 6Z", 6),
+            ("M0 0L1 1ZZ", 4),
         ] {
             assert_eq!(path_data(d), segments, "{d}");
         }
@@ -655,15 +659,6 @@ mod tests {
         assert!(path_data("M0 0 A1e-30 1 0 1 1 1 0") > 100_000);
         // A zero radius is a line.
         assert_eq!(path_data("M0 0 A0 5 0 0 1 1 0"), 2);
-    }
-
-    #[test]
-    fn ellipse_curves_follow_the_flattening() {
-        assert_eq!(ellipse_curves(1.0), 8);
-        assert_eq!(ellipse_curves(f64::INFINITY), ellipse_curves(MAX_RADIUS));
-        assert_eq!(ellipse_curves(f64::NAN), ellipse_curves(MAX_RADIUS));
-        // The flattening of a circle of radius 10^38 makes 3,220,802 segments.
-        assert!(ellipse_curves(1e38) >= 3_220_800);
     }
 
     #[test]
@@ -700,6 +695,19 @@ mod tests {
         assert!(segments_of(&svg("<circle r='1e38'/>")) > 3_000_000);
         assert!(segments_of(&svg("<rect width='1e38' height='1e38' rx='1e38'/>")) > 3_000_000);
         assert!(segments_of(&svg("<ellipse rx='1' ry='1e38'/>")) > 3_000_000);
+        // Direct ellipse flattening bounds (ordinary radius, non-finite, and huge radius).
+        assert_eq!(ellipse_curves(1.0), 8, "ordinary unit ellipse");
+        assert_eq!(
+            ellipse_curves(f64::INFINITY),
+            ellipse_curves(MAX_RADIUS),
+            "infinite radius clamps to MAX_RADIUS"
+        );
+        assert_eq!(
+            ellipse_curves(f64::NAN),
+            ellipse_curves(MAX_RADIUS),
+            "NaN radius clamps to MAX_RADIUS"
+        );
+        assert!(ellipse_curves(1e38) >= 3_220_800, "huge ellipse flattening");
     }
 
     #[test]
@@ -903,41 +911,23 @@ mod tests {
     }
 
     #[test]
-    fn a_close_followed_by_a_line_counts_the_move_put_in() {
-        // Move, line, close, the move put in, two lines, close.
-        assert_eq!(path_data("M0 0L10 0ZL10 10L0 10Z"), 7);
-        // No move is put in before a move or a close.
-        assert_eq!(path_data("M0 0L1 1ZM5 5L6 6Z"), 6);
-        assert_eq!(path_data("M0 0L1 1ZZ"), 4);
-    }
-
-    #[test]
     fn path_arcs_are_bounded_through_the_parser_s_own_arithmetic() {
         // Radii past the largest 32-bit float are kept as 64-bit floats while the arc is
         // flattened, and make more curves than any limit.
-        for d in [
-            "M0 0 A1e300 1e300 0 1 1 1 0",
-            "M0 0 A1e60 1e60 0 1 1 1 0",
-            // Scaled up to reach an end point far away.
-            "M0 0 A1 1e-200 0 1 1 1e100 0",
-            // A radius that overflows.
-            "M0 0 A1e400 1e400 0 1 1 1 0",
+        for (label, d) in [
+            ("r-1e300", "M0 0 A1e300 1e300 0 1 1 1 0"),
+            ("r-1e60", "M0 0 A1e60 1e60 0 1 1 1 0"),
+            ("scaled-endpoint", "M0 0 A1 1e-200 0 1 1 1e100 0"),
+            ("overflow-radius", "M0 0 A1e400 1e400 0 1 1 1 0"),
         ] {
-            assert!(path_data(d) > u64::MAX / 128, "{d}");
+            assert!(path_data(d) > u64::MAX / 128, "{label}: {d}");
         }
-    }
-
-    #[test]
-    fn a_path_arc_counts_the_moves_its_curves_take_in_the_parser() {
-        // The parser buffers an arc's curves and takes them from the front one at a time,
-        // moving the rest each time: n²/2 moves for n curves. An arc of about 100,000
-        // curves is charged for them.
+        // Quadratic buffer moves on a large arc vs minimal charge on an ordinary drawing arc.
         let r = 100_000f64.powi(6) * ARC_TOLERANCE / 1.1163;
-        let count = path_data(&format!("M0 0 A{r:e} {r:e} 0 1 1 1 0"));
-        assert!(count >= 100_000u64.pow(2) / 64, "{count}");
-        // An arc of a drawing is barely charged more than its curves.
+        let large = path_data(&format!("M0 0 A{r:e} {r:e} 0 1 1 1 0"));
+        assert!(large >= 100_000u64.pow(2) / 64, "large-arc-moves: {large}");
         let small = path_data("M0 0 A10 10 0 0 1 20 0");
-        assert!(small <= 16, "{small}");
+        assert!(small <= 16, "small-arc: {small}");
     }
 
     #[test]

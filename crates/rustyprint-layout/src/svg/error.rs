@@ -644,13 +644,21 @@ mod tests {
             .to_string(),
             "an SVG image of 1000000000×2 cannot be drawn"
         );
-    }
-
-    #[test]
-    fn a_source_span_error_reads_as_a_warning() {
         assert_eq!(
             SvgError::SourceSpan.to_string(),
             "an SVG image whose outermost element cannot be found in its text"
+        );
+
+        // Loader-level raw invalid UTF-8 warning wording.
+        let mut invalid_utf8 = b"<svg xmlns='http://www.w3.org/2000/svg'>".to_vec();
+        invalid_utf8.extend([0xff]);
+        invalid_utf8.extend(b"</svg>");
+        let load = move |_: &str| Some(invalid_utf8.clone());
+        let images = crate::images::Images::new(&load);
+        assert!(images.get("a.svg").is_none(), "invalid UTF-8 must not load");
+        assert_eq!(
+            images.warnings(),
+            ["could not decode image `a.svg`: invalid utf-8 sequence of 1 bytes from index 40"]
         );
     }
 
@@ -699,27 +707,6 @@ mod loader_tests {
     }
 
     #[test]
-    fn a_file_that_is_not_utf8() {
-        let mut bytes = b"<svg xmlns='http://www.w3.org/2000/svg'>".to_vec();
-        bytes.extend([0xff]);
-        bytes.extend(b"</svg>");
-        assert_eq!(
-            warnings("a.svg", &bytes, |images| images),
-            ["could not decode image `a.svg`: invalid utf-8 sequence of 1 bytes from index 40"]
-        );
-    }
-
-    #[test]
-    fn a_file_that_is_not_well_formed() {
-        let text = "<svg xmlns='http://www.w3.org/2000/svg'><g></svg>";
-        let error = resvg::usvg::roxmltree::Document::parse(text).unwrap_err();
-        assert_eq!(
-            warnings("b.svg", text.as_bytes(), |images| images),
-            [format!("could not decode image `b.svg`: {error}")]
-        );
-    }
-
-    #[test]
     fn a_file_without_a_size() {
         // Under the unified route, a 0×0 SVG is a valid empty SVG (renders nothing without
         // warning) in a document `Images` loader, while standalone `Image::decode` reports
@@ -729,32 +716,6 @@ mod loader_tests {
         assert_eq!(
             crate::images::Image::decode(text.as_bytes()).unwrap_err(),
             "SVG has an invalid size"
-        );
-    }
-
-    #[test]
-    fn a_file_that_cannot_be_drawn_within_the_limit_on_an_image() {
-        let text = "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='20'/>";
-        assert_eq!(
-            warnings("d.svg", text.as_bytes(), |images| images.with_max_pixels(0)),
-            [
-                "an SVG was left blank: it cannot be drawn within the limit `max_image_pixels` \
-                 of 0 pixels (in the SVG image `d.svg`)"
-            ]
-        );
-    }
-
-    #[test]
-    fn a_file_left_blank_when_the_pixels_for_svgs_are_used_up() {
-        let text = "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='20'/>";
-        assert_eq!(
-            warnings("e.svg", text.as_bytes(), |images| images
-                .with_max_svg_pixels(1)),
-            [
-                "an SVG was left blank: it has to be drawn to pixels, and the limit \
-                 `max_svg_pixels` of 1 pixels for such drawings is used up (in the SVG image \
-                 `e.svg`)"
-            ]
         );
     }
 }

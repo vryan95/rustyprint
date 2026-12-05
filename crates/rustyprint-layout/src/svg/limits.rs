@@ -742,32 +742,52 @@ mod tests {
     }
 
     #[test]
-    fn pixel_budget_refuses_past_the_largest_count_without_overflow() {
-        let budget = PixelBudget::new(u64::MAX);
-        assert!(budget.take(u64::MAX));
-        assert!(!budget.take(1));
-        assert!(!budget.take(u64::MAX));
-        assert_eq!(budget.used(), u64::MAX);
-        assert_eq!(budget.refused(), 2);
-    }
+    fn svg_budget_refuses_past_the_largest_count_without_overflow() {
+        // PixelBudget overflow boundary
+        let pixels = PixelBudget::new(u64::MAX);
+        assert!(pixels.take(u64::MAX), "pixel-budget: exact MAX succeeds");
+        assert!(!pixels.take(1), "pixel-budget: +1 refuses without overflow");
+        assert!(
+            !pixels.take(u64::MAX),
+            "pixel-budget: +MAX refuses without overflow"
+        );
+        assert_eq!(pixels.used(), u64::MAX, "pixel-budget: used stays at MAX");
+        assert_eq!(pixels.refused(), 2, "pixel-budget: refused count");
 
-    #[test]
-    fn counters_refuse_past_the_largest_count_without_overflow() {
+        // Individual atomic counters overflow boundaries
         let wide = AtomicU64::new(0);
-        assert!(take_u64(&wide, u64::MAX, u64::MAX));
-        assert!(!take_u64(&wide, u64::MAX, 1));
-        assert!(!take_u64(&wide, u64::MAX, u64::MAX));
-        assert_eq!(wide.load(Ordering::Acquire), u64::MAX);
+        assert!(take_u64(&wide, u64::MAX, u64::MAX), "take_u64: exact MAX");
+        assert!(!take_u64(&wide, u64::MAX, 1), "take_u64: +1 refuses");
+        assert!(
+            !take_u64(&wide, u64::MAX, u64::MAX),
+            "take_u64: +MAX refuses"
+        );
+        assert_eq!(
+            wide.load(Ordering::Acquire),
+            u64::MAX,
+            "take_u64: state unchanged after refusal"
+        );
 
         let narrow = AtomicUsize::new(0);
-        assert!(take_usize(&narrow, usize::MAX, usize::MAX));
-        assert!(!take_usize(&narrow, usize::MAX, 1));
-        assert!(!take_usize(&narrow, usize::MAX, usize::MAX));
-        assert_eq!(narrow.load(Ordering::Acquire), usize::MAX);
-    }
+        assert!(
+            take_usize(&narrow, usize::MAX, usize::MAX),
+            "take_usize: exact MAX"
+        );
+        assert!(
+            !take_usize(&narrow, usize::MAX, 1),
+            "take_usize: +1 refuses"
+        );
+        assert!(
+            !take_usize(&narrow, usize::MAX, usize::MAX),
+            "take_usize: +MAX refuses"
+        );
+        assert_eq!(
+            narrow.load(Ordering::Acquire),
+            usize::MAX,
+            "take_usize: state unchanged after refusal"
+        );
 
-    #[test]
-    fn svg_budget_refuses_past_the_largest_count_without_overflow() {
+        // Full SvgBudget commit and placement overflow boundaries
         let budget = SvgBudget::new(SvgLimits {
             bytes: usize::MAX,
             depth: 10,
@@ -784,17 +804,21 @@ mod tests {
             path_segments: u64::MAX,
             glyphs: u64::MAX,
         };
-        assert!(budget.commit(&all).is_ok());
+        assert!(budget.commit(&all).is_ok(), "svg-budget: exact MAX commit");
         assert!(
             budget
                 .commit(&SvgUsage {
                     bytes: 1,
                     ..SvgUsage::default()
                 })
-                .is_err()
+                .is_err(),
+            "svg-budget: +1 byte refuses"
         );
-        assert!(!budget.take_placement(1, 0));
-        assert!(!budget.take_placement(0, 1));
+        assert!(
+            !budget.take_placement(1, 0),
+            "svg-budget: +1 segment refuses"
+        );
+        assert!(!budget.take_placement(0, 1), "svg-budget: +1 glyph refuses");
         assert_eq!(budget.remaining().path_segments, 0);
         assert_eq!(budget.remaining().glyphs, 0);
         assert_eq!(budget.remaining().bytes, 0);

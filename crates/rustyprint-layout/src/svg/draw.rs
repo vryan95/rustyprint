@@ -1323,33 +1323,13 @@ mod tests {
         inject_sfnt_table(var_ttf, *b"GSUB", gsub)
     }
 
-    fn b64(bytes: &[u8]) -> String {
-        const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-        let mut out = String::new();
-        for chunk in bytes.chunks(3) {
-            let b0 = usize::from(chunk[0]);
-            let b1 = usize::from(chunk.get(1).copied().unwrap_or(0));
-            let b2 = usize::from(chunk.get(2).copied().unwrap_or(0));
-            out.push(char::from(T[b0 >> 2]));
-            out.push(char::from(T[((b0 & 3) << 4) | (b1 >> 4)]));
-            out.push(if chunk.len() > 1 {
-                char::from(T[((b1 & 0xf) << 2) | (b2 >> 6)])
-            } else {
-                '='
-            });
-            out.push(if chunk.len() > 2 {
-                char::from(T[b2 & 0x3f])
-            } else {
-                '='
-            });
-        }
-        out
-    }
-
     #[test]
     fn real_text_propagates_span_font_size_optical_sizing_and_variations() {
         let opsz_ttf = build_opsz24_16x_var_ttf();
-        let uri = format!("data:font/ttf;base64,{}", b64(&opsz_ttf));
+        let uri = format!(
+            "data:font/ttf;base64,{}",
+            crate::svg::tests::base64(&opsz_ttf)
+        );
 
         let draw_svg = |text_attrs: &str, remaining_glyphs: u64| -> Result<Drawing, Refused> {
             let svg = format!(

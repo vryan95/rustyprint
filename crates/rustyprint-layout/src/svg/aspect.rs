@@ -141,6 +141,19 @@ mod tests {
             PreserveAspectRatio::parse("  xMaxYMid   slice  "),
             align(Max, Mid, MeetOrSlice::Slice)
         );
+        // Any token after the alignment other than lowercase `slice` defaults to `meet`.
+        for (label, value, expected) in [
+            ("unknown-tail", "xMinYMin bogus", MeetOrSlice::Meet),
+            ("capitalized-slice", "xMinYMin Slice", MeetOrSlice::Meet),
+            ("meet-then-slice", "xMinYMin meet slice", MeetOrSlice::Meet),
+            ("slice-then-meet", "xMinYMin slice meet", MeetOrSlice::Slice),
+        ] {
+            assert_eq!(
+                PreserveAspectRatio::parse(value),
+                align(Min, Min, expected),
+                "{label}: {value}"
+            );
+        }
     }
 
     #[test]
@@ -156,22 +169,6 @@ mod tests {
         assert_eq!(
             PreserveAspectRatio::parse("defer none"),
             Some(PreserveAspectRatio::Stretch)
-        );
-    }
-
-    #[test]
-    fn anything_after_the_alignment_but_slice_is_meet() {
-        use Alignment::Min;
-        for value in ["xMinYMin bogus", "xMinYMin Slice", "xMinYMin meet slice"] {
-            assert_eq!(
-                PreserveAspectRatio::parse(value),
-                align(Min, Min, MeetOrSlice::Meet),
-                "{value}"
-            );
-        }
-        assert_eq!(
-            PreserveAspectRatio::parse("xMinYMin slice meet"),
-            align(Min, Min, MeetOrSlice::Slice)
         );
     }
 
