@@ -138,6 +138,17 @@ pub(crate) const PATTERN_BASE_OPS: u64 = 4_096;
 /// Work-budget weight per pixel of each allocated intermediate layer, clip, mask, or nested SVG
 /// pixmap so repeated layers inside patterns cannot bypass the work ceiling.
 pub(crate) const LAYER_WORK_WEIGHT: u64 = 4;
+/// Estimated peak memory per dash entry produced by `tiny-skia` dash and stroke expansion,
+/// expressed in 4-byte RGBA-equivalent pixels (`256 px = 1,024 B/dash`, covering the measured
+/// ~877 B/dash peak with round caps while keeping ordinary dashed drawings below 0.2% of the
+/// default ceiling).
+pub(crate) const DASH_MEMORY_PIXELS: u64 = 256;
+/// Work-budget weight per dash entry for butt caps (measured ~0.31–0.64 µs/dash).
+pub(crate) const DASH_WORK_WEIGHT_BUTT: u64 = 400;
+/// Work-budget weight per dash entry for square caps (measured ~1.70–5.93 µs/dash).
+pub(crate) const DASH_WORK_WEIGHT_SQUARE: u64 = 3_000;
+/// Work-budget weight per dash entry for round caps (measured ~4.53–23.50 µs/dash).
+pub(crate) const DASH_WORK_WEIGHT_ROUND: u64 = 6_000;
 
 /// Computes the effective intermediate-buffer pixel ceiling from the configured `max_image_pixels`
 /// and optional document `max_svg_pixels`, scaling down when a caller lowers either limit while
@@ -806,6 +817,89 @@ fn grow_layer_bound(layer_bound: u64, inv_rest: tiny_skia::Transform) -> u64 {
     }
 }
 
+/// Upper bound on a path's arc length in local coordinates, computed by summing the Euclidean
+/// lengths of its control polygon's edges in `f64`. By the convex-hull property of Bézier curves,
+/// the control polygon is never shorter than the true length of lines or quadratic/cubic curves.
+fn path_length_upper_bound(path: &usvg::Path) -> f64 {
+    let seg_dist = |a: tiny_skia::Point, b: tiny_skia::Point| -> f64 {
+        (f64::from(b.x) - f64::from(a.x)).hypot(f64::from(b.y) - f64::from(a.y))
+    };
+    let mut start = tiny_skia::Point::zero();
+    let mut cur = tiny_skia::Point::zero();
+    let mut total = 0.0_f64;
+    for seg in path.data().segments() {
+        match seg {
+            tiny_skia::PathSegment::MoveTo(p) => {
+                start = p;
+                cur = p;
+            }
+            tiny_skia::PathSegment::LineTo(p) => {
+                total += seg_dist(cur, p);
+                cur = p;
+            }
+            tiny_skia::PathSegment::QuadTo(p0, p1) => {
+                total += seg_dist(cur, p0) + seg_dist(p0, p1);
+                cur = p1;
+            }
+            tiny_skia::PathSegment::CubicTo(p0, p1, p2) => {
+                total += seg_dist(cur, p0) + seg_dist(p0, p1) + seg_dist(p1, p2);
+                cur = p2;
+            }
+            tiny_skia::PathSegment::Close => {
+                total += seg_dist(cur, start);
+                cur = start;
+            }
+        }
+    }
+    total
+}
+
+/// Upper bound on the number of dash intervals `tiny-skia` can expand for `stroke` on `path`.
+///
+/// Path geometry and dash intervals are in the same local coordinate space: `resvg-0.50.0/src/path.rs:113`
+/// passes `path.data()` and `stroke.to_tiny_skia()` (`usvg-0.50.0/src/tree/mod.rs:660-662`) to
+/// `PixmapMut::stroke_path`, which invokes `path.dash(dash, res_scale)` before applying `transform`
+/// (`tiny-skia-0.12.0/src/painter.rs:345-357`). Zero, negative, odd-length, or non-finite dash
+/// arrays/periods mean no dashing (`tiny-skia-path-0.12.0/src/dash.rs:48-61`).
+fn stroke_dash_count(path: &usvg::Path, stroke: &usvg::Stroke) -> u64 {
+    let Some(dashes) = stroke.dasharray() else {
+        return 0;
+    };
+    if !stroke.dashoffset().is_finite()
+        || dashes.len() < 2
+        || dashes.len() % 2 != 0
+        || dashes.iter().any(|&d| !d.is_finite() || d < 0.0)
+    {
+        return 0;
+    }
+    let period_f32: f32 = dashes.iter().copied().sum();
+    let period: f64 = dashes.iter().map(|&d| f64::from(d)).sum();
+    if !period_f32.is_finite() || period_f32 <= 0.0 || !period.is_finite() || period <= 0.0 {
+        return 0;
+    }
+    let len = path_length_upper_bound(path);
+    if len <= 0.0 {
+        return 0;
+    }
+    if !len.is_finite() {
+        return u64::MAX;
+    }
+    let count = (len / period) * (dashes.len() as f64);
+    if !count.is_finite() || count >= u64::MAX as f64 {
+        u64::MAX
+    } else {
+        count.ceil() as u64
+    }
+}
+
+fn dash_work_weight(cap: usvg::LineCap) -> u64 {
+    match cap {
+        usvg::LineCap::Butt => DASH_WORK_WEIGHT_BUTT,
+        usvg::LineCap::Square => DASH_WORK_WEIGHT_SQUARE,
+        usvg::LineCap::Round => DASH_WORK_WEIGHT_ROUND,
+    }
+}
+
 fn intersect_rect(a: tiny_skia::Rect, b: tiny_skia::Rect) -> Option<tiny_skia::Rect> {
     let left = a.left().max(b.left());
     let top = a.top().max(b.top());
@@ -1144,17 +1238,25 @@ impl TreeInspector {
                 .stroke_bounding_box()
                 .or_else(|| path.bounding_box())
                 .and_then(|r| r.transform(walk.transform));
-            self.charge_ops(rect_pixels(bbox, walk.target_px).saturating_mul(2))?;
+            let dashes = stroke_dash_count(path, stroke);
+            let dash_mem_px = dashes.saturating_mul(DASH_MEMORY_PIXELS);
+            let dash_ops = dashes.saturating_mul(dash_work_weight(stroke.linecap()));
+            let stroke_ops = rect_pixels(bbox, walk.target_px)
+                .saturating_mul(2)
+                .saturating_add(dash_ops);
             let vis = (stroke.opacity().get() > 0.0 && intersects_visible(bbox, walk.visible))
                 .then_some(walk.visible)
                 .flatten();
-            self.paint(
-                stroke.paint(),
-                Walk {
-                    visible: vis,
-                    ..walk
-                },
-            )?;
+            self.with_intermediate(dash_mem_px, |this| {
+                this.charge_ops(stroke_ops)?;
+                this.paint(
+                    stroke.paint(),
+                    Walk {
+                        visible: vis,
+                        ..walk
+                    },
+                )
+            })?;
         }
         Ok(())
     }
