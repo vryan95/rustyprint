@@ -1612,3 +1612,129 @@ fn lowering_pixel_limits_scales_down_intermediate_buffer_ceiling() {
     );
     assert_eq!(primary_image_dimensions(&out_small.pdf), vec![(240, 240)]);
 }
+
+#[test]
+fn isolated_layer_inside_pattern_and_rotated_filter_groups_are_refused() {
+    // Finding 1: isolated layer inside a 1×1 pattern retains the parent clamp and must be refused
+    // at default limits (419.4 MP > 256 MP) and at lowered limits (144 MP > 24 MP).
+    let pattern_1024 = b"<svg xmlns='http://www.w3.org/2000/svg' width='1024' height='1024' \
+        viewBox='0 0 1024 1024'>\
+        <defs><pattern id='p' width='1' height='1' patternUnits='userSpaceOnUse'>\
+        <g opacity='0.5'><rect x='-10000' y='-10000' width='20000' height='20000' fill='red'/>\
+        </g></pattern></defs>\
+        <rect width='1024' height='1024' fill='url(#p)'/></svg>"
+        .to_vec();
+    let mut opts1 = RenderOptions::default();
+    opts1
+        .assets
+        .files
+        .insert("pattern-layer-1024.svg".into(), pattern_1024);
+    let out1 = render(
+        &format!(
+            "<style>@page{{size:1200px 1200px;margin:0}}body{{margin:0}}</style>\
+             <img src='pattern-layer-1024.svg'>{MARK}"
+        ),
+        &opts1,
+    )
+    .unwrap();
+    assert_eq!(
+        out1.svg_fallbacks.count, 0,
+        "default pattern layer: {:?}",
+        out1.warnings
+    );
+    assert_eq!(image_count(&out1.pdf), 0);
+    assert!(
+        out1.warnings
+            .iter()
+            .any(|w| w.contains("intermediate rendering buffers")),
+        "expected intermediate buffer refusal: {:?}",
+        out1.warnings
+    );
+    assert_eq!(count_color(&out1.pdf, MARK_COLOR), 1);
+
+    let pattern_low = b"<svg xmlns='http://www.w3.org/2000/svg' width='600' height='600' \
+        viewBox='0 0 600 600'>\
+        <defs><pattern id='p' width='1' height='1' patternUnits='userSpaceOnUse'>\
+        <g opacity='0.5'><g opacity='0.5'>\
+        <rect x='-10000' y='-10000' width='20000' height='20000' fill='red'/>\
+        </g></g></pattern></defs>\
+        <rect width='600' height='600' fill='url(#p)'/></svg>"
+        .to_vec();
+    let mut opts1_low = RenderOptions::default();
+    opts1_low.limits.max_svg_pixels = 6_000_000;
+    opts1_low.limits.max_image_pixels = 6_000_000;
+    opts1_low
+        .assets
+        .files
+        .insert("pattern-layer-2x.svg".into(), pattern_low);
+    let out1_low = render(
+        &format!(
+            "<style>@page{{size:800px 800px;margin:0}}body{{margin:0}}</style>\
+             <img src='pattern-layer-2x.svg'>{MARK}"
+        ),
+        &opts1_low,
+    )
+    .unwrap();
+    assert_eq!(
+        out1_low.svg_fallbacks.count, 0,
+        "lowered pattern layer: {:?}",
+        out1_low.warnings
+    );
+    assert_eq!(image_count(&out1_low.pdf), 0);
+    assert!(
+        out1_low
+            .warnings
+            .iter()
+            .any(|w| w.contains("intermediate rendering buffers")),
+        "expected intermediate buffer refusal: {:?}",
+        out1_low.warnings
+    );
+    assert_eq!(count_color(&out1_low.pdf, MARK_COLOR), 1);
+
+    // Finding 2: nested rotated filtered groups expand the clamp at every level and must be
+    // refused both at default limits and at lowered limits (200k -> 4 MP floor).
+    let rotated_low = b"<svg xmlns='http://www.w3.org/2000/svg' width='80' height='80' \
+        viewBox='0 0 80 80'>\
+        <defs><filter id='f' filterUnits='userSpaceOnUse' x='0' y='0' width='10' height='10'>\
+        <feOffset dx='0' dy='0'/></filter></defs>\
+        <g filter='url(#f)' transform='rotate(45)'>\
+        <g filter='url(#f)' transform='rotate(45)'>\
+        <g filter='url(#f)' transform='rotate(45)'>\
+        <g filter='url(#f)' transform='rotate(45)'>\
+        <g filter='url(#f)' transform='rotate(45)'>\
+        <g filter='url(#f)' transform='rotate(45)'>\
+        <g filter='url(#f)' transform='rotate(45)'>\
+        <g opacity='0.5'><rect x='-10000' y='-10000' width='20000' height='20000' fill='blue'/>\
+        </g></g></g></g></g></g></g></g></svg>"
+        .to_vec();
+    let mut opts2_low = RenderOptions::default();
+    opts2_low.limits.max_svg_pixels = 200_000;
+    opts2_low.limits.max_image_pixels = 200_000;
+    opts2_low
+        .assets
+        .files
+        .insert("rotated-maxbbox-low.svg".into(), rotated_low);
+    let out2_low = render(
+        &format!(
+            "<style>@page{{size:200px 200px;margin:0}}body{{margin:0}}</style>\
+             <img src='rotated-maxbbox-low.svg'>{MARK}"
+        ),
+        &opts2_low,
+    )
+    .unwrap();
+    assert_eq!(
+        out2_low.svg_fallbacks.count, 0,
+        "rotated filtered groups: {:?}",
+        out2_low.warnings
+    );
+    assert_eq!(image_count(&out2_low.pdf), 0);
+    assert!(
+        out2_low
+            .warnings
+            .iter()
+            .any(|w| w.contains("intermediate rendering buffers")),
+        "expected intermediate buffer refusal: {:?}",
+        out2_low.warnings
+    );
+    assert_eq!(count_color(&out2_low.pdf, MARK_COLOR), 1);
+}

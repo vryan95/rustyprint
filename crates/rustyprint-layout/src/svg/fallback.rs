@@ -1724,6 +1724,121 @@ mod tests {
         );
     }
 
+    #[test]
+    fn isolated_layer_inside_pattern_uses_monotonic_layer_bound() {
+        // 1024×1024 -> 4096×4096 output; 1×1 userSpaceOnUse pattern contains an overflowing
+        // isolated group whose renderer clamp remains 5×4096 = 20480×20480 (419.4 MP > 256 MP).
+        let svg = "<svg xmlns='http://www.w3.org/2000/svg' width='1024' height='1024' \
+            viewBox='0 0 1024 1024'>\
+            <defs><pattern id='p' width='1' height='1' patternUnits='userSpaceOnUse'>\
+            <g opacity='0.5'><rect x='-10000' y='-10000' width='20000' height='20000' fill='red'/>\
+            </g></pattern></defs>\
+            <rect width='1024' height='1024' fill='url(#p)'/></svg>";
+        let err = inspect_svg_at(svg, 4096, 4096, 4.0)
+            .err()
+            .expect("isolated layer inside pattern (419.4 MP) must be refused");
+        assert!(
+            err.to_string().contains("intermediate rendering buffers"),
+            "unexpected refusal: {err}"
+        );
+
+        // Lowered limits: 600×600 -> 2400×2400 output, 6 MP pixel limits -> 24 MP intermediate
+        // ceiling; inner isolated layer clamps to 12000×12000 (144 MP > 24 MP).
+        let svg_low = "<svg xmlns='http://www.w3.org/2000/svg' width='600' height='600' \
+            viewBox='0 0 600 600'>\
+            <defs><pattern id='p' width='1' height='1' patternUnits='userSpaceOnUse'>\
+            <g opacity='0.5'><g opacity='0.5'>\
+            <rect x='-10000' y='-10000' width='20000' height='20000' fill='red'/>\
+            </g></g></pattern></defs>\
+            <rect width='600' height='600' fill='url(#p)'/></svg>";
+        let tree = usvg::Tree::from_str(svg_low, &usvg::Options::default()).unwrap();
+        let err_low = inspect_tree(
+            &tree,
+            (2400, 2400),
+            tiny_skia::Transform::from_scale(4.0, 4.0),
+            6_000_000,
+            Some(6_000_000),
+        )
+        .err()
+        .expect("isolated layer inside pattern under lowered limits must be refused");
+        assert!(
+            err_low
+                .to_string()
+                .contains("intermediate rendering buffers"),
+            "unexpected refusal: {err_low}"
+        );
+    }
+
+    #[test]
+    fn nested_rotated_and_skewed_filtered_groups_grow_layer_bound() {
+        // 100×100 -> 400×400 output (initial layer bound 2000×2000 = 4 MP).
+        // Six nested rotate(45) filtered groups multiply the clamp by 2^6 = 64 -> >256 MP.
+        let svg = "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='100' \
+            viewBox='0 0 100 100'>\
+            <defs><filter id='f' filterUnits='userSpaceOnUse' x='0' y='0' width='10' height='10'>\
+            <feOffset dx='0' dy='0'/></filter></defs>\
+            <g filter='url(#f)' transform='rotate(45)'>\
+            <g filter='url(#f)' transform='rotate(45)'>\
+            <g filter='url(#f)' transform='rotate(45)'>\
+            <g filter='url(#f)' transform='rotate(45)'>\
+            <g filter='url(#f)' transform='rotate(45)'>\
+            <g filter='url(#f)' transform='rotate(45)'>\
+            <g opacity='0.5'><rect x='-10000' y='-10000' width='20000' height='20000' fill='blue'/>\
+            </g></g></g></g></g></g></g></svg>";
+        let err = inspect_svg_at(svg, 400, 400, 4.0)
+            .err()
+            .expect("6 nested rotate(45) filtered groups must exceed default intermediate limit");
+        assert!(
+            err.to_string().contains("intermediate rendering buffers"),
+            "unexpected refusal: {err}"
+        );
+
+        // Skewed filtered group: skewX(85) makes inv_rest expand max_bbox by >100× in area.
+        let skewed = "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='100' \
+            viewBox='0 0 100 100'>\
+            <defs><filter id='f' filterUnits='userSpaceOnUse' x='0' y='0' width='10' height='10'>\
+            <feOffset dx='0' dy='0'/></filter></defs>\
+            <g filter='url(#f)' transform='skewX(85)'>\
+            <g opacity='0.5'><rect x='-50000' y='-50000' width='100000' height='100000' fill='blue'/>\
+            </g></g></svg>";
+        let err_skew = inspect_svg_at(skewed, 400, 400, 4.0)
+            .err()
+            .expect("skewX(85) filtered group must exceed default intermediate limit");
+        assert!(
+            err_skew
+                .to_string()
+                .contains("intermediate rendering buffers"),
+            "unexpected refusal: {err_skew}"
+        );
+
+        // Non-square aspect ratio (1000×1 -> 4000×4 output) under one rotate(45) filtered group:
+        // rotating 20000×20 by 45° creates a ~14156×14156 (~200 MP) max_bbox, exceeding a 16 MP
+        // lowered intermediate ceiling.
+        let skinny = "<svg xmlns='http://www.w3.org/2000/svg' width='1000' height='1' \
+            viewBox='0 0 1000 1'>\
+            <defs><filter id='f' filterUnits='userSpaceOnUse' x='0' y='0' width='10' height='1'>\
+            <feOffset dx='0' dy='0'/></filter></defs>\
+            <g filter='url(#f)' transform='rotate(45)'>\
+            <g opacity='0.5'><rect x='-10000' y='-10000' width='20000' height='20000' fill='blue'/>\
+            </g></g></svg>";
+        let tree_skinny = usvg::Tree::from_str(skinny, &usvg::Options::default()).unwrap();
+        let err_skinny = inspect_tree(
+            &tree_skinny,
+            (4000, 4),
+            tiny_skia::Transform::from_scale(4.0, 4.0),
+            4_000_000,
+            Some(4_000_000),
+        )
+        .err()
+        .expect("rotated skinny SVG filtered group must exceed lowered intermediate limit");
+        assert!(
+            err_skinny
+                .to_string()
+                .contains("intermediate rendering buffers"),
+            "unexpected refusal: {err_skinny}"
+        );
+    }
+
     fn base64_encode_test(input: &[u8]) -> String {
         const TABLE: &[u8; 64] =
             b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
