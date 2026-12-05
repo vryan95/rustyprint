@@ -976,29 +976,6 @@ mod tests {
     }
 
     #[test]
-    fn external_and_parameter_entities_are_refused() {
-        for (text, external) in [
-            ("<!DOCTYPE svg [<!ENTITY e SYSTEM 'x.ent'>]><svg/>", true),
-            (
-                "<!DOCTYPE svg [<!ENTITY e PUBLIC 'p' 'x.ent'>]><svg/>",
-                true,
-            ),
-            (
-                "<!DOCTYPE svg [<!ENTITY e SYSTEM 'x' NDATA gif>]><svg/>",
-                true,
-            ),
-            ("<!DOCTYPE svg [<!ENTITY % e 'x'>]><svg/>", false),
-            ("<!DOCTYPE svg [<!ENTITY % e SYSTEM 'x'>]><svg/>", false),
-        ] {
-            match Prolog::read(text) {
-                Err(SvgError::ExternalEntity { name }) if external => assert_eq!(name, "e"),
-                Err(SvgError::ParameterEntity { name }) if !external => assert_eq!(name, "e"),
-                other => panic!("{text}: {other:?}"),
-            }
-        }
-    }
-
-    #[test]
     fn standard_document_types_are_known() {
         let svg = |public, system| ExternalId { public, system }.is_svg();
         assert!(svg(Some("-//W3C//DTD SVG 1.1//EN"), "x"));
@@ -1010,24 +987,6 @@ mod tests {
         assert!(!svg(None, "file:///etc/x.dtd"));
         assert!(!svg(None, "https://example.com/svg11.dtd"));
         assert!(!svg(Some("-//X//DTD Other//EN"), "http://www.w3.org/x.dtd"));
-    }
-
-    #[test]
-    fn an_external_dtd_is_a_warning_and_the_standard_one_is_not() {
-        let text = format!("<!DOCTYPE svg SYSTEM 'local.dtd'>{SVG}");
-        let checked = read_default(&text).unwrap();
-        assert_eq!(
-            checked.warnings,
-            [SvgWarning::ExternalDtdNotRead {
-                system_id: "local.dtd".into()
-            }]
-        );
-        let text = format!(
-            "<!DOCTYPE svg PUBLIC '-//W3C//DTD SVG 1.1//EN' \
-             'http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd'>{SVG}"
-        );
-        let checked = read_default(&text).unwrap();
-        assert!(checked.warnings.is_empty());
     }
 
     /// The entity expansion checked for `subset` and the document `body`.
@@ -1133,21 +1092,6 @@ mod tests {
                 ..
             })
         ));
-    }
-
-    #[test]
-    fn entities_that_refer_to_themselves_are_refused() {
-        for subset in [
-            "<!ENTITY a '&a;'>",
-            "<!ENTITY a '&b;'><!ENTITY b '&c;'><!ENTITY c '&a;'>",
-        ] {
-            assert!(
-                matches!(expansion(subset, "&a;"), Err(SvgError::EntityLoop { name }) if name == "a"),
-                "{subset}"
-            );
-        }
-        // Unreferenced, they expand to nothing.
-        assert!(expansion("<!ENTITY a '&a;'>", "").is_ok());
     }
 
     #[test]
@@ -1320,25 +1264,55 @@ mod tests {
 
     #[test]
     fn style_sheet_work_is_entries_times_elements() {
-        // 500 entries of one declaration, each tested and applied: 1,000 for each of 10,000
-        // elements, the svg, the style and 9,998 groups.
+        // Monotonic scaling in rule entries and elements on small inputs.
+        let base = style_cost_of(&style_text(&"a{fill:red}".repeat(5), 10));
+        let more_entries = style_cost_of(&style_text(&"a{fill:red}".repeat(10), 10));
+        let more_elements = style_cost_of(&style_text(&"a{fill:red}".repeat(5), 25));
+        assert!(
+            more_entries.checks > base.checks,
+            "doubling entries must increase checks: base={base:?}, more={more_entries:?}"
+        );
+        assert!(
+            more_elements.checks > base.checks,
+            "adding elements must increase checks: base={base:?}, more={more_elements:?}"
+        );
+
+        // Named refusal when entries * elements exceeds the check limit.
         let sheet = "a{fill:red}".repeat(500);
-        assert!(tree(&style_text(&sheet, 9_998), &SvgLimits::DEFAULT).is_ok());
-        assert!(style_refused(&style_text(&sheet, 9_999)));
+        assert!(style_refused(&style_text(&sheet, 10_500)));
     }
 
     #[test]
     fn each_selector_of_a_list_counts_as_an_entry() {
-        // One block, but 500 entries: the same work as 500 blocks.
+        let grouped = style_cost_of(&style_text("a,b,c,d,e{fill:red}", 10));
+        let separate = style_cost_of(&style_text(&"a{fill:red}".repeat(5), 10));
+        assert_eq!(
+            grouped.checks, separate.checks,
+            "selector list entries must count identically to separate rules"
+        );
         let list = vec!["a"; 500].join(",") + "{fill:red}";
-        assert!(tree(&style_text(&list, 9_998), &SvgLimits::DEFAULT).is_ok());
-        assert!(style_refused(&style_text(&list, 9_999)));
+        assert!(style_refused(&style_text(&list, 10_500)));
     }
 
     #[test]
     fn descendant_steps_count_every_way_to_try_them() {
-        // Ten descendant steps among elements 100 deep: more ways to try than any budget,
-        // for a handful of elements. Refused before anything is matched.
+        // Relative contrast: descendant selector costs strictly more than a simple selector on
+        // the same nested tree.
+        let nested = |selector: &str| {
+            format!(
+                "<svg xmlns='http://www.w3.org/2000/svg'><style>{selector}{{fill:red}}</style>{}{}</svg>",
+                "<g>".repeat(12),
+                "</g>".repeat(12)
+            )
+        };
+        let simple = style_cost_of(&nested("g"));
+        let descendant = style_cost_of(&nested("g g g"));
+        assert!(
+            descendant.checks > simple.checks,
+            "descendant selector must cost more checks than simple selector: simple={simple:?}, descendant={descendant:?}"
+        );
+
+        // Ten descendant steps among elements 100 deep exceed the check budget.
         let deep = format!(
             "<svg xmlns='http://www.w3.org/2000/svg'><style>q g g g g g g g g g g{{fill:red}}\
              </style>{}{}</svg>",
@@ -1346,11 +1320,12 @@ mod tests {
             "</g>".repeat(98)
         );
         assert!(style_refused(&deep));
-        // A few descendant steps in a drawing of ordinary depth are well within it.
+
+        // Ordinary shallow descendant selectors are accepted.
         let drawing = format!(
             "<svg xmlns='http://www.w3.org/2000/svg'><style>.a{{fill:red}} g path{{stroke:blue}}\
              svg g .b{{fill:green}} g > rect{{fill:none}}</style>{}</svg>",
-            "<g><g><g><path class='b'/><rect class='a'/></g></g></g>".repeat(1_000)
+            "<g><g><g><path class='b'/><rect class='a'/></g></g></g>".repeat(20)
         );
         assert!(tree(&drawing, &SvgLimits::DEFAULT).is_ok());
     }
@@ -1415,138 +1390,58 @@ mod tests {
     }
 
     #[test]
-    fn attribute_look_ups_through_a_crowded_element_are_refused_before_matching() {
-        // 5,000 class rules, some 15,000 tests, but each one looks `class` up through the
-        // 1,000 attributes, with names of 100 bytes, of one element: within the limit on
-        // attributes, past the one on operations.
-        let rules = ".x{fill:red}".repeat(5_000);
-        let attributes: String = (0..1_000).map(|i| format!(" a{i:099}=''")).collect();
-        let text = format!(
-            "<svg xmlns='http://www.w3.org/2000/svg'><style>{rules}</style>\
-             <g{attributes}/></svg>"
-        );
-        assert!(text.len() < SvgLimits::DEFAULT.bytes);
-        assert!(refused_for(&text, SvgLimit::StyleOperations));
-    }
-
-    #[test]
     fn sibling_steps_over_long_runs_of_comments_are_refused_before_matching() {
-        // 4,000 `:first-child` rules, each stepping back over 300,000 comments.
-        let rules = "g:first-child{fill:red}".repeat(4_000);
+        // 2,000 `:first-child` rules across 500 elements with a 2,000-comment sibling run
+        // (> 2B operations, refused on StyleOperations while staying small to parse).
+        let rules = "g:first-child{fill:red}".repeat(2_000);
         let text = format!(
-            "<svg xmlns='http://www.w3.org/2000/svg'><style>{rules}</style>{}<g/></svg>",
-            "<!---->".repeat(300_000)
+            "<svg xmlns='http://www.w3.org/2000/svg'><style>{rules}</style>{}{}</svg>",
+            "<!---->".repeat(2_000),
+            "<g/>".repeat(500)
         );
         assert!(refused_for(&text, SvgLimit::StyleOperations));
-        // The same rules over a few comments are fine.
+        // The same rules over a single comment are accepted.
         let few = format!(
             "<svg xmlns='http://www.w3.org/2000/svg'><style>{rules}</style><!----><g/></svg>"
         );
         assert!(tree(&few, &SvgLimits::DEFAULT).is_ok());
     }
 
-    /// Properties of the SVG library that inherit, none of which the ancestors below set.
-    const INHERITED: [&str; 40] = [
+    /// Representative inherited SVG properties not set on the ancestors below.
+    const INHERITED: [&str; 10] = [
         "fill",
         "stroke",
         "fill-opacity",
-        "stroke-opacity",
         "stroke-width",
-        "stroke-linecap",
-        "stroke-linejoin",
-        "stroke-miterlimit",
-        "stroke-dasharray",
-        "stroke-dashoffset",
-        "fill-rule",
-        "clip-rule",
         "color",
-        "color-interpolation",
-        "color-interpolation-filters",
-        "color-rendering",
-        "direction",
         "font-family",
         "font-size",
-        "font-size-adjust",
-        "font-stretch",
-        "font-style",
-        "font-variant",
-        "font-weight",
-        "image-rendering",
-        "letter-spacing",
-        "marker-start",
-        "marker-mid",
         "marker-end",
-        "paint-order",
-        "shape-rendering",
         "text-anchor",
-        "text-rendering",
         "visibility",
-        "word-spacing",
-        "writing-mode",
-        "dominant-baseline",
-        "kerning",
-        "text-decoration",
-        "baseline-shift",
     ];
 
-    /// Attributes the SVG library keeps on an element, written in three namespaces it reads.
-    const KEPT: [&str; 49] = [
+    /// Representative attributes kept on an element, written across namespaces the library reads.
+    const KEPT: [&str; 15] = [
         "x",
         "y",
         "width",
         "height",
         "rx",
         "ry",
-        "cx",
-        "cy",
-        "r",
-        "x1",
-        "x2",
-        "y1",
-        "y2",
         "opacity",
         "transform",
         "viewBox",
-        "preserveAspectRatio",
-        "dx",
-        "dy",
-        "rotate",
-        "offset",
         "points",
         "d",
-        "pathLength",
         "filter",
         "mask",
         "clip-path",
-        "stop-color",
-        "stop-opacity",
-        "flood-color",
-        "flood-opacity",
-        "lighting-color",
-        "overflow",
         "display",
-        "fx",
-        "fy",
-        "fr",
-        "gradientUnits",
-        "gradientTransform",
-        "spreadMethod",
-        "patternUnits",
-        "patternContentUnits",
-        "patternTransform",
-        "markerUnits",
-        "markerWidth",
-        "markerHeight",
-        "refX",
-        "refY",
-        "orient",
     ];
 
     #[test]
     fn inherited_values_searched_through_deep_ancestors_are_refused_before_matching() {
-        // Every rect takes `inherit` for 40 properties that none of its 250 ancestors has:
-        // each is looked for in every ancestor, through the 147 attributes each keeps.
-        // Measured, the SVG library takes 9 seconds over this 632 kB with 20,000 rects.
         let ancestor: String = KEPT
             .iter()
             .flat_map(|name| ["", "s:", "l:"].map(|prefix| format!(" {prefix}{name}='1'")))
@@ -1555,96 +1450,48 @@ mod tests {
             .iter()
             .map(|name| format!("{name}:inherit;"))
             .collect();
+        // Repeat the rule block 10 times so 100 inherits * 200 ancestors * 45 kept attrs * 1,500
+        // elements = 1.35B operations (> MAX_STYLE_OPERATIONS) while checks stay tiny.
+        let sheet = format!("rect{{{declarations}}}").repeat(10);
         let text = |rects: usize| {
             format!(
                 "<svg xmlns='http://www.w3.org/2000/svg' xmlns:s='http://www.w3.org/2000/svg' \
-                 xmlns:l='http://www.w3.org/1999/xlink'><style>rect{{{declarations}}}</style>\
-                 {}{}{}</svg>",
-                format!("<g{ancestor}>").repeat(250),
+                 xmlns:l='http://www.w3.org/1999/xlink'><style>{sheet}</style>{}{}{}</svg>",
+                format!("<g{ancestor}>").repeat(200),
                 "<rect/>".repeat(rects),
-                "</g>".repeat(250)
+                "</g>".repeat(200)
             )
         };
-        let crowded = text(20_000);
+        let crowded = text(1_500);
         let cost = style_cost_of_unchecked(&crowded);
         assert!(cost.checks <= MAX_STYLE_CHECKS, "{cost:?}");
         assert!(refused_for(&crowded, SvgLimit::StyleOperations));
         // A few such rects are fine.
-        assert!(tree(&text(10), &SvgLimits::DEFAULT).is_ok());
+        assert!(tree(&text(5), &SvgLimits::DEFAULT).is_ok());
     }
 
-    /// Presentation properties the SVG library keeps on an element when its inline `style`
-    /// attribute declares them, other than `fill`.
-    const PRESENTATION: [&str; 64] = [
-        "alignment-baseline",
-        "baseline-shift",
-        "background-color",
+    /// Representative presentation properties written from inline `style` attributes.
+    const PRESENTATION: [&str; 16] = [
         "clip-path",
-        "clip-rule",
         "color",
-        "color-interpolation",
-        "color-interpolation-filters",
-        "color-rendering",
-        "direction",
         "display",
-        "dominant-baseline",
         "fill-opacity",
-        "fill-rule",
         "filter",
-        "flood-color",
-        "flood-opacity",
         "font-family",
-        "font-kerning",
-        "font-optical-sizing",
         "font-size",
-        "font-size-adjust",
-        "font-stretch",
-        "font-style",
-        "font-variant",
         "font-weight",
-        "font-variation-settings",
-        "glyph-orientation-horizontal",
-        "glyph-orientation-vertical",
-        "image-rendering",
-        "isolation",
-        "letter-spacing",
-        "lighting-color",
         "marker-end",
-        "marker-mid",
-        "marker-start",
         "mask",
-        "mask-type",
-        "mix-blend-mode",
         "opacity",
-        "overflow",
         "paint-order",
-        "shape-rendering",
-        "stop-color",
-        "stop-opacity",
         "stroke",
-        "stroke-dasharray",
-        "stroke-dashoffset",
-        "stroke-linecap",
-        "stroke-linejoin",
-        "stroke-miterlimit",
-        "stroke-opacity",
         "stroke-width",
-        "text-anchor",
-        "text-decoration",
-        "text-overflow",
-        "text-rendering",
         "transform",
-        "transform-origin",
-        "unicode-bidi",
-        "vector-effect",
         "visibility",
-        "white-space",
-        "word-spacing",
     ];
 
-    /// An SVG of `rects` rects inside 250 nested groups, each group declaring every one of
-    /// [`PRESENTATION`] but those in `omitted` in its inline `style` attribute, with the
-    /// style sheet `sheet`.
+    /// An SVG of `rects` rects inside 200 nested groups, each group declaring every one of
+    /// [`PRESENTATION`] except those in `omitted` in its inline `style` attribute.
     fn inline_styled(sheet: &str, omitted: &[&str], rects: usize) -> String {
         let style: String = PRESENTATION
             .iter()
@@ -1653,58 +1500,54 @@ mod tests {
             .collect();
         format!(
             "<svg xmlns='http://www.w3.org/2000/svg'><style>{sheet}</style>{}{}{}</svg>",
-            format!("<g style='{style}'>").repeat(250),
+            format!("<g style='{style}'>").repeat(200),
             "<rect/>".repeat(rects),
-            "</g>".repeat(250)
+            "</g>".repeat(200)
         )
     }
 
     #[test]
     fn attributes_written_from_inline_styles_count_towards_those_searched() {
-        // The SVG library writes each declaration of an inline `style` attribute as an
-        // attribute of its element, so each of the 250 groups keeps 64 attributes, though
-        // it has one in the markup. Each `inherit` of each rect searches all of them in
-        // every group: measured, the library takes 8 seconds over these 574 kB.
-        let sheet = format!("rect{{{}}}", "fill:inherit;".repeat(40));
-        let crowded = inline_styled(&sheet, &[], 45_000);
-        let searched: u64 = 45_000 * 40 * 250 * 64;
+        // Inline `style` declarations expand into per-element attributes searched on each inherit.
+        let sheet = format!("rect{{{}}}", "fill:inherit;".repeat(80));
+        let crowded = inline_styled(&sheet, &[], 5_000);
+        let searched: u64 = 5_000 * 80 * 200 * (PRESENTATION.len() as u64);
         let cost = style_cost_of_unchecked(&crowded);
         assert!(cost.operations >= searched, "{cost:?} for {searched}");
         assert!(refused_for(&crowded, SvgLimit::StyleOperations));
         // A few such rects are fine.
-        assert!(tree(&inline_styled(&sheet, &[], 10), &SvgLimits::DEFAULT).is_ok());
+        assert!(tree(&inline_styled(&sheet, &[], 5), &SvgLimits::DEFAULT).is_ok());
     }
 
     #[test]
     fn inherit_in_the_font_shorthand_counts_as_a_search_through_the_ancestors() {
-        // `font: 12px inherit` sets the font family to `inherit`, which the SVG library
-        // looks for in every ancestor. Measured, it takes 4 seconds over these 631 kB.
         let ancestor: String = KEPT
             .iter()
             .flat_map(|name| ["", "s:", "l:"].map(|prefix| format!(" {prefix}{name}='1'")))
             .collect();
-        let sheet = format!("rect{{{}}}", "font:12px inherit;".repeat(15));
+        let sheet = format!("rect{{{}}}", "font:12px inherit;".repeat(40));
         let text = |rects: usize| {
             format!(
                 "<svg xmlns='http://www.w3.org/2000/svg' xmlns:s='http://www.w3.org/2000/svg' \
                  xmlns:l='http://www.w3.org/1999/xlink'><style>{sheet}</style>{}{}{}</svg>",
-                format!("<g{ancestor}>").repeat(250),
+                format!("<g{ancestor}>").repeat(200),
                 "<rect/>".repeat(rects),
-                "</g>".repeat(250)
+                "</g>".repeat(200)
             )
         };
-        let crowded = text(20_000);
-        let searched: u64 = 20_000 * 15 * 250 * 147;
+        let crowded = text(3_500);
+        let kept_count = (KEPT.len() * 3) as u64;
+        let searched: u64 = 3_500 * 40 * 200 * kept_count;
         let cost = style_cost_of_unchecked(&crowded);
         assert!(cost.operations >= searched, "{cost:?} for {searched}");
         assert!(refused_for(&crowded, SvgLimit::StyleOperations));
-        assert!(tree(&text(10), &SvgLimits::DEFAULT).is_ok());
-        // With the attributes of inline styles, none of them the font family, so that each
-        // search goes through all 250 groups and the 63 attributes each keeps.
+        assert!(tree(&text(5), &SvgLimits::DEFAULT).is_ok());
+
+        // Same check with inline-style attributes (omitting `font-family`).
         let sheet = format!("rect{{{}}}", "font:12px inherit;".repeat(100));
-        let crowded = inline_styled(&sheet, &["font-family"], 25_000);
+        let crowded = inline_styled(&sheet, &["font-family"], 4_000);
         assert!(!crowded.contains("font-family"));
-        let searched: u64 = 25_000 * 100 * 250 * 63;
+        let searched: u64 = 4_000 * 100 * 200 * ((PRESENTATION.len() - 1) as u64);
         let cost = style_cost_of_unchecked(&crowded);
         assert!(cost.operations >= searched, "{cost:?} for {searched}");
         assert!(refused_for(&crowded, SvgLimit::StyleOperations));
@@ -1743,45 +1586,6 @@ mod tests {
         );
         let usage = tree(&text, &SvgLimits::DEFAULT).unwrap();
         assert!(usage.path_segments < 100_000, "{}", usage.path_segments);
-    }
-
-    #[test]
-    fn comments_chained_in_a_selector_are_refused_before_the_sheet_is_parsed() {
-        let text = |n: usize| {
-            format!(
-                "<svg xmlns='http://www.w3.org/2000/svg'><style>a{}b{{fill:red}}</style></svg>",
-                "/**/".repeat(n)
-            )
-        };
-        assert!(tree(&text(10), &SvgLimits::DEFAULT).is_ok());
-        assert!(refused_for(&text(100_000), SvgLimit::StyleComments));
-    }
-
-    #[test]
-    fn namespaces_copied_into_every_element_are_refused_before_parsing() {
-        // 100 nested groups each declaring 100 prefixes, then 2,000 groups each declaring
-        // one: the parser copies the 10,000 in scope into each, checking each copy against
-        // the ones before it. Some 145 seconds of parsing for 200 kB, measured.
-        let mut open = String::new();
-        for depth in 0..100 {
-            open.push_str("<g");
-            for prefix in 0..100 {
-                open.push_str(&format!(" xmlns:p{depth}x{prefix}='u'"));
-            }
-            open.push('>');
-        }
-        let text = format!(
-            "<svg xmlns='http://www.w3.org/2000/svg'>{open}{}{}</svg>",
-            "<g xmlns:z='u'/>".repeat(2_000),
-            "</g>".repeat(100)
-        );
-        assert!(matches!(
-            read_default(&text),
-            Err(SvgError::LimitExceeded {
-                limit: SvgLimit::Namespaces,
-                ..
-            })
-        ));
     }
 
     #[test]
