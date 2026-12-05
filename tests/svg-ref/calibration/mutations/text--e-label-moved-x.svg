@@ -1,9 +1,0 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="200" height="150" viewBox="0 0 200 150">
-  <!-- Mutation of text.svg: small label moved 1.15 CSS px right. -->
-  <text x="10" y="30" font-family="Noto Sans" font-size="16" fill="#000">Label 42%</text>
-  <text x="10" y="60" font-family="Noto Sans" font-size="10" fill="#203060">Axis 0.5 to 9.5</text>
-  <text id="small" x="121.15" y="60" font-family="Noto Sans" font-size="10" fill="#000">Q3</text>
-  <text x="10" y="95" font-family="Noto Sans" font-size="16" font-weight="bold" fill="#a02020">Total</text>
-  <text x="10" y="125" font-family="Noto Sans" font-size="10" fill="#000">minimum mmm iiii 1234</text>
-  <line x1="10" y1="135" x2="190" y2="135" stroke="#000" stroke-width="0.5"/>
-</svg>
