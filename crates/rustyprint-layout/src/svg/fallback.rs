@@ -724,6 +724,10 @@ struct Inspection {
     warnings: Vec<SvgWarning>,
     /// Total pixel area of distinct embedded raster images inside the fallback tree.
     embedded_raster_pixels: u64,
+    #[cfg(test)]
+    work_ops: u64,
+    #[cfg(test)]
+    peak_intermediate: u64,
 }
 
 /// Simple, conservative pre-render inspection of `tree` at output size `(width, height)` under
@@ -768,6 +772,8 @@ fn inspect_tree(
         total_filter_primitives: 0,
         work_ops: 0,
         live_intermediate: output_pixels,
+        #[cfg(test)]
+        peak_intermediate: output_pixels,
         seen_rasters: HashSet::new(),
         embedded_raster_pixels: 0,
         warnings: Vec::new(),
@@ -780,6 +786,10 @@ fn inspect_tree(
     Ok(Inspection {
         warnings: inspector.warnings,
         embedded_raster_pixels: inspector.embedded_raster_pixels,
+        #[cfg(test)]
+        work_ops: inspector.work_ops,
+        #[cfg(test)]
+        peak_intermediate: inspector.peak_intermediate,
     })
 }
 
@@ -967,50 +977,14 @@ fn check_tree_stroked_curves(
     Ok(())
 }
 
-/// Upper bound on a path's arc length in local coordinates, computed by summing the Euclidean
-/// lengths of its control polygon's edges in `f64`. By the convex-hull property of Bézier curves,
-/// the control polygon is never shorter than the true length of lines or quadratic/cubic curves.
-fn path_length_upper_bound(path: &usvg::Path) -> f64 {
-    let seg_dist = |a: tiny_skia::Point, b: tiny_skia::Point| -> f64 {
-        (f64::from(b.x) - f64::from(a.x)).hypot(f64::from(b.y) - f64::from(a.y))
-    };
-    let mut start = tiny_skia::Point::zero();
-    let mut cur = tiny_skia::Point::zero();
-    let mut total = 0.0_f64;
-    for seg in path.data().segments() {
-        match seg {
-            tiny_skia::PathSegment::MoveTo(p) => {
-                start = p;
-                cur = p;
-            }
-            tiny_skia::PathSegment::LineTo(p) => {
-                total += seg_dist(cur, p);
-                cur = p;
-            }
-            tiny_skia::PathSegment::QuadTo(p0, p1) => {
-                total += seg_dist(cur, p0) + seg_dist(p0, p1);
-                cur = p1;
-            }
-            tiny_skia::PathSegment::CubicTo(p0, p1, p2) => {
-                total += seg_dist(cur, p0) + seg_dist(p0, p1) + seg_dist(p1, p2);
-                cur = p2;
-            }
-            tiny_skia::PathSegment::Close => {
-                total += seg_dist(cur, start);
-                cur = start;
-            }
-        }
-    }
-    total
-}
-
 /// Upper bound on the number of dash intervals `tiny-skia` can expand for `stroke` on `path`.
 ///
-/// Path geometry and dash intervals are in the same local coordinate space: `resvg-0.50.0/src/path.rs:113`
-/// passes `path.data()` and `stroke.to_tiny_skia()` (`usvg-0.50.0/src/tree/mod.rs:660-662`) to
-/// `PixmapMut::stroke_path`, which invokes `path.dash(dash, res_scale)` before applying `transform`
-/// (`tiny-skia-0.12.0/src/painter.rs:345-357`). Zero, negative, odd-length, or non-finite dash
-/// arrays/periods mean no dashing (`tiny-skia-path-0.12.0/src/dash.rs:48-61`).
+/// Counts per contour: for each contour with positive control-polygon length bound `L`,
+/// `tiny-skia` resets its dash position at the start of the contour and can step through
+/// `dashes.len() * (floor(L / period) + 1)` entries. Path geometry and dash intervals share local
+/// coordinates (`resvg-0.50.0/src/path.rs:113`, `tiny-skia-0.12.0/src/painter.rs:345-357`). Zero,
+/// negative, odd-length, or non-finite dash arrays/periods mean no dashing
+/// (`tiny-skia-path-0.12.0/src/dash.rs:48-61`).
 fn stroke_dash_count(path: &usvg::Path, stroke: &usvg::Stroke) -> u64 {
     let Some(dashes) = stroke.dasharray() else {
         return 0;
@@ -1027,19 +1001,64 @@ fn stroke_dash_count(path: &usvg::Path, stroke: &usvg::Stroke) -> u64 {
     if !period_f32.is_finite() || period_f32 <= 0.0 || !period.is_finite() || period <= 0.0 {
         return 0;
     }
-    let len = path_length_upper_bound(path);
-    if len <= 0.0 {
-        return 0;
+    let entries = dashes.len() as f64;
+    let seg_dist = |a: tiny_skia::Point, b: tiny_skia::Point| -> f64 {
+        (f64::from(b.x) - f64::from(a.x)).hypot(f64::from(b.y) - f64::from(a.y))
+    };
+    let add_contour = |total: &mut u64, contour_len: f64| -> bool {
+        if contour_len <= 0.0 {
+            return true;
+        }
+        if !contour_len.is_finite() {
+            *total = u64::MAX;
+            return false;
+        }
+        let count = entries * ((contour_len / period).floor() + 1.0);
+        if !count.is_finite() || count >= u64::MAX as f64 {
+            *total = u64::MAX;
+            return false;
+        }
+        *total = total.saturating_add(count as u64);
+        true
+    };
+    let mut start = tiny_skia::Point::zero();
+    let mut cur = tiny_skia::Point::zero();
+    let mut contour_len = 0.0_f64;
+    let mut total: u64 = 0;
+    for seg in path.data().segments() {
+        match seg {
+            tiny_skia::PathSegment::MoveTo(p) => {
+                if !add_contour(&mut total, contour_len) {
+                    return u64::MAX;
+                }
+                start = p;
+                cur = p;
+                contour_len = 0.0;
+            }
+            tiny_skia::PathSegment::LineTo(p) => {
+                contour_len += seg_dist(cur, p);
+                cur = p;
+            }
+            tiny_skia::PathSegment::QuadTo(p0, p1) => {
+                contour_len += seg_dist(cur, p0) + seg_dist(p0, p1);
+                cur = p1;
+            }
+            tiny_skia::PathSegment::CubicTo(p0, p1, p2) => {
+                contour_len += seg_dist(cur, p0) + seg_dist(p0, p1) + seg_dist(p1, p2);
+                cur = p2;
+            }
+            tiny_skia::PathSegment::Close => {
+                contour_len += seg_dist(cur, start);
+                cur = start;
+                if !add_contour(&mut total, contour_len) {
+                    return u64::MAX;
+                }
+                contour_len = 0.0;
+            }
+        }
     }
-    if !len.is_finite() {
-        return u64::MAX;
-    }
-    let count = (len / period) * (dashes.len() as f64);
-    if !count.is_finite() || count >= u64::MAX as f64 {
-        u64::MAX
-    } else {
-        count.ceil() as u64
-    }
+    let _ = add_contour(&mut total, contour_len);
+    total
 }
 
 fn dash_work_weight(cap: usvg::LineCap) -> u64 {
@@ -1207,6 +1226,8 @@ struct TreeInspector {
     total_filter_primitives: usize,
     work_ops: u64,
     live_intermediate: u64,
+    #[cfg(test)]
+    peak_intermediate: u64,
     seen_rasters: HashSet<usize>,
     embedded_raster_pixels: u64,
     warnings: Vec<SvgWarning>,
@@ -1235,6 +1256,10 @@ impl TreeInspector {
         }
         let prev = self.live_intermediate;
         self.live_intermediate = next;
+        #[cfg(test)]
+        {
+            self.peak_intermediate = self.peak_intermediate.max(next);
+        }
         let res = f(self);
         self.live_intermediate = prev;
         res
@@ -2474,9 +2499,14 @@ mod tests {
             ));
         }
         chart.push_str("</svg>");
+        let chart_info =
+            inspect_svg_at(&chart, 2800, 3760, 4.0).expect("ordinary dashed chart must pass");
         assert!(
-            inspect_svg_at(&chart, 2800, 3760, 4.0).is_ok(),
-            "ordinary dashed chart must pass"
+            chart_info.work_ops * 100 < MAX_WORK_OPS * 70
+                && chart_info.peak_intermediate * 100 < MAX_INTERMEDIATE_PIXELS * 70,
+            "chart shares too high: work={}, mem={}",
+            chart_info.work_ops,
+            chart_info.peak_intermediate
         );
 
         let border = format!(
@@ -2484,9 +2514,14 @@ mod tests {
              <rect x='20' y='20' width='660' height='900' fill='url(#g)' fill-opacity='0.05' \
              stroke='#222' stroke-width='2' stroke-linecap='round' stroke-dasharray='1 3'/></svg>"
         );
+        let border_info = inspect_svg_at(&border, 2800, 3760, 4.0)
+            .expect("dotted border with round caps must pass");
         assert!(
-            inspect_svg_at(&border, 2800, 3760, 4.0).is_ok(),
-            "dotted border with round caps must pass"
+            border_info.work_ops * 100 < MAX_WORK_OPS * 70
+                && border_info.peak_intermediate * 100 < MAX_INTERMEDIATE_PIXELS * 70,
+            "dotted border shares too high: work={}, mem={}",
+            border_info.work_ops,
+            border_info.peak_intermediate
         );
 
         for cap in ["butt", "round"] {
@@ -2509,9 +2544,14 @@ mod tests {
                 ));
             }
             map.push_str("</svg>");
+            let map_info =
+                inspect_svg_at(&map, 2800, 3760, 4.0).expect("2,000-path dashed map must pass");
             assert!(
-                inspect_svg_at(&map, 2800, 3760, 4.0).is_ok(),
-                "2,000-path dashed map ({cap}) must pass"
+                map_info.work_ops * 100 < MAX_WORK_OPS * 70
+                    && map_info.peak_intermediate * 100 < MAX_INTERMEDIATE_PIXELS * 70,
+                "2,000-path dashed map ({cap}) shares too high: work={}, mem={}",
+                map_info.work_ops,
+                map_info.peak_intermediate
             );
         }
     }
