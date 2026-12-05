@@ -1,4 +1,6 @@
-//! CLI check that bundled fonts are used and system font directories are never consulted.
+//! CLI check that SVG text renders with the bundled fonts only: the PDF is the same whatever
+//! fonts the user and fontconfig directories hold. Whether those directories are opened at
+//! all is observed by the system-call trace scripts under `tests/ci-local/`.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -95,7 +97,7 @@ fn has_outlined_paths(pdf: &[u8]) -> bool {
 }
 
 #[test]
-fn system_font_directories_are_never_consulted() {
+fn svg_text_output_is_unchanged_by_fonts_in_home_and_fontconfig_directories() {
     let dir = ScopedTempDir::new("no-sys-fonts");
     let d = dir.path();
 
