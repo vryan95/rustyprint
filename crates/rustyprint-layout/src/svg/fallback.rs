@@ -1002,13 +1002,15 @@ impl TreeInspector {
                 child_walk.visible = visible.and_then(|v| v.transform(inv_rest));
             }
             let layer_px = Self::layer_extent(group, child_walk.transform, child_walk.layer_bound);
-            self.charge_ops(layer_px.saturating_mul(LAYER_WORK_WEIGHT))?;
             child_walk.target_px = layer_px;
             layer_px
         } else {
             0
         };
         self.with_intermediate(charge_px, |this| {
+            if charge_px > 0 {
+                this.charge_ops(charge_px.saturating_mul(LAYER_WORK_WEIGHT))?;
+            }
             if group.filters().len() > MAX_FILTERS_PER_GROUP {
                 return Err(SvgWarning::FilterLimitExceeded {
                     reason: Cow::Borrowed("more than 8 filters chained on one group"),
@@ -1048,9 +1050,9 @@ impl TreeInspector {
     ) -> Result<(), SvgWarning> {
         rustyprint_dom::budget::check_deadline();
         let base = target_px.min(layer_bound);
-        self.charge_ops(base.saturating_mul(LAYER_WORK_WEIGHT))?;
         // `resvg-0.50.0/src/clip.rs:11,25`: clip_pixmap (4 B/px) + alpha mask (1 B/px) = 1.25x.
         self.with_intermediate(base.saturating_add(base / 4), |this| {
+            this.charge_ops(base.saturating_mul(LAYER_WORK_WEIGHT))?;
             this.clip_children(clip.root(), base, layer_bound)?;
             if let Some(nested) = clip.clip_path() {
                 this.clip_path(nested, base, layer_bound)?;
@@ -1088,13 +1090,13 @@ impl TreeInspector {
     fn mask(&mut self, mask: &usvg::Mask, walk: Walk) -> Result<(), SvgWarning> {
         rustyprint_dom::budget::check_deadline();
         let base = walk.target_px.min(walk.layer_bound);
-        self.charge_ops(base.saturating_mul(LAYER_WORK_WEIGHT))?;
         let child = Walk {
             target_px: base,
             ..walk
         };
         // `resvg-0.50.0/src/mask.rs:17,22,44`: mask_pixmap (4 B/px) + 2 masks (2 B/px) = 1.5x.
         self.with_intermediate(base.saturating_add(base / 2), |this| {
+            this.charge_ops(base.saturating_mul(LAYER_WORK_WEIGHT))?;
             this.group(mask.root(), child)?;
             if let Some(nested) = mask.mask() {
                 this.mask(nested, child)?;
@@ -1481,13 +1483,15 @@ impl TreeInspector {
                 // `resvg-0.50.0/src/image.rs:42-43` allocates a target-sized `sub_pixmap` and
                 // calls `resvg::render` (`lib.rs:39,86-97`), growing `max_bbox` by 5× per axis (25× area).
                 let sub_px = walk.target_px.min(walk.layer_bound);
-                self.charge_ops(sub_px.saturating_mul(LAYER_WORK_WEIGHT))?;
                 let sub_walk = Walk {
                     target_px: sub_px,
                     layer_bound: walk.layer_bound.saturating_mul(25),
                     ..walk
                 };
-                self.with_intermediate(sub_px, |this| this.group(sub.root(), sub_walk))
+                self.with_intermediate(sub_px, |this| {
+                    this.charge_ops(sub_px.saturating_mul(LAYER_WORK_WEIGHT))?;
+                    this.group(sub.root(), sub_walk)
+                })
             }
             usvg::ImageKind::PNG(bytes)
             | usvg::ImageKind::JPEG(bytes)
