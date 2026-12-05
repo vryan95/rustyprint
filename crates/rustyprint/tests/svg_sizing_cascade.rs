@@ -2491,6 +2491,43 @@ fn degenerate_transform_negative() {
 }
 
 #[test]
+fn degenerate_transform_non_finite_and_huge() {
+    // `(label, transform, warning, whether the rectangle is left out)` on a 40×40 rectangle
+    // given as a file, a `data:` URI and inline, each followed by the HTML marker.
+    for (label, tf, warning, left_out) in [
+        ("NaN", "translate(NaN, 10)", "could not be read", false),
+        ("Infinity", "scale(Infinity)", "could not be read", false),
+        (
+            "translate(1e30, 0)",
+            "translate(1e30, 0)",
+            "too large to draw",
+            true,
+        ),
+        ("scale(1e30)", "scale(1e30)", "too large to draw", true),
+    ] {
+        let svg = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='40'>\
+             <rect width='40' height='40' fill='#ff0000' transform='{tf}'/></svg>"
+        );
+        for (mode, out) in render_degenerate_three_modes(&svg) {
+            let ctx = format!("transform {label} ({mode})");
+            assert!(
+                out.warnings.iter().any(|w| w.contains(warning)),
+                "{ctx}: expected a warning containing {warning:?}, got {:?}",
+                out.warnings
+            );
+            assert_valid_pdf_finite_with_marker(&out.pdf, &ctx);
+            if left_out {
+                assert!(
+                    page_geometry(&out.pdf, 1).union_fill(RED).is_none(),
+                    "{ctx}: the rectangle too large to draw is left out"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn inline_svg_zero_attribute_or_width_overridden_by_percentage_or_min_width_draws() {
     // CSS percentage width overriding `width="0"` presentation attribute on a 300px page -> 150×40.
     let percent_html = "<!doctype html><style>@page { size: 300px 200px; margin: 0; } \
