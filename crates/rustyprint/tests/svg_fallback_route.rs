@@ -1547,3 +1547,68 @@ fn nested_svg_inside_isolated_layer_charges_active_layer_pixels() {
         assert_eq!(count_color(&out.pdf, MARK_COLOR), 1, "{name}");
     }
 }
+
+#[test]
+fn lowering_pixel_limits_scales_down_intermediate_buffer_ceiling() {
+    // 300×300 -> 1200×1200 = 1.44 MP output (fits under 4 MP), but the overflowing isolated
+    // group allocates a 5w×5h = 6000×6000 = 36 MP layer (37.44 MP total).
+    let svg = b"<svg xmlns='http://www.w3.org/2000/svg' width='300' height='300'>\
+        <defs><linearGradient id='g'><stop stop-color='#D02020'/>\
+        <stop offset='1' stop-color='#2040D0'/></linearGradient></defs>\
+        <g opacity='0.5'><rect x='-2000' y='-2000' width='5000' height='5000' fill='url(#g)'/>\
+        </g></svg>"
+        .to_vec();
+
+    // 1. Lowering max_svg_pixels to 4,000,000 scales the intermediate ceiling to 16,000,000.
+    let mut svg_cap_opts = RenderOptions::default();
+    svg_cap_opts.limits.max_svg_pixels = 4_000_000;
+    svg_cap_opts
+        .assets
+        .files
+        .insert("layer36m.svg".into(), svg.clone());
+    let out_svg = render(&format!("<img src='layer36m.svg'>{MARK}"), &svg_cap_opts).unwrap();
+    assert_eq!(out_svg.warnings.len(), 1, "{:?}", out_svg.warnings);
+    assert!(
+        out_svg.warnings[0].contains("intermediate rendering buffers")
+            && out_svg.warnings[0].contains("16000000"),
+        "lowering max_svg_pixels must scale intermediate ceiling to 16000000: {:?}",
+        out_svg.warnings
+    );
+    assert_eq!(image_count(&out_svg.pdf), 0);
+    assert_eq!(count_color(&out_svg.pdf, MARK_COLOR), 1);
+
+    // 2. Lowering max_image_pixels to 4,000,000 likewise scales the intermediate ceiling to 16,000,000.
+    let mut img_cap_opts = RenderOptions::default();
+    img_cap_opts.limits.max_image_pixels = 4_000_000;
+    img_cap_opts.assets.files.insert("layer36m.svg".into(), svg);
+    let out_img = render(&format!("<img src='layer36m.svg'>{MARK}"), &img_cap_opts).unwrap();
+    assert_eq!(out_img.warnings.len(), 1, "{:?}", out_img.warnings);
+    assert!(
+        out_img.warnings[0].contains("intermediate rendering buffers")
+            && out_img.warnings[0].contains("16000000"),
+        "lowering max_image_pixels must scale intermediate ceiling to 16000000: {:?}",
+        out_img.warnings
+    );
+    assert_eq!(image_count(&out_img.pdf), 0);
+    assert_eq!(count_color(&out_img.pdf, MARK_COLOR), 1);
+
+    // 3. Control: a small filtered icon (60×60 -> 240×240 = 57,600 px) still draws under a
+    //    tight max_svg_pixels = 100,000 budget thanks to the small-icon allowance floor.
+    let small_icon = b"<svg xmlns='http://www.w3.org/2000/svg' width='60' height='60'>\
+        <defs><filter id='s'><feDropShadow dx='2' dy='2' stdDeviation='2'/></filter></defs>\
+        <rect x='10' y='10' width='40' height='40' fill='#D02020' filter='url(#s)'/></svg>"
+        .to_vec();
+    let mut small_opts = RenderOptions::default();
+    small_opts.limits.max_svg_pixels = 100_000;
+    small_opts
+        .assets
+        .files
+        .insert("small.svg".into(), small_icon);
+    let out_small = render(&format!("<img src='small.svg'>{MARK}"), &small_opts).unwrap();
+    assert!(
+        out_small.warnings.is_empty(),
+        "small filtered icon under tight budget must draw: {:?}",
+        out_small.warnings
+    );
+    assert_eq!(primary_image_dimensions(&out_small.pdf), vec![(240, 240)]);
+}
