@@ -1889,3 +1889,77 @@ fn pathological_dash_expansion_is_refused_before_rendering() {
     assert_eq!(out_ok.svg_fallbacks.count, 1);
     assert!(out_ok.warnings.is_empty(), "{:?}", out_ok.warnings);
 }
+
+#[test]
+fn high_segment_paths_in_patterns_and_clips_are_refused_before_rendering() {
+    let make_curves = |n: usize| -> String {
+        let mut d = String::with_capacity(n * 18 + 8);
+        d.push_str("M0 0");
+        for i in 0..n {
+            let x = i % 10;
+            let y = (i * 3) % 10;
+            d.push_str(&format!(
+                " C{x} {y} {} {} {} {}",
+                (x + 3) % 10,
+                (y + 5) % 10,
+                (x + 1) % 10,
+                (y + 2) % 10
+            ));
+        }
+        d
+    };
+
+    // 1. High-segment clipPath inside a 10×10 pattern used 950 times (reviewer probe 2b).
+    let curves_1950 = make_curves(1950);
+    let mut clip_pat = format!(
+        "<svg xmlns='http://www.w3.org/2000/svg' width='200' height='200'><defs>\
+         <clipPath id='c'><path d='{curves_1950}'/></clipPath>\
+         <pattern id='p' width='10' height='10' patternUnits='userSpaceOnUse'>\
+         <g clip-path='url(#c)'><rect width='10' height='10' fill='red'/></g>\
+         </pattern></defs>"
+    );
+    for _ in 0..950 {
+        clip_pat.push_str("<rect width='10' height='10' fill='url(#p)'/>");
+    }
+    clip_pat.push_str("</svg>");
+
+    // 2. High-segment round-stroked path inside a 10×10 pattern used 1,000 times (reviewer probe 2a).
+    let curves_1900 = make_curves(1900);
+    let mut stroke_pat = format!(
+        "<svg xmlns='http://www.w3.org/2000/svg' width='200' height='200'><defs>\
+         <pattern id='p' width='10' height='10' patternUnits='userSpaceOnUse'>\
+         <path d='{curves_1900}' fill='none' stroke='red' stroke-width='3' \
+         stroke-linejoin='round' stroke-linecap='round'/></pattern></defs>"
+    );
+    for _ in 0..1000 {
+        stroke_pat.push_str("<rect width='10' height='10' fill='url(#p)'/>");
+    }
+    stroke_pat.push_str("</svg>");
+
+    for (name, bytes) in [
+        ("clip-pat-curves.svg", clip_pat.into_bytes()),
+        ("stroke-pat-curves.svg", stroke_pat.into_bytes()),
+    ] {
+        let mut opts = RenderOptions::default();
+        opts.limits.timeout = Some(std::time::Duration::from_secs(1));
+        opts.assets.files.insert(name.into(), bytes);
+        let out = render(
+            &format!(
+                "<style>@page{{size:240px 240px;margin:0}}body{{margin:0}}</style>\
+                 <img src='{name}'>{MARK}"
+            ),
+            &opts,
+        )
+        .expect("must refuse before rendering rather than timing out");
+        assert_eq!(out.svg_fallbacks.count, 0, "{name}: {:?}", out.warnings);
+        assert_eq!(image_count(&out.pdf), 0, "{name}");
+        assert!(
+            out.warnings
+                .iter()
+                .any(|w| w.contains("work exceeds the limit")),
+            "{name}: {:?}",
+            out.warnings
+        );
+        assert_eq!(count_color(&out.pdf, MARK_COLOR), 1, "{name}");
+    }
+}

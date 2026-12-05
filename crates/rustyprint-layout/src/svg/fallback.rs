@@ -2308,6 +2308,174 @@ mod tests {
         }
     }
 
+    #[test]
+    fn path_segment_counts_charge_work_budget_across_fills_strokes_and_clips() {
+        let make_curves = |n: usize| -> String {
+            let mut d = String::with_capacity(n * 18 + 8);
+            d.push_str("M0 0");
+            for i in 0..n {
+                let x = i % 10;
+                let y = (i * 3) % 10;
+                d.push_str(&format!(
+                    " C{x} {y} {} {} {} {}",
+                    (x + 3) % 10,
+                    (y + 5) % 10,
+                    (x + 1) % 10,
+                    (y + 2) % 10
+                ));
+            }
+            d
+        };
+        let make_lines = |n: usize| -> String {
+            let mut d = String::with_capacity(n * 8 + 8);
+            d.push_str("M0 0");
+            for i in 0..n {
+                d.push_str(&format!(" L{} {}", i % 10, (i * 3) % 10));
+            }
+            d
+        };
+        let pat_svg = |inner: &str, uses: usize| -> String {
+            let mut s = format!(
+                "<svg xmlns='http://www.w3.org/2000/svg' width='200' height='200'><defs>\
+                 <pattern id='p' width='10' height='10' patternUnits='userSpaceOnUse'>{inner}\
+                 </pattern></defs>"
+            );
+            for _ in 0..uses {
+                s.push_str("<rect width='10' height='10' fill='url(#p)'/>");
+            }
+            s.push_str("</svg>");
+            s
+        };
+
+        // 1. Reviewer probe 2a: 1,900 round-stroked cubic curves in a 10×10 pattern × 1,000 uses.
+        let curves_1900 = make_curves(1900);
+        let pat_curves = pat_svg(
+            &format!(
+                "<path d='{curves_1900}' fill='none' stroke='red' stroke-width='3' \
+                 stroke-linejoin='round' stroke-linecap='round'/>"
+            ),
+            1000,
+        );
+        let err_pat_curves = inspect_svg_at(&pat_curves, 800, 800, 4.0)
+            .err()
+            .expect("1000×1900 round-stroked curves in pattern must exceed work budget");
+        assert!(
+            err_pat_curves
+                .to_string()
+                .contains("work exceeds the limit"),
+            "unexpected refusal: {err_pat_curves}"
+        );
+
+        // 2. Reviewer probe 2b & FILL_CURVE_SEGMENT_OPS isolation: 1,950 cubic curves inside
+        //    <clipPath> in a 10×10 pattern × 950 uses (1.8525M × 1,200 = 2.223 B > 1.8 B).
+        let curves_1950 = make_curves(1950);
+        let mut clip_pat = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='200' height='200'><defs>\
+             <clipPath id='c'><path d='{curves_1950}'/></clipPath>\
+             <pattern id='p' width='10' height='10' patternUnits='userSpaceOnUse'>\
+             <g clip-path='url(#c)'><rect width='10' height='10' fill='red'/></g>\
+             </pattern></defs>"
+        );
+        for _ in 0..950 {
+            clip_pat.push_str("<rect width='10' height='10' fill='url(#p)'/>");
+        }
+        clip_pat.push_str("</svg>");
+        let err_clip = inspect_svg_at(&clip_pat, 800, 800, 4.0)
+            .err()
+            .expect("950×1950 clipped curves in pattern must exceed work budget");
+        assert!(
+            err_clip.to_string().contains("work exceeds the limit"),
+            "unexpected refusal: {err_clip}"
+        );
+
+        // 3. FILL_LINE_SEGMENT_OPS isolation: 4,000 filled line segments × 2,000 uses (2.0 B).
+        let lines_4000 = make_lines(4000);
+        let pat_fill_lines = pat_svg(
+            &format!("<path d='{lines_4000}' fill='red' stroke='none'/>"),
+            2000,
+        );
+        let err_fill_lines = inspect_svg_at(&pat_fill_lines, 800, 800, 4.0)
+            .err()
+            .expect("2000×4000 filled lines in pattern must exceed work budget");
+        assert!(
+            err_fill_lines
+                .to_string()
+                .contains("work exceeds the limit"),
+            "unexpected refusal: {err_fill_lines}"
+        );
+
+        // 4. STROKE_LINE_SEGMENT_OPS isolation: 2,000 butt-stroked lines × 2,000 uses (2.0 B).
+        let lines_2000 = make_lines(2000);
+        let pat_stroke_lines = pat_svg(
+            &format!(
+                "<path d='{lines_2000}' fill='none' stroke='red' stroke-width='2' \
+                 stroke-linecap='butt' stroke-linejoin='miter'/>"
+            ),
+            2000,
+        );
+        let err_stroke_lines = inspect_svg_at(&pat_stroke_lines, 800, 800, 4.0)
+            .err()
+            .expect("2000×2000 butt-stroked lines in pattern must exceed work budget");
+        assert!(
+            err_stroke_lines
+                .to_string()
+                .contains("work exceeds the limit"),
+            "unexpected refusal: {err_stroke_lines}"
+        );
+
+        // 5. STROKE_CURVE_SEGMENT_OPS isolation: 1,000 butt-stroked cubics × 1,000 uses (2.4 B).
+        let curves_1000 = make_curves(1000);
+        let pat_stroke_curves = pat_svg(
+            &format!(
+                "<path d='{curves_1000}' fill='none' stroke='red' stroke-width='2' \
+                 stroke-linecap='butt' stroke-linejoin='miter'/>"
+            ),
+            1000,
+        );
+        let err_stroke_curves = inspect_svg_at(&pat_stroke_curves, 800, 800, 4.0)
+            .err()
+            .expect("1000×1000 butt-stroked curves in pattern must exceed work budget");
+        assert!(
+            err_stroke_curves
+                .to_string()
+                .contains("work exceeds the limit"),
+            "unexpected refusal: {err_stroke_curves}"
+        );
+
+        // 6. STROKE_ROUND_SEGMENT_EXTRA_OPS isolation: 1,000 round-stroked cubics × 700 uses
+        //    (base 700k × 2,400 = 1.68 B < 1.8 B; with +600 round extra = 2.10 B > 1.8 B).
+        let pat_stroke_round = pat_svg(
+            &format!(
+                "<path d='{curves_1000}' fill='none' stroke='red' stroke-width='2' \
+                 stroke-linecap='round' stroke-linejoin='round'/>"
+            ),
+            700,
+        );
+        let err_stroke_round = inspect_svg_at(&pat_stroke_round, 800, 800, 4.0)
+            .err()
+            .expect("700×1000 round-stroked curves must exceed work budget via round-join extra");
+        assert!(
+            err_stroke_round
+                .to_string()
+                .contains("work exceeds the limit"),
+            "unexpected refusal: {err_stroke_round}"
+        );
+
+        // 7. Control: a single drawing with 500,000 path segments drawn once passes cleanly.
+        let lines_500k = make_lines(500_000);
+        let single_500k = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='700' height='500'>\
+             <defs><linearGradient id='g'><stop offset='0%' stop-color='red'/>\
+             <stop offset='100%' stop-color='blue'/></linearGradient></defs>\
+             <path d='{lines_500k}' fill='url(#g)' stroke='url(#g)' stroke-width='1' \
+             stroke-linecap='butt' stroke-linejoin='miter'/></svg>"
+        );
+        assert!(
+            inspect_svg_at(&single_500k, 2800, 2000, 4.0).is_ok(),
+            "single 500,000-segment path drawn once must pass with clear margin"
+        );
+    }
+
     fn base64_encode_test(input: &[u8]) -> String {
         const TABLE: &[u8; 64] =
             b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
