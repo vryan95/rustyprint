@@ -1544,6 +1544,83 @@ fn outlined_and_fallback_text_features_draw_visibly_in_right_place() {
         "vertical-rl text should be taller than wide, got {vbox:?}"
     );
 
+    // 12. Multi-valued `y` and `dy`: the second glyph drops 15 CSS px (11.25 pt) below the
+    // first, so the outline reaches well below the control's bottom.
+    for (name, attrs) in [
+        ("multi-valued y", "x='10' y='35 50'"),
+        ("multi-valued dy", "x='10' y='35' dy='0 15'"),
+    ] {
+        let shifted = inspect(name, &format!("<text {attrs} font-size='22'>Hi</text>"));
+        assert!(
+            shifted.runs.is_empty() && shifted.path_fills > 0,
+            "{name}: outlined"
+        );
+        let b = shifted.path_bbox.expect("shifted bbox");
+        assert!(
+            b.1 < ctrl_box.1 - 9.0 && (b.0 - ctrl_box.0).abs() < 1.0,
+            "{name}: {b:?} should drop below the control {ctrl_box:?}"
+        );
+    }
+
+    // 13. `baseline-shift` on a tspan: the `i` rises 12 CSS px (9 pt) above the control.
+    let shift = inspect(
+        "baseline-shift",
+        "<text x='10' y='35' font-size='22'>H<tspan baseline-shift='12'>i</tspan></text>",
+    );
+    assert!(
+        shift.runs.is_empty() && shift.path_fills > 0,
+        "baseline-shift: outlined"
+    );
+    let bs_box = shift.path_bbox.expect("baseline-shift bbox");
+    assert!(
+        bs_box.3 > ctrl_box.3 + 6.0 && (bs_box.1 - ctrl_box.1).abs() < 1.0,
+        "baseline-shift {bs_box:?} should rise above the control {ctrl_box:?}"
+    );
+
+    // 14. `font-variant: small-caps`: lower-case `hx` becomes small capitals, which stand lower
+    // than the ascender of `h`, against an outlined control of the same letters.
+    let ctrl_hx = inspect(
+        "control-hx",
+        "<text x='10' y='35' font-size='22' fill='#000' stroke='#000' stroke-width='0.01'>hx</text>",
+    );
+    let hx_box = ctrl_hx.path_bbox.expect("control hx bbox");
+    let caps = inspect(
+        "small-caps",
+        "<text x='10' y='35' font-size='22' font-variant='small-caps'>hx</text>",
+    );
+    assert!(
+        caps.runs.is_empty() && caps.path_fills > 0,
+        "small-caps: outlined"
+    );
+    let caps_box = caps.path_bbox.expect("small-caps bbox");
+    assert!(
+        caps_box.3 < hx_box.3 - 2.0 && (caps_box.1 - hx_box.1).abs() < 1.0,
+        "small-caps {caps_box:?} should stand lower than the ascender in {hx_box:?}"
+    );
+
+    // 15. `font-kerning: none` (a CSS property, given in `style`): `AV` loses its kerning
+    // pair and is wider than the kerned outlined control.
+    let kerned = inspect(
+        "control-kerned",
+        "<text x='10' y='60' font-size='40' fill='#000' stroke='#000' stroke-width='0.01'>AV</text>",
+    );
+    let unkerned = inspect(
+        "font-kerning none",
+        "<text x='10' y='60' font-size='40' style='font-kerning: none'>AV</text>",
+    );
+    assert!(
+        unkerned.runs.is_empty() && unkerned.path_fills > 0,
+        "font-kerning: outlined"
+    );
+    let (k, u) = (
+        kerned.path_bbox.expect("kerned bbox"),
+        unkerned.path_bbox.expect("unkerned bbox"),
+    );
+    assert!(
+        (u.2 - u.0) > (k.2 - k.0) + 1.0 && (u.0 - k.0).abs() < 0.5,
+        "unkerned AV {u:?} should be wider than kerned AV {k:?}"
+    );
+
     // 11. gradient fill on text: falls back to a non-white raster image.
     let grad = inspect(
         "gradient fill",
