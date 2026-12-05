@@ -2918,6 +2918,134 @@ mod tests {
         );
     }
 
+    #[test]
+    fn page_size_real_drawings_stay_well_below_ceilings() {
+        let blur = "<defs><filter id='b'><feGaussianBlur stdDeviation='2'/></filter></defs>\
+            <rect x='10' y='10' width='40' height='20' fill='#ccc' filter='url(#b)'/>";
+
+        // 1. 250 dashed curved paths of 10 curves each.
+        let mut dashed_curves =
+            format!("<svg xmlns='http://www.w3.org/2000/svg' width='700' height='940'>{blur}");
+        for p in 0..250 {
+            let x0 = (p % 10) as f32 * 66.0 + 20.0;
+            let y0 = (p / 10) as f32 * 35.0 + 40.0;
+            dashed_curves.push_str(&format!("<path d='M{x0:.1} {y0:.1}"));
+            for s in 0..10 {
+                let x = x0 + s as f32 * 6.0;
+                let y = y0 + if s % 2 == 0 { 8.0 } else { -8.0 };
+                dashed_curves.push_str(&format!(
+                    " C{:.1} {:.1} {:.1} {:.1} {:.1} {:.1}",
+                    x + 2.0,
+                    y,
+                    x + 4.0,
+                    y0,
+                    x + 6.0,
+                    y0
+                ));
+            }
+            dashed_curves.push_str(
+                "' fill='none' stroke='#335577' stroke-width='1.5' \
+                 stroke-linecap='round' stroke-dasharray='4 2'/>",
+            );
+        }
+        dashed_curves.push_str("</svg>");
+
+        // 2. 400 round-capped dashed polylines of 50 segments each.
+        let mut round_polylines =
+            format!("<svg xmlns='http://www.w3.org/2000/svg' width='700' height='940'>{blur}");
+        for p in 0..400 {
+            let x0 = (p % 20) as f32 * 33.0 + 20.0;
+            let y0 = (p / 20) as f32 * 44.0 + 40.0;
+            round_polylines.push_str(&format!("<path d='M{x0:.1} {y0:.1}"));
+            for s in 0..50 {
+                let dx = (s % 10) as f32 * 2.8;
+                let dy = (s / 10) as f32 * 6.0 + (s % 2) as f32 * 1.5;
+                round_polylines.push_str(&format!(" L{:.1} {:.1}", x0 + dx, y0 + dy));
+            }
+            round_polylines.push_str(
+                "' fill='none' stroke='#333' stroke-width='1' \
+                 stroke-linecap='round' stroke-dasharray='4 2'/>",
+            );
+        }
+        round_polylines.push_str("</svg>");
+
+        // 3. 400 small rounded icons under one filter.
+        let mut icons_400 = String::from(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='700' height='940'>\
+             <defs><filter id='s'><feGaussianBlur stdDeviation='1.5'/></filter></defs>\
+             <g filter='url(#s)'>",
+        );
+        for i in 0..400 {
+            let x = (i % 20) as f32 * 33.0 + 20.0;
+            let y = (i / 20) as f32 * 44.0 + 20.0;
+            icons_400.push_str(&format!(
+                "<rect x='{x:.1}' y='{y:.1}' width='24' height='24' rx='4' ry='4' \
+                 fill='#eef3f8' stroke='#224488' stroke-width='1.5'/>\
+                 <path d='M{:.1} {:.1} C{:.1} {:.1} {:.1} {:.1} {:.1} {:.1}' \
+                 fill='none' stroke='#224488' stroke-width='1.5' stroke-linecap='round'/>",
+                x + 5.0,
+                y + 12.0,
+                x + 9.0,
+                y + 5.0,
+                x + 15.0,
+                y + 19.0,
+                x + 19.0,
+                y + 12.0
+            ));
+        }
+        icons_400.push_str("</g></svg>");
+
+        // 4. One path of 5,000 stroked curves.
+        let mut curves_5000 = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='700' height='940'>{blur}\
+             <path d='M20 40"
+        );
+        for i in 0..5000 {
+            let col = i % 100;
+            let row = i / 100;
+            let x = 20.0 + col as f32 * 6.5;
+            let y = 40.0 + row as f32 * 17.0;
+            if col == 0 && row > 0 {
+                curves_5000.push_str(&format!(" M{x:.1} {y:.1}"));
+            }
+            curves_5000.push_str(&format!(
+                " C{:.1} {:.1} {:.1} {:.1} {:.1} {:.1}",
+                x + 2.0,
+                y + 6.0,
+                x + 4.5,
+                y - 6.0,
+                x + 6.5,
+                y
+            ));
+        }
+        curves_5000.push_str(
+            "' fill='none' stroke='#224488' stroke-width='1.5' stroke-linecap='round'/></svg>",
+        );
+
+        for (label, svg) in [
+            ("dashed_curves_250x10", &dashed_curves),
+            ("round_dashed_polylines_400x50", &round_polylines),
+            ("rounded_icons_400_filtered", &icons_400),
+            ("single_path_5000_stroked_curves", &curves_5000),
+        ] {
+            let info = inspect_svg_at(svg, 2800, 3760, 4.0)
+                .unwrap_or_else(|e| panic!("{label} must be accepted: {e}"));
+            assert!(info.warnings.is_empty(), "{label}: {:?}", info.warnings);
+            assert!(
+                info.work_ops * 100 < MAX_WORK_OPS * 85,
+                "{label} work share >= 85%: {} / {}",
+                info.work_ops,
+                MAX_WORK_OPS
+            );
+            assert!(
+                info.peak_intermediate * 100 < MAX_INTERMEDIATE_PIXELS * 85,
+                "{label} memory share >= 85%: {} / {}",
+                info.peak_intermediate,
+                MAX_INTERMEDIATE_PIXELS
+            );
+        }
+    }
+
     fn base64_encode_test(input: &[u8]) -> String {
         const TABLE: &[u8; 64] =
             b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";

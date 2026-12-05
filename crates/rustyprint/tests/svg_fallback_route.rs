@@ -2171,3 +2171,124 @@ fn inline_overflow_visible_checks_stroked_curves_before_bounding_box() {
     );
     assert!(out_ok.warnings.is_empty(), "{:?}", out_ok.warnings);
 }
+
+#[test]
+fn page_size_real_drawings_render_with_zero_warnings() {
+    let blur = "<defs><filter id='b'><feGaussianBlur stdDeviation='2'/></filter></defs>\
+        <rect x='10' y='10' width='40' height='20' fill='#ccc' filter='url(#b)'/>";
+
+    let mut dashed_curves =
+        format!("<svg xmlns='http://www.w3.org/2000/svg' width='700' height='940'>{blur}");
+    for p in 0..250 {
+        let x0 = (p % 10) as f32 * 66.0 + 20.0;
+        let y0 = (p / 10) as f32 * 35.0 + 40.0;
+        dashed_curves.push_str(&format!("<path d='M{x0:.1} {y0:.1}"));
+        for s in 0..10 {
+            let x = x0 + s as f32 * 6.0;
+            let y = y0 + if s % 2 == 0 { 8.0 } else { -8.0 };
+            dashed_curves.push_str(&format!(
+                " C{:.1} {:.1} {:.1} {:.1} {:.1} {:.1}",
+                x + 2.0,
+                y,
+                x + 4.0,
+                y0,
+                x + 6.0,
+                y0
+            ));
+        }
+        dashed_curves.push_str(
+            "' fill='none' stroke='#335577' stroke-width='1.5' \
+             stroke-linecap='round' stroke-dasharray='4 2'/>",
+        );
+    }
+    dashed_curves.push_str("</svg>");
+
+    let mut round_polylines =
+        format!("<svg xmlns='http://www.w3.org/2000/svg' width='700' height='940'>{blur}");
+    for p in 0..400 {
+        let x0 = (p % 20) as f32 * 33.0 + 20.0;
+        let y0 = (p / 20) as f32 * 44.0 + 40.0;
+        round_polylines.push_str(&format!("<path d='M{x0:.1} {y0:.1}"));
+        for s in 0..50 {
+            let dx = (s % 10) as f32 * 2.8;
+            let dy = (s / 10) as f32 * 6.0 + (s % 2) as f32 * 1.5;
+            round_polylines.push_str(&format!(" L{:.1} {:.1}", x0 + dx, y0 + dy));
+        }
+        round_polylines.push_str(
+            "' fill='none' stroke='#333' stroke-width='1' \
+             stroke-linecap='round' stroke-dasharray='4 2'/>",
+        );
+    }
+    round_polylines.push_str("</svg>");
+
+    let mut icons_400 = String::from(
+        "<svg xmlns='http://www.w3.org/2000/svg' width='700' height='940'>\
+         <defs><filter id='s'><feGaussianBlur stdDeviation='1.5'/></filter></defs>\
+         <g filter='url(#s)'>",
+    );
+    for i in 0..400 {
+        let x = (i % 20) as f32 * 33.0 + 20.0;
+        let y = (i / 20) as f32 * 44.0 + 20.0;
+        icons_400.push_str(&format!(
+            "<rect x='{x:.1}' y='{y:.1}' width='24' height='24' rx='4' ry='4' \
+             fill='#eef3f8' stroke='#224488' stroke-width='1.5'/>\
+             <path d='M{:.1} {:.1} C{:.1} {:.1} {:.1} {:.1} {:.1} {:.1}' \
+             fill='none' stroke='#224488' stroke-width='1.5' stroke-linecap='round'/>",
+            x + 5.0,
+            y + 12.0,
+            x + 9.0,
+            y + 5.0,
+            x + 15.0,
+            y + 19.0,
+            x + 19.0,
+            y + 12.0
+        ));
+    }
+    icons_400.push_str("</g></svg>");
+
+    let mut curves_5000 = format!(
+        "<svg xmlns='http://www.w3.org/2000/svg' width='700' height='940'>{blur}\
+         <path d='M20 40"
+    );
+    for i in 0..5000 {
+        let col = i % 100;
+        let row = i / 100;
+        let x = 20.0 + col as f32 * 6.5;
+        let y = 40.0 + row as f32 * 17.0;
+        if col == 0 && row > 0 {
+            curves_5000.push_str(&format!(" M{x:.1} {y:.1}"));
+        }
+        curves_5000.push_str(&format!(
+            " C{:.1} {:.1} {:.1} {:.1} {:.1} {:.1}",
+            x + 2.0,
+            y + 6.0,
+            x + 4.5,
+            y - 6.0,
+            x + 6.5,
+            y
+        ));
+    }
+    curves_5000.push_str(
+        "' fill='none' stroke='#224488' stroke-width='1.5' stroke-linecap='round'/></svg>",
+    );
+
+    for (name, svg) in [
+        ("dashed-curves-250x10.svg", dashed_curves),
+        ("round-polylines-400x50.svg", round_polylines),
+        ("rounded-icons-400.svg", icons_400),
+        ("stroked-curves-5000.svg", curves_5000),
+    ] {
+        let mut opts = RenderOptions::default();
+        opts.assets.files.insert(name.into(), svg.into_bytes());
+        let out = render(
+            &format!(
+                "<style>@page{{size:720px 960px;margin:0}}body{{margin:0}}</style>\
+                 <img src='{name}'>"
+            ),
+            &opts,
+        )
+        .unwrap();
+        assert_eq!(out.svg_fallbacks.count, 1, "{name}: {:?}", out.warnings);
+        assert!(out.warnings.is_empty(), "{name}: {:?}", out.warnings);
+    }
+}
