@@ -21,7 +21,7 @@ use crate::images::Image;
 use super::error::SvgWarning;
 use super::fonts::{Fonts, SvgTextStyle};
 use super::limits::SvgLimit;
-use super::text::{DocumentTextMeta, RealTextOutcome, layout_real_text};
+use super::text::{DocumentTextMeta, RealTextOutcome, count_group_text_nodes, layout_real_text};
 
 /// What a drawing needs besides the SVG.
 pub(crate) struct Context<'a> {
@@ -323,7 +323,12 @@ impl Painter<'_> {
         rustyprint_dom::budget::check_deadline();
         let opacity = group.opacity().get();
         // What is wholly transparent paints nothing, and its text is not text of the page.
+        // Advance the text-node index past any text inside the skipped subtree so later
+        // nodes stay aligned with `DocumentTextMeta::bound`.
         if opacity == 0.0 {
+            self.text_meta_cursor = self
+                .text_meta_cursor
+                .saturating_add(count_group_text_nodes(group));
             return Ok(());
         }
         if !group.filters().is_empty() {

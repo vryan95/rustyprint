@@ -74,9 +74,16 @@ pub(crate) struct BidiEdge {
 /// order (including instances expanded through `<use>`).
 #[derive(Debug, Clone)]
 pub(crate) struct TextMeta {
-    /// Concatenated SVG-normalized text of the `<text>` element, used to verify alignment
-    /// with the corresponding `usvg::Text` node.
+    /// Element `id` matching `usvg::Text::id()` (empty when unnamed or cloned through `<use>`).
+    pub elem_id: String,
+    /// Concatenated SVG-normalized text of the `<text>` element.
     pub text: String,
+    /// First chunk `x` coordinate in user units when explicitly specified on `<text>` with a
+    /// unitless/px length and not overridden by a child `<tspan>`.
+    pub first_x: Option<f32>,
+    /// First chunk `y` coordinate in user units when explicitly specified on `<text>` with a
+    /// unitless/px length and not overridden by a child `<tspan>`.
+    pub first_y: Option<f32>,
     /// Effective `direction` of the `<text>` element.
     pub direction: Direction,
     /// Effective `unicode-bidi` of the `<text>` element.
@@ -85,14 +92,147 @@ pub(crate) struct TextMeta {
     pub edges: Vec<BidiEdge>,
     /// Effective `direction` of each text piece, keyed by normalized byte range.
     pub span_directions: Vec<(Range<usize>, Direction)>,
-    /// Whether any element inside this `<text>` specified more than one value in `dx` or `dy`.
+    /// Whether any element inside this `<text>` specified more than one value in `x`, `y`, `dx`, or `dy`.
     pub has_multi_shift: bool,
 }
 
-/// All `<text>` metadata extracted from one SVG document, in document pre-order.
+/// Result of binding a `usvg::Text` node in tree pre-order to its source [`TextMeta`].
+#[derive(Debug, Clone)]
+pub(crate) enum BoundMeta {
+    /// Certain identity match to the source `<text>` element's metadata.
+    Matched(TextMeta),
+    /// Match could not be established with certainty; no other element's metadata may be used.
+    Uncertain,
+}
+
+/// All `<text>` metadata extracted from one SVG document, bound to converted `usvg::Text`
+/// nodes in tree pre-order.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct DocumentTextMeta {
     pub entries: Vec<TextMeta>,
+    pub bound: Vec<BoundMeta>,
+}
+
+impl DocumentTextMeta {
+    /// Binds every `usvg::Node::Text` in `tree.root()` (in pre-order, including inside
+    /// zero-opacity groups) to its source [`TextMeta`] by identity. Any text node whose
+    /// match is not certain is marked [`BoundMeta::Uncertain`] and never receives another
+    /// element's metadata.
+    pub(crate) fn bind_tree(&mut self, tree: &usvg::Tree) {
+        let mut texts: Vec<&usvg::Text> = Vec::new();
+        collect_tree_texts(tree.root(), &mut texts);
+        let full_texts: Vec<String> = texts
+            .iter()
+            .map(|t| t.chunks().iter().map(usvg::TextChunk::text).collect())
+            .collect();
+
+        if texts.is_empty() {
+            self.bound.clear();
+            return;
+        }
+
+        // Fast path: exact 1-to-1 structural correspondence in document pre-order.
+        if self.entries.len() == texts.len()
+            && texts
+                .iter()
+                .zip(full_texts.iter())
+                .zip(self.entries.iter())
+                .all(|((text, full), entry)| meta_compatible(entry, text, full))
+        {
+            self.bound = self
+                .entries
+                .iter()
+                .cloned()
+                .map(BoundMeta::Matched)
+                .collect();
+            return;
+        }
+
+        // General path: bind only when a source entry matches uniquely and monotonically.
+        // Never borrow another element's metadata when the match is ambiguous.
+        let mut bound = vec![BoundMeta::Uncertain; texts.len()];
+        let mut entry_claim_count = vec![0usize; self.entries.len()];
+        let mut candidates: Vec<Vec<usize>> = Vec::with_capacity(texts.len());
+        for (text, full) in texts.iter().zip(full_texts.iter()) {
+            let mut matching = Vec::new();
+            for (j, entry) in self.entries.iter().enumerate() {
+                if meta_compatible(entry, text, full) {
+                    matching.push(j);
+                    if let Some(count) = entry_claim_count.get_mut(j) {
+                        *count += 1;
+                    }
+                }
+            }
+            candidates.push(matching);
+        }
+
+        let mut last_entry: Option<usize> = None;
+        for (i, matching) in candidates.into_iter().enumerate() {
+            if let [only_j] = matching.as_slice()
+                && entry_claim_count.get(*only_j).copied() == Some(1)
+                && last_entry.is_none_or(|prev| *only_j > prev)
+                && let Some(entry) = self.entries.get(*only_j)
+                && let Some(slot) = bound.get_mut(i)
+            {
+                *slot = BoundMeta::Matched(entry.clone());
+                last_entry = Some(*only_j);
+            }
+        }
+        self.bound = bound;
+    }
+
+    pub(crate) fn bound_at(&self, index: usize) -> Option<&BoundMeta> {
+        self.bound.get(index)
+    }
+}
+
+/// Counts `usvg::Node::Text` descendants of `group` in tree pre-order (used to keep the
+/// painter's text-node index aligned when an `opacity == 0` group is skipped).
+pub(crate) fn count_group_text_nodes(group: &usvg::Group) -> usize {
+    let mut count = 0usize;
+    for child in group.children() {
+        match child {
+            usvg::Node::Group(inner) => count = count.saturating_add(count_group_text_nodes(inner)),
+            usvg::Node::Text(_) => count = count.saturating_add(1),
+            usvg::Node::Path(_) | usvg::Node::Image(_) => {}
+        }
+    }
+    count
+}
+
+fn collect_tree_texts<'a>(group: &'a usvg::Group, out: &mut Vec<&'a usvg::Text>) {
+    for child in group.children() {
+        match child {
+            usvg::Node::Group(inner) => collect_tree_texts(inner, out),
+            usvg::Node::Text(text) => out.push(text),
+            usvg::Node::Path(_) | usvg::Node::Image(_) => {}
+        }
+    }
+}
+
+fn meta_compatible(entry: &TextMeta, text: &usvg::Text, full_text: &str) -> bool {
+    if entry.text != full_text || entry.elem_id != text.id() {
+        return false;
+    }
+    if let Some(ex) = entry.first_x
+        && !text
+            .chunks()
+            .first()
+            .and_then(usvg::TextChunk::x)
+            .is_some_and(|tx| (tx - ex).abs() <= 0.1)
+    {
+        return false;
+    }
+    if let Some(ey) = entry.first_y
+        && !text
+            .chunks()
+            .first()
+            .and_then(usvg::TextChunk::y)
+            .is_some_and(|ty| (ty - ey).abs() <= 0.1)
+    {
+        return false;
+    }
+    true
 }
 
 /// Pre-conversion check that expanded `<text>` character count (including `<use>` repeats)
@@ -294,9 +434,16 @@ pub(crate) fn extract_metadata(
         open_uses: Vec::new(),
         steps: 0,
     };
-    extractor.walk_element(xml.root_element(), initial_direction, XmlSpace::Default, 0);
+    extractor.walk_element(
+        xml.root_element(),
+        initial_direction,
+        XmlSpace::Default,
+        false,
+        0,
+    );
     DocumentTextMeta {
         entries: extractor.entries,
+        bound: Vec::new(),
     }
 }
 
@@ -327,6 +474,7 @@ impl<'a, 'input> MetaExtractor<'a, 'input> {
         node: roxmltree::Node<'a, 'input>,
         inherited_dir: Direction,
         inherited_space: XmlSpace,
+        inherited_font_zero: bool,
         depth: usize,
     ) {
         self.step();
@@ -342,14 +490,15 @@ impl<'a, 'input> MetaExtractor<'a, 'input> {
             return;
         }
         let props = self.element_props(node);
-        if props.display_none {
+        if props.display_none || !condition_passes(node) || !has_valid_transform(node) {
             return;
         }
         let dir = props.direction.unwrap_or(inherited_dir);
         let space = props.xml_space.unwrap_or(inherited_space);
+        let font_zero = props.font_size_zero.unwrap_or(inherited_font_zero);
 
         if tag == "text" {
-            let meta = self.collect_text(node, dir, props.unicode_bidi, space);
+            let meta = self.collect_text(node, dir, props.unicode_bidi, space, font_zero);
             if !meta.text.is_empty() {
                 self.entries.push(meta);
             }
@@ -358,9 +507,9 @@ impl<'a, 'input> MetaExtractor<'a, 'input> {
         if tag == "switch" {
             if let Some(chosen) = node
                 .children()
-                .find(|c| c.is_element() && in_svg_ns(*c) && switch_passes(*c))
+                .find(|c| c.is_element() && in_svg_ns(*c) && condition_passes(*c))
             {
-                self.walk_element(chosen, dir, space, depth + 1);
+                self.walk_element(chosen, dir, space, font_zero, depth + 1);
             }
             return;
         }
@@ -375,15 +524,25 @@ impl<'a, 'input> MetaExtractor<'a, 'input> {
                     self.open_uses.push(target.id());
                     if target_tag == "symbol" {
                         let target_props = self.element_props(target);
-                        if !target_props.display_none {
+                        if !target_props.display_none
+                            && condition_passes(target)
+                            && has_valid_transform(target)
+                        {
                             let target_dir = target_props.direction.unwrap_or(dir);
                             let target_space = target_props.xml_space.unwrap_or(space);
+                            let target_font_zero = target_props.font_size_zero.unwrap_or(font_zero);
                             for child in target.children() {
-                                self.walk_element(child, target_dir, target_space, depth + 1);
+                                self.walk_element(
+                                    child,
+                                    target_dir,
+                                    target_space,
+                                    target_font_zero,
+                                    depth + 1,
+                                );
                             }
                         }
                     } else {
-                        self.walk_element(target, dir, space, depth + 1);
+                        self.walk_element(target, dir, space, font_zero, depth + 1);
                     }
                     self.open_uses.pop();
                 }
@@ -392,7 +551,7 @@ impl<'a, 'input> MetaExtractor<'a, 'input> {
         }
 
         for child in node.children() {
-            self.walk_element(child, dir, space, depth + 1);
+            self.walk_element(child, dir, space, font_zero, depth + 1);
         }
     }
 
@@ -402,12 +561,15 @@ impl<'a, 'input> MetaExtractor<'a, 'input> {
         root_dir: Direction,
         root_bidi: UnicodeBidi,
         root_space: XmlSpace,
+        root_font_zero: bool,
     ) -> TextMeta {
         struct RawPiece {
             text: String,
             space: XmlSpace,
             depth: usize,
             direction: Direction,
+            /// Whether this piece is skipped by `usvg` due to `font-size: 0` or failed condition.
+            skipped: bool,
             /// Ancestor span entries opened before this piece (not yet emitted) and closed after.
             open_spans: Vec<(Direction, UnicodeBidi)>,
             close_spans: Vec<(Direction, UnicodeBidi)>,
@@ -416,6 +578,8 @@ impl<'a, 'input> MetaExtractor<'a, 'input> {
         let mut pieces: Vec<RawPiece> = Vec::new();
         let mut pending_opens: Vec<(Direction, UnicodeBidi)> = Vec::new();
         let mut has_multi_shift = element_has_multi_shift(text_node);
+        let mut child_sets_x = false;
+        let mut child_sets_y = false;
 
         #[allow(clippy::too_many_arguments)]
         fn gather<'a, 'input>(
@@ -423,10 +587,14 @@ impl<'a, 'input> MetaExtractor<'a, 'input> {
             parent: roxmltree::Node<'a, 'input>,
             parent_dir: Direction,
             parent_space: XmlSpace,
+            parent_font_zero: bool,
+            parent_skipped: bool,
             depth: usize,
             pieces: &mut Vec<RawPiece>,
             pending_opens: &mut Vec<(Direction, UnicodeBidi)>,
             has_multi_shift: &mut bool,
+            child_sets_x: &mut bool,
+            child_sets_y: &mut bool,
         ) {
             extractor.step();
             if depth > MAX_META_DEPTH {
@@ -436,12 +604,17 @@ impl<'a, 'input> MetaExtractor<'a, 'input> {
                 if child.is_text() {
                     if let Some(raw) = child.text() {
                         let trimmed = trim_svg_text(raw, parent_space);
-                        let opens = std::mem::take(pending_opens);
+                        let opens = if parent_skipped {
+                            Vec::new()
+                        } else {
+                            std::mem::take(pending_opens)
+                        };
                         pieces.push(RawPiece {
                             text: trimmed,
                             space: parent_space,
                             depth,
                             direction: parent_dir,
+                            skipped: parent_skipped,
                             open_spans: opens,
                             close_spans: Vec::new(),
                         });
@@ -462,16 +635,24 @@ impl<'a, 'input> MetaExtractor<'a, 'input> {
                 if props.display_none {
                     continue;
                 }
+                if refs::usvg_attr(child, "x").is_some() {
+                    *child_sets_x = true;
+                }
+                if refs::usvg_attr(child, "y").is_some() {
+                    *child_sets_y = true;
+                }
                 if element_has_multi_shift(child) {
                     *has_multi_shift = true;
                 }
                 let child_dir = props.direction.unwrap_or(parent_dir);
                 let child_space = props.xml_space.unwrap_or(parent_space);
+                let child_font_zero = props.font_size_zero.unwrap_or(parent_font_zero);
+                let child_skipped = parent_skipped || child_font_zero || !condition_passes(child);
                 let child_bidi = props.unicode_bidi;
 
                 let before_opens = pending_opens.len();
                 let before_pieces = pieces.len();
-                if child_bidi != UnicodeBidi::Normal {
+                if !child_skipped && child_bidi != UnicodeBidi::Normal {
                     pending_opens.push((child_dir, child_bidi));
                 }
 
@@ -487,12 +668,17 @@ impl<'a, 'input> MetaExtractor<'a, 'input> {
                             .collect();
                         if !raw.is_empty() {
                             let trimmed = trim_svg_text(&raw, child_space);
-                            let opens = std::mem::take(pending_opens);
+                            let opens = if child_skipped {
+                                Vec::new()
+                            } else {
+                                std::mem::take(pending_opens)
+                            };
                             pieces.push(RawPiece {
                                 text: trimmed,
                                 space: child_space,
                                 depth: depth + 1,
                                 direction: child_dir,
+                                skipped: child_skipped,
                                 open_spans: opens,
                                 close_spans: Vec::new(),
                             });
@@ -504,14 +690,18 @@ impl<'a, 'input> MetaExtractor<'a, 'input> {
                         child,
                         child_dir,
                         child_space,
+                        child_font_zero,
+                        child_skipped,
                         depth + 1,
                         pieces,
                         pending_opens,
                         has_multi_shift,
+                        child_sets_x,
+                        child_sets_y,
                     );
                 }
 
-                if child_bidi != UnicodeBidi::Normal {
+                if !child_skipped && child_bidi != UnicodeBidi::Normal {
                     if pieces.len() > before_pieces {
                         if let Some(last) = pieces.last_mut() {
                             last.close_spans.push((child_dir, child_bidi));
@@ -528,10 +718,14 @@ impl<'a, 'input> MetaExtractor<'a, 'input> {
             text_node,
             root_dir,
             root_space,
+            root_font_zero,
+            root_font_zero,
             0,
             &mut pieces,
             &mut pending_opens,
             &mut has_multi_shift,
+            &mut child_sets_x,
+            &mut child_sets_y,
         );
 
         // Mirror `usvg/src/parser/svgtree/text.rs::trim_text_nodes` whitespace collapsing across pieces.
@@ -647,6 +841,9 @@ impl<'a, 'input> MetaExtractor<'a, 'input> {
         let mut edges = Vec::new();
         let mut span_directions = Vec::new();
         for piece in pieces {
+            if piece.skipped {
+                continue;
+            }
             let start = text.len();
             for (direction, unicode_bidi) in piece.open_spans {
                 edges.push(BidiEdge {
@@ -671,8 +868,27 @@ impl<'a, 'input> MetaExtractor<'a, 'input> {
             }
         }
 
+        let elem_id = if self.open_uses.is_empty() {
+            text_node.attribute("id").unwrap_or("").to_owned()
+        } else {
+            String::new()
+        };
+        let first_x = if child_sets_x {
+            None
+        } else {
+            first_user_unit_coord(text_node, "x")
+        };
+        let first_y = if child_sets_y {
+            None
+        } else {
+            first_user_unit_coord(text_node, "y")
+        };
+
         TextMeta {
+            elem_id,
             text,
+            first_x,
+            first_y,
             direction: root_dir,
             unicode_bidi: root_bidi,
             edges,
@@ -685,6 +901,7 @@ impl<'a, 'input> MetaExtractor<'a, 'input> {
         let mut dir_val: Option<(String, bool)> = None;
         let mut bidi_val: Option<(String, bool)> = None;
         let mut display_val: Option<(String, bool)> = None;
+        let mut font_size_val: Option<(String, bool)> = None;
         let mut xml_space: Option<XmlSpace> = None;
 
         // 1. Presentation attributes (lowest precedence).
@@ -694,6 +911,7 @@ impl<'a, 'input> MetaExtractor<'a, 'input> {
                     "direction" => set_prop(&mut dir_val, attr.value(), false, false),
                     "unicode-bidi" => set_prop(&mut bidi_val, attr.value(), false, false),
                     "display" => set_prop(&mut display_val, attr.value(), false, false),
+                    "font-size" => set_prop(&mut font_size_val, attr.value(), false, false),
                     _ => {}
                 },
                 Some(XML_NS) if attr.name() == "space" => {
@@ -720,6 +938,7 @@ impl<'a, 'input> MetaExtractor<'a, 'input> {
                     "direction" => set_prop(&mut dir_val, decl.value, decl.important, true),
                     "unicode-bidi" => set_prop(&mut bidi_val, decl.value, decl.important, true),
                     "display" => set_prop(&mut display_val, decl.value, decl.important, true),
+                    "font-size" => set_prop(&mut font_size_val, decl.value, decl.important, true),
                     _ => {}
                 }
             }
@@ -732,6 +951,7 @@ impl<'a, 'input> MetaExtractor<'a, 'input> {
                     "direction" => set_prop(&mut dir_val, decl.value, decl.important, true),
                     "unicode-bidi" => set_prop(&mut bidi_val, decl.value, decl.important, true),
                     "display" => set_prop(&mut display_val, decl.value, decl.important, true),
+                    "font-size" => set_prop(&mut font_size_val, decl.value, decl.important, true),
                     _ => {}
                 }
             }
@@ -745,11 +965,15 @@ impl<'a, 'input> MetaExtractor<'a, 'input> {
         let display_none = display_val
             .as_ref()
             .is_some_and(|(v, _)| v.trim().eq_ignore_ascii_case("none"));
+        let font_size_zero = font_size_val
+            .as_ref()
+            .and_then(|(v, _)| parse_font_size_is_zero(v));
 
         ElemProps {
             direction,
             unicode_bidi,
             display_none,
+            font_size_zero,
             xml_space,
         }
     }
@@ -759,18 +983,56 @@ struct ElemProps {
     direction: Option<Direction>,
     unicode_bidi: UnicodeBidi,
     display_none: bool,
+    font_size_zero: Option<bool>,
     xml_space: Option<XmlSpace>,
 }
 
 const XML_NS: &str = "http://www.w3.org/XML/1998/namespace";
 
+/// SVG 1.1 feature strings supported by `usvg`'s conditional processing (`switch.rs`).
+const USVG_SUPPORTED_FEATURES: &[&str] = &[
+    "http://www.w3.org/TR/SVG11/feature#SVGDOM-static",
+    "http://www.w3.org/TR/SVG11/feature#SVG-static",
+    "http://www.w3.org/TR/SVG11/feature#CoreAttribute",
+    "http://www.w3.org/TR/SVG11/feature#Structure",
+    "http://www.w3.org/TR/SVG11/feature#BasicStructure",
+    "http://www.w3.org/TR/SVG11/feature#ContainerAttribute",
+    "http://www.w3.org/TR/SVG11/feature#ConditionalProcessing",
+    "http://www.w3.org/TR/SVG11/feature#Image",
+    "http://www.w3.org/TR/SVG11/feature#Style",
+    "http://www.w3.org/TR/SVG11/feature#Shape",
+    "http://www.w3.org/TR/SVG11/feature#Text",
+    "http://www.w3.org/TR/SVG11/feature#BasicText",
+    "http://www.w3.org/TR/SVG11/feature#PaintAttribute",
+    "http://www.w3.org/TR/SVG11/feature#BasicPaintAttribute",
+    "http://www.w3.org/TR/SVG11/feature#OpacityAttribute",
+    "http://www.w3.org/TR/SVG11/feature#GraphicsAttribute",
+    "http://www.w3.org/TR/SVG11/feature#BasicGraphicsAttribute",
+    "http://www.w3.org/TR/SVG11/feature#Marker",
+    "http://www.w3.org/TR/SVG11/feature#Gradient",
+    "http://www.w3.org/TR/SVG11/feature#Pattern",
+    "http://www.w3.org/TR/SVG11/feature#Clip",
+    "http://www.w3.org/TR/SVG11/feature#BasicClip",
+    "http://www.w3.org/TR/SVG11/feature#Mask",
+    "http://www.w3.org/TR/SVG11/feature#Filter",
+    "http://www.w3.org/TR/SVG11/feature#BasicFilter",
+    "http://www.w3.org/TR/SVG11/feature#XlinkAttribute",
+];
+
 fn in_svg_ns(node: roxmltree::Node) -> bool {
     matches!(node.tag_name().namespace(), None | Some(refs::SVG_NS))
 }
 
-fn switch_passes(node: roxmltree::Node) -> bool {
+fn condition_passes(node: roxmltree::Node) -> bool {
     if refs::usvg_attr(node, "requiredExtensions").is_some() {
         return false;
+    }
+    if let Some(features) = refs::usvg_attr(node, "requiredFeatures") {
+        for feature in features.value().split(' ') {
+            if !USVG_SUPPORTED_FEATURES.contains(&feature) {
+                return false;
+            }
+        }
     }
     if let Some(lang) = refs::usvg_attr(node, "systemLanguage") {
         let matches_en = lang.value().split(',').any(|part| {
@@ -786,6 +1048,58 @@ fn switch_passes(node: roxmltree::Node) -> bool {
         }
     }
     true
+}
+
+fn has_valid_transform(node: roxmltree::Node) -> bool {
+    let Some(attr) = refs::usvg_attr(node, "transform") else {
+        return true;
+    };
+    let Ok(ts) = attr.value().parse::<svgtypes::Transform>() else {
+        return true;
+    };
+    usvg::Transform::from_row(
+        ts.a as f32,
+        ts.b as f32,
+        ts.c as f32,
+        ts.d as f32,
+        ts.e as f32,
+        ts.f as f32,
+    )
+    .is_valid()
+}
+
+fn parse_font_size_is_zero(value: &str) -> Option<bool> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(len) = trimmed.parse::<svgtypes::Length>() {
+        let n = len.number as f32;
+        return Some(!(n > 0.0 && n.is_finite()));
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "xx-small" | "x-small" | "small" | "medium" | "large" | "x-large" | "xx-large"
+        | "smaller" | "larger" => Some(false),
+        _ => None,
+    }
+}
+
+fn first_user_unit_coord(node: roxmltree::Node, attr_name: &str) -> Option<f32> {
+    let attr = refs::usvg_attr(node, attr_name)?;
+    let first = svgtypes::LengthListParser::from(attr.value())
+        .next()?
+        .ok()?;
+    match first.unit {
+        svgtypes::LengthUnit::None | svgtypes::LengthUnit::Px => Some(first.number as f32),
+        svgtypes::LengthUnit::Em
+        | svgtypes::LengthUnit::Ex
+        | svgtypes::LengthUnit::In
+        | svgtypes::LengthUnit::Cm
+        | svgtypes::LengthUnit::Mm
+        | svgtypes::LengthUnit::Pt
+        | svgtypes::LengthUnit::Pc
+        | svgtypes::LengthUnit::Percent => None,
+    }
 }
 
 fn set_prop(slot: &mut Option<(String, bool)>, value: &str, important: bool, replace: bool) {
@@ -1027,18 +1341,14 @@ pub(crate) fn layout_real_text<E>(
     warn: &mut dyn FnMut(SvgWarning),
     charge_glyphs: &mut dyn FnMut(usize) -> Result<(), E>,
 ) -> Result<RealTextOutcome, E> {
-    // Locate matching pre-conversion metadata (if any) without mutating cursor unless matched.
-    let full_text: String = text.chunks().iter().map(usvg::TextChunk::text).collect();
-    let matched_meta = meta_doc.entries.get(*meta_cursor..).and_then(|slice| {
-        slice
-            .iter()
-            .enumerate()
-            .find(|(_, entry)| entry.text == full_text)
-            .map(|(offset, entry)| {
-                *meta_cursor += offset + 1;
-                entry
-            })
-    });
+    // Look up this `usvg::Text` node's identity-bound metadata. Never fall back to
+    // another element's metadata: if the match is uncertain, use the outline route.
+    let node_index = *meta_cursor;
+    *meta_cursor = node_index.saturating_add(1);
+    let matched_meta = match meta_doc.bound_at(node_index) {
+        Some(BoundMeta::Matched(meta)) => Some(meta),
+        Some(BoundMeta::Uncertain) | None => return Ok(RealTextOutcome::Outline),
+    };
 
     if !is_eligible_for_real_text(text, matched_meta) {
         return Ok(RealTextOutcome::Outline);

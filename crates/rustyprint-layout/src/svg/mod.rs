@@ -656,7 +656,7 @@ pub(crate) fn parse_document_within(
         if font_ignored && !left_out.contains(&SvgWarning::FontFaceIgnored) {
             left_out.push(SvgWarning::FontFaceIgnored);
         }
-        let text_meta = text::extract_metadata(effective_xml, effective_style.style.direction);
+        let mut text_meta = text::extract_metadata(effective_xml, effective_style.style.direction);
         let rewritten = rewrite_for_usvg(
             effective_text,
             effective_xml,
@@ -677,6 +677,7 @@ pub(crate) fn parse_document_within(
             }
             None => usvg::Tree::from_xmltree(effective_xml, &options)?,
         };
+        text_meta.bind_tree(&tree);
         let space = if sizing.unscaled {
             ContentSpace::Unscaled
         } else {
@@ -767,7 +768,7 @@ fn convert_xml(
             loaded.faces,
             loaded.variable_fonts,
         );
-        let nested_meta =
+        let mut nested_meta =
             text::extract_metadata(doc, rustyprint_css::properties::types::Direction::Ltr);
         let has_text_meta = !nested_meta.entries.is_empty();
         let nested_fonts = if has_local_faces || has_text_meta {
@@ -777,6 +778,7 @@ fn convert_xml(
         };
         let options = make_usvg_options(nest, refused, limits, nested_style.clone(), nested_fonts);
         let tree = usvg::Tree::from_xmltree(doc, &options)?;
+        nested_meta.bind_tree(&tree);
         let style_entry = has_local_faces.then(|| (tree.fontdb().clone(), nested_style));
         let meta_entry = has_text_meta.then(|| (tree.fontdb().clone(), nested_meta));
         Ok((tree, left_out, style_entry, meta_entry))
