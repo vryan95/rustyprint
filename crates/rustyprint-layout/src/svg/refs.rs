@@ -3786,6 +3786,83 @@ fn has_valid_coord_attr(node: roxmltree::Node<'_, '_>) -> bool {
     })
 }
 
+fn is_display_none_value(value: &str) -> Option<bool> {
+    use rustyprint_css::properties::types::Display;
+    use rustyprint_css::properties::{PropertyDeclaration, SpecifiedValue, parse_declaration};
+    let decls = parse_declaration("display", value).ok()?;
+    match decls.into_iter().next()? {
+        PropertyDeclaration::Value(SpecifiedValue::Display(display)) => {
+            Some(display == Display::None)
+        }
+        PropertyDeclaration::Value(_)
+        | PropertyDeclaration::CssWide(_, _)
+        | PropertyDeclaration::Unparsed { .. }
+        | PropertyDeclaration::Custom { .. } => None,
+    }
+}
+
+fn has_inline_display_none(node: roxmltree::Node<'_, '_>) -> bool {
+    let mut none = node
+        .attribute("display")
+        .and_then(is_display_none_value)
+        .unwrap_or(false);
+    if let Some(style) = node.attribute("style") {
+        for decl in simplecss::DeclarationTokenizer::from(style) {
+            if decl.name.eq_ignore_ascii_case("display")
+                && let Some(is_none) = is_display_none_value(decl.value)
+            {
+                none = is_none;
+            }
+        }
+    }
+    none
+}
+
+fn is_zero_font_size_value(value: &str) -> Option<bool> {
+    use rustyprint_css::properties::types::{FontSize, SpecifiedLengthPercentage};
+    use rustyprint_css::properties::{PropertyDeclaration, SpecifiedValue, parse_declaration};
+    if let Ok(decls) = parse_declaration("font-size", value)
+        && let Some(decl) = decls.into_iter().next()
+    {
+        return match decl {
+            PropertyDeclaration::Value(SpecifiedValue::FontSize(fs)) => Some(match fs {
+                FontSize::Absolute(factor) => !(factor > 0.0 && factor.is_finite()),
+                FontSize::Larger | FontSize::Smaller => false,
+                FontSize::Value(SpecifiedLengthPercentage::Length(len)) => {
+                    !(len.value > 0.0 && len.value.is_finite())
+                }
+                FontSize::Value(SpecifiedLengthPercentage::Percentage(pct)) => {
+                    !(pct > 0.0 && pct.is_finite())
+                }
+                FontSize::Value(SpecifiedLengthPercentage::Calc(_)) => false,
+            }),
+            PropertyDeclaration::Value(_)
+            | PropertyDeclaration::CssWide(_, _)
+            | PropertyDeclaration::Unparsed { .. }
+            | PropertyDeclaration::Custom { .. } => None,
+        };
+    }
+    let len = value.trim().parse::<svgtypes::Length>().ok()?;
+    Some(!(len.number > 0.0 && len.number.is_finite()))
+}
+
+fn has_inline_zero_font_size(node: roxmltree::Node<'_, '_>) -> bool {
+    let mut zero = node
+        .attribute("font-size")
+        .and_then(is_zero_font_size_value)
+        .unwrap_or(false);
+    if let Some(style) = node.attribute("style") {
+        for decl in simplecss::DeclarationTokenizer::from(style) {
+            if decl.name.eq_ignore_ascii_case("font-size")
+                && let Some(is_zero) = is_zero_font_size_value(decl.value)
+            {
+                zero = is_zero;
+            }
+        }
+    }
+    zero
+}
+
 #[allow(clippy::too_many_arguments)]
 fn collect_text_element_data<'a, 'input>(
     node: roxmltree::Node<'a, 'input>,
@@ -3821,10 +3898,20 @@ fn collect_text_element_data<'a, 'input>(
                 Some(_) => false,
                 None => preserve,
             };
-            let starts_chunk = tag == "textPath" || has_valid_coord_attr(child);
-            if starts_chunk && let Some(breaks) = chunk_breaks.as_deref_mut() {
-                breaks.push(out.len());
-            }
+            let hidden_display = has_inline_display_none(child);
+            let zero_fs = has_inline_zero_font_size(child);
+            let valid_text_path = tag == "textPath"
+                && (child
+                    .attribute("path")
+                    .is_some_and(|p| !p.trim().is_empty())
+                    || child
+                        .attribute((XLINK_NS, "href"))
+                        .or_else(|| child.attribute("href"))
+                        .and_then(href_id)
+                        .is_some_and(|id| id_map.contains_key(id)));
+            let starts_chunk = valid_text_path || has_valid_coord_attr(child);
+            let before = out.len();
+            let breaks_pos = chunk_breaks.as_deref().map_or(0, Vec::len);
             if tag == "tref" {
                 let link = child
                     .attribute((XLINK_NS, "href"))
@@ -3845,6 +3932,11 @@ fn collect_text_element_data<'a, 'input>(
                     }
                 }
             } else {
+                let child_breaks = if hidden_display {
+                    None
+                } else {
+                    chunk_breaks.as_deref_mut()
+                };
                 collect_text_element_data(
                     child,
                     id_map,
@@ -3852,14 +3944,21 @@ fn collect_text_element_data<'a, 'input>(
                     depth + 1,
                     out,
                     spans,
-                    chunk_breaks.as_deref_mut(),
+                    child_breaks,
                     in_ws,
                 );
             }
-            if tag == "textPath"
+            if !hidden_display
+                && !zero_fs
+                && out.len() > before
                 && let Some(breaks) = chunk_breaks.as_deref_mut()
             {
-                breaks.push(out.len());
+                if starts_chunk {
+                    breaks.insert(breaks_pos, before);
+                }
+                if valid_text_path {
+                    breaks.push(out.len());
+                }
             }
         }
     }
