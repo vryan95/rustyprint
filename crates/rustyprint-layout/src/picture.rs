@@ -298,7 +298,19 @@ impl Picture {
     /// Paints the image filling `rect`. An SVG image keeps its shape in it as its
     /// `preserveAspectRatio` says.
     pub fn paint(&self, style: &ComputedValues, rect: Rect, items: &mut Vec<DisplayItem>) {
-        self.paint_faded(style, rect, 1.0, true, None, None, items);
+        self.paint_faded(style, rect, 1.0, true, None, false, None, items);
+    }
+
+    /// Paints the image for `shape-outside` alpha sampling: SVG images use their rasterised
+    /// picture so silhouettes honour shape outlines, clips, and transforms identically
+    /// regardless of whether the SVG paints via the vector or pixel route.
+    pub(crate) fn paint_for_shape(
+        &self,
+        style: &ComputedValues,
+        rect: Rect,
+        items: &mut Vec<DisplayItem>,
+    ) {
+        self.paint_faded(style, rect, 1.0, true, None, true, None, items);
     }
 
     /// Paints the image filling `rect`, converting an unsized, viewBox-less SVG file against
@@ -310,7 +322,7 @@ impl Picture {
         images: &Images,
         items: &mut Vec<DisplayItem>,
     ) {
-        self.paint_faded(style, rect, 1.0, true, None, Some(images), items);
+        self.paint_faded(style, rect, 1.0, true, None, false, Some(images), items);
     }
 
     /// Paints the image stretched to `rect` along each axis, an SVG image too: for a rect
@@ -321,7 +333,7 @@ impl Picture {
         rect: Rect,
         items: &mut Vec<DisplayItem>,
     ) {
-        self.paint_faded(style, rect, 1.0, false, None, None, items);
+        self.paint_faded(style, rect, 1.0, false, None, false, None, items);
     }
 
     /// Paints the image stretched from its chosen `source_size` viewport into `rect`, so an
@@ -341,6 +353,7 @@ impl Picture {
             1.0,
             false,
             Some(source_size),
+            false,
             Some(images),
             items,
         );
@@ -405,6 +418,7 @@ impl Picture {
         opacity: f32,
         fit: bool,
         source_size: Option<(f32, f32)>,
+        force_svg_pixels: bool,
         images: Option<&Images>,
         items: &mut Vec<DisplayItem>,
     ) {
@@ -524,15 +538,19 @@ impl Picture {
                 let clip = !target.is_element()
                     || style.overflow_x != Overflow::Visible
                     || style.overflow_y != Overflow::Visible;
-                target.paint_from_area(
-                    rect,
-                    source_size,
-                    fit,
-                    clip,
-                    style.image_rendering.smooth(),
-                    images,
-                    items,
-                );
+                if force_svg_pixels {
+                    target.paint_pixels(rect, fit, clip, style.image_rendering.smooth(), items);
+                } else {
+                    target.paint_from_area(
+                        rect,
+                        source_size,
+                        fit,
+                        clip,
+                        style.image_rendering.smooth(),
+                        images,
+                        items,
+                    );
+                }
                 if opacity < 1.0 {
                     for item in &mut items[start..] {
                         fade(item, opacity);
@@ -557,6 +575,7 @@ impl Picture {
                         opacity * layer_opacity,
                         fit,
                         source_size,
+                        force_svg_pixels,
                         images,
                         items,
                     );

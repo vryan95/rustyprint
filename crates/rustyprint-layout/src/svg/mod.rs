@@ -2060,6 +2060,44 @@ impl SvgPicture {
         images: Option<&crate::images::Images>,
         items: &mut Vec<DisplayItem>,
     ) {
+        self.paint_from_area_inner(
+            rect,
+            source_size,
+            apply_fit,
+            clip,
+            smooth,
+            false,
+            images,
+            items,
+        );
+    }
+
+    /// Paints the rasterised picture of this SVG in `rect` (for coverage sampling such as
+    /// `shape-outside`, so silhouettes agree regardless of whether the SVG uses the vector
+    /// or pixel route).
+    pub(crate) fn paint_pixels(
+        &self,
+        rect: Rect,
+        apply_fit: bool,
+        clip: bool,
+        smooth: bool,
+        items: &mut Vec<DisplayItem>,
+    ) {
+        self.paint_from_area_inner(rect, None, apply_fit, clip, smooth, true, None, items);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn paint_from_area_inner(
+        &self,
+        rect: Rect,
+        source_size: Option<(f32, f32)>,
+        apply_fit: bool,
+        clip: bool,
+        smooth: bool,
+        force_pixels: bool,
+        images: Option<&crate::images::Images>,
+        items: &mut Vec<DisplayItem>,
+    ) {
         if rect.width <= 0.0 || rect.height <= 0.0 {
             return;
         }
@@ -2089,7 +2127,7 @@ impl SvgPicture {
             local
         };
         let (scale_x, scale_y, dx, dy) = local;
-        let needs_pixels = self.crop.is_some() || self.flip;
+        let needs_pixels = force_pixels || self.crop.is_some() || self.flip;
         let orientation = if self.flip { 2 } else { 1 };
         match &*self.content {
             Content::Items {

@@ -720,7 +720,7 @@ fn image_spans(
         return Vec::new();
     }
     let mut items = Vec::new();
-    picture.paint(style, content, &mut items);
+    picture.paint_for_shape(style, content, &mut items);
     let threshold = style.shape_image_threshold;
     let step_y = (content.height / MAX_IMAGE_SAMPLES).max(1.0);
     let step_x = (content.width / MAX_IMAGE_SAMPLES).max(0.5);
