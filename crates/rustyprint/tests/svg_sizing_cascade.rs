@@ -559,7 +559,10 @@ fn units_produce_distinct_intrinsic_sizes_and_painted_boxes() {
 
 #[test]
 fn root_intrinsic_sizing_and_viewbox_parity() {
-    let cases: &[(&str, &str, &str, &str, BBox)] = &[
+    // Each row: label, SVG, `<img>` wrapper, inline wrapper, the red rectangle's box, and the
+    // used height of the SVG's box, which places the blue marker that follows it.
+    let marker = "<div style='width:10px;height:10px;background:#0000ff'></div>";
+    let cases: &[(&str, &str, &str, &str, BBox, f32)] = &[
         (
             "size-only",
             "<svg xmlns='http://www.w3.org/2000/svg' width='120' height='60'>\
@@ -567,6 +570,7 @@ fn root_intrinsic_sizing_and_viewbox_parity() {
             "<img src='{}'>",
             "{}",
             BBox::from_xywh(10.0, 5.0, 100.0, 50.0),
+            60.0,
         ),
         (
             "viewbox-only",
@@ -575,6 +579,7 @@ fn root_intrinsic_sizing_and_viewbox_parity() {
             "<div style='width:400px'><img src='{}'></div>",
             "<div style='width:400px'>{}</div>",
             BBox::from_xywh(0.0, 0.0, 400.0, 100.0),
+            100.0,
         ),
         (
             "mismatched-natural",
@@ -583,6 +588,7 @@ fn root_intrinsic_sizing_and_viewbox_parity() {
             "<img src='{}'>",
             "{}",
             BBox::from_xywh(75.0, 0.0, 50.0, 50.0),
+            50.0,
         ),
         (
             "mismatched-100x100-css",
@@ -591,6 +597,7 @@ fn root_intrinsic_sizing_and_viewbox_parity() {
             "<img src='{}' style='width:100px;height:100px'>",
             "<style>svg { width: 100px; height: 100px; }</style>{}",
             BBox::from_xywh(0.0, 0.0, 100.0, 100.0),
+            100.0,
         ),
         (
             "width-and-viewbox",
@@ -599,11 +606,37 @@ fn root_intrinsic_sizing_and_viewbox_parity() {
             "<img src='{}'>",
             "{}",
             BBox::from_xywh(0.0, 0.0, 100.0, 50.0),
+            50.0,
+        ),
+        (
+            // Width alone, no viewBox: no intrinsic height or ratio, so the height is the
+            // default object height of 150 and user units stay CSS pixels.
+            "width-only-no-viewbox",
+            "<svg xmlns='http://www.w3.org/2000/svg' width='120'>\
+             <rect x='10' y='5' width='100' height='50' fill='#ff0000'/></svg>",
+            "<img src='{}'>",
+            "{}",
+            BBox::from_xywh(10.0, 5.0, 100.0, 50.0),
+            150.0,
+        ),
+        (
+            // A definite height with a viewBox and no width: the width follows the 2:1 ratio.
+            "height-and-viewbox",
+            "<svg xmlns='http://www.w3.org/2000/svg' height='50' viewBox='0 0 200 100'>\
+             <rect width='200' height='100' fill='#ff0000'/></svg>",
+            "<img src='{}'>",
+            "{}",
+            BBox::from_xywh(0.0, 0.0, 100.0, 50.0),
+            50.0,
         ),
     ];
 
-    for &(label, svg, wrap_img, wrap_inline, expected) in cases {
-        for (mode, out) in render_three_modes(svg, wrap_img, wrap_inline) {
+    for &(label, svg, wrap_img, wrap_inline, expected, used_height) in cases {
+        let (wrap_img, wrap_inline) = (
+            format!("{wrap_img}{marker}"),
+            format!("{wrap_inline}{marker}"),
+        );
+        for (mode, out) in render_three_modes(svg, &wrap_img, &wrap_inline) {
             assert!(
                 out.warnings.is_empty(),
                 "{label} ({mode}): {:?}",
@@ -613,6 +646,12 @@ fn root_intrinsic_sizing_and_viewbox_parity() {
             assert_eq!(geom.image_objects, 0, "{label} ({mode}) must stay vector");
             let red = geom.union_fill(RED).expect("red");
             assert_bbox_near(red, expected, &format!("{label} ({mode})"));
+            let blue = geom.union_fill(BLUE).expect("blue marker");
+            assert_bbox_near(
+                blue,
+                BBox::from_xywh(0.0, used_height, 10.0, 10.0),
+                &format!("{label} ({mode}) marker after the used box"),
+            );
         }
     }
 }
