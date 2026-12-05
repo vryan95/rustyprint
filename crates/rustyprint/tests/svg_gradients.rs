@@ -1150,7 +1150,13 @@ fn shape_outside_svg_gradient_matches_pixel_route_silhouette() {
 
 #[test]
 fn out_of_range_gradient_transform_falls_back_to_pixels_without_warning() {
-    let cases: &[(&str, &str)] = &[
+    // `(name, svg, expect_no_warnings)`: when raw `gradientTransform` entries stay within
+    // `MAX_COORDINATE` (e.g. `2e13`) and only the resolved bounding-box composition exceeds
+    // it, normal mode must take the pixel route with zero warnings. When a raw attribute
+    // entry itself exceeds `MAX_COORDINATE` (`2e15`), `loss.rs` already emits the pre-existing
+    // coordinate warning, and the SVG must still take the pixel route rather than leaving
+    // the shape unpainted.
+    let cases: &[(&str, &str, bool)] = &[
         (
             "obb-shear-exceeds-drawable-range",
             "<svg xmlns='http://www.w3.org/2000/svg' width='220' height='140' viewBox='0 0 220 140'>\
@@ -1162,6 +1168,7 @@ fn out_of_range_gradient_transform_falls_back_to_pixels_without_warning() {
                </defs>\
                <rect x='15' y='14' width='181' height='96' fill='url(#g)'/>\
              </svg>",
+            true,
         ),
         (
             "userspace-shear-exceeds-drawable-range",
@@ -1175,6 +1182,7 @@ fn out_of_range_gradient_transform_falls_back_to_pixels_without_warning() {
                </defs>\
                <rect x='15' y='14' width='181' height='96' fill='url(#g)'/>\
              </svg>",
+            false,
         ),
         (
             "radial-shear-exceeds-drawable-range",
@@ -1187,17 +1195,20 @@ fn out_of_range_gradient_transform_falls_back_to_pixels_without_warning() {
                </defs>\
                <rect x='15' y='14' width='181' height='96' fill='url(#g)'/>\
              </svg>",
+            true,
         ),
     ];
 
-    for &(name, svg) in cases {
+    for &(name, svg, expect_no_warnings) in cases {
         let html = page_html(svg, 220, 140);
         let out = rendered(&html, &RenderOptions::default());
-        assert!(
-            out.warnings.is_empty(),
-            "{name}: normal mode should fall back without warning, got {:?}",
-            out.warnings
-        );
+        if expect_no_warnings {
+            assert!(
+                out.warnings.is_empty(),
+                "{name}: normal mode should fall back without warning, got {:?}",
+                out.warnings
+            );
+        }
         assert_eq!(
             out.svg_fallbacks.count, 1,
             "{name}: non-drawable gradient transform must take the pixel route"

@@ -602,8 +602,16 @@ impl Painter<'_> {
                         c.red, c.green, c.blue, fill_alpha,
                     )));
                 }
+                let transform = matrix(lg.transform());
                 let len = (lg.x2() - lg.x1()).hypot(lg.y2() - lg.y1());
-                if lg.transform().invert().is_none() || !len.is_finite() {
+                if !transform.iter().all(|v| v.is_finite()) || !len.is_finite() {
+                    self.warn(SvgWarning::UnreadableValue);
+                    return Ok(FillPaint::Skip);
+                }
+                if !drawable(&transform) {
+                    return Err(Unsupported::Gradient);
+                }
+                if lg.transform().invert().is_none() {
                     self.warn(SvgWarning::UnreadableValue);
                     return Ok(FillPaint::Skip);
                 }
@@ -616,18 +624,18 @@ impl Painter<'_> {
                         c.red, c.green, c.blue, fill_alpha,
                     )));
                 }
-                Ok(FillPaint::Gradient(Arc::new(Shading {
+                native_shading(Shading {
                     kind: ShadingKind::Axial {
                         start: Point::new(lg.x1(), lg.y1()),
                         end: Point::new(lg.x2(), lg.y2()),
                     },
                     stops: bracket_stops(stops),
                     svg: Some(SvgShading {
-                        transform: matrix(lg.transform()),
+                        transform,
                         focal: None,
                         alpha: fill_alpha,
                     }),
-                })))
+                })
             }
             usvg::Paint::RadialGradient(rg) => {
                 if self.in_text_outline {
@@ -649,16 +657,24 @@ impl Painter<'_> {
                         c.red, c.green, c.blue, fill_alpha,
                     )));
                 }
+                let transform = matrix(rg.transform());
                 let center = Point::new(rg.cx(), rg.cy());
                 let focal = Point::new(rg.fx(), rg.fy());
                 let r0 = rg.fr().get();
                 let r1 = rg.r().get();
                 let dist = (center.x - focal.x).hypot(center.y - focal.y);
-                if rg.transform().invert().is_none()
+                if !transform.iter().all(|v| v.is_finite())
                     || !dist.is_finite()
                     || !r0.is_finite()
                     || !r1.is_finite()
                 {
+                    self.warn(SvgWarning::UnreadableValue);
+                    return Ok(FillPaint::Skip);
+                }
+                if !drawable(&transform) {
+                    return Err(Unsupported::Gradient);
+                }
+                if rg.transform().invert().is_none() {
                     self.warn(SvgWarning::UnreadableValue);
                     return Ok(FillPaint::Skip);
                 }
@@ -672,7 +688,7 @@ impl Painter<'_> {
                             Color::rgb(first.color().red, first.color().green, first.color().blue);
                         let last_c =
                             Color::rgb(last.color().red, last.color().green, last.color().blue);
-                        return Ok(FillPaint::Gradient(Arc::new(Shading {
+                        return native_shading(Shading {
                             kind: ShadingKind::Radial {
                                 center,
                                 r0: 0.0,
@@ -681,15 +697,15 @@ impl Painter<'_> {
                             },
                             stops: vec![(0.0, first_c), (1.0 - 1.0e-5, first_c), (1.0, last_c)],
                             svg: Some(SvgShading {
-                                transform: matrix(rg.transform()),
+                                transform,
                                 focal: None,
                                 alpha: fill_alpha,
                             }),
-                        })));
+                        });
                     }
                     return Ok(FillPaint::Skip);
                 }
-                Ok(FillPaint::Gradient(Arc::new(Shading {
+                native_shading(Shading {
                     kind: ShadingKind::Radial {
                         center,
                         r0,
@@ -698,11 +714,11 @@ impl Painter<'_> {
                     },
                     stops: bracket_stops(stops),
                     svg: Some(SvgShading {
-                        transform: matrix(rg.transform()),
+                        transform,
                         focal: Some(focal),
                         alpha: fill_alpha,
                     }),
-                })))
+                })
             }
             usvg::Paint::Pattern(_) => Err(Unsupported::Pattern),
         }
@@ -967,6 +983,16 @@ fn check_supported_gradient(gradient: &usvg::BaseGradient) -> Result<(), Unsuppo
         return Err(Unsupported::Gradient);
     }
     Ok(())
+}
+
+/// Accepts `shading` for the native vector route only when all of its coordinates and
+/// transform entries are within the PDF's drawable range; otherwise routes the SVG to pixels
+/// so no shape is left unpainted.
+fn native_shading(shading: Shading) -> Result<FillPaint, Unsupported> {
+    if !shading.is_drawable() {
+        return Err(Unsupported::Gradient);
+    }
+    Ok(FillPaint::Gradient(Arc::new(shading)))
 }
 
 /// Converts resolved opaque `usvg` gradient stops to `[0.0, 1.0]`-bracketed `(offset, Color)`
