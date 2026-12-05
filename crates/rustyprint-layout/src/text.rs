@@ -81,6 +81,7 @@ pub(crate) fn shape_range_checked(
 ///
 /// Avoids allocating cluster-bound tables and [`Glyph`] vectors when only the produced
 /// glyph count is needed for pre-conversion metering.
+#[allow(dead_code)]
 pub(crate) fn count_shaped_glyphs(
     font: &Font,
     text: &str,
