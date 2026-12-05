@@ -1180,7 +1180,7 @@ fn svg_file_fonts_are_isolated_and_host_fonts_apply_to_inline_svg() {
         "SVG file 1 font leaked to host or SVG file 2: {fonts:?}"
     );
 
-    // (b) Host @font-face (asset file and data: URI) reaches inline <svg> (F3)
+    // (b) Host @font-face (asset file and data: URI) reaches inline <svg>
     //     and does NOT leak into a standalone SVG file.
     let mut host_opts = RenderOptions::default();
     host_opts
