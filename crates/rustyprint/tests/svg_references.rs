@@ -127,6 +127,23 @@ fn rgb_pixel_at(w: u32, rgb: &[u8], x: u32, y: u32) -> [u8; 3] {
     [rgb[idx], rgb[idx + 1], rgb[idx + 2]]
 }
 
+/// Checks that the one page image of `pdf`, a picture of a drawing `css_width` CSS px wide,
+/// shows `expected` within 8 per channel at each CSS point `(x, y, expected, what)`.
+#[track_caller]
+fn assert_image_samples(pdf: &[u8], css_width: f32, samples: &[(f32, f32, [u8; 3], &str)]) {
+    let imgs = page_referenced_rgb_images(pdf);
+    assert_eq!(imgs.len(), 1, "expected one page-referenced RGB image");
+    let (w, _, ref rgb) = imgs[0];
+    let scale = w as f32 / css_width;
+    for &(x, y, expected, what) in samples {
+        let got = rgb_pixel_at(w, rgb, (x * scale) as u32, (y * scale) as u32);
+        assert!(
+            got.iter().zip(expected).all(|(a, b)| a.abs_diff(b) <= 8),
+            "{what} at CSS ({x}, {y}): expected {expected:?}, got {got:?}"
+        );
+    }
+}
+
 /// Structural check: walks every dictionary and stream in the PDF and returns any forbidden
 /// action keys (`/A`, `/URI`, `/JS`, `/JavaScript`, `/Launch`, `/OpenAction`, `/AA`, `/Annots`).
 fn find_pdf_actions(pdf: &[u8]) -> Vec<String> {
@@ -1996,9 +2013,12 @@ fn chart_and_icon_sheets_with_context_paint_beside_patterns_render() {
   <use href="#legend" x="6" y="48" stroke="#475569"/>
 </svg>"##
     );
-    for (label, svg, marks) in [
-        ("chart", chart, vec![dots, hatch]),
-        ("12-icons", icons, vec![dots, hatch, teal, violet]),
+    // The legend's hatch stripes fill its top 4 px of every 8, over the legend's own
+    // `#f1f5f9` background; the axis and plot never reach the legend.
+    let legend_bg: [u8; 3] = [0xF1, 0xF5, 0xF9];
+    for (label, svg, marks, legend_y) in [
+        ("chart", chart, vec![dots, hatch], 56.0),
+        ("12-icons", icons, vec![dots, hatch, teal, violet], 48.0),
     ] {
         let mut opts = RenderOptions::default();
         opts.assets
@@ -2019,6 +2039,20 @@ fn chart_and_icon_sheets_with_context_paint_beside_patterns_render() {
             let px = pdf_rgb_image_pixel_count(&out.pdf, color, 8);
             assert!(px >= 20, "{label}: expected pixels of {color:?}, got {px}");
         }
+        assert_image_samples(
+            &out.pdf,
+            120.0,
+            &[
+                (18.0, legend_y + 2.0, hatch, "legend hatch stripe"),
+                (
+                    18.0,
+                    legend_y + 6.0,
+                    legend_bg,
+                    "gap between legend stripes",
+                ),
+                (18.0, legend_y + 10.0, hatch, "second legend hatch stripe"),
+            ],
+        );
         assert!(fill_colors(&out.pdf).contains(&MARK_COLOR));
     }
 }
@@ -2099,5 +2133,27 @@ fn vector_field_charts_and_icon_sheet_beside_a_patterned_legend_render() {
         let px = pdf_rgb_image_pixel_count(&out.pdf, color, 8);
         assert!(px >= 20, "expected pixels of {color:?}, got {px}");
     }
+    // Each arrowhead is 8 px tall around a 2 px shaft ending at `(18 + 16x, 14 + 14y)`, so
+    // 5 px before the end and 2.5 px above the shaft only the arrowhead paints.
+    let mut samples = Vec::new();
+    for (x, y) in [(0usize, 0usize), (1, 0), (2, 1), (5, 3)] {
+        let (end_x, end_y) = ((18 + 16 * x) as f32, (14 + 14 * y) as f32);
+        samples.push((
+            end_x - 5.0,
+            end_y - 2.5,
+            expected[(x + y) % 4],
+            "arrowhead beside its shaft",
+        ));
+        samples.push((
+            end_x - 5.0,
+            end_y - 5.0,
+            [255, 255, 255],
+            "white above the arrowhead",
+        ));
+    }
+    // The legend's texture: a dot at tile (4, 4) and background between dots.
+    samples.push((24.0, 84.0, [0x5B, 0x79, 0x89], "legend texture dot"));
+    samples.push((13.0, 71.0, [0xE9, 0xEF, 0xF2], "legend texture background"));
+    assert_image_samples(&out.pdf, 120.0, &samples);
     assert!(fill_colors(&out.pdf).contains(&MARK_COLOR));
 }
