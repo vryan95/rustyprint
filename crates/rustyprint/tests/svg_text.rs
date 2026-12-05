@@ -3004,3 +3004,65 @@ fn metadata_resolves_per_span_font_size_font_shorthand_missing_textpath_and_repe
         assert_eq!(strings, expected, "chart/{mode}");
     }
 }
+
+#[test]
+fn zero_sized_shape_textpath_keeps_differing_identical_labels_real_and_anchored() {
+    let ctrl_rtl = "<svg xmlns='http://www.w3.org/2000/svg' width='300' height='120' \
+        font-family='sans-serif' font-size='20'>\
+        <text x='150' y='40' direction='rtl'>Hello</text>\
+    </svg>";
+    let ctrl_ltr = "<svg xmlns='http://www.w3.org/2000/svg' width='300' height='120' \
+        font-family='sans-serif' font-size='20'>\
+        <text x='150' y='80' direction='ltr'>Hello</text>\
+    </svg>";
+    let ctrl_rtl_x =
+        inspect_pdf_text(&render_file(ctrl_rtl, &RenderOptions::default()).pdf).runs[0].1;
+    let ctrl_ltr_x =
+        inspect_pdf_text(&render_file(ctrl_ltr, &RenderOptions::default()).pdf).runs[0].1;
+    assert!(
+        ctrl_rtl_x + 10.0 < ctrl_ltr_x,
+        "RTL start-anchored Hello ({ctrl_rtl_x}) must sit left of LTR ({ctrl_ltr_x})"
+    );
+
+    let svg = "<svg xmlns='http://www.w3.org/2000/svg' width='300' height='120' \
+        font-family='sans-serif' font-size='20'>\
+        <defs><rect id='zr' width='0' height='0'/></defs>\
+        <text><textPath href='#zr'>Ghost</textPath></text>\
+        <g transform='translate(0, 0)'><text x='150' y='40' direction='rtl'>Hello</text></g>\
+        <g transform='translate(0, 40)'><text x='150' y='40' direction='ltr'>Hello</text></g>\
+    </svg>";
+
+    for (mode, out) in [
+        ("file", render_file(svg, &RenderOptions::default())),
+        ("inline", render_inline(svg, &RenderOptions::default())),
+    ] {
+        assert!(
+            out.warnings.is_empty(),
+            "zero-rect/{mode}: {:?}",
+            out.warnings
+        );
+        let info = inspect_pdf_text(&out.pdf);
+        assert_eq!(
+            info.path_fills, 0,
+            "zero-rect/{mode}: must emit real text, not outlines"
+        );
+        assert_subset_fonts_embedded(&info, &format!("zero-rect/{mode}"));
+        assert_eq!(
+            info.runs.len(),
+            2,
+            "zero-rect/{mode}: expected 2 Hello runs"
+        );
+        assert_eq!(info.runs[0].0, "Hello", "zero-rect/{mode}: first run text");
+        assert_eq!(info.runs[1].0, "Hello", "zero-rect/{mode}: second run text");
+        assert!(
+            (info.runs[0].1 - ctrl_rtl_x).abs() < 0.25,
+            "zero-rect/{mode}: RTL Hello x={} expected ≈{ctrl_rtl_x}",
+            info.runs[0].1
+        );
+        assert!(
+            (info.runs[1].1 - ctrl_ltr_x).abs() < 0.25,
+            "zero-rect/{mode}: LTR Hello x={} expected ≈{ctrl_ltr_x}",
+            info.runs[1].1
+        );
+    }
+}

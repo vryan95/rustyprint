@@ -3073,4 +3073,61 @@ mod tests {
             meta_anchor.bound
         );
     }
+
+    #[test]
+    fn zero_sized_basic_shape_textpath_does_not_misalign_metadata() {
+        let mut opts = usvg::Options {
+            font_family: "Noto Sans".into(),
+            ..usvg::Options::default()
+        };
+        let font = crate::Font::bundled();
+        opts.fontdb_mut().load_font_data(font.data().to_vec());
+
+        let cases: &[(&str, &str)] = &[
+            ("rect-0x0", "<rect id='s' width='0' height='0'/>"),
+            ("rect-10x0", "<rect id='s' width='10' height='0'/>"),
+            ("rect-missing", "<rect id='s' x='10' y='10'/>"),
+            ("circle-0", "<circle id='s' cx='10' cy='10' r='0'/>"),
+            ("circle-neg", "<circle id='s' cx='10' cy='10' r='-5'/>"),
+            (
+                "ellipse-0",
+                "<ellipse id='s' cx='10' cy='10' rx='0' ry='10'/>",
+            ),
+            ("ellipse-missing", "<ellipse id='s' cx='10' cy='10'/>"),
+            ("polyline-1pt", "<polyline id='s' points='10,10'/>"),
+            ("polygon-empty", "<polygon id='s' points=''/>"),
+        ];
+
+        for (label, shape_def) in cases {
+            let svg = format!(
+                "<svg xmlns='http://www.w3.org/2000/svg' width='300' height='120' font-size='20'>\
+                   <defs>{shape_def}</defs>\
+                   <text><textPath href='#s'>Ghost</textPath></text>\
+                   <g transform='translate(0, 0)'><text x='150' y='40' direction='rtl'>Hello</text></g>\
+                   <g transform='translate(0, 40)'><text x='150' y='40' direction='ltr'>Hello</text></g>\
+                 </svg>"
+            );
+            let xml = roxmltree::Document::parse(&svg).expect("valid xml");
+            let tree = usvg::Tree::from_xmltree(&xml, &opts).expect("tree");
+            let mut meta = extract_metadata(&xml, Direction::Ltr);
+            assert_eq!(
+                meta.entries.len(),
+                2,
+                "{label}: zero-sized textPath target must be dropped like usvg; got {} entries",
+                meta.entries.len()
+            );
+            meta.bind_tree(&tree);
+            assert_eq!(meta.bound.len(), 2, "{label}: bound count");
+            assert!(
+                matches!(meta.bound[0], BoundMeta::Matched(ref m) if m.direction == Direction::Rtl),
+                "{label}: first Hello must bind RTL, got {:?}",
+                meta.bound[0]
+            );
+            assert!(
+                matches!(meta.bound[1], BoundMeta::Matched(ref m) if m.direction == Direction::Ltr),
+                "{label}: second Hello must bind LTR, got {:?}",
+                meta.bound[1]
+            );
+        }
+    }
 }
