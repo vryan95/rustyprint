@@ -2196,7 +2196,7 @@ impl SvgPicture {
             Content::Pixels { raster } => {
                 let (draw_rect, render_size, render_local) = if !clip && self.crop.is_none() {
                     match raster.overflow_extent(origin_rect, local) {
-                        Some(extent) => (
+                        Ok(Some(extent)) => (
                             Rect::new(
                                 rect.x + extent.x,
                                 rect.y + extent.y,
@@ -2206,13 +2206,26 @@ impl SvgPicture {
                             (extent.width, extent.height),
                             (local.0, local.1, local.2 - extent.x, local.3 - extent.y),
                         ),
-                        None => {
+                        Ok(None) => {
                             if let Some(images) = images {
                                 let source = match (self.element, self.url.as_deref()) {
                                     (true, _) | (false, None) => Source::Element,
                                     (false, Some(url)) => Source::File(url),
                                 };
                                 images.warn(SvgWarning::CoordinateLeftOut.text_in(source));
+                            }
+                            return;
+                        }
+                        Err(limit_warning) => {
+                            if let Some(charge) = raster.charge() {
+                                charge.give_back();
+                            }
+                            if let Some(images) = images {
+                                let source = match (self.element, self.url.as_deref()) {
+                                    (true, _) | (false, None) => Source::Element,
+                                    (false, Some(url)) => Source::File(url),
+                                };
+                                images.warn(limit_warning.text_in(source));
                             }
                             return;
                         }

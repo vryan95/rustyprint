@@ -443,14 +443,17 @@ impl RasterSource {
 
     /// Computes the unclipped painted extent of `tree` in local destination coordinates
     /// relative to `(0, 0)`, unioned with `origin_rect`, for `overflow: visible` inline `<svg>`.
-    /// Returns `None` if the painted extent overflows drawable coordinates.
+    /// Returns `Ok(None)` if the painted extent overflows drawable coordinates, or `Err(warning)`
+    /// if a stroked curve exceeds [`MAX_STROKED_CURVE_DEVICE_PX`] before `usvg` computes its
+    /// stroke bounding box.
     pub(crate) fn overflow_extent(
         &self,
         origin_rect: Rect,
         local: (f32, f32, f32, f32),
-    ) -> Option<Rect> {
+    ) -> Result<Option<Rect>, SvgWarning> {
+        check_tree_stroked_curves(self.tree.root(), &mut HashSet::new())?;
         let Some(bbox) = self.tree.root().abs_layer_bounding_box() else {
-            return Some(origin_rect);
+            return Ok(Some(origin_rect));
         };
         let (lx, ly, dx, dy) = local;
         let x0 = bbox.left() * lx + dx;
@@ -472,9 +475,9 @@ impl RasterSource {
             || extent.width > crate::display::MAX_COORDINATE
             || extent.height > crate::display::MAX_COORDINATE
         {
-            return None;
+            return Ok(None);
         }
-        Some(extent)
+        Ok(Some(extent))
     }
 
     /// Renders the SVG into a bounded pixmap for a displayed CSS size `(width, height)` with
