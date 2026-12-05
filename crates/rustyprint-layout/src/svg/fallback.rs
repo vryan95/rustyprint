@@ -753,6 +753,18 @@ fn square_bound(dims: (u32, u32)) -> u64 {
     side.saturating_mul(side)
 }
 
+fn rect_pixels(rect: Option<tiny_skia::Rect>, cap: u64) -> u64 {
+    let Some(r) = rect else {
+        return 0;
+    };
+    let area = f64::from(r.width()).ceil().max(1.0) * f64::from(r.height()).ceil().max(1.0);
+    if !area.is_finite() || area >= cap as f64 {
+        cap
+    } else {
+        (area as u64).max(1)
+    }
+}
+
 /// Extracts `inv_rest` (`resvg-0.50.0/src/render.rs:62-76`) for a filtered group.
 fn filter_inv_rest(transform: tiny_skia::Transform) -> Option<tiny_skia::Transform> {
     let sx = transform.sx.hypot(transform.ky);
@@ -1021,8 +1033,9 @@ impl TreeInspector {
                 visible,
                 ..child_walk
             };
+            let filter_scale = child_walk.transform.get_scale();
             for filter in group.filters() {
-                this.filter(group, filter, filter_walk)?;
+                this.filter(group, filter, filter_walk, filter_scale)?;
             }
             if let Some(clip) = group.clip_path() {
                 this.clip_path(clip, child_walk.target_px, child_walk.layer_bound)?;
@@ -1073,6 +1086,7 @@ impl TreeInspector {
                     if let Some(inner_clip) = g.clip_path() {
                         // `resvg-0.50.0/src/clip.rs:76` allocates a full target-sized pixmap.
                         self.with_intermediate(target_px, |this| {
+                            this.charge_ops(target_px.saturating_mul(LAYER_WORK_WEIGHT))?;
                             this.clip_children(g, target_px, layer_bound)?;
                             this.clip_path(inner_clip, target_px, layer_bound)
                         })?;
@@ -1110,14 +1124,13 @@ impl TreeInspector {
             return Ok(());
         }
         if let Some(fill) = path.fill() {
-            let vis = (fill.opacity().get() > 0.0
-                && intersects_visible(
-                    path.bounding_box()
-                        .and_then(|r| r.transform(walk.transform)),
-                    walk.visible,
-                ))
-            .then_some(walk.visible)
-            .flatten();
+            let bbox = path
+                .bounding_box()
+                .and_then(|r| r.transform(walk.transform));
+            self.charge_ops(rect_pixels(bbox, walk.target_px))?;
+            let vis = (fill.opacity().get() > 0.0 && intersects_visible(bbox, walk.visible))
+                .then_some(walk.visible)
+                .flatten();
             self.paint(
                 fill.paint(),
                 Walk {
@@ -1127,15 +1140,14 @@ impl TreeInspector {
             )?;
         }
         if let Some(stroke) = path.stroke() {
-            let vis = (stroke.opacity().get() > 0.0
-                && intersects_visible(
-                    path.stroke_bounding_box()
-                        .or_else(|| path.bounding_box())
-                        .and_then(|r| r.transform(walk.transform)),
-                    walk.visible,
-                ))
-            .then_some(walk.visible)
-            .flatten();
+            let bbox = path
+                .stroke_bounding_box()
+                .or_else(|| path.bounding_box())
+                .and_then(|r| r.transform(walk.transform));
+            self.charge_ops(rect_pixels(bbox, walk.target_px).saturating_mul(2))?;
+            let vis = (stroke.opacity().get() > 0.0 && intersects_visible(bbox, walk.visible))
+                .then_some(walk.visible)
+                .flatten();
             self.paint(
                 stroke.paint(),
                 Walk {
@@ -1218,11 +1230,6 @@ impl TreeInspector {
             });
         }
         let tile_pixels = tile_pixels.unwrap_or(u64::MAX);
-        self.charge_ops(
-            tile_pixels
-                .saturating_mul(PATTERN_WORK_WEIGHT)
-                .saturating_add(PATTERN_BASE_OPS),
-        )?;
         let tile_walk = Walk {
             transform: tiny_skia::Transform::from_scale(
                 iw as f32 / rect.width(),
@@ -1234,7 +1241,14 @@ impl TreeInspector {
             target_px: tile_pixels,
             layer_bound: walk.layer_bound.max(square_bound((iw, ih))),
         };
-        self.with_intermediate(tile_pixels, |this| this.group(pattern.root(), tile_walk))
+        self.with_intermediate(tile_pixels, |this| {
+            this.charge_ops(
+                tile_pixels
+                    .saturating_mul(PATTERN_WORK_WEIGHT)
+                    .saturating_add(PATTERN_BASE_OPS),
+            )?;
+            this.group(pattern.root(), tile_walk)
+        })
     }
 
     fn filter(
@@ -1242,6 +1256,7 @@ impl TreeInspector {
         group: &usvg::Group,
         filter: &usvg::filter::Filter,
         walk: Walk,
+        scale: (f32, f32),
     ) -> Result<(), SvgWarning> {
         rustyprint_dom::budget::check_deadline();
         let frect = filter.rect();
@@ -1272,7 +1287,7 @@ impl TreeInspector {
                 reason: Cow::Borrowed("more than 64 filter primitives in one SVG"),
             });
         }
-        let (sx, sy) = walk.transform.get_scale();
+        let (sx, sy) = scale;
         let fw = f64::from(frect.width()) * f64::from(sx);
         let fh = f64::from(frect.height()) * f64::from(sy);
         if !fw.is_finite() || !fh.is_finite() || fw < 0.0 || fh < 0.0 {
@@ -1516,7 +1531,9 @@ impl TreeInspector {
                         self.embedded_raster_pixels =
                             self.embedded_raster_pixels.saturating_add(img_pixels);
                     }
-                    self.with_intermediate(img_pixels.saturating_mul(2), |_| Ok(()))?;
+                    self.with_intermediate(img_pixels.saturating_mul(2), |this| {
+                        this.charge_ops(img_pixels.saturating_mul(LAYER_WORK_WEIGHT))
+                    })?;
                 }
                 Ok(())
             }
