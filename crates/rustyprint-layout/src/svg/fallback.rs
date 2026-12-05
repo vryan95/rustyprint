@@ -1895,6 +1895,26 @@ mod tests {
             "ordinary small pattern uses must pass: {:?}",
             ok.err()
         );
+
+        // 5. Repeated small pattern containing a 100 MP isolated layer (50 × 100 MP = 5,000 MP
+        //    cumulative layer allocations) must be refused by the cumulative work budget.
+        let mut pat_layer = String::from(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='500' height='500'><defs>\
+             <pattern id='p' width='1' height='1' patternUnits='userSpaceOnUse'>\
+             <g opacity='0.5'><rect x='-10000' y='-10000' width='20000' height='20000' fill='red'/>\
+             </g></pattern></defs>",
+        );
+        for _ in 0..50 {
+            pat_layer.push_str("<rect width='500' height='500' fill='url(#p)'/>");
+        }
+        pat_layer.push_str("</svg>");
+        let err_pat_layer = inspect_svg_at(&pat_layer, 2000, 2000, 4.0)
+            .err()
+            .expect("50 repeated 100 MP isolated layers inside a pattern must exceed work budget");
+        assert!(
+            err_pat_layer.to_string().contains("work exceeds the limit"),
+            "unexpected refusal: {err_pat_layer}"
+        );
     }
 
     fn base64_encode_test(input: &[u8]) -> String {
