@@ -454,6 +454,61 @@ fn native_linear_and_radial_gradient_geometry_and_text_match_pixel_route() {
              </svg>",
             "TransformOpacity",
         ),
+        (
+            "focal-on-circle-and-fr-gt-r",
+            "<svg xmlns='http://www.w3.org/2000/svg' width='200' height='120' viewBox='0 0 200 120'>\
+               <defs>\
+                 <radialGradient id='g1' cx='0.5' cy='0.5' r='0.5' fx='1.0' fy='0.5'>\
+                   <stop offset='0%' stop-color='#ffeb3b'/>\
+                   <stop offset='100%' stop-color='#1565c0'/>\
+                 </radialGradient>\
+                 <radialGradient id='g2' cx='0.5' cy='0.5' r='0.2' fx='0.5' fy='0.5' fr='0.5'>\
+                   <stop offset='0%' stop-color='#e53935'/>\
+                   <stop offset='100%' stop-color='#2e7d32'/>\
+                 </radialGradient>\
+               </defs>\
+               <rect x='10' y='10' width='80' height='70' fill='url(#g1)'/>\
+               <rect x='110' y='10' width='80' height='70' fill='url(#g2)'/>\
+               <text x='10' y='105' font-size='12' fill='#111111'>RadialEdges</text>\
+             </svg>",
+            "RadialEdges",
+        ),
+        (
+            "reflected-and-use-context-fill",
+            "<svg xmlns='http://www.w3.org/2000/svg' width='200' height='120' viewBox='0 0 200 120'>\
+               <defs>\
+                 <linearGradient id='g' x1='0' y1='0' x2='1' y2='0.5' gradientTransform='scale(-1 1) translate(-1 0)'>\
+                   <stop offset='0%' stop-color='#43a047'/>\
+                   <stop offset='100%' stop-color='#6a1b9a'/>\
+                 </linearGradient>\
+                 <g id='sym'><rect x='0' y='0' width='60' height='35' fill='context-fill'/>\
+                   <rect x='70' y='25' width='60' height='35' fill='context-fill'/></g>\
+               </defs>\
+               <g transform='translate(200 0) scale(-1 1)'>\
+                 <use href='#sym' x='35' y='15' fill='url(#g)'/>\
+               </g>\
+               <text x='10' y='105' font-size='12' fill='#111111'>ReflectedUse</text>\
+             </svg>",
+            "ReflectedUse",
+        ),
+        (
+            "group-opacity-blend-and-endpoint-hard-edges",
+            "<svg xmlns='http://www.w3.org/2000/svg' width='200' height='120' viewBox='0 0 200 120'>\
+               <defs><linearGradient id='g' x1='0.2' x2='0.8'>\
+                 <stop offset='0' stop-color='#e53935'/>\
+                 <stop offset='0' stop-color='#fdd835'/>\
+                 <stop offset='1' stop-color='#43a047'/>\
+                 <stop offset='1' stop-color='#1e88e5'/>\
+               </linearGradient></defs>\
+               <rect x='10' y='10' width='180' height='70' fill='#e0e0e0'/>\
+               <g opacity='0.6' style='mix-blend-mode: multiply'>\
+                 <rect x='15' y='15' width='120' height='60' fill='url(#g)'/>\
+                 <circle cx='145' cy='45' r='26' fill='#ef6c00'/>\
+               </g>\
+               <text x='10' y='105' font-size='12' fill='#111111'>GroupBlend</text>\
+             </svg>",
+            "GroupBlend",
+        ),
     ];
 
     for &(name, svg, label) in cases {
@@ -551,6 +606,27 @@ fn native_gradient_embedded_as_img_inline_and_css_background() {
     assert_eq!(img_out.svg_fallbacks.count, 0);
     assert!(shading_object_count(&img_out.pdf) >= 1);
     assert!(page1_text(&img_out.pdf).contains("Embed"));
+
+    // 1b. Percent-encoded data: URI in <img>.
+    let encoded: String = svg
+        .bytes()
+        .map(|b| match b {
+            b'#' => "%23".to_owned(),
+            b'%' => "%25".to_owned(),
+            b'"' => "%22".to_owned(),
+            b'\'' => "%27".to_owned(),
+            _ => (b as char).to_string(),
+        })
+        .collect();
+    let data_out = rendered(
+        &format!("<img src=\"data:image/svg+xml,{encoded}\" width='120' height='60'>"),
+        &RenderOptions::default(),
+    );
+    assert!(data_out.warnings.is_empty(), "{:?}", data_out.warnings);
+    assert_eq!(image_count(&data_out.pdf), 0);
+    assert_eq!(data_out.svg_fallbacks.count, 0);
+    assert!(shading_object_count(&data_out.pdf) >= 1);
+    assert!(page1_text(&data_out.pdf).contains("Embed"));
 
     // 2. Inline <svg>.
     let inline_out = rendered(svg, &RenderOptions::default());
@@ -675,6 +751,23 @@ fn excluded_gradient_cases_stay_on_pixel_route_and_obey_strict_mode() {
                <text x='5' y='30' font-size='24' fill='url(#g)'>Hello</text>\
              </svg>",
         ),
+        (
+            "mixed-opaque-and-translucent-falls-back-wholly",
+            "<svg xmlns='http://www.w3.org/2000/svg' width='120' height='40'>\
+               <defs>\
+                 <linearGradient id='ok'>\
+                   <stop offset='0%' stop-color='#ff0000'/>\
+                   <stop offset='100%' stop-color='#0000ff'/>\
+                 </linearGradient>\
+                 <linearGradient id='trans'>\
+                   <stop offset='0%' stop-color='#00ff00' stop-opacity='0.4'/>\
+                   <stop offset='100%' stop-color='#000000'/>\
+                 </linearGradient>\
+               </defs>\
+               <rect x='0' y='0' width='60' height='40' fill='url(#ok)'/>\
+               <rect x='60' y='0' width='60' height='40' fill='url(#trans)'/>\
+             </svg>",
+        ),
     ];
 
     for &(name, svg) in cases {
@@ -726,6 +819,14 @@ fn degenerate_svg_gradients_follow_svg_rules_and_match_pixel_route() {
             true,
         ),
         (
+            "single-stop-radial",
+            "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='60' viewBox='0 0 100 60'>\
+               <defs><radialGradient id='g'><stop offset='0.2' stop-color='#6a1b9a'/></radialGradient></defs>\
+               <rect x='10' y='10' width='80' height='40' fill='url(#g)'/>\
+             </svg>",
+            true,
+        ),
+        (
             "coincident-linear-endpoints",
             "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='60' viewBox='0 0 100 60'>\
                <defs><linearGradient id='g' x1='0.5' y1='0.5' x2='0.5' y2='0.5'>\
@@ -759,14 +860,16 @@ fn degenerate_svg_gradients_follow_svg_rules_and_match_pixel_route() {
             true,
         ),
         (
-            "obb-on-zero-height-shape",
+            "obb-on-zero-width-and-height-shapes",
             "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='60' viewBox='0 0 100 60'>\
                <defs><linearGradient id='g'>\
                  <stop offset='0%' stop-color='#d32f2f'/>\
                  <stop offset='100%' stop-color='#1565c0'/>\
                </linearGradient></defs>\
                <rect x='10' y='20' width='80' height='0' fill='url(#g)'/>\
+               <rect x='20' y='10' width='0' height='40' fill='url(#g)'/>\
                <path d='M 10 30 L 90 30' fill='url(#g)'/>\
+               <path d='M 50 5 L 50 55' fill='url(#g)'/>\
              </svg>",
             true,
         ),
