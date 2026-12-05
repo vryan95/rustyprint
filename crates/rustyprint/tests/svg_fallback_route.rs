@@ -502,6 +502,98 @@ fn per_rasterisation_glyph_charging_charges_each_distinct_size_and_rolls_back() 
 }
 
 #[test]
+fn filter_count_and_convolution_ceilings_accept_at_and_refuse_past_their_numbers() {
+    /// `n` filters of one `feOffset` each, all chained on one rectangle.
+    fn chained(n: usize) -> String {
+        let defs: String = (0..n)
+            .map(|i| format!("<filter id='f{i}'><feOffset/></filter>"))
+            .collect();
+        let list: Vec<String> = (0..n).map(|i| format!("url(#f{i})")).collect();
+        format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='20' height='20'><defs>{defs}</defs>\
+             <rect width='20' height='20' fill='#D02020' filter='{}'/></svg>",
+            list.join(" ")
+        )
+    }
+    /// Rectangles with one filter each, holding `primitives[i]` `feOffset` primitives.
+    fn spread(primitives: &[usize]) -> String {
+        let mut body = String::new();
+        for (i, &n) in primitives.iter().enumerate() {
+            body.push_str(&format!(
+                "<filter id='f{i}'>{}</filter><rect y='{i}' width='20' height='1' fill='#D02020' \
+                 filter='url(#f{i})'/>",
+                "<feOffset/>".repeat(n)
+            ));
+        }
+        format!("<svg xmlns='http://www.w3.org/2000/svg' width='20' height='20'>{body}</svg>")
+    }
+    /// One `feConvolveMatrix` of `cols` by `rows` entries.
+    fn convolve(cols: usize, rows: usize) -> String {
+        let mut kernel = vec!["0"; cols * rows];
+        kernel[0] = "1";
+        format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='20' height='20'><defs><filter id='f'>\
+             <feConvolveMatrix order='{cols} {rows}' kernelMatrix='{}'/></filter></defs>\
+             <rect width='20' height='20' fill='#D02020' filter='url(#f)'/></svg>",
+            kernel.join(" ")
+        )
+    }
+
+    // `(label, svg, refusal reason, or None when the SVG draws)`
+    let cases: Vec<(&str, String, Option<&str>)> = vec![
+        ("8-filters-on-one-group", chained(8), None),
+        (
+            "9-filters-on-one-group",
+            chained(9),
+            Some("more than 8 filters chained on one group"),
+        ),
+        ("64-primitives-in-one-svg", spread(&[16, 16, 16, 16]), None),
+        (
+            "65-primitives-in-one-svg",
+            spread(&[16, 16, 16, 16, 1]),
+            Some("more than 64 filter primitives in one svg"),
+        ),
+        ("convolution-9x9-81-entries", convolve(9, 9), None),
+        (
+            // Both sides within 15, so only the entry count is over.
+            "convolution-12x7-84-entries",
+            convolve(12, 7),
+            Some("at most 81 entries"),
+        ),
+    ];
+    for (label, svg, refusal) in cases {
+        let mut opts = RenderOptions::default();
+        opts.assets
+            .files
+            .insert(format!("{label}.svg"), svg.into_bytes());
+        let out = render(&format!("<img src='{label}.svg'>{MARK}"), &opts).expect("renders");
+        assert_eq!(
+            count_color(&out.pdf, MARK_COLOR),
+            1,
+            "{label}: rest of page must still render"
+        );
+        match refusal {
+            None => {
+                assert!(out.warnings.is_empty(), "{label}: {:?}", out.warnings);
+                assert_eq!(
+                    out.svg_fallbacks.count, 1,
+                    "{label}: the filtered SVG is drawn as one pixel fallback"
+                );
+            }
+            Some(reason) => {
+                assert_eq!(out.warnings.len(), 1, "{label}: {:?}", out.warnings);
+                assert!(
+                    out.warnings[0].to_ascii_lowercase().contains(reason),
+                    "{label}: expected `{reason}` in {:?}",
+                    out.warnings
+                );
+                assert_eq!(image_count(&out.pdf), 0, "{label}: nothing is drawn");
+            }
+        }
+    }
+}
+
+#[test]
 fn expensive_patterns_and_filters_are_refused_before_rendering() {
     let cases: &[(&str, &str, String)] = &[
         (
