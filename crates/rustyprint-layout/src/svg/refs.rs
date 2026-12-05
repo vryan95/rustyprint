@@ -3720,11 +3720,13 @@ pub(super) fn count_text_element_chars<'a, 'input>(
 pub(super) fn collect_text_element_string<'a, 'input>(
     text_node: roxmltree::Node<'a, 'input>,
     id_map: &HashMap<&'a str, roxmltree::Node<'a, 'input>>,
+    initial_preserve: bool,
 ) -> String {
-    let initial_preserve = text_node
-        .ancestors()
-        .find_map(|a| a.attribute((XML_NS, "space")))
-        .is_some_and(|v| v.trim() == "preserve");
+    let initial_preserve = initial_preserve
+        || text_node
+            .ancestors()
+            .find_map(|a| a.attribute((XML_NS, "space")))
+            .is_some_and(|v| v.trim() == "preserve");
     let mut text = String::new();
     let mut spans: Vec<(std::ops::Range<usize>, bool)> = Vec::new();
     let mut in_ws = false;

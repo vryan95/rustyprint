@@ -77,6 +77,17 @@ pub(crate) struct BidiEdge {
     pub unicode_bidi: UnicodeBidi,
 }
 
+/// First chunk coordinate extracted from `<text>` for identity matching against `usvg::Text`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum FirstCoord {
+    /// Coordinate attribute is absent on `<text>` and its descendants (matches `None`).
+    Absent,
+    /// Explicit unitless/px first coordinate (matches `Some(v)` within 0.1 user units).
+    Px(f32),
+    /// Non-px unit, overridden by a child `<tspan>`, or shifted past a skipped leading span.
+    Any,
+}
+
 /// Resolved bidirectional and positioning metadata for one `<text>` element in document
 /// order (including instances expanded through `<use>`).
 #[derive(Debug, Clone)]
@@ -85,12 +96,10 @@ pub(crate) struct TextMeta {
     pub elem_id: String,
     /// Concatenated SVG-normalized text of the `<text>` element.
     pub text: String,
-    /// First chunk `x` coordinate in user units when explicitly specified on `<text>` with a
-    /// unitless/px length and not overridden by a child `<tspan>`.
-    pub first_x: Option<f32>,
-    /// First chunk `y` coordinate in user units when explicitly specified on `<text>` with a
-    /// unitless/px length and not overridden by a child `<tspan>`.
-    pub first_y: Option<f32>,
+    /// First chunk `x` coordinate constraint for identity matching.
+    pub first_x: FirstCoord,
+    /// First chunk `y` coordinate constraint for identity matching.
+    pub first_y: FirstCoord,
     /// Effective `direction` of the `<text>` element.
     pub direction: Direction,
     /// Effective `unicode-bidi` of the `<text>` element.
@@ -176,6 +185,73 @@ impl DocumentTextMeta {
             candidates.push(matching);
         }
 
+        // Pass 1: locate unique 1-to-1 anchors whose entry indices are strictly monotonic with
+        // every other unique 1-to-1 anchor, then narrow non-anchor candidates to the monotonic
+        // entry bracket `(lo, hi)` between neighboring anchors.
+        let raw_uniques: Vec<Option<usize>> = candidates
+            .iter()
+            .map(|m| {
+                if m.len() == 1
+                    && let Some(&j) = m.first()
+                    && entry_claim_count.get(j).copied() == Some(1)
+                {
+                    Some(j)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let mut anchors: Vec<Option<usize>> = vec![None; texts.len()];
+        for (i, &opt_j) in raw_uniques.iter().enumerate() {
+            if let Some(j) = opt_j {
+                let monotonic = raw_uniques.iter().enumerate().all(|(other_i, &other_opt)| {
+                    other_opt.is_none_or(|other_j| {
+                        (other_i < i && other_j < j)
+                            || (other_i == i)
+                            || (other_i > i && other_j > j)
+                    })
+                });
+                if monotonic && let Some(slot) = anchors.get_mut(i) {
+                    *slot = Some(j);
+                }
+            }
+        }
+
+        let mut prev_anchor = vec![None; texts.len()];
+        let mut cur_prev: Option<usize> = None;
+        for (i, &a) in anchors.iter().enumerate() {
+            if let Some(slot) = prev_anchor.get_mut(i) {
+                *slot = cur_prev;
+            }
+            if a.is_some() {
+                cur_prev = a;
+            }
+        }
+        let mut next_anchor = vec![None; texts.len()];
+        let mut cur_next: Option<usize> = None;
+        for (i, &a) in anchors.iter().enumerate().rev() {
+            if let Some(slot) = next_anchor.get_mut(i) {
+                *slot = cur_next;
+            }
+            if a.is_some() {
+                cur_next = a;
+            }
+        }
+
+        entry_claim_count.fill(0);
+        for (i, matching) in candidates.iter_mut().enumerate() {
+            if anchors.get(i).copied().flatten().is_none() {
+                let lo = prev_anchor.get(i).copied().flatten();
+                let hi = next_anchor.get(i).copied().flatten();
+                matching.retain(|&j| lo.is_none_or(|p| j > p) && hi.is_none_or(|n| j < n));
+            }
+            for &j in matching.iter() {
+                if let Some(count) = entry_claim_count.get_mut(j) {
+                    *count += 1;
+                }
+            }
+        }
+
         let mut used_entries = vec![false; self.entries.len()];
         let mut last_entry: Option<usize> = None;
         for (i, matching) in candidates.into_iter().enumerate() {
@@ -253,29 +329,21 @@ fn meta_data_equal(a: &TextMeta, b: &TextMeta) -> bool {
         && a.has_multi_shift == b.has_multi_shift
 }
 
+fn coord_compatible(expected: FirstCoord, actual: Option<f32>) -> bool {
+    match expected {
+        FirstCoord::Absent => actual.is_none(),
+        FirstCoord::Px(ex) => actual.is_some_and(|tx| (tx - ex).abs() <= 0.1),
+        FirstCoord::Any => true,
+    }
+}
+
 fn meta_compatible(entry: &TextMeta, text: &usvg::Text, full_text: &str) -> bool {
     if entry.text != full_text || entry.elem_id != text.id() {
         return false;
     }
-    if let Some(ex) = entry.first_x
-        && !text
-            .chunks()
-            .first()
-            .and_then(usvg::TextChunk::x)
-            .is_some_and(|tx| (tx - ex).abs() <= 0.1)
-    {
-        return false;
-    }
-    if let Some(ey) = entry.first_y
-        && !text
-            .chunks()
-            .first()
-            .and_then(usvg::TextChunk::y)
-            .is_some_and(|ty| (ty - ey).abs() <= 0.1)
-    {
-        return false;
-    }
-    true
+    let first_chunk = text.chunks().first();
+    coord_compatible(entry.first_x, first_chunk.and_then(usvg::TextChunk::x))
+        && coord_compatible(entry.first_y, first_chunk.and_then(usvg::TextChunk::y))
 }
 
 /// Maximum Unicode scalar values per single shaping call when measuring declared-font
@@ -377,12 +445,22 @@ pub(crate) fn precheck_text_glyphs(
 /// `<tref>`'s own text content).
 fn collect_all_document_texts(xml: &roxmltree::Document) -> Vec<String> {
     let mut has_tref = false;
+    let mut has_preserve_on_use = false;
     let mut text_nodes = Vec::new();
     for node in xml.descendants() {
         if node.is_element() && in_svg_ns(node) {
             match node.tag_name().name() {
                 "text" => text_nodes.push(node),
                 "tref" => has_tref = true,
+                "use"
+                    if !has_preserve_on_use
+                        && node
+                            .ancestors()
+                            .find_map(|a| a.attribute((XML_NS, "space")))
+                            .is_some_and(|v| v.trim() == "preserve") =>
+                {
+                    has_preserve_on_use = true;
+                }
                 _ => {}
             }
         }
@@ -404,9 +482,15 @@ fn collect_all_document_texts(xml: &roxmltree::Document) -> Vec<String> {
     let mut out = Vec::new();
     for node in text_nodes {
         rustyprint_dom::budget::check_deadline();
-        let s = refs::collect_text_element_string(node, &by_id);
+        let s = refs::collect_text_element_string(node, &by_id, false);
         if !s.is_empty() && seen.insert(s.clone()) {
             out.push(s);
+        }
+        if has_preserve_on_use {
+            let preserved = refs::collect_text_element_string(node, &by_id, true);
+            if !preserved.is_empty() && seen.insert(preserved.clone()) {
+                out.push(preserved);
+            }
         }
     }
     out
@@ -455,30 +539,87 @@ fn collect_declared_font_conditions(
         // Variation instances: non-variable fonts have no axes, so only the base instance exists.
         let mut font_instances: Vec<Font> = vec![base_font.clone()];
         if !base_font.axes().is_empty() {
+            let mut push_vars = |vars: Vec<([u8; 4], f32)>| {
+                if vars.is_empty() {
+                    return;
+                }
+                let inst = base_font.with_instance(Instance {
+                    variations: vars,
+                    ..Instance::default()
+                });
+                if !font_instances.contains(&inst) {
+                    font_instances.push(inst);
+                }
+            };
+
             let mut face_vars: Vec<([u8; 4], f32)> = face.variation_settings.to_vec();
             for &(tag, val) in text_style.style.font_variation_settings.iter() {
                 face_vars.retain(|(t, _)| *t != tag);
                 face_vars.push((tag, val));
             }
-            if !face_vars.is_empty() {
-                let inst = base_font.with_instance(Instance {
-                    variations: face_vars,
-                    ..Instance::default()
-                });
-                if !font_instances.contains(&inst) {
-                    font_instances.push(inst);
+            push_vars(face_vars);
+
+            // Standard CSS-mapped axes passed by both `fonts.rs::instance` (real-text) and
+            // `usvg::convert_font`/`with_optical_sizing` (outline): host style, axis extremes,
+            // and explicit SVG `font-weight` values.
+            const CSS_MAPPED_AXES: &[[u8; 4]] = &[*b"wght", *b"wdth", *b"ital", *b"slnt", *b"opsz"];
+            let mut host_mapped = Vec::new();
+            let mut all_min = Vec::new();
+            let mut all_max = Vec::new();
+            let mut bold_slanted = Vec::new();
+            for axis in base_font.axes() {
+                if !CSS_MAPPED_AXES.contains(&axis.tag) {
+                    continue;
+                }
+                push_vars(vec![(axis.tag, axis.min)]);
+                push_vars(vec![(axis.tag, axis.max)]);
+                all_min.push((axis.tag, axis.min));
+                all_max.push((axis.tag, axis.max));
+                match &axis.tag {
+                    b"wght" => {
+                        host_mapped.push((*b"wght", text_style.style.font_weight));
+                        bold_slanted.push((*b"wght", axis.max));
+                    }
+                    b"wdth" => host_mapped.push((*b"wdth", text_style.style.font_width)),
+                    b"ital" => {
+                        if text_style.style.font_style
+                            != rustyprint_css::properties::types::FontStyle::Normal
+                        {
+                            host_mapped.push((*b"ital", 1.0));
+                        }
+                        bold_slanted.push((*b"ital", axis.max));
+                    }
+                    b"slnt" => {
+                        match text_style.style.font_style {
+                            rustyprint_css::properties::types::FontStyle::Italic => {
+                                host_mapped.push((*b"slnt", -14.0));
+                            }
+                            rustyprint_css::properties::types::FontStyle::Oblique(angle) => {
+                                host_mapped.push((*b"slnt", -angle));
+                            }
+                            rustyprint_css::properties::types::FontStyle::Normal => {}
+                        }
+                        bold_slanted.push((*b"slnt", axis.min));
+                    }
+                    b"opsz" => host_mapped.push((*b"opsz", text_style.style.font_size)),
+                    _ => {}
                 }
             }
+            push_vars(host_mapped);
+            push_vars(all_min);
+            push_vars(all_max);
+            push_vars(bold_slanted);
+
+            if base_font.axes().iter().any(|a| a.tag == *b"wght") {
+                for w in collect_svg_font_weights(xml) {
+                    push_vars(vec![(*b"wght", w)]);
+                }
+            }
+
             let extra_vars =
                 doc_variations.get_or_insert_with(|| collect_svg_variation_settings(xml));
             for vars in extra_vars {
-                let inst = base_font.with_instance(Instance {
-                    variations: vars.clone(),
-                    ..Instance::default()
-                });
-                if !font_instances.contains(&inst) {
-                    font_instances.push(inst);
-                }
+                push_vars(vars.clone());
             }
         }
 
@@ -605,6 +746,62 @@ fn collect_svg_variation_settings(xml: &roxmltree::Document) -> Vec<VariationSet
             for decl in simplecss::DeclarationTokenizer::from(style_attr.value()) {
                 if decl.name == "font-variation-settings" {
                     push_decl(decl.value);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn collect_svg_font_weights(xml: &roxmltree::Document) -> Vec<f32> {
+    let mut out: Vec<f32> = Vec::new();
+    let mut push_decl = |prop: &str, value: &str| {
+        if let Ok(decls) = parse_declaration(prop, value) {
+            for decl in decls {
+                if let PropertyDeclaration::Value(SpecifiedValue::FontWeight(w)) = decl {
+                    let num = match w {
+                        rustyprint_css::properties::types::FontWeight::Absolute(n) => n,
+                        rustyprint_css::properties::types::FontWeight::Bolder => 700.0,
+                        rustyprint_css::properties::types::FontWeight::Lighter => 100.0,
+                    };
+                    if num.is_finite() && !out.iter().any(|&x| (x - num).abs() < 0.5) {
+                        out.push(num);
+                    }
+                }
+            }
+        }
+    };
+    for node in xml.descendants() {
+        if !node.is_element() {
+            continue;
+        }
+        if refs::is_style_sheet(node) {
+            let css: String = node
+                .children()
+                .filter(roxmltree::Node::is_text)
+                .filter_map(|c| c.text())
+                .collect();
+            if contains_ascii_ignore_case(&css, "font") {
+                let sheet = simplecss::StyleSheet::parse(&css);
+                for rule in &sheet.rules {
+                    for decl in &rule.declarations {
+                        if matches!(decl.name, "font-weight" | "font") {
+                            push_decl(decl.name, decl.value);
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        if let Some(attr) = refs::usvg_attr(node, "font-weight") {
+            push_decl("font-weight", attr.value());
+        }
+        if let Some(style_attr) = refs::usvg_attr(node, "style")
+            && contains_ascii_ignore_case(style_attr.value(), "font")
+        {
+            for decl in simplecss::DeclarationTokenizer::from(style_attr.value()) {
+                if matches!(decl.name, "font-weight" | "font") {
+                    push_decl(decl.name, decl.value);
                 }
             }
         }
@@ -1128,8 +1325,12 @@ impl<'a, 'input> MetaExtractor<'a, 'input> {
         let mut text = String::new();
         let mut edges = Vec::new();
         let mut span_directions = Vec::new();
+        let mut leading_skipped = false;
         for piece in pieces {
             if piece.skipped {
+                if text.is_empty() && !piece.text.is_empty() {
+                    leading_skipped = true;
+                }
                 continue;
             }
             let start = text.len();
@@ -1161,13 +1362,13 @@ impl<'a, 'input> MetaExtractor<'a, 'input> {
         } else {
             String::new()
         };
-        let first_x = if child_sets_x {
-            None
+        let first_x = if child_sets_x || leading_skipped {
+            FirstCoord::Any
         } else {
             first_user_unit_coord(text_node, "x")
         };
-        let first_y = if child_sets_y {
-            None
+        let first_y = if child_sets_y || leading_skipped {
+            FirstCoord::Any
         } else {
             first_user_unit_coord(text_node, "y")
         };
@@ -1217,12 +1418,6 @@ impl<'a, 'input> MetaExtractor<'a, 'input> {
                     "font-size" => set_typed_prop(
                         &mut font_size_val,
                         parse_font_size_zero_decl(attr.value()),
-                        false,
-                        false,
-                    ),
-                    "font" => set_typed_prop(
-                        &mut font_size_val,
-                        parse_font_shorthand_size_zero_decl(attr.value()),
                         false,
                         false,
                     ),
@@ -1565,13 +1760,17 @@ fn resolve_font_size_zero(decl: Option<Cascaded<FontSizeZero>>, inherited: bool)
     }
 }
 
-fn first_user_unit_coord(node: roxmltree::Node, attr_name: &str) -> Option<f32> {
-    let attr = refs::usvg_attr(node, attr_name)?;
-    let first = svgtypes::LengthListParser::from(attr.value())
-        .next()?
-        .ok()?;
+fn first_user_unit_coord(node: roxmltree::Node, attr_name: &str) -> FirstCoord {
+    let Some(attr) = refs::usvg_attr(node, attr_name) else {
+        return FirstCoord::Absent;
+    };
+    let Some(Ok(first)) = svgtypes::LengthListParser::from(attr.value()).next() else {
+        return FirstCoord::Absent;
+    };
     match first.unit {
-        svgtypes::LengthUnit::None | svgtypes::LengthUnit::Px => Some(first.number as f32),
+        svgtypes::LengthUnit::None | svgtypes::LengthUnit::Px => {
+            FirstCoord::Px(first.number as f32)
+        }
         svgtypes::LengthUnit::Em
         | svgtypes::LengthUnit::Ex
         | svgtypes::LengthUnit::In
@@ -1579,7 +1778,7 @@ fn first_user_unit_coord(node: roxmltree::Node, attr_name: &str) -> Option<f32> 
         | svgtypes::LengthUnit::Mm
         | svgtypes::LengthUnit::Pt
         | svgtypes::LengthUnit::Pc
-        | svgtypes::LengthUnit::Percent => None,
+        | svgtypes::LengthUnit::Percent => FirstCoord::Any,
     }
 }
 
@@ -2643,8 +2842,8 @@ mod tests {
             TextMeta {
                 elem_id: String::new(),
                 text: "Ghost".to_owned(),
-                first_x: None,
-                first_y: None,
+                first_x: FirstCoord::Absent,
+                first_y: FirstCoord::Absent,
                 direction: Direction::Ltr,
                 unicode_bidi: UnicodeBidi::Normal,
                 edges: Vec::new(),
@@ -2672,8 +2871,8 @@ mod tests {
             TextMeta {
                 elem_id: String::new(),
                 text: "Ghost".to_owned(),
-                first_x: None,
-                first_y: None,
+                first_x: FirstCoord::Absent,
+                first_y: FirstCoord::Absent,
                 direction: Direction::Ltr,
                 unicode_bidi: UnicodeBidi::Normal,
                 edges: Vec::new(),
@@ -2794,8 +2993,8 @@ mod tests {
             TextMeta {
                 elem_id: String::new(),
                 text: "Ghost".to_owned(),
-                first_x: None,
-                first_y: None,
+                first_x: FirstCoord::Absent,
+                first_y: FirstCoord::Absent,
                 direction: Direction::Ltr,
                 unicode_bidi: UnicodeBidi::Normal,
                 edges: Vec::new(),
@@ -2845,8 +3044,8 @@ mod tests {
             TextMeta {
                 elem_id: String::new(),
                 text: "Ghost".to_owned(),
-                first_x: None,
-                first_y: None,
+                first_x: FirstCoord::Absent,
+                first_y: FirstCoord::Absent,
                 direction: Direction::Ltr,
                 unicode_bidi: UnicodeBidi::Normal,
                 edges: Vec::new(),
