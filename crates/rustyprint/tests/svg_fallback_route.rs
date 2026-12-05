@@ -221,12 +221,17 @@ fn two_different_same_size_crops_give_two_distinct_images() {
         "crops must render distinct halves: {pixels:?}"
     );
 
-    // Mixed document: an ordinary vector SVG alongside a cropped PNG renders both cleanly.
+    // Mixed document: an ordinary vector SVG and a pixel-fallback SVG alongside a cropped PNG
+    // render cleanly, each drawn once on the page.
     let mut mixed_opts = RenderOptions::default();
     mixed_opts
         .assets
         .files
         .insert("vec.svg".into(), rect_svg(20, 20, "#20A030"));
+    mixed_opts
+        .assets
+        .files
+        .insert("grad.svg".into(), gradient_svg(40, 20, "#20A030", "g"));
     mixed_opts.assets.files.insert(
         "split.png".into(),
         two_half_png(20, 10, [0xE0, 0x10, 0x10], [0x10, 0x10, 0xE0]),
@@ -234,6 +239,7 @@ fn two_different_same_size_crops_give_two_distinct_images() {
     let mixed = render(
         &format!(
             "<img src='vec.svg' width='20' height='20'>\
+             <img src='grad.svg' width='40' height='20'>\
              <div style=\"width:10px;height:10px;\
              background-image:url('split.png#xywh=10,0,10,10');background-repeat:no-repeat\"></div>\
              {MARK}"
@@ -243,7 +249,29 @@ fn two_different_same_size_crops_give_two_distinct_images() {
     .unwrap();
     assert!(mixed.warnings.is_empty(), "{:?}", mixed.warnings);
     assert_eq!(count_color(&mixed.pdf, [0x20, 0xA0, 0x30]), 1);
-    assert_eq!(primary_image_dimensions(&mixed.pdf), vec![(20, 10)]);
+    let mut dims = primary_image_dimensions(&mixed.pdf);
+    dims.sort_unstable();
+    assert_eq!(
+        dims,
+        vec![(20, 10), (160, 80)],
+        "the PNG crop at its own size and the SVG fallback at 4x"
+    );
+    let placed: Vec<(u32, u32)> = page_referenced_rgb_images(&mixed.pdf)
+        .iter()
+        .map(|(w, h, _)| (*w, *h))
+        .collect();
+    assert_eq!(
+        placed.len(),
+        2,
+        "both images are drawn on the page: {placed:?}"
+    );
+    assert_eq!(
+        mixed.svg_fallbacks,
+        SvgFallbacks {
+            count: 1,
+            pixels: 160 * 80,
+        }
+    );
     assert_eq!(count_color(&mixed.pdf, MARK_COLOR), 1);
 }
 
@@ -399,6 +427,42 @@ fn image_pixel_limit_refuses_100x1_under_10_and_any_fallback_under_0() {
         "scaled fallback must fit within 10,000 px: {dims:?}"
     );
     assert_eq!(count_color(&scaled.pdf, MARK_COLOR), 1);
+
+    // The same inline: the 400×100 box is drawn at its displayed size from a raster bounded by
+    // `max_image_pixels`, and the raster holds the drawing's green ink.
+    let inline = render(
+        &format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='400' height='100'>\
+             <defs><linearGradient id='flat' spreadMethod='repeat'>\
+             <stop offset='0' stop-color='#20A030'/><stop offset='1' stop-color='#20A030'/>\
+             </linearGradient></defs>\
+             <rect width='400' height='100' fill='url(#flat)'/></svg>{MARK}"
+        ),
+        &scaled_opts,
+    )
+    .unwrap();
+    assert!(inline.warnings.is_empty(), "inline: {:?}", inline.warnings);
+    let placements = page_image_placements(&inline.pdf);
+    assert_eq!(placements.len(), 1, "inline: one image placed");
+    let ctm = placements[0].1;
+    assert!(
+        (ctm[0] - 300.0).abs() < 0.01 && (ctm[3] - 75.0).abs() < 0.01,
+        "inline: drawn at 400×100 CSS px (300×75 pt), got {ctm:?}"
+    );
+    let imgs = page_referenced_rgb_images(&inline.pdf);
+    assert_eq!(imgs.len(), 1);
+    let (w, h, ref rgb) = imgs[0];
+    assert!(
+        u64::from(w) * u64::from(h) <= 10_000 && w > h,
+        "inline: raster {w}x{h} bounded by max_image_pixels"
+    );
+    let centre = (((h / 2) * w + w / 2) * 3) as usize;
+    assert_eq!(
+        &rgb[centre..centre + 3],
+        &[0x20, 0xA0, 0x30],
+        "inline: green ink at the centre"
+    );
+    assert_eq!(count_color(&inline.pdf, MARK_COLOR), 1);
 
     // 100x1 under max_image_pixels=10: after rounding down and clamping to >=1, 31x1 = 31 > 10.
     opts.limits.max_image_pixels = 10;
@@ -813,26 +877,98 @@ fn renderer_failures_warn_and_deliberately_transparent_control_does_not() {
         assert_eq!(count_color(&out.pdf, MARK_COLOR), 1, "{name}");
     }
 
-    // Controls: deliberately transparent, off-canvas, and display:none filtered elements give NO
-    // warning.
-    let silent_controls = [
-        "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='40'>\
-         <defs><filter id='f'><feGaussianBlur stdDeviation='1'/></filter></defs>\
-         <rect width='40' height='40' fill='#D02020' opacity='0' filter='url(#f)'/></svg>",
-        "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='40'>\
-         <defs><filter id='f'><feFlood flood-color='#D02020' flood-opacity='0'/></filter></defs>\
-         <rect width='40' height='40' filter='url(#f)'/></svg>",
-        "<svg xmlns='http://www.w3.org/2000/svg' width='60' height='30' viewBox='0 0 60 30'>\
-         <defs><filter id='shadow'><feDropShadow dx='1' dy='1' stdDeviation='1'/></filter></defs>\
-         <rect width='60' height='30' fill='red'/>\
-         <rect x='80' y='5' width='12' height='12' fill='blue' filter='url(#shadow)'/></svg>",
-        "<svg xmlns='http://www.w3.org/2000/svg' width='60' height='30' viewBox='0 0 60 30'>\
-         <defs><filter id='f' filterUnits='userSpaceOnUse' x='500' y='500' width='20' height='20'>\
-         <feFlood flood-color='blue'/></filter></defs>\
-         <rect width='60' height='30' fill='red'/>\
-         <rect width='20' height='20' fill='blue' display='none' filter='url(#f)'/></svg>",
+    // Controls: deliberately transparent, off-canvas, clipped-away and display:none effects give
+    // NO warning. `(label, svg, the fallback's dimensions when checked)`
+    let silent_controls: &[(&str, &str, Option<(i64, i64)>)] = &[
+        (
+            "zero-opacity-blur",
+            "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='40'>\
+             <defs><filter id='f'><feGaussianBlur stdDeviation='1'/></filter></defs>\
+             <rect width='40' height='40' fill='#D02020' opacity='0' filter='url(#f)'/></svg>",
+            None,
+        ),
+        (
+            "transparent-flood",
+            "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='40'>\
+             <defs><filter id='f'><feFlood flood-color='#D02020' flood-opacity='0'/></filter></defs>\
+             <rect width='40' height='40' filter='url(#f)'/></svg>",
+            None,
+        ),
+        (
+            "off-canvas-drop-shadow",
+            "<svg xmlns='http://www.w3.org/2000/svg' width='60' height='30' viewBox='0 0 60 30'>\
+             <defs><filter id='shadow'><feDropShadow dx='1' dy='1' stdDeviation='1'/></filter></defs>\
+             <rect width='60' height='30' fill='red'/>\
+             <rect x='80' y='5' width='12' height='12' fill='blue' filter='url(#shadow)'/></svg>",
+            Some((240, 120)),
+        ),
+        (
+            "off-canvas-tiny-pattern",
+            "<svg xmlns='http://www.w3.org/2000/svg' width='60' height='30' viewBox='0 0 60 30'>\
+             <defs><pattern id='p' width='0.001' height='0.001' patternUnits='userSpaceOnUse'>\
+             <rect width='1' height='1' fill='blue'/></pattern></defs>\
+             <rect width='60' height='30' fill='red'/>\
+             <rect x='80' y='5' width='12' height='12' fill='url(#p)'/></svg>",
+            None,
+        ),
+        (
+            "off-canvas-tiny-filter-subregion",
+            "<svg xmlns='http://www.w3.org/2000/svg' width='60' height='30' viewBox='0 0 60 30'>\
+             <defs><filter id='f'>\
+             <feGaussianBlur x='0' y='0' width='0.001' height='0.001' stdDeviation='1'/>\
+             </filter></defs>\
+             <rect width='60' height='30' fill='red'/>\
+             <rect x='80' y='5' width='12' height='12' fill='blue' filter='url(#f)'/></svg>",
+            None,
+        ),
+        (
+            "fully-clipped-pattern-and-filter",
+            "<svg xmlns='http://www.w3.org/2000/svg' width='60' height='30' viewBox='0 0 60 30'>\
+             <defs>\
+             <clipPath id='c'><rect x='0' y='0' width='10' height='10'/></clipPath>\
+             <pattern id='p' width='0.001' height='0.001' patternUnits='userSpaceOnUse'>\
+             <rect width='1' height='1' fill='blue'/></pattern>\
+             <filter id='f' filterUnits='userSpaceOnUse' x='500' y='500' width='20' height='20'>\
+             <feFlood flood-color='blue'/></filter></defs>\
+             <rect width='60' height='30' fill='red'/>\
+             <g clip-path='url(#c)'>\
+             <rect x='30' y='15' width='10' height='10' fill='url(#p)'/>\
+             <rect x='30' y='15' width='10' height='10' fill='green' filter='url(#f)'/>\
+             </g></svg>",
+            None,
+        ),
+        (
+            "zero-fill-opacity-tiny-pattern",
+            "<svg xmlns='http://www.w3.org/2000/svg' width='60' height='30' viewBox='0 0 60 30'>\
+             <defs><pattern id='p' width='0.001' height='0.001' patternUnits='userSpaceOnUse'>\
+             <rect width='1' height='1' fill='blue'/></pattern></defs>\
+             <rect width='60' height='30' fill='red'/>\
+             <rect width='20' height='20' fill='url(#p)' fill-opacity='0'/></svg>",
+            None,
+        ),
+        (
+            "tiny-pattern-paint-inside-clip-path",
+            "<svg xmlns='http://www.w3.org/2000/svg' width='60' height='30' viewBox='0 0 60 30'>\
+             <defs>\
+             <pattern id='p' width='0.001' height='0.001' patternUnits='userSpaceOnUse'>\
+             <rect width='1' height='1' fill='blue'/></pattern>\
+             <clipPath id='c'><rect width='30' height='30' fill='url(#p)'/>\
+             <circle cx='40' cy='15' r='10' fill='url(#p)'/></clipPath></defs>\
+             <rect width='60' height='30' fill='red' clip-path='url(#c)'/></svg>",
+            None,
+        ),
+        (
+            "display-none-and-zero-opacity-outside-filter",
+            "<svg xmlns='http://www.w3.org/2000/svg' width='60' height='30' viewBox='0 0 60 30'>\
+             <defs><filter id='f' filterUnits='userSpaceOnUse' x='500' y='500' width='20' height='20'>\
+             <feFlood flood-color='blue'/></filter></defs>\
+             <rect width='60' height='30' fill='red'/>\
+             <rect width='20' height='20' fill='blue' display='none' filter='url(#f)'/>\
+             <rect width='20' height='20' fill='blue' opacity='0' filter='url(#f)'/></svg>",
+            None,
+        ),
     ];
-    for (i, svg) in silent_controls.iter().enumerate() {
+    for (label, svg, dims) in silent_controls {
         let mut opts = RenderOptions::default();
         opts.assets
             .files
@@ -840,9 +976,17 @@ fn renderer_failures_warn_and_deliberately_transparent_control_does_not() {
         let out = render(&format!("<img src='ctrl.svg'>{MARK}"), &opts).unwrap();
         assert!(
             out.warnings.is_empty(),
-            "silent control {i} must give no warning: {:?}",
+            "silent control `{label}` must give no warning: {:?}",
             out.warnings
         );
+        assert_eq!(count_color(&out.pdf, MARK_COLOR), 1, "{label}");
+        if let Some(dims) = dims {
+            assert_eq!(
+                primary_image_dimensions(&out.pdf),
+                vec![*dims],
+                "{label}: fallback raster size"
+            );
+        }
     }
 }
 
@@ -922,6 +1066,11 @@ fn output_svg_fallbacks_reports_vector_fallback_and_feimage_counts() {
         assert!(out.warnings.is_empty(), "{label}: {:?}", out.warnings);
         assert_eq!(out.svg_fallbacks, SvgFallbacks::default(), "{label}");
         assert_eq!(image_count(&out.pdf), 0, "{label}");
+        // The drawing is on the page as vector paint.
+        assert!(
+            count_color(&out.pdf, [0x20, 0xA0, 0x30]) >= 1,
+            "{label}: green vector fill not drawn"
+        );
     }
 
     // Pixel-fallback features (repeat gradient, pattern, multi-shape clip, mask, filter, and
@@ -933,6 +1082,14 @@ fn output_svg_fallbacks_reports_vector_fallback_and_feimage_counts() {
              <defs><linearGradient id='lg' spreadMethod='repeat'><stop offset='0' stop-color='#D02020'/>\
              <stop offset='1' stop-color='#2040D0'/></linearGradient></defs>\
              <rect width='40' height='10' fill='url(#lg)'/></svg>"
+                .to_owned(),
+        ),
+        (
+            "radial-gradient-repeat",
+            "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='10'>\
+             <defs><radialGradient id='rg' spreadMethod='repeat'><stop offset='0' stop-color='#D02020'/>\
+             <stop offset='1' stop-color='#20A030'/></radialGradient></defs>\
+             <rect width='40' height='10' fill='url(#rg)'/></svg>"
                 .to_owned(),
         ),
         (
@@ -956,6 +1113,13 @@ fn output_svg_fallbacks_reports_vector_fallback_and_feimage_counts() {
             "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='10'>\
              <defs><mask id='mk'><rect width='40' height='10' fill='white'/></mask></defs>\
              <rect width='40' height='10' fill='#D02020' mask='url(#mk)'/></svg>"
+                .to_owned(),
+        ),
+        (
+            "filter-blur",
+            "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='10'>\
+             <defs><filter id='fl'><feGaussianBlur stdDeviation='1'/></filter></defs>\
+             <rect width='40' height='10' fill='#D02020' filter='url(#fl)'/></svg>"
                 .to_owned(),
         ),
         (
@@ -985,6 +1149,31 @@ fn output_svg_fallbacks_reports_vector_fallback_and_feimage_counts() {
             vec![(160, 40)],
             "{label}"
         );
+
+        // Under `svg_vector_only` the same SVG is refused by name, and nothing is committed.
+        let strict_opts = RenderOptions {
+            svg_vector_only: true,
+            ..RenderOptions::default()
+        };
+        let strict = render(&format!("{svg}{MARK}"), &strict_opts).unwrap();
+        assert_eq!(
+            strict.warnings.len(),
+            1,
+            "{label} strict: {:?}",
+            strict.warnings
+        );
+        assert!(
+            strict.warnings[0].contains("svg_vector_only"),
+            "{label} strict: {:?}",
+            strict.warnings
+        );
+        assert_eq!(
+            strict.svg_fallbacks,
+            SvgFallbacks::default(),
+            "{label} strict"
+        );
+        assert_eq!(image_count(&strict.pdf), 0, "{label} strict");
+        assert_eq!(count_color(&strict.pdf, MARK_COLOR), 1, "{label} strict");
     }
 
     // Embedded raster inside a vector SVG reports its deduplicated raster pixels once.
@@ -1005,6 +1194,20 @@ fn output_svg_fallbacks_reports_vector_fallback_and_feimage_counts() {
             pixels: 4,
         }
     );
+    assert_eq!(primary_image_dimensions(&emb_normal.pdf), vec![(2, 2)]);
+
+    let emb_strict = render(
+        &format!("{embedded_svg}{MARK}"),
+        &RenderOptions {
+            svg_vector_only: true,
+            ..RenderOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(emb_strict.warnings.len(), 1, "{:?}", emb_strict.warnings);
+    assert!(emb_strict.warnings[0].contains("svg_vector_only"));
+    assert_eq!(emb_strict.svg_fallbacks, SvgFallbacks::default());
+    assert_eq!(image_count(&emb_strict.pdf), 0);
 
     // Hidden fallback is never committed -> (0, 0).
     let mut opts = RenderOptions::default();
