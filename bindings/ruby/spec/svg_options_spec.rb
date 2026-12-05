@@ -3,7 +3,7 @@
 require "spec_helper"
 
 RSpec.describe "SVG limits and svg_vector_only" do
-  grad_html = "<svg width='40' height='10'><defs><linearGradient id='g'>" \
+  grad_html = "<svg width='40' height='10'><defs><linearGradient id='g' spreadMethod='repeat'>" \
               "<stop offset='0' stop-color='#f00'/><stop offset='1' stop-color='#00f'/>" \
               "</linearGradient></defs><rect width='40' height='10' fill='url(#g)'/></svg><p>ok</p>"
 

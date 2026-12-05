@@ -6,7 +6,7 @@ namespace Rustyprint.Tests;
 public class SvgOptionsTests
 {
     private const string GradHtml =
-        "<svg width='40' height='10'><defs><linearGradient id='g'>" +
+        "<svg width='40' height='10'><defs><linearGradient id='g' spreadMethod='repeat'>" +
         "<stop offset='0' stop-color='#f00'/><stop offset='1' stop-color='#00f'/>" +
         "</linearGradient></defs><rect width='40' height='10' fill='url(#g)'/></svg><p>ok</p>";
 
