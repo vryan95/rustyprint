@@ -616,6 +616,55 @@ impl Fonts {
         set.database = database.clone();
         id
     }
+
+    /// Loads a fresh `fontdb::ID` for `font` (sharing its underlying `Arc` bytes with no copy,
+    /// while still masking `unicode-range` and stripping any OpenType `SVG ` table) so two
+    /// spans that share a primary face but carry different fallback chains get distinct primary
+    /// IDs for `usvg`'s `select_fallback` callback.
+    fn load_alias_for_usvg(
+        &self,
+        font: &Font,
+        database: &mut Arc<fontdb::Database>,
+    ) -> Option<fontdb::ID> {
+        let include = &font.instance().unicode_range;
+        let masked_bytes = if include.is_empty() {
+            None
+        } else {
+            mask_font_cmap(font, include, &[])
+        };
+        let mut set = self.set.lock().ok()?;
+        if !Arc::ptr_eq(database, &set.database) {
+            *database = set.database.clone();
+        }
+        let id = if let Some(masked_sfnt) = masked_bytes {
+            let shared = set
+                .masked
+                .iter()
+                .find(|(bytes, _)| bytes.as_ref() == masked_sfnt.as_slice())
+                .map(|(bytes, _)| bytes.clone())
+                .unwrap_or_else(|| Arc::from(masked_sfnt));
+            let source = fontdb::Source::Binary(Arc::new(MaskedBytes(shared)));
+            let ids = Arc::make_mut(database).load_font_source(source);
+            ids.first().copied()
+        } else {
+            match has_svg_table(font) {
+                Some(false) => {
+                    let source = fontdb::Source::Binary(Arc::new(FontBytes(font.clone())));
+                    let ids = Arc::make_mut(database).load_font_source(source);
+                    ids.get(font.index() as usize).copied()
+                }
+                Some(true) => strip_svg_table(font).and_then(|stripped| {
+                    let shared: Arc<[u8]> = Arc::from(stripped);
+                    let source = fontdb::Source::Binary(Arc::new(MaskedBytes(shared)));
+                    let ids = Arc::make_mut(database).load_font_source(source);
+                    ids.first().copied()
+                }),
+                None => None,
+            }
+        };
+        set.database = database.clone();
+        id
+    }
 }
 
 /// Rebuilds a single-face SFNT copy of `font` whose `cmap` table maps only codepoints that
@@ -977,7 +1026,36 @@ pub(super) fn font_resolver(
         entries: Vec<(Font, Vec<Font>)>,
         claimed: Vec<Font>,
     }
+    impl SpanFallbacks {
+        fn same_font(a: &Font, b: &Font) -> bool {
+            a.same_file(b)
+                && a.index() == b.index()
+                && a.instance().unicode_range == b.instance().unicode_range
+        }
+
+        fn same_font_list(a: &[Font], b: &[Font]) -> bool {
+            a.len() == b.len() && a.iter().zip(b).all(|(x, y)| Self::same_font(x, y))
+        }
+
+        fn same_chain(&self, other: &Self) -> bool {
+            self.wanted.font_family == other.wanted.font_family
+                && self.wanted.font_weight.to_bits() == other.wanted.font_weight.to_bits()
+                && self.wanted.font_width.to_bits() == other.wanted.font_width.to_bits()
+                && self.wanted.font_style == other.wanted.font_style
+                && self.entries.len() == other.entries.len()
+                && self
+                    .entries
+                    .iter()
+                    .zip(&other.entries)
+                    .all(|((fa, xa), (fb, xb))| {
+                        Self::same_font(fa, fb) && Self::same_font_list(xa, xb)
+                    })
+                && Self::same_font_list(&self.claimed, &other.claimed)
+        }
+    }
     let fallbacks_by_id: Arc<Mutex<HashMap<fontdb::ID, SpanFallbacks>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+    let aliases_by_base: Arc<Mutex<HashMap<fontdb::ID, Vec<fontdb::ID>>>> =
         Arc::new(Mutex::new(HashMap::new()));
     let record_fallbacks = fallbacks_by_id.clone();
     let record_ignored = |list: &Arc<Mutex<Vec<SvgWarning>>>| {
@@ -995,7 +1073,7 @@ pub(super) fn font_resolver(
             if ignored {
                 record_ignored(&select_warnings);
             }
-            let id = select_fonts.load_for_usvg(&choice.font, &[], database)?;
+            let base_id = select_fonts.load_for_usvg(&choice.font, &[], database)?;
             // Track earlier `unicode-range`-restricted faces so each fallback face in `fontdb`
             // excludes codepoints already claimed by an earlier `unicode-range` face, ensuring
             // `usvg` never lets an unrestricted fallback (including script fallback) clobber a
@@ -1012,17 +1090,44 @@ pub(super) fn font_resolver(
                 }
                 entries.push((fb, excludes));
             }
-            if let Ok(mut map) = record_fallbacks.lock() {
-                map.insert(
-                    id,
-                    SpanFallbacks {
-                        wanted,
-                        entries,
-                        claimed,
-                    },
-                );
+            let span_fb = SpanFallbacks {
+                wanted,
+                entries,
+                claimed,
+            };
+            // Each distinct `(primary, fallback chain)` needs its own `fontdb::ID` because
+            // `usvg` resolves every span of a `<text>` before shaping any chunk and passes
+            // only `used[0]` (the primary ID) to `select_fallback`.
+            let reused_id = if let Ok(mut map) = record_fallbacks.lock() {
+                if let Some(existing) = map.get(&base_id) {
+                    if existing.same_chain(&span_fb) {
+                        Some(base_id)
+                    } else {
+                        aliases_by_base.lock().ok().and_then(|aliases| {
+                            aliases.get(&base_id)?.iter().copied().find(|alias_id| {
+                                map.get(alias_id)
+                                    .is_some_and(|entry| entry.same_chain(&span_fb))
+                            })
+                        })
+                    }
+                } else {
+                    map.insert(base_id, span_fb.clone());
+                    Some(base_id)
+                }
+            } else {
+                Some(base_id)
+            };
+            if let Some(id) = reused_id {
+                return Some(id);
             }
-            Some(id)
+            let alias_id = select_fonts.load_alias_for_usvg(&choice.font, database)?;
+            if let Ok(mut map) = record_fallbacks.lock() {
+                map.insert(alias_id, span_fb);
+            }
+            if let Ok(mut aliases) = aliases_by_base.lock() {
+                aliases.entry(base_id).or_default().push(alias_id);
+            }
+            Some(alias_id)
         }),
         select_fallback: Box::new(move |c, used, database| {
             rustyprint_dom::budget::check_deadline();
@@ -1393,21 +1498,24 @@ mod tests {
             "two spans sharing declared primary must keep their own fallback fonts"
         );
 
-        // 2) Bundled primary (`Noto Sans`, missing Arabic) with two different bundled fallbacks
-        //    in one <text>: span 1 (`serif`) -> Noto Naskh Arabic, span 2 (`sans-serif`) -> Noto Sans Arabic.
-        let bundled_svg = "<svg xmlns='http://www.w3.org/2000/svg' width='300' height='80'>\
+        // 2) Same shared primary with `serif` vs `sans-serif` script fallback on Arabic:
+        //    span 1 (`OnlyA, serif`) -> Noto Naskh Arabic, span 2 (`OnlyA, sans-serif`) -> Noto Sans Arabic.
+        let arabic_svg = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='300' height='80'>\
+             <style>@font-face {{ font-family: 'OnlyA'; src: url('data:font/ttf;base64,{b64}'); }}</style>\
              <text x='10' y='40' font-size='24' stroke='#000' stroke-width='0.5'>\
-               <tspan font-family='Noto Sans, serif'>العربية</tspan>\
-               <tspan font-family='Noto Sans, sans-serif' x='10' y='70'>العربية</tspan>\
-             </text></svg>";
-        let bundled_fams = layouted_families(bundled_svg);
+               <tspan font-family='OnlyA, serif'>العربية</tspan>\
+               <tspan font-family='OnlyA, sans-serif' x='10' y='70'>العربية</tspan>\
+             </text></svg>"
+        );
+        let arabic_fams = layouted_families(&arabic_svg);
         assert_eq!(
-            bundled_fams,
+            arabic_fams,
             vec![
                 "Noto Naskh Arabic".to_string(),
                 "Noto Sans Arabic".to_string()
             ],
-            "two spans sharing bundled primary must keep their own script fallback fonts"
+            "two spans sharing primary must keep their own script fallback fonts"
         );
     }
 }
