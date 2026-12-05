@@ -12,6 +12,10 @@
     from { fill: red; color: blue; }
     to { fill: green; color: navy; }
   }
+  p {
+    fill: red;
+    stroke-width: 2;
+  }
   p::before {
     content: "pre ";
     fill: red;
@@ -28,5 +32,5 @@
     animation: fade-fill 1s linear;
   }
 </style>
-<p class="anim">ordinary text</p>
+<p class="anim" style="fill: green">ordinary text</p>
 <div class="reset">reset box</div>

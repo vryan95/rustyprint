@@ -1,7 +1,7 @@
 <!DOCTYPE html>
 <meta charset="utf-8">
 <style>
-  .root { width: 360px; height: 280px; background: #f4e8c1; padding: 16px; }
+  .root { width: 360px; height: 320px; background: #f4e8c1; padding: 16px; }
   .outer-xform {
     transform: scale(1.25) rotate(12deg);
     transform-origin: 40px 40px;
@@ -28,6 +28,15 @@
     height: 80px;
     background: #2266cc;
   }
+  .same-el {
+    width: 80px;
+    height: 50px;
+    margin-top: 16px;
+    background: #228844;
+    transform: matrix(1.2, -0.15, 0.25, 0.9, 12, 8);
+    opacity: 0.6;
+    mask-image: linear-gradient(to right, black, transparent);
+  }
 </style>
 <body>
   <div class="root">
@@ -38,5 +47,6 @@
         </div>
       </div>
     </div>
+    <div class="same-el"></div>
   </div>
 </body>
