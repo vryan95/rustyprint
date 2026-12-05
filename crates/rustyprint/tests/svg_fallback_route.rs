@@ -2119,3 +2119,55 @@ fn per_contour_dash_patterns_are_refused_before_rendering() {
     );
     assert_eq!(count_color(&out_def.pdf, MARK_COLOR), 1);
 }
+
+#[test]
+fn inline_overflow_visible_checks_stroked_curves_before_bounding_box() {
+    // 1. Inline <svg style="overflow:visible"> with oversized stroked cubics must be refused
+    //    before `usvg` computes `abs_layer_bounding_box()` (which would otherwise stroke every
+    //    curve at scale 1 before `inspect_tree` runs).
+    let mut path_d = String::new();
+    for _ in 0..8 {
+        path_d.push_str(
+            "M14400000 -97600000 C-80500000 62100000 1000000 -99400000 -5700000 -20800000 ",
+        );
+    }
+    let html = format!(
+        "<style>@page{{size:160px 160px;margin:0}}body{{margin:0}}</style>\
+         <svg xmlns='http://www.w3.org/2000/svg' width='100' height='100' style='overflow:visible'>\
+         <defs><linearGradient id='g'><stop offset='0%' stop-color='red'/>\
+         <stop offset='100%' stop-color='blue'/></linearGradient></defs>\
+         <rect width='1' height='1' fill='url(#g)'/>\
+         <path d='{path_d}' fill='none' stroke='url(#g)' stroke-width='319000000'/></svg>{MARK}"
+    );
+    let mut opts = RenderOptions::default();
+    opts.limits.timeout = Some(std::time::Duration::from_millis(500));
+    let out = render(&html, &opts).expect(
+        "oversized stroked curve in inline overflow:visible SVG must refuse before timeout",
+    );
+    assert_eq!(out.svg_fallbacks.count, 0, "{:?}", out.warnings);
+    assert_eq!(image_count(&out.pdf), 0);
+    assert!(
+        out.warnings
+            .iter()
+            .any(|w| w.contains("work exceeds the limit")),
+        "expected work-limit warning: {:?}",
+        out.warnings
+    );
+    assert_eq!(count_color(&out.pdf, MARK_COLOR), 1);
+
+    // 2. Control: ordinary inline <svg style="overflow:visible"> with an overflowing stroked curve
+    //    still expands its overflow extent and renders cleanly with zero warnings.
+    let ok_html = "<style>@page{size:160px 160px;margin:0}body{margin:0}</style>\
+         <svg xmlns='http://www.w3.org/2000/svg' width='40' height='40' style='overflow:visible'>\
+         <defs><linearGradient id='g'><stop offset='0%' stop-color='#224488'/>\
+         <stop offset='100%' stop-color='#448822'/></linearGradient></defs>\
+         <path d='M4 20 C30 4 60 36 80 20' fill='none' stroke='url(#g)' stroke-width='4'/></svg>";
+    let out_ok = render(ok_html, &RenderOptions::default()).unwrap();
+    assert_eq!(out_ok.svg_fallbacks.count, 1, "{:?}", out_ok.warnings);
+    assert!(
+        out_ok.svg_fallbacks.pixels > 160 * 160,
+        "overflowing curve must expand fallback extent beyond 40×40 viewport: {}",
+        out_ok.svg_fallbacks.pixels
+    );
+    assert!(out_ok.warnings.is_empty(), "{:?}", out_ok.warnings);
+}
