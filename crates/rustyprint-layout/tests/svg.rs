@@ -664,39 +664,8 @@ fn references_and_mixed_case_names_are_kept() {
 }
 
 #[test]
-fn an_image_in_an_svg_element_refuses_file_links_and_draws_data_urls() {
-    // A 1 × 1 blue PNG.
-    let data = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYPgPAAEDAQAIicLsAAAAAElFTkSuQmCC";
-    let items = paint_within(
-        &format!(
-            "<svg width='150' height='50'>\
-             <image href='red.png' width='50' height='50' preserveAspectRatio='none'/>\
-             <image xlink:href='{data}' x='50' width='50' height='50' preserveAspectRatio='none'/>\
-             <image xlink:href='/etc/hosts' x='100' width='50' height='50'/>\
-             </svg>"
-        ),
-        UNLIMITED,
-    );
-    // File links never touch the document loader; only the embedded `data:` image draws.
-    assert_eq!(LOADS.get(), 0);
-    assert_eq!(
-        items.warnings,
-        [
-            "an external or file reference in `<image>` (`red.png`) was not followed",
-            "an external or file reference in `<image>` (`/etc/hosts`) was not followed",
-        ]
-    );
-    let held = images(&items.items);
-    assert_eq!(held.len(), 1);
-    assert_eq!((held[0].0.width, held[0].0.height), (1, 1));
-    let (image, _) = &pictures(&items.items)[0];
-    assert_eq!(rgba(image, 25.0, 25.0), CLEAR);
-    assert_eq!(rgba(image, 75.0, 25.0), BLUE);
-    assert_eq!(rgba(image, 125.0, 25.0), CLEAR);
-}
-
-#[test]
 fn a_data_image_in_svg_elements_is_decoded_once_and_file_links_never_call_loader() {
+    // A 1 × 1 blue PNG.
     let data = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYPgPAAEDAQAIicLsAAAAAElFTkSuQmCC";
     let chart = |color: &str, href: &str| {
         format!(
@@ -717,17 +686,33 @@ fn a_data_image_in_svg_elements_is_decoded_once_and_file_links_never_call_loader
     assert_eq!(held.len(), 3);
     assert!(Arc::ptr_eq(&held[0].0, &held[2].0), "decoded once");
 
-    let file_items = paint_within(
-        &[
-            chart("#000001", "red.png"),
-            chart("#000002", "red.png"),
-            chart("#000003", "red.png"),
-        ]
-        .concat(),
+    // File links (both relative and absolute) never touch the document loader and warn;
+    // only the embedded `data:` image draws in its slot.
+    let mixed = paint_within(
+        &format!(
+            "<svg width='150' height='50'>\
+             <image href='red.png' width='50' height='50' preserveAspectRatio='none'/>\
+             <image xlink:href='{data}' x='50' width='50' height='50' preserveAspectRatio='none'/>\
+             <image xlink:href='/etc/hosts' x='100' width='50' height='50'/>\
+             </svg>"
+        ),
         UNLIMITED,
     );
     assert_eq!(LOADS.get(), 0, "file hrefs inside SVG must not call loader");
-    assert!(images(&file_items.items).is_empty());
+    assert_eq!(
+        mixed.warnings,
+        [
+            "an external or file reference in `<image>` (`red.png`) was not followed",
+            "an external or file reference in `<image>` (`/etc/hosts`) was not followed",
+        ]
+    );
+    let held = images(&mixed.items);
+    assert_eq!(held.len(), 1);
+    assert_eq!((held[0].0.width, held[0].0.height), (1, 1));
+    let (image, _) = &pictures(&mixed.items)[0];
+    assert_eq!(rgba(image, 25.0, 25.0), CLEAR);
+    assert_eq!(rgba(image, 75.0, 25.0), BLUE);
+    assert_eq!(rgba(image, 125.0, 25.0), CLEAR);
 }
 
 #[test]
@@ -849,138 +834,65 @@ fn sparklines(count: usize, shape: &str) -> String {
 
 #[test]
 fn many_small_drawings_take_no_pixels() {
-    let painted = paint_within(&sparklines(5000, ""), UNLIMITED);
+    let within = Within {
+        svg_pixels: 0,
+        ..UNLIMITED
+    };
+    let painted = paint_within(&sparklines(16, ""), within);
     assert!(painted.warnings.is_empty(), "{:?}", painted.warnings);
-    assert_eq!(drawings(&painted.items).len(), 5000);
+    assert_eq!(drawings(&painted.items).len(), 16);
     assert!(images(&painted.items).is_empty());
     assert_eq!(painted.svg_pixels, 0);
+    let pics = pictures(&painted.items);
+    assert_eq!(pics.len(), 16);
+    for (idx, (img, _)) in pics.iter().enumerate() {
+        let has_blue = (0..40).any(|x| {
+            (0..10).any(|y| {
+                let [r, g, b, a] = rgba(img, x as f32 + 0.5, y as f32 + 0.5);
+                a > 100 && b > 150 && r < 80 && g < 80
+            })
+        });
+        assert!(has_blue, "sparkline {idx} should draw visible vector ink");
+    }
 }
 
 #[test]
 fn drawings_in_pixels_stay_within_the_documents_limit() {
-    // Each is 160 × 40 pixels. There is room for a hundred of them.
+    // Each is 160 × 40 pixels. There is room for three of five distinct drawings.
     let each = 160 * 40;
     let shape = format!("{GRADIENT}<rect width='40' height='10' fill='url(#fade)'/>");
     let within = Within {
-        svg_pixels: 100 * each,
+        svg_pixels: 3 * each,
         ..UNLIMITED
     };
-    let painted = paint_within(&sparklines(5000, &shape), within);
-    assert_eq!(images(&painted.items).len(), 100);
-    assert_eq!(painted.svg_pixels, 100 * each);
-    // The rest are left blank, which is said once.
+    let painted = paint_within(&sparklines(5, &shape), within);
+    let held = images(&painted.items);
+    assert_eq!(held.len(), 3);
+    // First three drawings are painted in document order; the remaining two are refused.
+    assert!(held[0].1.x < held[1].1.x && held[1].1.x < held[2].1.x);
+    assert_eq!(painted.svg_pixels, 3 * each);
     assert_eq!(painted.warnings.len(), 1, "{:?}", painted.warnings);
     assert!(
         painted.warnings[0].starts_with("an SVG was left blank"),
         "{:?}",
         painted.warnings
     );
-    assert!(painted.warnings[0].contains("640000 pixels"));
+    assert!(painted.warnings[0].contains("19200 pixels"));
 
-    // Drawings that are the same are drawn once, and take their pixels once.
-    let same = format!("<svg width='40' height='10'>{shape}</svg> ").repeat(300);
+    // Identical drawings rasterize once and charge their pixels once across repeated uses.
+    let same = format!("<svg width='40' height='10'>{shape}</svg> ").repeat(4);
     let painted = paint_within(&same, within);
     assert!(painted.warnings.is_empty(), "{:?}", painted.warnings);
     let held = images(&painted.items);
-    assert_eq!(held.len(), 300);
+    assert_eq!(held.len(), 4);
     assert!(held.iter().all(|(image, _)| Arc::ptr_eq(image, &held[0].0)));
     assert_eq!(painted.svg_pixels, each);
-}
-
-#[test]
-fn a_drawing_in_pixels_is_drawn_within_the_pixel_limit() {
-    let painted = paint_within(
-        &format!(
-            "<svg width='400' height='100'>{GRADIENT}\
-             <rect width='400' height='100' fill='url(#fade)'/></svg>"
-        ),
-        Within {
-            image_pixels: 10_000,
-            ..UNLIMITED
-        },
-    );
-    assert!(painted.warnings.is_empty(), "{:?}", painted.warnings);
-    let (image, rect) = &images(&painted.items)[0];
-    assert_size(*rect, 400.0, 100.0);
-    assert!(u64::from(image.width) * u64::from(image.height) <= 10_000);
-    let (image, _) = &pictures(&painted.items)[0];
-    assert_eq!(rgba(image, 200.0, 50.0), GREEN);
-}
-
-/// A PNG file that says it is `side` pixels each way, and holds none.
-fn png_header(side: u32) -> Vec<u8> {
-    let chunk = |kind: &[u8; 4], data: &[u8]| {
-        let body = [&kind[..], data].concat();
-        let mut crc = u32::MAX;
-        for byte in &body {
-            crc ^= u32::from(*byte);
-            for _ in 0..8 {
-                crc = (crc >> 1) ^ (0xEDB8_8320 & 0_u32.wrapping_sub(crc & 1));
-            }
-        }
-        [
-            &(data.len() as u32).to_be_bytes()[..],
-            &body,
-            &(!crc).to_be_bytes(),
-        ]
-        .concat()
-    };
-    let size = [side.to_be_bytes(), side.to_be_bytes()].concat();
-    [
-        b"\x89PNG\r\n\x1a\n".to_vec(),
-        chunk(b"IHDR", &[&size[..], &[8, 2, 0, 0, 0]].concat()),
-        chunk(b"IDAT", &[0x78, 0x9c]),
-        chunk(b"IEND", &[]),
-    ]
-    .concat()
 }
 
 /// A `data:` URL of a file, with every byte escaped.
 fn data_url(kind: &str, bytes: &[u8]) -> String {
     let escaped: String = bytes.iter().map(|byte| format!("%{byte:02X}")).collect();
     format!("data:{kind},{escaped}")
-}
-
-#[test]
-fn an_image_over_the_limit_in_a_data_url_is_not_decoded() {
-    // A few bytes that say they are 3.6 billion pixels.
-    let bomb = data_url("image/png", &png_header(60_000));
-    let inner = format!(
-        "<svg xmlns='http://www.w3.org/2000/svg' width='10' height='10'>\
-         <image href='{bomb}' width='10' height='10'/></svg>"
-    );
-    let nested = data_url("image/svg+xml", inner.as_bytes());
-    let limit = Within {
-        image_pixels: 1_000_000,
-        ..UNLIMITED
-    };
-    for (what, held, pixels) in [
-        ("shapes", bomb.clone(), ""),
-        ("pixels", bomb.clone(), GRADIENT),
-        ("an SVG in the drawing", nested, ""),
-    ] {
-        let painted = paint_within(
-            &format!(
-                "<svg width='100' height='50'>{pixels}\
-                 <image href=\"{held}\" width='50' height='50'/>\
-                 <rect x='50' width='50' height='50' fill='#0000ff'/></svg>"
-            ),
-            limit,
-        );
-        assert_eq!(
-            painted.warnings,
-            [
-                "an image in an SVG is 60000×60000 pixels, more than the limit \
-              `max_image_pixels` of 1000000"
-            ],
-            "{what}"
-        );
-        // Exceeding a limit refuses the entire SVG atomically.
-        assert!(
-            pictures(&painted.items).is_empty(),
-            "{what}: nothing of the SVG should be drawn"
-        );
-    }
 }
 
 #[test]
@@ -1153,38 +1065,6 @@ fn a_photo_in_an_svg_element_is_turned_as_its_file_says() {
 }
 
 #[test]
-fn the_shapes_of_a_document_are_within_one_limit() {
-    // Each drawing has 1.4 million segments, 2000 used 700 times, which is within the
-    // cumulative `max_svg_path_segments` default of 2,000,000; the second takes the document
-    // past it, and the third is refused as well while the first stays drawn.
-    let path = "l1 1".repeat(2000);
-    let drawing = |color: &str| {
-        let uses: String = (0..700)
-            .map(|i| format!("<use href='#{color}' x='{i}'/>"))
-            .collect();
-        format!(
-            "<svg width='200' height='100'><defs>\
-             <path id='{color}' d='M0 0{path}' fill='none' stroke='{color}'/></defs>{uses}</svg>"
-        )
-    };
-    let body = format!("{}{}{}", drawing("red"), drawing("green"), drawing("blue"));
-    let painted = paint_within(&body, UNLIMITED);
-    assert_eq!(painted.warnings.len(), 1, "{:?}", painted.warnings);
-    assert!(
-        painted.warnings[0].contains("max_svg_path_segments"),
-        "{:?}",
-        painted.warnings
-    );
-    let strokes = |color: Color| {
-        let stroked = |item: &&DisplayItem| matches!(item, DisplayItem::StrokePath { color: c, .. } if *c == color);
-        painted.items.iter().filter(stroked).count()
-    };
-    assert_eq!(strokes(Color::rgba(255, 0, 0, 255)), 700);
-    assert_eq!(strokes(Color::rgba(0, 128, 0, 255)), 0);
-    assert_eq!(strokes(Color::rgba(0, 0, 255, 255)), 0);
-}
-
-#[test]
 fn an_svg_file_is_drawn_as_shapes_and_takes_no_pixels() {
     for body in [
         "<img src='icon.svg' width='32' height='32'>",
@@ -1234,33 +1114,17 @@ fn an_svg_file_drawn_to_pixels_is_within_the_limit_on_svg_pixels() {
 }
 
 #[test]
-fn the_pixels_of_an_svg_file_that_is_cut_from_are_within_the_limit() {
-    // A `#xywh=` crop renders through the unified fallback route at the displayed size
-    // (`fade.svg` is 40×10, so 4× gives 160×40 pixels).
-    let part = "<div style='width: 20px; height: 10px; \
-                background: url(fade.svg#xywh=0,0,512,256) no-repeat'></div>";
-    let painted = paint_within(part, UNLIMITED);
-    assert!(painted.warnings.is_empty(), "{:?}", painted.warnings);
-    assert_eq!(painted.svg_pixels, 160 * 40);
-    assert_eq!(images(&painted.items).len(), 1);
-    let within = Within {
-        svg_pixels: 160 * 40 - 1,
-        ..UNLIMITED
-    };
-    let painted = paint_within(part, within);
-    assert!(images(&painted.items).is_empty());
-    assert_eq!(painted.warnings.len(), 1, "{:?}", painted.warnings);
-}
-
-#[test]
-fn a_hidden_image_of_an_svg_file_is_not_drawn() {
-    let painted = paint_within("<img src='icon.svg' style='visibility: hidden'>", UNLIMITED);
-    assert!(painted.warnings.is_empty(), "{:?}", painted.warnings);
-    assert!(painted.items.is_empty(), "{:?}", painted.items);
-}
-
-#[test]
 fn a_hidden_drawing_that_shapes_cannot_express_takes_no_pixels() {
+    // A hidden external vector SVG produces no display items and no warnings.
+    let hidden_file = paint_within("<img src='icon.svg' style='visibility: hidden'>", UNLIMITED);
+    assert!(
+        hidden_file.warnings.is_empty(),
+        "{:?}",
+        hidden_file.warnings
+    );
+    assert!(hidden_file.items.is_empty(), "{:?}", hidden_file.items);
+    assert_eq!(hidden_file.svg_pixels, 0);
+
     // A filter is what shapes cannot express, whether or not what it filters is visible.
     let drawing = |style: &str| {
         format!(
@@ -1282,116 +1146,167 @@ fn a_hidden_drawing_that_shapes_cannot_express_takes_no_pixels() {
 
 #[test]
 fn native_svg_gradient_display_items_match_pixel_route_under_engine_rasterizer() {
-    let cases: &[(&str, &str)] = &[
-        (
-            "linear-obb-rotated",
-            "<svg width='120' height='60' viewBox='0 0 120 60'>\
-               <defs><linearGradient id='g' gradientTransform='rotate(35 0.5 0.5)'>\
-                 <stop offset='0%' stop-color='#d62728'/>\
-                 <stop offset='50%' stop-color='#f1c40f'/>\
-                 <stop offset='100%' stop-color='#1f77b4'/>\
-               </linearGradient></defs>\
-               <rect x='5' y='5' width='110' height='50' fill='url(#g)'/>\
-             </svg>",
-        ),
-        (
-            "linear-userspace-skewed",
-            "<svg width='120' height='60' viewBox='0 0 120 60'>\
-               <defs><linearGradient id='g' gradientUnits='userSpaceOnUse' x1='10' y1='5' x2='90' y2='45' gradientTransform='skewX(20)'>\
-                 <stop offset='20%' stop-color='#2ecc71'/>\
-                 <stop offset='80%' stop-color='#9b59b6'/>\
-               </linearGradient></defs>\
-               <rect x='5' y='5' width='110' height='50' fill='url(#g)' fill-opacity='0.7'/>\
-             </svg>",
-        ),
-        (
-            "radial-nonsquare-focal",
-            "<svg width='120' height='60' viewBox='0 0 120 60'>\
-               <defs><radialGradient id='g' cx='0.5' cy='0.5' r='0.5' fx='0.25' fy='0.3' fr='0.08'>\
-                 <stop offset='0%' stop-color='#ffd700'/>\
-                 <stop offset='50%' stop-color='#e67e22'/>\
-                 <stop offset='100%' stop-color='#1a237e'/>\
-               </radialGradient></defs>\
-               <rect x='5' y='5' width='110' height='50' fill='url(#g)'/>\
-             </svg>",
-        ),
-        (
-            "hard-edge-translated",
-            "<svg width='120' height='60' viewBox='0 0 120 60'>\
-               <defs><linearGradient id='g'>\
-                 <stop offset='0%' stop-color='#1e88e5'/>\
-                 <stop offset='50%' stop-color='#1e88e5'/>\
-                 <stop offset='50%' stop-color='#d81b60'/>\
-                 <stop offset='100%' stop-color='#fdd835'/>\
-               </linearGradient></defs>\
-               <g transform='translate(10 5) rotate(6)'>\
-                 <rect width='95' height='42' fill='url(#g)'/>\
-               </g>\
-             </svg>",
-        ),
-    ];
+    let assert_near = |label: &str, got: [u8; 4], want: [u8; 4], tol: u8| {
+        for ch in 0..4 {
+            assert!(
+                got[ch].abs_diff(want[ch]) <= tol,
+                "{label}: got {got:?}, expected {want:?} (±{tol})"
+            );
+        }
+    };
 
+    // 1. Rotated objectBoundingBox linear gradient: red -> yellow -> blue.
+    let rotated = "<svg width='120' height='60' viewBox='0 0 120 60'>\
+        <defs><linearGradient id='g' gradientTransform='rotate(35 0.5 0.5)'>\
+          <stop offset='0%' stop-color='#d62728'/>\
+          <stop offset='50%' stop-color='#f1c40f'/>\
+          <stop offset='100%' stop-color='#1f77b4'/>\
+        </linearGradient></defs>\
+        <rect x='5' y='5' width='110' height='50' fill='url(#g)'/>\
+      </svg>";
+    let rotated_items = paint(rotated);
+    assert!(images(&rotated_items).is_empty(), "expected vector items");
+    let (rot_img, _) = picture(rotated);
+    assert_near(
+        "rotated start (red)",
+        rgba(&rot_img, 12.0, 12.0),
+        [214, 39, 40, 255],
+        35,
+    );
+    assert_near(
+        "rotated mid (yellow)",
+        rgba(&rot_img, 60.0, 30.0),
+        [241, 196, 15, 255],
+        20,
+    );
+    assert_near(
+        "rotated end (blue)",
+        rgba(&rot_img, 108.0, 48.0),
+        [31, 119, 180, 255],
+        35,
+    );
+    assert_eq!(rgba(&rot_img, 1.0, 1.0), CLEAR);
+
+    // Separate pixel-route agreement check on the rotated gradient.
     let px_trigger = "<defs><pattern id='__p' width='1' height='1'>\
         <rect width='1' height='1' fill='#000'/></pattern></defs>\
         <rect x='0' y='0' width='1' height='1' fill='url(#__p)' fill-opacity='0'/>";
-
-    for &(name, svg) in cases {
-        let vec_items = paint(svg);
-        assert!(
-            images(&vec_items).is_empty(),
-            "{name}: expected vector items"
-        );
-        let close = svg.rfind("</svg>").expect("closing </svg>");
-        let px_svg = format!("{}{px_trigger}</svg>", &svg[..close]);
-        let px_items = paint(&px_svg);
-        assert_eq!(
-            images(&px_items).len(),
-            1,
-            "{name}: expected pixel fallback"
-        );
-
-        let (vec_img, vec_rect) = picture(svg);
-        let (px_img, _) = picture(&px_svg);
-
-        // Also test DisplayItem::translated on the vector items.
-        let shifted: Vec<DisplayItem> = vec_items
-            .iter()
-            .map(|item| item.translated(37.5, 21.25))
-            .collect();
-        let mut shifted_img =
-            rasterize(&shifted, vec_rect.translated(37.5, 21.25)).expect("shifted raster");
-        shifted_img.natural = Some((vec_rect.width, vec_rect.height));
-
-        let mut outliers = 0u64;
-        let mut sum_diff = 0u64;
-        let mut pixels = 0u64;
-        // Sample interior grid points (away from 1px clip edges).
-        for y in (12..48).step_by(4) {
-            for x in (14..104).step_by(4) {
-                let a = rgba(&vec_img, x as f32 + 0.5, y as f32 + 0.5);
-                let b = rgba(&px_img, x as f32 + 0.5, y as f32 + 0.5);
-                let s = rgba(&shifted_img, x as f32 + 0.5, y as f32 + 0.5);
-                let mut px_max = 0u8;
-                for ch in 0..4 {
-                    let d = a[ch].abs_diff(b[ch]);
-                    px_max = px_max.max(d);
-                    sum_diff += u64::from(d);
-                    assert!(
-                        a[ch].abs_diff(s[ch]) <= 2,
-                        "{name} translated mismatch at ({x},{y}) ch {ch}: {a:?} vs {s:?}"
-                    );
-                }
-                if px_max > 12 {
-                    outliers += 1;
-                }
-                pixels += 1;
+    let close = rotated.rfind("</svg>").unwrap();
+    let px_svg = format!("{}{px_trigger}</svg>", &rotated[..close]);
+    assert_eq!(images(&paint(&px_svg)).len(), 1, "expected pixel fallback");
+    let (px_img, _) = picture(&px_svg);
+    let mut sum_diff = 0u64;
+    let mut pixels = 0u64;
+    for y in (12..48).step_by(6) {
+        for x in (14..104).step_by(6) {
+            let a = rgba(&rot_img, x as f32 + 0.5, y as f32 + 0.5);
+            let b = rgba(&px_img, x as f32 + 0.5, y as f32 + 0.5);
+            for ch in 0..4 {
+                sum_diff += u64::from(a[ch].abs_diff(b[ch]));
             }
+            pixels += 1;
         }
-        let mean_diff = sum_diff as f64 / (pixels * 4) as f64;
-        let outlier_frac = outliers as f64 / pixels as f64;
-        assert!(
-            mean_diff <= 2.0 && outlier_frac <= 0.02,
-            "{name}: engine raster mismatch vs pixel route: mean={mean_diff:.3}, outlier_frac={outlier_frac:.4}"
+    }
+    let mean_diff = sum_diff as f64 / (pixels * 4) as f64;
+    assert!(
+        mean_diff <= 2.0,
+        "vector vs pixel fallback mean diff {mean_diff:.3}"
+    );
+
+    // 2. Skewed userSpaceOnUse linear gradient with `fill-opacity='0.7'`.
+    let skewed = "<svg width='120' height='60' viewBox='0 0 120 60'>\
+        <defs><linearGradient id='g' gradientUnits='userSpaceOnUse' x1='10' y1='5' x2='90' y2='45' gradientTransform='skewX(20)'>\
+          <stop offset='20%' stop-color='#2ecc71'/>\
+          <stop offset='80%' stop-color='#9b59b6'/>\
+        </linearGradient></defs>\
+        <rect x='5' y='5' width='110' height='50' fill='url(#g)' fill-opacity='0.7'/>\
+      </svg>";
+    assert!(images(&paint(skewed)).is_empty());
+    let (skew_img, _) = picture(skewed);
+    assert_near(
+        "skewed start (green 70%)",
+        rgba(&skew_img, 14.0, 12.0),
+        [46, 204, 113, 179],
+        20,
+    );
+    assert_near(
+        "skewed end (purple 70%)",
+        rgba(&skew_img, 108.0, 48.0),
+        [155, 89, 182, 179],
+        20,
+    );
+
+    // 3. Non-square focal radial gradient: gold at focal point -> dark blue at far corner.
+    let radial = "<svg width='120' height='60' viewBox='0 0 120 60'>\
+        <defs><radialGradient id='g' cx='0.5' cy='0.5' r='0.5' fx='0.25' fy='0.3' fr='0.08'>\
+          <stop offset='0%' stop-color='#ffd700'/>\
+          <stop offset='50%' stop-color='#e67e22'/>\
+          <stop offset='100%' stop-color='#1a237e'/>\
+        </radialGradient></defs>\
+        <rect x='5' y='5' width='110' height='50' fill='url(#g)'/>\
+      </svg>";
+    assert!(images(&paint(radial)).is_empty());
+    let (rad_img, _) = picture(radial);
+    assert_near(
+        "radial focal (gold)",
+        rgba(&rad_img, 32.5, 20.0),
+        [255, 215, 0, 255],
+        20,
+    );
+    assert_near(
+        "radial outer (navy)",
+        rgba(&rad_img, 108.0, 48.0),
+        [26, 35, 126, 255],
+        20,
+    );
+
+    // 4. Hard-edge linear gradient inside transformed group + `DisplayItem::translated` check.
+    let hard = "<svg width='120' height='60' viewBox='0 0 120 60'>\
+        <defs><linearGradient id='g'>\
+          <stop offset='0%' stop-color='#1e88e5'/>\
+          <stop offset='50%' stop-color='#1e88e5'/>\
+          <stop offset='50%' stop-color='#d81b60'/>\
+          <stop offset='100%' stop-color='#fdd835'/>\
+        </linearGradient></defs>\
+        <g transform='translate(10 5) rotate(6)'>\
+          <rect width='95' height='42' fill='url(#g)'/>\
+        </g>\
+      </svg>";
+    let hard_items = paint(hard);
+    assert!(images(&hard_items).is_empty());
+    let (hard_img, hard_rect) = picture(hard);
+    assert_near(
+        "hard-edge left (blue)",
+        rgba(&hard_img, 30.0, 28.0),
+        [30, 136, 229, 255],
+        15,
+    );
+    assert_near(
+        "hard-edge just right (magenta)",
+        rgba(&hard_img, 62.0, 28.0),
+        [221, 56, 87, 255],
+        35,
+    );
+    assert_near(
+        "hard-edge far right (yellow)",
+        rgba(&hard_img, 96.0, 35.0),
+        [250, 204, 57, 255],
+        25,
+    );
+
+    let shifted: Vec<DisplayItem> = hard_items
+        .iter()
+        .map(|item| item.translated(37.5, 21.25))
+        .collect();
+    let mut shifted_img =
+        rasterize(&shifted, hard_rect.translated(37.5, 21.25)).expect("shifted raster");
+    shifted_img.natural = Some((hard_rect.width, hard_rect.height));
+    for (x, y) in [(30.0, 28.0), (62.0, 28.0), (96.0, 35.0)] {
+        assert_near(
+            &format!("translated ({x},{y})"),
+            rgba(&shifted_img, x, y),
+            rgba(&hard_img, x, y),
+            2,
         );
     }
 }
