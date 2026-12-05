@@ -1624,27 +1624,42 @@ fn glyph_limit_counts_produced_glyphs_for_real_and_outlined_and_expanding_fonts(
         assert_eq!(text, "AFTER", "{kind} over: page marker must still draw");
     }
 
-    // 3. Hostile chained GSUB font (6 lookups × 2 = 64× expansion) rejected cleanly at font load (X6).
-    let hostile_uri = data_uri("font/ttf", &build_gsub_expanding_ttf(6, 2));
+    // 3. Expanding GSUB font (6 lookups × 2 = 64× expansion) is accepted and metered by
+    //    `max_svg_glyphs` (4 chars -> 256 glyphs: fits at 256, refused at 255).
+    let expand64_uri = data_uri("font/ttf", &build_gsub_expanding_ttf(6, 2));
     let svg = format!(
         "<svg xmlns='http://www.w3.org/2000/svg' width='140' height='50'>\
-            <style>@font-face {{ font-family: 'HostileGsub'; src: url('{hostile_uri}') format('truetype'); }}</style>\
-            <text x='5' y='35' font-family='HostileGsub' font-size='20'>AAAA</text>\
+            <style>@font-face {{ font-family: 'Exp64'; src: url('{expand64_uri}') format('truetype'); }}</style>\
+            <text x='5' y='35' font-family='Exp64' font-size='20'>AAAA</text>\
          </svg>"
     );
-    let out = render_file(&svg, &RenderOptions::default());
+    let mut opts_fit64 = RenderOptions::default();
+    opts_fit64.limits.max_svg_glyphs = 256;
+    let out_fit64 = render_file(&svg, &opts_fit64);
     assert!(
-        out.warnings.iter().any(|w| w.contains("@font-face")),
-        "hostile chained GSUB font must be ignored with @font-face warning, got {:?}",
-        out.warnings
+        out_fit64.warnings.is_empty(),
+        "valid 64x GSUB font must be accepted within glyph budget, got {:?}",
+        out_fit64.warnings
     );
-    let info = inspect_pdf_text(&out.pdf);
+    let info_fit64 = inspect_pdf_text(&out_fit64.pdf);
     assert!(
-        info.embedded_fonts
+        info_fit64
+            .embedded_fonts
             .iter()
-            .all(|(n, _)| !n.contains("TestSimple")),
-        "hostile GSUB font must not be embedded: {:?}",
-        info.embedded_fonts
+            .any(|(n, _)| n.contains("TestSimple")),
+        "64x GSUB font must be embedded: {:?}",
+        info_fit64.embedded_fonts
+    );
+    let mut opts_over64 = RenderOptions::default();
+    opts_over64.limits.max_svg_glyphs = 255;
+    let out_over64 = render_file(&svg, &opts_over64);
+    assert!(
+        out_over64
+            .warnings
+            .iter()
+            .any(|w| w.contains("max_svg_glyphs")),
+        "64x GSUB expansion exceeding max_svg_glyphs must warn, got {:?}",
+        out_over64.warnings
     );
 }
 
@@ -2088,4 +2103,154 @@ fn outlined_arabic_in_file_uses_span_sans_serif_fallback() {
         generic.pdf, naskh_arabic.pdf,
         "outlined sans-serif Arabic in SVG file must not match Noto Naskh Arabic"
     );
+}
+
+fn build_morx_insertion_ttf() -> Vec<u8> {
+    let num_tables = u16::from_be_bytes([SIMPLE_TTF[4], SIMPLE_TTF[5]]) as usize;
+    let mut tables: Vec<([u8; 4], Vec<u8>)> = Vec::with_capacity(num_tables + 1);
+    for i in 0..num_tables {
+        let rec = 12 + i * 16;
+        let tag = [
+            SIMPLE_TTF[rec],
+            SIMPLE_TTF[rec + 1],
+            SIMPLE_TTF[rec + 2],
+            SIMPLE_TTF[rec + 3],
+        ];
+        let offset = u32::from_be_bytes([
+            SIMPLE_TTF[rec + 8],
+            SIMPLE_TTF[rec + 9],
+            SIMPLE_TTF[rec + 10],
+            SIMPLE_TTF[rec + 11],
+        ]) as usize;
+        let length = u32::from_be_bytes([
+            SIMPLE_TTF[rec + 12],
+            SIMPLE_TTF[rec + 13],
+            SIMPLE_TTF[rec + 14],
+            SIMPLE_TTF[rec + 15],
+        ]) as usize;
+        tables.push((tag, SIMPLE_TTF[offset..offset + length].to_vec()));
+    }
+    // Minimal valid AAT morx v2 with 1 chain and 1 no-op Insertion subtable (type = 5).
+    let subtable_len: u32 = 12 + 36;
+    let chain_len: u32 = 16 + subtable_len;
+    let mut morx = Vec::new();
+    morx.extend_from_slice(&2u16.to_be_bytes());
+    morx.extend_from_slice(&0u16.to_be_bytes());
+    morx.extend_from_slice(&1u32.to_be_bytes());
+    morx.extend_from_slice(&1u32.to_be_bytes());
+    morx.extend_from_slice(&chain_len.to_be_bytes());
+    morx.extend_from_slice(&0u32.to_be_bytes());
+    morx.extend_from_slice(&1u32.to_be_bytes());
+    morx.extend_from_slice(&subtable_len.to_be_bytes());
+    morx.extend_from_slice(&5u32.to_be_bytes());
+    morx.extend_from_slice(&1u32.to_be_bytes());
+    morx.extend_from_slice(&1u32.to_be_bytes());
+    morx.extend_from_slice(&20u32.to_be_bytes());
+    morx.extend_from_slice(&24u32.to_be_bytes());
+    morx.extend_from_slice(&28u32.to_be_bytes());
+    morx.extend_from_slice(&36u32.to_be_bytes());
+    morx.extend_from_slice(&[0u8; 16]);
+    tables.push((*b"morx", morx));
+    tables.sort_by_key(|(tag, _)| *tag);
+
+    let checksum = |bytes: &[u8]| -> u32 {
+        let mut sum = 0u32;
+        for chunk in bytes.chunks(4) {
+            let mut b = [0u8; 4];
+            b[..chunk.len()].copy_from_slice(chunk);
+            sum = sum.wrapping_add(u32::from_be_bytes(b));
+        }
+        sum
+    };
+    for (tag, data) in &mut tables {
+        if tag == b"head" && data.len() >= 12 {
+            data[8..12].copy_from_slice(&[0, 0, 0, 0]);
+        }
+    }
+    let num = tables.len() as u16;
+    let es = num.ilog2() as u16;
+    let sr = 16 * (1u16 << es);
+    let rs = num * 16 - sr;
+    let mut out = Vec::new();
+    out.extend_from_slice(&SIMPLE_TTF[0..4]);
+    out.extend_from_slice(&num.to_be_bytes());
+    out.extend_from_slice(&sr.to_be_bytes());
+    out.extend_from_slice(&es.to_be_bytes());
+    out.extend_from_slice(&rs.to_be_bytes());
+    let mut off = 12 + tables.len() * 16;
+    let mut head_offset = 0usize;
+    for (tag, data) in &tables {
+        if tag == b"head" {
+            head_offset = off;
+        }
+        out.extend_from_slice(tag);
+        out.extend_from_slice(&checksum(data).to_be_bytes());
+        out.extend_from_slice(&(off as u32).to_be_bytes());
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        off += (data.len() + 3) & !3;
+    }
+    for (_, data) in &tables {
+        out.extend_from_slice(data);
+        while out.len() % 4 != 0 {
+            out.push(0);
+        }
+    }
+    let adj = 0xB1B0_AFBAu32.wrapping_sub(checksum(&out));
+    out[head_offset + 8..head_offset + 12].copy_from_slice(&adj.to_be_bytes());
+    out
+}
+
+#[test]
+fn declared_morx_insertion_font_accepted_and_shaping_truncation_refused() {
+    // 1. A valid font with an AAT `morx` Insertion subtable must be accepted and embedded.
+    let morx_uri = data_uri("font/ttf", &build_morx_insertion_ttf());
+    let morx_svg = format!(
+        "<svg xmlns='http://www.w3.org/2000/svg' width='140' height='50'>\
+            <style>@font-face {{ font-family: 'MorxFace'; src: url('{morx_uri}') format('truetype'); }}</style>\
+            <text x='5' y='35' font-family='MorxFace' font-size='20'>AB</text>\
+         </svg>"
+    );
+    let out_morx = render_file(&morx_svg, &RenderOptions::default());
+    assert!(
+        out_morx.warnings.is_empty(),
+        "valid morx Insertion font must not be refused: {:?}",
+        out_morx.warnings
+    );
+    let info_morx = inspect_pdf_text(&out_morx.pdf);
+    assert!(
+        info_morx
+            .embedded_fonts
+            .iter()
+            .any(|(n, _)| n.contains("TestSimple")),
+        "morx Insertion font must be embedded: {:?}",
+        info_morx.embedded_fonts
+    );
+
+    // 2. A font whose GSUB expansion exceeds HarfRust's internal buffer limit
+    //    (9 lookups × 2 = 512× on 300 chars -> 153,600 > max(300*256, 65,536)) causes
+    //    shaping to be cut short (`allocation_successful() == false`); the SVG must be
+    //    refused with `max_svg_glyphs` even when `max_svg_glyphs` is above the truncated length.
+    let trunc_uri = data_uri("font/ttf", &build_gsub_expanding_ttf(9, 2));
+    let text_300 = "A".repeat(300);
+    let trunc_svg = format!(
+        "<svg xmlns='http://www.w3.org/2000/svg' width='200' height='50'>\
+            <style>@font-face {{ font-family: 'TruncFace'; src: url('{trunc_uri}') format('truetype'); }}</style>\
+            <text x='5' y='35' font-family='TruncFace' font-size='20'>{text_300}</text>\
+         </svg>"
+    );
+    let html = format!("<!DOCTYPE html><meta charset='utf-8'><body>{trunc_svg}<p>AFTER</p></body>");
+    let mut opts = RenderOptions::default();
+    opts.limits.max_svg_glyphs = 1_000_000;
+    let out_trunc = render(&html, &opts).expect("refuses cleanly");
+    assert!(
+        out_trunc
+            .warnings
+            .iter()
+            .any(|w| w.contains("max_svg_glyphs")),
+        "truncated shaping must refuse SVG with max_svg_glyphs warning, got {:?}",
+        out_trunc.warnings
+    );
+    let info_trunc = inspect_pdf_text(&out_trunc.pdf);
+    let joined: String = info_trunc.runs.iter().map(|(t, ..)| t.as_str()).collect();
+    assert_eq!(joined, "AFTER", "refused SVG must leave only host text");
 }
