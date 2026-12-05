@@ -2288,3 +2288,89 @@ fn declared_morx_insertion_font_accepted_and_shaping_truncation_refused() {
         out_bundled_long.warnings
     );
 }
+
+#[test]
+fn css_wide_keywords_and_invalid_declarations_in_svg_bidi_cascade() {
+    // 1. `direction: initial` inside an RTL `<g>` resets direction to LTR (visual glyphs "ABC",
+    //    anchored rightward from x=95, matching an explicit LTR control).
+    let ltr_ctrl_svg = "<svg xmlns='http://www.w3.org/2000/svg' width='440' height='145' \
+        font-family='sans-serif' font-size='24'>\
+        <text x='95' y='62' direction='ltr' unicode-bidi='bidi-override'>ABC</text>\
+    </svg>";
+    let ltr_ctrl = render_file(ltr_ctrl_svg, &RenderOptions::default());
+    let ltr_ctrl_info = inspect_pdf_text(&ltr_ctrl.pdf);
+    let ltr_ctrl_x = ltr_ctrl_info.runs[0].1;
+
+    let initial_cases: &[(&str, &str)] = &[
+        (
+            "cascade-initial",
+            "<g direction='rtl'><text x='95' y='62' style='direction:initial;unicode-bidi:bidi-override'>ABC</text></g>",
+        ),
+        (
+            "cascade-attr-then-initial",
+            "<text x='95' y='62' direction='rtl' unicode-bidi='bidi-override' style='direction: initial'>ABC</text>",
+        ),
+    ];
+    for &(name, body) in initial_cases {
+        let svg = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='440' height='145' \
+             font-family='sans-serif' font-size='24'>{body}</svg>"
+        );
+        for (mode, out) in [
+            ("file", render_file(&svg, &RenderOptions::default())),
+            ("inline", render_inline(&svg, &RenderOptions::default())),
+        ] {
+            assert!(out.warnings.is_empty(), "{name}/{mode}: {:?}", out.warnings);
+            let info = inspect_pdf_text(&out.pdf);
+            assert_eq!(info.runs[0].0, "ABC", "{name}/{mode}");
+            assert_eq!(
+                info.glyph_runs[0].0, "ABC",
+                "{name}/{mode}: direction:initial must keep LTR glyph order 'ABC', got {:?}",
+                info.glyph_runs
+            );
+            assert!(
+                (info.runs[0].1 - ltr_ctrl_x).abs() < 0.25,
+                "{name}/{mode}: expected LTR x≈{ltr_ctrl_x}, got {}",
+                info.runs[0].1
+            );
+        }
+    }
+
+    // 2. Invalid declaration (`direction: oops`) must be discarded, keeping `direction: rtl`,
+    //    and `direction: unset` on an inherited property inherits `rtl` from parent `<g>`.
+    let rtl_ctrl_svg = "<svg xmlns='http://www.w3.org/2000/svg' width='440' height='145' \
+        font-family='sans-serif' font-size='24'>\
+        <text x='95' y='62' direction='rtl'>مرحبا</text>\
+    </svg>";
+    let rtl_ctrl = render_file(rtl_ctrl_svg, &RenderOptions::default());
+    let rtl_ctrl_x = inspect_pdf_text(&rtl_ctrl.pdf).runs[0].1;
+
+    let rtl_cases: &[(&str, &str)] = &[
+        (
+            "invalid-direction",
+            "<text x='95' y='62' style='direction: rtl; direction: oops'>مرحبا</text>",
+        ),
+        (
+            "unset-inherits-rtl",
+            "<g direction='rtl'><text x='95' y='62' style='direction: ltr; direction: unset'>مرحبا</text></g>",
+        ),
+    ];
+    for &(name, body) in rtl_cases {
+        let svg = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='440' height='145' \
+             font-family='sans-serif' font-size='24'>{body}</svg>"
+        );
+        for (mode, out) in [
+            ("file", render_file(&svg, &RenderOptions::default())),
+            ("inline", render_inline(&svg, &RenderOptions::default())),
+        ] {
+            assert!(out.warnings.is_empty(), "{name}/{mode}: {:?}", out.warnings);
+            let info = inspect_pdf_text(&out.pdf);
+            assert!(
+                (info.runs[0].1 - rtl_ctrl_x).abs() < 0.25,
+                "{name}/{mode}: expected RTL x≈{rtl_ctrl_x}, got {}",
+                info.runs[0].1
+            );
+        }
+    }
+}
