@@ -57,12 +57,17 @@ module Rustyprint
     #   `"2cm"` by default
     # @option options [String] :title the PDF's title; the document's `<title>` by default
     # @option options [String] :stylesheet CSS applied after the document's own
+    # @option options [Boolean] :svg_vector_only refuse SVG features that require rasterisation,
+    #   with a warning, rather than drawing them to pixels; `false` by default
     # @option options [Hash] :remote the hosts to fetch from, such as
     #   `{ allowed_hosts: ["cdn.example.com"] }`; nothing is fetched by default
     # @option options [Hash] :limits bounds on the render, such as
-    #   `{ max_pages: 50, timeout_ms: 10_000 }`; by default 20 MB of HTML, 500,000 nodes, 2,000
-    #   pages and 60 seconds. Exceeding one fails the render, except that larger images are
-    #   skipped with a warning
+    #   `{ max_pages: 50, max_svg_bytes: 8_388_608, timeout_ms: 10_000 }`; supports
+    #   `max_input_bytes`, `max_nodes`, `max_depth`, `max_pages`, `max_image_pixels`,
+    #   `max_svg_bytes`, `max_svg_depth`, `max_svg_elements`, `max_svg_use_elements`,
+    #   `max_svg_path_segments`, `max_svg_glyphs`, `max_svg_pixels` and `timeout_ms`.
+    #   Exceeding a document limit fails the render, except that images and SVGs past their
+    #   limits are skipped with a warning
     # @return [Output] the PDF and the warnings
     # @raise [ArgumentError] if the HTML or an asset path is not valid in its encoding, or an asset
     #   path is not valid

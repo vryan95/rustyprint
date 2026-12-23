@@ -121,7 +121,7 @@ pub(crate) fn soft_mask(
             // A layer that is `none` or does not load is transparent black (§ 6.3).
             let picture = Picture::resolve(image, images, style);
             if let Some(picture) = &picture {
-                let items = layer_items(style, areas, index, picture);
+                let items = layer_items(style, areas, index, picture, images);
                 raster::draw(&items, &mut raster);
             }
             let luminance = *nth(&style.mask_mode, index) == MaskingMode::Luminance;
@@ -153,6 +153,7 @@ pub(crate) fn soft_mask(
                 &nine,
                 border,
                 areas.border.rect,
+                images,
                 &mut items,
             );
             raster::draw(&items, &mut raster);
@@ -202,6 +203,7 @@ fn layer_items(
     areas: &BoxAreas,
     index: usize,
     picture: &Picture,
+    images: &Images,
 ) -> Vec<DisplayItem> {
     let positioning = coord_box(areas, *nth(&style.mask_origin, index));
     let clip = clip_box(areas, *nth(&style.mask_clip, index));
@@ -237,7 +239,7 @@ fn layer_items(
         items.push(DisplayItem::PushClip(clip));
     }
     for rect in rects {
-        picture.paint(style, rect, &mut items);
+        picture.paint_in(style, rect, images, &mut items);
     }
     if clip.is_some() {
         items.push(DisplayItem::PopClip);

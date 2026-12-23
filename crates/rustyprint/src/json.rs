@@ -2,9 +2,11 @@
 
 use std::time::Duration;
 
-use serde::{Deserialize, Deserializer};
+use serde::{Deserialize, Deserializer, Serialize};
 
-use crate::{Error, Limits, Remote, RenderOptions, Size, page_size, parse_length, parse_margin};
+use crate::{
+    Error, Limits, Output, Remote, RenderOptions, Size, page_size, parse_length, parse_margin,
+};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -16,6 +18,8 @@ struct Options {
     margin: Option<String>,
     title: Option<String>,
     stylesheet: Option<String>,
+    #[serde(default)]
+    svg_vector_only: bool,
     remote: Option<RemoteOptions>,
     #[serde(default)]
     limits: LimitOptions,
@@ -47,6 +51,13 @@ struct LimitOptions {
     max_depth: Option<usize>,
     max_pages: Option<usize>,
     max_image_pixels: Option<u64>,
+    max_svg_bytes: Option<usize>,
+    max_svg_depth: Option<usize>,
+    max_svg_elements: Option<usize>,
+    max_svg_use_elements: Option<u64>,
+    max_svg_path_segments: Option<u64>,
+    max_svg_glyphs: Option<u64>,
+    max_svg_pixels: Option<u64>,
     /// Left out keeps the default; `null` means no deadline.
     #[serde(default, deserialize_with = "nullable")]
     timeout_ms: Option<Option<u64>>,
@@ -85,6 +96,7 @@ pub(crate) fn from_json(json: &str) -> Result<RenderOptions, Error> {
     }
     options.title = parsed.title;
     options.stylesheet = parsed.stylesheet;
+    options.svg_vector_only = parsed.svg_vector_only;
     options.assets.remote = parsed.remote.map(|remote| {
         let default = Remote::allowing(remote.allowed_hosts);
         Remote {
@@ -106,11 +118,50 @@ pub(crate) fn from_json(json: &str) -> Result<RenderOptions, Error> {
         max_depth: limits.max_depth.unwrap_or(default.max_depth),
         max_pages: limits.max_pages.unwrap_or(default.max_pages),
         max_image_pixels: limits.max_image_pixels.unwrap_or(default.max_image_pixels),
+        max_svg_bytes: limits.max_svg_bytes.unwrap_or(default.max_svg_bytes),
+        max_svg_depth: limits.max_svg_depth.unwrap_or(default.max_svg_depth),
+        max_svg_elements: limits.max_svg_elements.unwrap_or(default.max_svg_elements),
+        max_svg_use_elements: limits
+            .max_svg_use_elements
+            .unwrap_or(default.max_svg_use_elements),
+        max_svg_path_segments: limits
+            .max_svg_path_segments
+            .unwrap_or(default.max_svg_path_segments),
+        max_svg_glyphs: limits.max_svg_glyphs.unwrap_or(default.max_svg_glyphs),
+        max_svg_pixels: limits.max_svg_pixels.unwrap_or(default.max_svg_pixels),
         timeout: limits
             .timeout_ms
             .map_or(default.timeout, |ms| ms.map(Duration::from_millis)),
     };
     Ok(options)
+}
+
+#[derive(Serialize)]
+struct Report<'a> {
+    warnings: &'a [String],
+    svg_fallbacks: ReportFallbacks,
+}
+
+#[derive(Serialize)]
+struct ReportFallbacks {
+    count: u64,
+    pixels: u64,
+}
+
+pub(crate) fn report_json(output: &Output) -> String {
+    let report = Report {
+        warnings: &output.warnings,
+        svg_fallbacks: ReportFallbacks {
+            count: output.svg_fallbacks.count,
+            pixels: output.svg_fallbacks.pixels,
+        },
+    };
+    serde_json::to_string(&report).unwrap_or_else(|_| {
+        format!(
+            "{{\"warnings\":[],\"svg_fallbacks\":{{\"count\":{},\"pixels\":{}}}}}",
+            output.svg_fallbacks.count, output.svg_fallbacks.pixels
+        )
+    })
 }
 
 fn page_size_of(value: serde_json::Value) -> Result<Size, Error> {

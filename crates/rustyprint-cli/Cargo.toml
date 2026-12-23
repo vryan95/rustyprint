@@ -24,6 +24,7 @@ clap.workspace = true
 # The tests use the optional features.
 rustyprint-cli = { path = ".", features = ["test-support"] }
 lopdf.workspace = true
+serde_json.workspace = true
 
 [lints]
 workspace = true

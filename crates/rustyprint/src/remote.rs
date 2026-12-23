@@ -6,6 +6,7 @@
 
 use std::time::Duration;
 
+use rustyprint_layout::images::{ImageFile, read_image};
 use ureq::Agent;
 use ureq::http::Uri;
 
@@ -105,6 +106,47 @@ impl Remote {
                 .limit(self.max_bytes)
                 .read_to_vec()
                 .map_err(|e| e.to_string());
+        }
+        Err("too many redirects".into())
+    }
+
+    /// Fetches the image `url` as [`Remote::fetch`] does, except that the body of an SVG of
+    /// more than `max_svg_bytes` bytes is not read past its start. Any other body is read
+    /// whole, with the same limit and errors.
+    pub(crate) fn fetch_image(&self, url: &str, max_svg_bytes: usize) -> Result<ImageFile, String> {
+        let agent: Agent = Agent::config_builder()
+            .timeout_global(Some(self.timeout))
+            .https_only(!self.allow_http)
+            .http_status_as_error(false)
+            .max_redirects(0)
+            .build()
+            .into();
+        let mut url = url.to_owned();
+        for _ in 0..=self.max_redirects {
+            let uri: Uri = url.parse().map_err(|_| "the URL is not valid".to_owned())?;
+            self.check(&uri)?;
+            let response = agent.get(&url).call().map_err(|e| e.to_string())?;
+            let status = response.status();
+            if status.is_redirection() {
+                let location = response
+                    .headers()
+                    .get("location")
+                    .and_then(|value| value.to_str().ok())
+                    .ok_or("a redirect has no location")?;
+                url = resolve(&uri, location)?;
+                continue;
+            }
+            if !status.is_success() {
+                return Err(format!("the server answered {status}"));
+            }
+            // What `read_to_vec` does, in two steps: the reader's errors become the
+            // client's errors in the same way.
+            let reader = response
+                .into_body()
+                .into_with_config()
+                .limit(self.max_bytes)
+                .reader();
+            return read_image(reader, max_svg_bytes).map_err(|e| ureq::Error::from(e).to_string());
         }
         Err("too many redirects".into())
     }

@@ -537,6 +537,7 @@ keywords!(BaselineSource { Auto = "auto", First = "first", Last = "last" });
 keywords!(DominantBaseline {
     Auto = "auto",
     TextBottom = "text-bottom",
+    TextAfterEdge = "text-after-edge",
     Alphabetic = "alphabetic",
     Ideographic = "ideographic",
     Middle = "middle",
@@ -544,6 +545,7 @@ keywords!(DominantBaseline {
     Mathematical = "mathematical",
     Hanging = "hanging",
     TextTop = "text-top",
+    TextBeforeEdge = "text-before-edge",
 });
 
 /// `baseline-shift`.
@@ -2233,7 +2235,22 @@ impl Property for Paint {
     fn compute(specified: &Self, ctx: &ComputeContext) -> Self {
         match specified {
             Paint::Color(color @ Color::Deferred(_)) => {
-                Paint::Color(Color::Absolute(color.resolve_in(&ctx.colors())))
+                // Keep expressions that depend on `currentcolor` (such as `color-mix()`)
+                // deferred so they inherit unresolved and resolve against each element's
+                // own `color` at used-value time (CSS Color 5 § 2.1).
+                let black = color.resolve_in(&ColorContext {
+                    current: AbsoluteColor::BLACK,
+                    dark: ctx.dark,
+                });
+                let white = color.resolve_in(&ColorContext {
+                    current: AbsoluteColor::WHITE,
+                    dark: ctx.dark,
+                });
+                if black != white {
+                    Paint::Color(color.clone())
+                } else {
+                    Paint::Color(Color::Absolute(color.resolve_in(&ctx.colors())))
+                }
             }
             other => other.clone(),
         }

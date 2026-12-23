@@ -116,7 +116,7 @@ pub(crate) fn paint_background(
         }
         push_clip(clip, areas, &mut text_runs, items);
         for rect in tiles {
-            picture.paint(style, rect, items);
+            picture.paint_in(style, rect, images, items);
         }
         items.push(DisplayItem::PopClip);
         if blend != BlendMode::Normal {

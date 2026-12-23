@@ -1,0 +1,52 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<style>
+  .root { width: 360px; height: 320px; background: #f4e8c1; padding: 16px; }
+  .outer-xform {
+    transform: scale(1.25) rotate(12deg);
+    transform-origin: 40px 40px;
+    width: 200px;
+    height: 160px;
+  }
+  .outer-group {
+    opacity: 0.75;
+    width: 180px;
+    height: 140px;
+    background: #cc4422;
+    padding: 12px;
+  }
+  .inner-xform {
+    transform: matrix(0.8, 0.1, -0.1, 0.8, 10, 6);
+    transform-origin: 0 0;
+    width: 120px;
+    height: 100px;
+  }
+  .inner-blend {
+    mix-blend-mode: multiply;
+    mask-image: linear-gradient(to bottom, black, transparent);
+    width: 100px;
+    height: 80px;
+    background: #2266cc;
+  }
+  .same-el {
+    width: 80px;
+    height: 50px;
+    margin-top: 16px;
+    background: #228844;
+    transform: matrix(1.2, -0.15, 0.25, 0.9, 12, 8);
+    opacity: 0.6;
+    mask-image: linear-gradient(to right, black, transparent);
+  }
+</style>
+<body>
+  <div class="root">
+    <div class="outer-xform">
+      <div class="outer-group">
+        <div class="inner-xform">
+          <div class="inner-blend"></div>
+        </div>
+      </div>
+    </div>
+    <div class="same-el"></div>
+  </div>
+</body>

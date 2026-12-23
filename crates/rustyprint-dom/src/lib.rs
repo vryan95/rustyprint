@@ -34,6 +34,9 @@ pub enum QuirksMode {
 pub struct Document {
     nodes: Vec<Node>,
     quirks_mode: QuirksMode,
+    /// `<svg>` elements from which one or more `<foreignObject>` descendants were stripped
+    /// during parsing so their HTML content cannot affect the host page.
+    svg_foreign_objects: Vec<NodeId>,
 }
 
 /// A node and its links to the rest of the tree.
@@ -202,6 +205,12 @@ impl Document {
             Some(base) => resolve_url(base, url),
             None => url.to_owned(),
         }
+    }
+
+    /// Whether the `<svg>` element `svg` had a `<foreignObject>` descendant stripped when
+    /// the document was parsed.
+    pub fn has_svg_foreign_object(&self, svg: NodeId) -> bool {
+        self.svg_foreign_objects.contains(&svg)
     }
 }
 

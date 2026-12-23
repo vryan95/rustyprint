@@ -1,0 +1,23 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<style>
+  @page { margin: 0; }
+  body { margin: 0; background: #ddeeff; }
+  .s { transform: scale(1.5); transform-origin: 0 0; width: 80px; height: 60px; }
+  .op { opacity: 0.4; width: 60px; height: 40px; background: #aa2200; }
+  .r { transform: rotate(25deg); transform-origin: 60px 60px; width: 80px; height: 60px; }
+  .bl { mix-blend-mode: multiply; width: 60px; height: 40px; background: #00aa55; }
+  .m {
+    transform: matrix(1.1, 0.2, -0.2, 1.1, 30, 20);
+    mask-image: linear-gradient(45deg, black, transparent);
+    opacity: 0.7;
+    width: 80px;
+    height: 50px;
+    background: #6622aa;
+  }
+</style>
+<body>
+  <div class="s"><div class="op"></div></div>
+  <div class="r"><div class="bl"></div></div>
+  <div class="m"></div>
+</body>

@@ -65,6 +65,15 @@ struct Args {
     /// Also fetch plain `http` URLs from the allowed hosts.
     #[arg(long)]
     allow_http: bool,
+    /// Refuse SVG features that require rasterisation, with a warning, rather than drawing
+    /// them to pixels.
+    #[arg(long)]
+    svg_vector_only: bool,
+    /// Write a JSON report of warnings and SVG pixel fallbacks to FILE. Counts each rendered
+    /// fallback image (and embedded SVG raster) once and its pixels once, however many times and
+    /// with whatever placement settings (such as interpolation) it appears in the PDF.
+    #[arg(long, value_name = "FILE")]
+    report: Option<PathBuf>,
     /// Fail, without writing the PDF, if rendering gives any warnings.
     #[arg(long)]
     fail_on_warnings: bool,
@@ -154,6 +163,12 @@ fn run(args: Args) -> Result<(), Failure> {
     for warning in &output.warnings {
         eprintln!("warning: {warning}");
     }
+    if let Some(path) = &args.report {
+        let mut json = output.report_json();
+        json.push('\n');
+        fs::write(path, json)
+            .map_err(|e| Failure::Io(format!("writing {}: {e}", path.display())))?;
+    }
     if args.fail_on_warnings && !output.warnings.is_empty() {
         return Err(Failure::Warnings(output.warnings.len()));
     }
@@ -199,6 +214,9 @@ fn options(args: &Args) -> Result<RenderOptions, Failure> {
         && let Some(remote) = &mut options.assets.remote
     {
         remote.allow_http = true;
+    }
+    if args.svg_vector_only {
+        options.svg_vector_only = true;
     }
     let directory = args.assets.clone().or_else(|| {
         (!is_std(&args.input)).then(|| {

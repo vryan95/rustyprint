@@ -4,6 +4,7 @@
 
 mod font;
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use miniz_oxide::deflate::compress_to_vec_zlib;
@@ -12,17 +13,20 @@ use pdf_writer::types::{
     LineJoinStyle, MaskType, TextRenderingMode,
 };
 use pdf_writer::{Content, Filter, Finish, Name, Pdf, Rect, Ref, Str, TextStr};
-use rustyprint_layout::display::Group;
-use rustyprint_layout::display::LineStyle;
+use rustyprint_layout::Rect as LayoutRect;
 use rustyprint_layout::display::PrintMarks;
+use rustyprint_layout::display::{ActualTextMark, Group};
 use rustyprint_layout::display::{
-    Bookmark, Destination, Document, LinkTarget, Page, Shading, ShadingKind,
+    Bookmark, Destination, Document, LinkTarget, Page, Shading, ShadingKind, SvgShading,
 };
+use rustyprint_layout::display::{IDENTITY, Matrix, drawable, invert, multiply, transform_rect};
+use rustyprint_layout::display::{LineCap, LineJoin, LineStyle};
 use rustyprint_layout::{
     Color, DisplayItem, FillRule, Font, Image, ImageData, Path, PathSegment, Point, TextRun,
 };
 
 use crate::font::FontResource;
+pub use crate::font::can_subset_font;
 
 /// CSS pixels to PDF points.
 const PX_TO_PT: f32 = 0.75;
@@ -58,6 +62,7 @@ pub fn write(document: &Document) -> Result<Vec<u8>, Error> {
         alphas: Vec::new(),
         images: Vec::new(),
         shadings: 0,
+        svg_shadings: HashMap::new(),
         groups: 0,
         palette: Palette::default(),
     };
@@ -76,6 +81,9 @@ struct Writer {
     images: Vec<ImageResource>,
     /// Shadings written so far, for unique resource names.
     shadings: usize,
+    /// Shared PDF shading objects for opaque SVG gradients, keyed by gradient-space definition
+    /// so repeated shapes (including across pages) share one shading dictionary and function.
+    svg_shadings: HashMap<SvgShadingKey, (String, Ref)>,
     /// Groups written so far, for unique resource names.
     groups: usize,
     /// How native colors are written.
@@ -220,7 +228,13 @@ impl Writer {
                 marks(&mut content, page.marks, width, height, bleed);
             }
             let mut used = Resources::default();
-            self.render(&mut content, &mut used, &page.items, height);
+            self.render(
+                &mut content,
+                &mut used,
+                &page.items,
+                height,
+                RenderScope::PAGE,
+            );
             let content_id = self.refs.next();
             pending.push((content_id, content.finish().into_vec()));
 
@@ -328,16 +342,99 @@ impl Writer {
         res: &mut Resources,
         items: &[DisplayItem],
         height: f32,
+        scope: RenderScope,
     ) {
+        // The transformation from the coordinates being written to the page's, and what
+        // it was before each open clip and transform.
+        let mut to_page = scope.to_page;
+        let mut before: Vec<Matrix> = Vec::new();
+        let mut open_actual_text = false;
         let mut index = 0;
         while index < items.len() {
             let item = &items[index];
             index += 1;
             if let DisplayItem::PushGroup(group) = item {
                 let end = group_end(items, index);
-                self.group(content, res, group, &items[index..end], height);
+                self.group(
+                    content,
+                    res,
+                    group,
+                    &items[index..end],
+                    height,
+                    RenderScope {
+                        to_page,
+                        svg_scoped: scope.svg_scoped,
+                    },
+                );
                 index = (end + 1).min(items.len());
                 continue;
+            }
+            // For SVG-originated content, a number that is not one, or that overflows when
+            // placed on the page, is never written: the item is left out, and so is what it
+            // would clip or move. Non-SVG items are left untouched to preserve v1.2.0 bytes.
+            let stack_action = graphics_stack_action(item);
+            let is_svg_item = match item {
+                DisplayItem::StrokePath { shape: Some(_), .. } => true,
+                DisplayItem::Gradient { shading, .. } => shading.svg.is_some(),
+                DisplayItem::Text(_)
+                | DisplayItem::Rect { .. }
+                | DisplayItem::Polygon { .. }
+                | DisplayItem::Polyline { .. }
+                | DisplayItem::Line { .. }
+                | DisplayItem::Path { .. }
+                | DisplayItem::StrokePath { shape: None, .. }
+                | DisplayItem::Image { .. }
+                | DisplayItem::PushClip(_)
+                | DisplayItem::PushClipPath { .. }
+                | DisplayItem::PushClipText(_)
+                | DisplayItem::PushTransform(_)
+                | DisplayItem::PopClip
+                | DisplayItem::PushGroup(_)
+                | DisplayItem::PopGroup
+                | DisplayItem::Backdrop(_) => false,
+            };
+            let check_drawable = scope.svg_scoped || is_svg_item;
+            if check_drawable && !item.is_drawable() {
+                if let DisplayItem::Text(run) = item
+                    && matches!(run.actual_text, Some(ActualTextMark::End))
+                    && open_actual_text
+                {
+                    content.end_marked_content();
+                    open_actual_text = false;
+                }
+                match stack_action {
+                    GraphicsStackAction::OpenClip | GraphicsStackAction::OpenTransform(_) => {
+                        before.push(to_page);
+                        content.save_state();
+                        content.rect(0.0, 0.0, 0.0, 0.0);
+                        content.clip_nonzero();
+                        content.end_path();
+                    }
+                    GraphicsStackAction::Close | GraphicsStackAction::Neutral => {}
+                }
+                continue;
+            }
+            match stack_action {
+                GraphicsStackAction::OpenTransform(matrix) => {
+                    before.push(to_page);
+                    to_page = multiply(to_page, pdf_matrix(matrix, height));
+                }
+                GraphicsStackAction::OpenClip => before.push(to_page),
+                GraphicsStackAction::Close => to_page = before.pop().unwrap_or(to_page),
+                GraphicsStackAction::Neutral => {}
+            }
+            if let DisplayItem::Text(run) = item
+                && let Some(ActualTextMark::Span(text) | ActualTextMark::Begin(text)) =
+                    &run.actual_text
+            {
+                if open_actual_text {
+                    content.end_marked_content();
+                }
+                content
+                    .begin_marked_content_with_properties(Name(b"Span"))
+                    .properties()
+                    .actual_text(TextStr(text));
+                open_actual_text = true;
             }
             let alpha = item_alpha(item);
             if alpha < 255 {
@@ -452,6 +549,7 @@ impl Writer {
                     width,
                     color,
                     style,
+                    shape,
                 } => {
                     content.save_state();
                     set_stroke(content, *color, &self.palette);
@@ -460,13 +558,37 @@ impl Writer {
                     // Fit a whole number of dashes or dots around the path.
                     let length = path.length() * PX_TO_PT;
                     let period = |target: f32| length / (length / target).round().max(1.0);
-                    match style {
-                        LineStyle::Solid => {}
-                        LineStyle::Dashed => {
+                    match (shape, style) {
+                        // The stroke of an SVG shape, as it is stated.
+                        (Some(shape), _) => {
+                            content.set_line_cap(match shape.cap {
+                                LineCap::Butt => LineCapStyle::ButtCap,
+                                LineCap::Round => LineCapStyle::RoundCap,
+                                LineCap::Square => LineCapStyle::ProjectingSquareCap,
+                            });
+                            content.set_line_join(match shape.join {
+                                LineJoin::Miter => LineJoinStyle::MiterJoin,
+                                LineJoin::Round => LineJoinStyle::RoundJoin,
+                                LineJoin::Bevel => LineJoinStyle::BevelJoin,
+                            });
+                            content.set_miter_limit(shape.miter_limit.max(1.0));
+                            // Dashes too short to be seen are a solid line, which is
+                            // what a browser draws once there are too many to make. A
+                            // viewer would otherwise make millions of them.
+                            let period: f32 = shape.dashes.iter().sum();
+                            if period * PX_TO_PT * scale_of(to_page) >= MIN_DASH_PERIOD {
+                                content.set_dash_pattern(
+                                    shape.dashes.iter().map(|dash| dash * PX_TO_PT),
+                                    shape.dash_offset * PX_TO_PT,
+                                );
+                            }
+                        }
+                        (None, LineStyle::Solid) => {}
+                        (None, LineStyle::Dashed) => {
                             let dash = period(6.0 * w) / 2.0;
                             content.set_dash_pattern([dash, dash], 0.0);
                         }
-                        LineStyle::Dotted => {
+                        (None, LineStyle::Dotted) => {
                             content.set_line_cap(LineCapStyle::RoundCap);
                             content.set_dash_pattern([0.0, period(2.0 * w)], 0.0);
                         }
@@ -507,26 +629,48 @@ impl Writer {
                     content.restore_state();
                 }
                 DisplayItem::Gradient { rect, shading } => {
-                    let resource = self.shading(shading, height);
-                    content.save_state();
-                    content.rect(
-                        rect.x * PX_TO_PT,
-                        height - rect.bottom() * PX_TO_PT,
-                        rect.width * PX_TO_PT,
-                        rect.height * PX_TO_PT,
-                    );
-                    content.clip_nonzero();
-                    content.end_path();
-                    if let Some((name, id)) = resource.mask {
-                        content.set_parameters(Name(name.as_bytes()));
-                        res.states.push((name, id));
+                    if let Some(svg) = shading.svg {
+                        let matrix = svg_pdf_matrix(svg.transform, height);
+                        if drawable(&matrix) {
+                            let (name, id) = self.svg_shading(shading, svg);
+                            content.save_state();
+                            content.rect(
+                                rect.x * PX_TO_PT,
+                                height - rect.bottom() * PX_TO_PT,
+                                rect.width * PX_TO_PT,
+                                rect.height * PX_TO_PT,
+                            );
+                            content.clip_nonzero();
+                            content.end_path();
+                            content.transform(matrix);
+                            content.shading(Name(name.as_bytes()));
+                            content.restore_state();
+                            if !res.shadings.iter().any(|(_, existing)| *existing == id) {
+                                res.shadings.push((name, id));
+                            }
+                        }
+                    } else {
+                        let resource = self.shading(shading, height);
+                        content.save_state();
+                        content.rect(
+                            rect.x * PX_TO_PT,
+                            height - rect.bottom() * PX_TO_PT,
+                            rect.width * PX_TO_PT,
+                            rect.height * PX_TO_PT,
+                        );
+                        content.clip_nonzero();
+                        content.end_path();
+                        if let Some((name, id)) = resource.mask {
+                            content.set_parameters(Name(name.as_bytes()));
+                            res.states.push((name, id));
+                        }
+                        if let Some(matrix) = ellipse_matrix(shading, height) {
+                            content.transform(matrix);
+                        }
+                        content.shading(Name(resource.name.as_bytes()));
+                        content.restore_state();
+                        res.shadings.push((resource.name, resource.id));
                     }
-                    if let Some(matrix) = ellipse_matrix(shading, height) {
-                        content.transform(matrix);
-                    }
-                    content.shading(Name(resource.name.as_bytes()));
-                    content.restore_state();
-                    res.shadings.push((resource.name, resource.id));
                 }
                 DisplayItem::PushClipText(runs) => {
                     for font in self.clip_text(content, height, runs) {
@@ -535,17 +679,9 @@ impl Writer {
                         }
                     }
                 }
-                DisplayItem::PushTransform([a, b, c, d, e, f]) => {
-                    // The matrix in PDF space, whose y axis points up from the bottom.
+                DisplayItem::PushTransform(matrix) => {
                     content.save_state();
-                    content.transform([
-                        *a,
-                        -b,
-                        -c,
-                        *d,
-                        c * height + e * PX_TO_PT,
-                        height * (1.0 - d) - f * PX_TO_PT,
-                    ]);
+                    content.transform(pdf_matrix(*matrix, height));
                 }
                 DisplayItem::PopClip => {
                     content.restore_state();
@@ -557,6 +693,19 @@ impl Writer {
             if alpha < 255 {
                 content.restore_state();
             }
+            if let DisplayItem::Text(run) = item
+                && matches!(
+                    run.actual_text,
+                    Some(ActualTextMark::Span(_) | ActualTextMark::End)
+                )
+                && open_actual_text
+            {
+                content.end_marked_content();
+                open_actual_text = false;
+            }
+        }
+        if open_actual_text {
+            content.end_marked_content();
         }
     }
 
@@ -569,15 +718,25 @@ impl Writer {
         group: &Group,
         items: &[DisplayItem],
         height: f32,
+        scope: RenderScope,
     ) {
+        let inner_scope = RenderScope {
+            to_page: scope.to_page,
+            svg_scoped: scope.svg_scoped || group.svg_scoped_bbox,
+        };
         let mut inner = Content::new();
         let mut used = Resources::default();
-        self.render(&mut inner, &mut used, items, height);
+        self.render(&mut inner, &mut used, items, height, inner_scope);
+        let bbox = if inner_scope.svg_scoped {
+            group_box(inner_scope.to_page)
+        } else {
+            Rect::new(-GROUP_REACH, -GROUP_REACH, GROUP_REACH, GROUP_REACH)
+        };
         let data = compress_to_vec_zlib(&inner.finish(), COMPRESSION_LEVEL);
         let form_id = self.refs.next();
         let mut form = self.pdf.form_xobject(form_id, &data);
         form.filter(Filter::FlateDecode);
-        form.bbox(Rect::new(-1.0e5, -1.0e5, 1.0e5, 1.0e5));
+        form.bbox(bbox);
         form.group()
             .transparency()
             .isolated(group.isolated)
@@ -614,7 +773,7 @@ impl Writer {
             let data = mask_content.finish();
             let mask_id = self.refs.next();
             let mut form = self.pdf.form_xobject(mask_id, &data);
-            form.bbox(Rect::new(-1.0e5, -1.0e5, 1.0e5, 1.0e5));
+            form.bbox(bbox);
             form.group().transparency().color_space().device_gray();
             form.resources()
                 .x_objects()
@@ -709,6 +868,54 @@ impl Writer {
         }
     }
 
+    /// Returns the shared PDF shading resource `(name, id)` for an opaque SVG gradient,
+    /// writing the shading dictionary and stop function on first use.
+    fn svg_shading(&mut self, shading: &Shading, svg: SvgShading) -> (String, Ref) {
+        let key = SvgShadingKey::new(shading, svg);
+        if let Some((name, id)) = self.svg_shadings.get(&key) {
+            return (name.clone(), *id);
+        }
+        let index = self.shadings;
+        self.shadings += 1;
+        let color: Vec<(f32, Vec<f32>)> = shading
+            .stops
+            .iter()
+            .map(|(t, c)| (*t, vec![channel(c.r), channel(c.g), channel(c.b)]))
+            .collect();
+        let id = self.svg_shading_object(shading, svg, &color);
+        let name = format!("Sh{index}");
+        self.svg_shadings.insert(key, (name.clone(), id));
+        (name, id)
+    }
+
+    /// Writes a shading dictionary in raw SVG gradient coordinates (without scaling or
+    /// page-height subtraction; the content-stream transform applies `Y_flip * G`).
+    fn svg_shading_object(
+        &mut self,
+        shading: &Shading,
+        svg: SvgShading,
+        values: &[(f32, Vec<f32>)],
+    ) -> Ref {
+        let function = self.stops_function(values);
+        let id = self.refs.next();
+        let mut dict = self.pdf.function_shading(id);
+        match shading.kind {
+            ShadingKind::Axial { start, end } => {
+                dict.shading_type(FunctionShadingType::Axial)
+                    .coords([start.x, start.y, end.x, end.y]);
+            }
+            ShadingKind::Radial { center, r0, r1, .. } => {
+                let start = svg.focal.unwrap_or(center);
+                dict.shading_type(FunctionShadingType::Radial)
+                    .coords([start.x, start.y, r0, center.x, center.y, r1]);
+            }
+        }
+        dict.color_space().device_rgb();
+        dict.function(function).extend([true, true]);
+        dict.finish();
+        id
+    }
+
     /// Writes a shading, and for stops that are not all opaque a graphics state whose soft
     /// mask is a gray shading of their alpha.
     fn shading(&mut self, shading: &Shading, page_height: f32) -> ShadingResource {
@@ -777,13 +984,12 @@ impl Writer {
                 ]);
             }
             ShadingKind::Radial { center, r0, r1, .. } => {
-                let (x, y) = (center.x * PX_TO_PT, page_height - center.y * PX_TO_PT);
                 dict.shading_type(FunctionShadingType::Radial).coords([
-                    x,
-                    y,
+                    center.x * PX_TO_PT,
+                    page_height - center.y * PX_TO_PT,
                     r0 * PX_TO_PT,
-                    x,
-                    y,
+                    center.x * PX_TO_PT,
+                    page_height - center.y * PX_TO_PT,
                     r1 * PX_TO_PT,
                 ]);
             }
@@ -882,20 +1088,36 @@ impl Writer {
                     advance(a).total_cmp(&advance(b))
                 })
                 .expect("clusters are not empty");
+            let suppress_cluster_actual = match &run.actual_text {
+                Some(
+                    ActualTextMark::Span(_)
+                    | ActualTextMark::Begin(_)
+                    | ActualTextMark::Continue
+                    | ActualTextMark::End,
+                ) => true,
+                Some(ActualTextMark::IsolateMarks) | None => false,
+            };
+            let isolate_marks =
+                matches!(run.actual_text, Some(ActualTextMark::IsolateMarks)) && cluster.len() > 1;
             let mut mapped = cluster.len() == 1;
             let cluster_start = items.len();
             for (i, glyph) in cluster.iter().enumerate() {
                 let glyph_rise = -glyph.y_offset * PX_TO_PT;
-                if glyph_rise != rise {
-                    rise = glyph_rise;
-                    items.push(Positioned::Rise(rise));
-                }
                 let (cid, maps_to_text) =
                     resource.use_glyph(glyph.id, if i == base { text } else { "" });
                 mapped &= maps_to_text;
                 let width = resource.width(glyph.id);
                 let x_offset = glyph.x_offset * to_em;
                 let advance = glyph.x_advance * to_em;
+                if isolate_marks && i != base {
+                    items.push(Positioned::ActualText(String::new()));
+                } else if isolate_marks && i == base && !maps_to_text && !text.is_empty() {
+                    items.push(Positioned::ActualText(text.to_owned()));
+                }
+                if glyph_rise != rise {
+                    rise = glyph_rise;
+                    items.push(Positioned::Rise(rise));
+                }
                 if x_offset != 0.0 {
                     items.push(Positioned::Adjust(-x_offset));
                 }
@@ -904,9 +1126,12 @@ impl Writer {
                 if adjust.abs() > 1e-3 {
                     items.push(Positioned::Adjust(adjust));
                 }
+                if isolate_marks && (i != base || (!maps_to_text && !text.is_empty())) {
+                    items.push(Positioned::EndActualText);
+                }
             }
             // Text the font's ToUnicode map cannot give is copied from the content instead.
-            if !mapped && !text.is_empty() {
+            if !suppress_cluster_actual && !isolate_marks && !mapped && !text.is_empty() {
                 items.insert(cluster_start, Positioned::ActualText(text.to_owned()));
                 items.push(Positioned::EndActualText);
             }
@@ -1059,6 +1284,118 @@ impl Writer {
     }
 }
 
+/// Active transform and SVG-scoping state carried into [`Writer::render`] and [`Writer::group`].
+#[derive(Clone, Copy)]
+struct RenderScope {
+    to_page: Matrix,
+    svg_scoped: bool,
+}
+
+impl RenderScope {
+    const PAGE: Self = Self {
+        to_page: IDENTITY,
+        svg_scoped: false,
+    };
+}
+
+/// How a display item updates the PDF writer's graphics-state / transform stack.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum GraphicsStackAction {
+    /// Opens a clip state (matched by [`DisplayItem::PopClip`]), preserving `to_page`.
+    OpenClip,
+    /// Opens a transform state (matched by [`DisplayItem::PopClip`]), concatenating the
+    /// matrix onto `to_page`.
+    OpenTransform(Matrix),
+    /// Closes the most recent clip or transform state, restoring the previous `to_page`.
+    Close,
+    /// Does not push or pop the clip/transform stack (including group delimiters handled
+    /// before item dispatch).
+    Neutral,
+}
+
+/// Classifies `item` exhaustively for graphics-state stack behavior.
+fn graphics_stack_action(item: &DisplayItem) -> GraphicsStackAction {
+    match item {
+        DisplayItem::PushClip(_)
+        | DisplayItem::PushClipPath { .. }
+        | DisplayItem::PushClipText(_) => GraphicsStackAction::OpenClip,
+        DisplayItem::PushTransform(matrix) => GraphicsStackAction::OpenTransform(*matrix),
+        DisplayItem::PopClip => GraphicsStackAction::Close,
+        DisplayItem::Text(_)
+        | DisplayItem::Rect { .. }
+        | DisplayItem::Polygon { .. }
+        | DisplayItem::Polyline { .. }
+        | DisplayItem::Line { .. }
+        | DisplayItem::Path { .. }
+        | DisplayItem::StrokePath { .. }
+        | DisplayItem::Image { .. }
+        | DisplayItem::Gradient { .. }
+        | DisplayItem::PushGroup(_)
+        | DisplayItem::PopGroup
+        | DisplayItem::Backdrop(_) => GraphicsStackAction::Neutral,
+    }
+}
+
+/// A transformation of the display list in PDF space, whose y axis points up from the
+/// bottom of a page `height` points high.
+fn pdf_matrix([a, b, c, d, e, f]: Matrix, height: f32) -> Matrix {
+    [
+        a,
+        -b,
+        -c,
+        d,
+        c * height + e * PX_TO_PT,
+        height * (1.0 - d) - f * PX_TO_PT,
+    ]
+}
+
+/// Maps raw SVG gradient coordinates `(x, y)` into the current PDF graphics state's flipped
+/// point space (`Y_flip * G`), composed in `f64` so small gradient spans with large
+/// compensating transforms do not lose precision against `height`.
+fn svg_pdf_matrix([a, b, c, d, e, f]: Matrix, height: f32) -> Matrix {
+    let s = f64::from(PX_TO_PT);
+    let h = f64::from(height);
+    [
+        (s * f64::from(a)) as f32,
+        (-s * f64::from(b)) as f32,
+        (s * f64::from(c)) as f32,
+        (-s * f64::from(d)) as f32,
+        (s * f64::from(e)) as f32,
+        (h - s * f64::from(f)) as f32,
+    ]
+}
+
+/// The shortest dash and gap, together, that are drawn as dashes, in points on the page:
+/// one dot of a 1200 dpi printer. A shorter pattern cannot be told from a solid line.
+const MIN_DASH_PERIOD: f32 = 72.0 / 1200.0;
+
+/// How many times larger a transformation draws, as the square root of what it does to
+/// an area.
+fn scale_of(matrix: Matrix) -> f32 {
+    (matrix[0] * matrix[3] - matrix[1] * matrix[2]).abs().sqrt()
+}
+
+/// How far from the page's corner a group may paint, in points: more than any page.
+const GROUP_REACH: f32 = 1.0e5;
+
+/// The bounding box of a transparency group written where `to_page` takes its coordinates
+/// to the page's. The box is in the group's own coordinates, so it is the page's reach
+/// seen from there: inside a drawing scaled down a thousand times, as an SVG with a large
+/// `viewBox` is, a box of the page's size would cut the drawing off.
+fn group_box(to_page: Matrix) -> Rect {
+    let reach = LayoutRect::new(
+        -GROUP_REACH,
+        -GROUP_REACH,
+        2.0 * GROUP_REACH,
+        2.0 * GROUP_REACH,
+    );
+    let seen = invert(to_page)
+        .map(|from_page| transform_rect(from_page, reach))
+        .filter(|seen| drawable(&[seen.x, seen.y, seen.right(), seen.bottom()]))
+        .unwrap_or(reach);
+    Rect::new(seen.x, seen.y, seen.right(), seen.bottom())
+}
+
 /// The index of the `PopGroup` that ends a group whose items start at `start`, or the end of
 /// the items if the group is not closed.
 fn group_end(items: &[DisplayItem], start: usize) -> usize {
@@ -1171,6 +1508,54 @@ struct ShadingResource {
     name: String,
     id: Ref,
     mask: Option<(String, Ref)>,
+}
+
+/// Canonical float key treating `-0.0` and `+0.0` identically.
+fn f32_bits(value: f32) -> u32 {
+    (value + 0.0).to_bits()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum SvgShadingKindKey {
+    Axial([u32; 4]),
+    Radial([u32; 6]),
+}
+
+/// Deduplication key for shared opaque SVG PDF shadings.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct SvgShadingKey {
+    kind: SvgShadingKindKey,
+    stops: Vec<(u32, [u8; 3])>,
+}
+
+impl SvgShadingKey {
+    fn new(shading: &Shading, svg: SvgShading) -> Self {
+        let kind = match shading.kind {
+            ShadingKind::Axial { start, end } => SvgShadingKindKey::Axial([
+                f32_bits(start.x),
+                f32_bits(start.y),
+                f32_bits(end.x),
+                f32_bits(end.y),
+            ]),
+            ShadingKind::Radial { center, r0, r1, .. } => {
+                let start = svg.focal.unwrap_or(center);
+                SvgShadingKindKey::Radial([
+                    f32_bits(start.x),
+                    f32_bits(start.y),
+                    f32_bits(r0),
+                    f32_bits(center.x),
+                    f32_bits(center.y),
+                    f32_bits(r1),
+                ])
+            }
+        };
+        let stops = shading
+            .stops
+            .iter()
+            .map(|(t, c)| (f32_bits(*t), [c.r, c.g, c.b]))
+            .collect();
+        Self { kind, stops }
+    }
 }
 
 /// The matrix that stretches a radial shading's circles vertically into ellipses, about
@@ -1377,7 +1762,7 @@ fn marks(content: &mut Content, marks: PrintMarks, width: f32, height: f32, blee
 /// Adds the contours of `path` to the current path, in PDF coordinates.
 fn curves(content: &mut Content, path: &Path, page_height: f32) {
     let pt = |p: Point| (p.x * PX_TO_PT, page_height - p.y * PX_TO_PT);
-    for segment in &path.segments {
+    for segment in path.segments.iter() {
         match *segment {
             PathSegment::MoveTo(p) => {
                 let (x, y) = pt(p);
@@ -1409,8 +1794,8 @@ fn item_alpha(item: &DisplayItem) -> u8 {
         | DisplayItem::Path { color, .. }
         | DisplayItem::StrokePath { color, .. } => color.a,
         DisplayItem::Image { alpha, .. } => *alpha,
-        DisplayItem::Gradient { .. }
-        | DisplayItem::PushClip(_)
+        DisplayItem::Gradient { shading, .. } => shading.svg.map_or(255, |svg| svg.alpha),
+        DisplayItem::PushClip(_)
         | DisplayItem::PushClipPath { .. }
         | DisplayItem::PushClipText(_)
         | DisplayItem::PushTransform(_)

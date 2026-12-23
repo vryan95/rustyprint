@@ -27,7 +27,7 @@ We build the engine ourselves and use existing crates only for low-level tasks.
 | PDF writing | Reuse | `pdf-writer`, `subsetter`, `miniz_oxide` |
 | Color management (ICC profiles) | Reuse | `moxcms` |
 | Rasterising filter effects | Reuse | `tiny-skia` |
-| Images | Reuse | `image`, `resvg` for SVG |
+| Images | Reuse | `image`; `usvg` / `resvg` for SVG |
 
 ## 3. Rendering pipeline
 
@@ -316,8 +316,10 @@ Until milestone 27, work was pushed straight to `master`. Since milestone 27, `m
   - input size (default 20 MB)
   - DOM node count, across the document and its `iframe` documents (500,000), and element nesting depth (512)
   - page count (2,000)
-  - image size (100 megapixels): larger images are skipped with a warning, without being decoded
   - a render deadline (60 seconds)
+- **Image and SVG limits**, set per render, which skip that image or SVG with a warning while the rest of the document renders:
+  - image size (100 megapixels, `max_image_pixels`): larger images and pixel fallbacks are skipped with a warning, without being decoded or allocated
+  - SVG input bytes (8 MiB cumulative, `max_svg_bytes`), per-SVG nesting depth (256, hard-capped at 256, `max_svg_depth`), XML elements (100,000 cumulative, `max_svg_elements`), `<use>` expansion (100,000 cumulative, `max_svg_use_elements`), path segments (2,000,000 cumulative, `max_svg_path_segments`), glyphs (500,000 cumulative, `max_svg_glyphs`), and fallback/embedded raster pixels (64 megapixels cumulative, `max_svg_pixels`)
 - **Fixed limits** in the engine, which degrade the output instead: `iframe` nesting (4 levels, deeper frames are empty), `@import` nesting (16), `@font-face` files (64), and filter rasters (16 megapixels, at a lower resolution beyond that).
 - **Robustness:** fuzz the parsers and the full pipeline with `cargo-fuzz`. Panics are caught in the core and reported by each front end as an error: an exit code, a `422` response or an exception.
 

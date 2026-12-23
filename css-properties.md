@@ -71,7 +71,7 @@ The PDF is a static snapshot. Animations and transitions render in their state a
 | [`background-attachment`](https://developer.mozilla.org/en-US/docs/Web/CSS/Reference/Properties/background-attachment) | 3 | done | `fixed` layers are positioned in the page area, so they repeat on every page. |
 | [`background-clip`](https://developer.mozilla.org/en-US/docs/Web/CSS/Reference/Properties/background-clip) | 3 | done |  |
 | [`background-color`](https://developer.mozilla.org/en-US/docs/Web/CSS/Reference/Properties/background-color) | 3 | done |  |
-| [`background-image`](https://developer.mozilla.org/en-US/docs/Web/CSS/Reference/Properties/background-image) | 3 | done |  |
+| [`background-image`](https://developer.mozilla.org/en-US/docs/Web/CSS/Reference/Properties/background-image) | 3 | done | Raster images, gradients, and static SVG images (drawn as vectors, or rasterised where needed). |
 | [`background-origin`](https://developer.mozilla.org/en-US/docs/Web/CSS/Reference/Properties/background-origin) | 3 | done |  |
 | [`background-position`](https://developer.mozilla.org/en-US/docs/Web/CSS/Reference/Properties/background-position) | 3 | done | Shorthand |
 | [`background-position-x`](https://developer.mozilla.org/en-US/docs/Web/CSS/Reference/Properties/background-position-x) | 3 | done |  |
@@ -90,7 +90,7 @@ The PDF is a static snapshot. Animations and transitions render in their state a
 | [`border-image-outset`](https://developer.mozilla.org/en-US/docs/Web/CSS/Reference/Properties/border-image-outset) | 15 | done |  |
 | [`border-image-repeat`](https://developer.mozilla.org/en-US/docs/Web/CSS/Reference/Properties/border-image-repeat) | 15 | done |  |
 | [`border-image-slice`](https://developer.mozilla.org/en-US/docs/Web/CSS/Reference/Properties/border-image-slice) | 15 | done |  |
-| [`border-image-source`](https://developer.mozilla.org/en-US/docs/Web/CSS/Reference/Properties/border-image-source) | 15 | done | Images and gradients. A border image replaces the border styles; the border widths still size it. |
+| [`border-image-source`](https://developer.mozilla.org/en-US/docs/Web/CSS/Reference/Properties/border-image-source) | 15 | done | Raster images, gradients, and static SVG images (drawn as vectors, stretched per slice). A border image replaces the border styles; the border widths still size it. |
 | [`border-image-width`](https://developer.mozilla.org/en-US/docs/Web/CSS/Reference/Properties/border-image-width) | 15 | done |  |
 | [`border-left`](https://developer.mozilla.org/en-US/docs/Web/CSS/Reference/Properties/border-left) | 3 | done | Shorthand |
 | [`border-left-color`](https://developer.mozilla.org/en-US/docs/Web/CSS/Reference/Properties/border-left-color) | 3 | done |  |
@@ -393,7 +393,7 @@ The PDF is a static snapshot. Animations and transitions render in their state a
 | [`alignment-baseline`](https://developer.mozilla.org/en-US/docs/Web/CSS/Reference/Properties/alignment-baseline) | 4 | done |  |
 | `baseline-shift` | 4 | done |  |
 | [`baseline-source`](https://developer.mozilla.org/en-US/docs/Web/CSS/Reference/Properties/baseline-source) | 4 | done |  |
-| [`dominant-baseline`](https://developer.mozilla.org/en-US/docs/Web/CSS/Reference/Properties/dominant-baseline) | 4 | parsed | Baselines always align on the alphabetic baseline. |
+| [`dominant-baseline`](https://developer.mozilla.org/en-US/docs/Web/CSS/Reference/Properties/dominant-baseline) | 4 | parsed | HTML text always aligns on the alphabetic baseline; SVG text honours `auto`, `alphabetic`, `middle`, `central`, `hanging`, `text-before-edge` and `text-after-edge`. |
 | [`initial-letter`](https://developer.mozilla.org/en-US/docs/Web/CSS/Reference/Properties/initial-letter) | 4 | done | Inline boxes and `::first-letter` boxes that start a paragraph. |
 | `initial-letter-align` | 4 | parsed | Experimental. Initial letters always align on the alphabetic baseline. |
 | [`line-height`](https://developer.mozilla.org/en-US/docs/Web/CSS/Reference/Properties/line-height) | 4 | done |  |
@@ -412,7 +412,7 @@ The PDF is a static snapshot. Animations and transitions render in their state a
 | [`counter-reset`](https://developer.mozilla.org/en-US/docs/Web/CSS/Reference/Properties/counter-reset) | 6 | done | `reversed()` without a value counts the increments in its scope. |
 | [`counter-set`](https://developer.mozilla.org/en-US/docs/Web/CSS/Reference/Properties/counter-set) | 6 | done |  |
 | [`list-style`](https://developer.mozilla.org/en-US/docs/Web/CSS/Reference/Properties/list-style) | 6 | done | Shorthand |
-| [`list-style-image`](https://developer.mozilla.org/en-US/docs/Web/CSS/Reference/Properties/list-style-image) | 6 | done | The marker is the image followed by a space; markers use `list-style-type` when it does not load. |
+| [`list-style-image`](https://developer.mozilla.org/en-US/docs/Web/CSS/Reference/Properties/list-style-image) | 6 | done | Raster and static SVG images (`1em × 1em` default size for unsized SVGs). The marker is the image followed by a space; markers use `list-style-type` when it does not load. |
 | [`list-style-position`](https://developer.mozilla.org/en-US/docs/Web/CSS/Reference/Properties/list-style-position) | 6 | done |  |
 | [`list-style-type`](https://developer.mozilla.org/en-US/docs/Web/CSS/Reference/Properties/list-style-type) | 6 | done | Counter styles, `symbols()` and strings. |
 
@@ -777,7 +777,7 @@ The PDF is a static snapshot. Animations and transitions render in their state a
 | Property | Milestone | Status | Notes |
 | --- | --- | --- | --- |
 | [`interpolate-size`](https://developer.mozilla.org/en-US/docs/Web/CSS/Reference/Properties/interpolate-size) | 17 | done | Experimental; No visual effect (parse and compute only) |
-| [`link-parameters`](https://developer.mozilla.org/en-US/docs/Web/CSS/Reference/Properties/link-parameters) | 7 | parsed | Experimental. The parameters are for SVG images, and only raster images are supported. |
+| [`link-parameters`](https://developer.mozilla.org/en-US/docs/Web/CSS/Reference/Properties/link-parameters) | 7 | parsed | Experimental. Parsed only; SVG image parameters are not applied. |
 
 ## CSS View Transitions
 

@@ -1,0 +1,36 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<style>
+  @page {
+    fill: red;
+    @top-left {
+      content: "hdr";
+      fill: red;
+    }
+  }
+  @keyframes fade-fill {
+    from { fill: red; color: blue; }
+    to { fill: green; color: navy; }
+  }
+  p {
+    fill: red;
+    stroke-width: 2;
+  }
+  p::before {
+    content: "pre ";
+    fill: red;
+  }
+  p::first-line {
+    fill: red;
+    color: green;
+  }
+  .reset {
+    all: initial;
+    fill: var(--c, red);
+  }
+  .anim {
+    animation: fade-fill 1s linear;
+  }
+</style>
+<p class="anim" style="fill: green">ordinary text</p>
+<div class="reset">reset box</div>

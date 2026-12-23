@@ -33,8 +33,9 @@ output.warnings # => ["invoice.css:12: unsupported property `colr`"]
 | `margin` | `"15mm"`, `"10mm 20mm"` | `"2cm"` |
 | `title` | `"Invoice 42"` | the document's `<title>` |
 | `stylesheet` | `"body { font-family: sans-serif }"` | none |
+| `svg_vector_only` | `true` | `false` |
 | `remote` | `{ allowed_hosts: ["cdn.example.com"] }` | nothing fetched |
-| `limits` | `{ max_pages: 50, timeout_ms: 10_000 }` | 20 MB of HTML, 500,000 nodes, 2,000 pages, 60 s |
+| `limits` | `{ max_pages: 50, max_svg_bytes: 8_388_608, timeout_ms: 10_000 }` | 20 MB of HTML, 500,000 nodes, 2,000 pages, SVG limits, 60 s |
 
 **Assets** are the files the document refers to by relative or root-relative URL: stylesheets, images, fonts and `iframe` documents. Give each by the path the HTML uses, without a leading slash (`/assets/app.css` is the asset `assets/app.css`), as a String, a Pathname or an IO. Nothing else is read, and nothing is fetched from the network unless `remote` allows the host.
 

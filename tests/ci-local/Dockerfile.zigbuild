@@ -1,0 +1,24 @@
+# Installs Zig 0.14.1, cargo-zigbuild (from source) and the x86_64 Linux gnu and musl targets.
+
+ARG RUST_BASE=rustyprint-ci-rust:arm64
+FROM ${RUST_BASE}
+
+ARG ZIG_VERSION=0.14.1
+ARG ZIG_ARCH=aarch64-linux
+ARG ZIG_SHA256=f7a654acc967864f7a050ddacfaa778c7504a0eca8d2b678839c21eea47c992b
+ARG CARGO_ZIGBUILD_VERSION=0.24.1
+
+RUN rustup target add x86_64-unknown-linux-gnu x86_64-unknown-linux-musl
+
+RUN curl -fsSL -o /tmp/zig.tar.xz \
+      "https://ziglang.org/download/${ZIG_VERSION}/zig-${ZIG_ARCH}-${ZIG_VERSION}.tar.xz" \
+    && echo "${ZIG_SHA256}  /tmp/zig.tar.xz" | sha256sum -c - \
+    && mkdir -p /usr/local/zig \
+    && tar -xf /tmp/zig.tar.xz --strip-components=1 -C /usr/local/zig \
+    && ln -s /usr/local/zig/zig /usr/local/bin/zig \
+    && rm -f /tmp/zig.tar.xz \
+    && zig version
+
+RUN cargo install --locked --version "${CARGO_ZIGBUILD_VERSION}" cargo-zigbuild \
+    && rm -rf "${CARGO_HOME}/registry" "${CARGO_HOME}/git" \
+    && cargo-zigbuild --version

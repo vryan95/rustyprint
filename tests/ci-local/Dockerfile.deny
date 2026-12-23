@@ -1,0 +1,10 @@
+# Installs cargo-deny from source on top of the local CI Rust base image.
+
+ARG RUST_BASE=rustyprint-ci-rust:arm64
+FROM ${RUST_BASE}
+
+ARG CARGO_DENY_VERSION=0.22.3
+
+RUN cargo install --locked --version "${CARGO_DENY_VERSION}" cargo-deny \
+    && rm -rf "${CARGO_HOME}/registry" "${CARGO_HOME}/git" \
+    && cargo deny --version
